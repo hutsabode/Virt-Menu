@@ -16,13 +16,13 @@ XWayland left out some "pointer left" events here, also without this change. The
 elsewhere. A click on an empty part of KDE's panel does not count, because the window stays active.
 
 **Not tested:** GNOME around the window (its `xwayland-allow-grabs` is off by default, so the fault probably remains there), RDP, a real nested
-VM, real hardware. Whether Hollis's inner VM was shown over VNC or as the direct picture is not known.
+VM, real hardware. Whether the owner's inner VM was shown over VNC or as the direct picture is not known.
 
 ## Known and not fixed: the mouse two VMs deep
 
-Hollis asked to stop with this case, so nothing was changed. If the first VM (KDE) shares its mouse on to an inner VM while it gets its own
+The owner asked to stop with this case, so nothing was changed. If the first VM (KDE) shares its mouse on to an inner VM while it gets its own
 from the computer outside, our Linux helper moves the pointer with absolute positions. KWin 6.6 gives those a movement of zero
 (`processMotionAbsolute`), so the inner VM's edge is never pushed and the first VM stays without clicks and keys until the capture ends.
-This is from KWin's source and a test on the edge, not from Hollis's computer. SPICE's picture of a VM without a tablet also keeps the
+This is from KWin's source and a test on the edge, not from the owner's computer. SPICE's picture of a VM without a tablet also keeps the
 mouse, until left Ctrl and left Alt. A fix would have the helper tell the computer outside that the mouse is further in, which then sends
 relative moves, and end the capture when the mouse leaves the first VM.

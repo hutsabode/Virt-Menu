@@ -1,7 +1,7 @@
 # Where Full screen goes when nothing was chosen for the VM
 For the source of 1.58.2.
 
-## The order, as Hollis confirmed it
+## The order, as the owner confirmed it
 1. This computer's second monitor (unchanged since 1.58.0).
 2. With only one monitor here: a monitor at another running VM's card that shows nothing else now. One with a place under Arrange comes last. That VM needs the helper.
 3. The monitor at the VM's own card. The VM shows itself there already, so Virt Menu says so and offers "Full screen here". If that monitor is known to show another screen of the VM, it gets the one that is open.

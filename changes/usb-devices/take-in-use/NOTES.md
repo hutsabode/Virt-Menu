@@ -1,7 +1,7 @@
 # Add takes a USB device also when it is in use
 
 Patch `usb-take-in-use.patch`, made against 1.54.1. It replaces the first one of the same name.
-Hollis asked for Add to grab devices regardless of whether they are in use, with one question only: when a running VM has the device, say which VM.
+The owner asked for Add to grab devices regardless of whether they are in use, with one question only: when a running VM has the device, say which VM.
 
 - In use by Ubuntu (keyboard, mouse, network, Bluetooth, open drive): taken without a question. The line below the list says what Ubuntu loses.
 - In use by a running VM: "X is currently in use by VM. Take it from there?" It is detached from that VM's running state only. Its settings stay.

@@ -10,5 +10,5 @@
 - The log says how long the way back from the desktop took, and when a Pause came that was not taken, for example because Ctrl was held.
 
 Tested: GNOME Shell in a test system with SPICE, VNC and RDP, window and full screen. Unit tests 417, 397 and 323 passed, with a display 27.
-Not tested: a real computer, a MeshCentral computer (it uses the same code). Hollis sees about one second from the desktop to the first VM. In the test it is
+Not tested: a real computer, a MeshCentral computer (it uses the same code). The owner sees about one second from the desktop to the first VM. In the test it is
 0.04 to 0.07 seconds, so it is not proven that the lost press was that second. The new line in the log will tell.

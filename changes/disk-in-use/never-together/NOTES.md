@@ -2,7 +2,7 @@
 
 On top of `disk-in-use.patch` (3776cddd1740 plus that patch). Inside the source folder: `patch -p1 < never-together.patch`. The version number is left alone. Python only, no new package, no helper.
 
-## Decided by Hollis, December 27, 2026
+## Decided by the owner, December 27, 2026
 No way around it, for disks, drives and any other hardware in common. Also not for a drive that Ubuntu itself is using. This is an exception to the project's rule about never locking anything. The reason is at the top of `disk_use.py`. Please keep it.
 
 ## What changes
@@ -29,5 +29,5 @@ No way around it, for disks, drives and any other hardware in common. Also not f
 ## Not tested
 - **Ubuntu 26.04 (libvirt 12, QEMU 10.2.1). Please try a normal start and a refused one there before the release**, because the hook now has a say in every start of every VM.
 - Real passthrough cards, IOMMU groups and USB devices: only with made-up devices in the unit tests.
-- Closing an idle LVM, RAID or encrypted volume: only in the unit tests, there is no device mapper here. Hollis's Proxmox VM on the real Samsung SSD is the case for it.
+- Closing an idle LVM, RAID or encrypted volume: only in the unit tests, there is no device mapper here. The owner's Proxmox VM on the real Samsung SSD is the case for it.
 - Fedora and openSUSE: SELinux may keep the hook from reading `/run/libvirt/qemu` or running `qemu-img`.

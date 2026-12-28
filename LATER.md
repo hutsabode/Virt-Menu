@@ -1,4 +1,4 @@
-# For later: ideas Hollis wants on the list, but not started
+# For later: ideas the owner wants on the list, but not started
 
 ## This computer over RDP from a multi-monitor computer
 Asked for on 27 December 2026: "not right now but on the list".

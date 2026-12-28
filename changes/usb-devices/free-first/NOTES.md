@@ -1,7 +1,7 @@
 # USB list: free devices first, and longer
 
 Patch `usb-free-first.patch`, made against 1.33.0 (wip/next-source.tar.gz of 25 December, 02:57 UTC).
-Hollis asked: "show me a list with all usb devices with the free at the top and make it extend further down".
+The owner asked: "show me a list with all usb devices with the free at the top and make it extend further down".
 
 - Order (`usb.order`): free, in this VM, used by Ubuntu, in another VM, not plugged in. By name within each.
 - New state "Ubuntu uses it": keyboard, mouse, Bluetooth, a network connection in use, mounted drives. These can still be added, with the same questions as before.

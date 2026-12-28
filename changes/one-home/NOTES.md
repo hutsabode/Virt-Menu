@@ -1,6 +1,6 @@
 # One home for each setup
 
-`one-home.patch` goes on 1.35.0 (`patch -p1`). The version number is unchanged. Hollis chose "All except passthrough and networks": the five passthrough pages and the network list on the network card page stay.
+`one-home.patch` goes on 1.35.0 (`patch -p1`). The version number is unchanged. The owner chose "All except passthrough and networks": the five passthrough pages and the network list on the network card page stay.
 
 | Setup | Its one home | What the other places do now |
 |---|---|---|

@@ -12,12 +12,12 @@ No helper change, no new package, no new root command.
 - Still an error, because Linux can't do it: a disk that Ubuntu runs from, chipset parts, a device that is not there.
 - When the person reserves every card, the setup gets `every_card`, and the udev rule then leaves out its check that keeps the last card for Ubuntu. All other setups keep that check.
 
-Tested: unit tests, alone and with the five other patches (two in test_share_foreign.py fail with and without this patch), and the real window with libvirt's test driver and simulated PCI devices like Hollis's three cards.
+Tested: unit tests, alone and with the five other patches (two in test_share_foreign.py fail with and without this patch), and the real window with libvirt's test driver and simulated PCI devices like the owner's three cards.
 Not tested: real cards, a real restart with every card reserved, a VM that ignores the shutdown request.
 
 # start-anyway.patch, on top of reuse-gpu.patch
 
-- **Fault (Hollis, 25 December):** `prepare()` refused a VM that was running. windows11-AMDGPU was being installed, so its card could not be added. A running VM can now be set up. Only its definition for the next start changes,
+- **Fault (the owner, 25 December):** `prepare()` refused a VM that was running. windows11-AMDGPU was being installed, so its card could not be added. A running VM can now be set up. Only its definition for the next start changes,
   and the page says that a shutdown is needed, not a restart from inside.
 - **Start without the card this time**, a third choice when another VM has the card: `Host.start_once()` starts the VM without it and keeps the setup. Without a virtual screen it gets a VGA one for that start.
   libvirt's hook now only hands over what is in the VM's definition at that start.
@@ -25,19 +25,19 @@ Not tested: real cards, a real restart with every card reserved, a VM that ignor
   New root command `let-go ADDRESS,… [PID …]`: ends the processes the person agreed to, if they are QEMU with this hardware, and starts libvirt's service again. A leftover note of Virt Menu itself is cleared without asking.
 - A reserved card that fell back to Ubuntu's driver is taken at the start if no program uses it, without a restart.
 
-Tested: unit tests with the five other patches (the same two fail in test_share_foreign.py), the window with libvirt's test driver, and `apply()` with a copy of Hollis's setups.
+Tested: unit tests with the five other patches (the same two fail in test_share_foreign.py), the window with libvirt's test driver, and `apply()` with a copy of the owner's setups.
 Not tested: real cards, a real restart of libvirt's service with VMs on, the start without the card with real QEMU.
 
 # no-reserving.patch (third patch, against 1.37.0)
 
-Hollis: "remove the ability to reserve a gpu or any other hardware as should always be taken upon boot" and "you could have a flag in use but not a reserve".
+The owner: "remove the ability to reserve a gpu or any other hardware as should always be taken upon boot" and "you could have a flag in use but not a reserve".
 
 What changes
 - The choice "When" and the choice "When the VM gets it" on the build screen are gone. So are the page and the root command `reserve`. A VM takes its hardware when it starts
   and gives it back when it stops.
 - A card says "in use by X" only while X runs with it. VMs that are off are not named on it.
 
-What happens to the cards that are reserved now on Hollis's computer
+What happens to the cards that are reserved now on the owner's computer
 - `load_plans()` reads the old mode "boot" as "switch". Nothing is asked. The rule for udev stays the same, letter for letter, so no restart is needed.
 - The Radeon and the RTX 3050 stay on vfio-pci while no VM runs. They belong to no VM, and whichever starts first takes them.
 - `/etc/virtmenu/reserved.json`, if there is one, stays in effect and can be given back under Undo passthrough.
@@ -50,5 +50,5 @@ What happens to the card that Ubuntu's desktop is using
 
 Still open: the card "What should Ubuntu do with a VM's GPU while no VM uses it?". This patch does "Leave it alone". For "Use it for the desktop", `idle_cards()` returns [].
 
-Tested with simulated cards and Hollis's plans.json, also with the Radeon added by `virsh attach-device --config` (it is not added twice). Not tested on real cards.
+Tested with simulated cards and the owner's plans.json, also with the Radeon added by `virsh attach-device --config` (it is not added twice). Not tested on real cards.
 All tests pass except two in tests/test_share_foreign.py, which fail here without this patch, too.

@@ -1,6 +1,6 @@
 # The largest size of a display
 
-`same-width.patch` goes on 1.34.0 (`patch -p1`). `same-width.png` shows This VM before and after. Hollis approved it.
+`same-width.patch` goes on 1.34.0 (`patch -p1`). `same-width.png` shows This VM before and after. The owner approved it.
 
 - Outside full screen, a display is never wider than under All VMs with a VM highlighted, where two lists are beside it. That is worked out
   from the window each time, so both follow when the window, the border or the text size changes.

@@ -2,10 +2,10 @@
 
 Patch `usb-driver-per-device.patch`, made against 1.63.0 (wip/next-source.tar.gz of 28 December, 01:11 UTC).
 
-- Problem on Hollis's computer: an Intel AX210 (8087:0032) reached ubuntu-studio-26.04-NVIDIA, but the VM's kernel said "Reading Intel version command failed (-110)".
-  Unloading btusb and then adding it worked. Hollis unloaded it on the computer and in the VM, so it is not proven that the computer's side alone is enough,
+- Problem on the owner's computer: an Intel AX210 (8087:0032) reached ubuntu-studio-26.04-NVIDIA, but the VM's kernel said "Reading Intel version command failed (-110)".
+  Unloading btusb and then adding it worked. The owner unloaded it on the computer and in the VM, so it is not proven that the computer's side alone is enough,
   and why the adapter does not answer without that is not known.
-- Hollis chose: per device instead of whole drivers, for all USB devices. Whether that is enough for the AX210 is open. QEMU already took the driver off per device, only in the
+- The owner chose: per device instead of whole drivers, for all USB devices. Whether that is enough for the AX210 is open. QEMU already took the driver off per device, only in the
   same moment as it took the device. Now it happens two seconds before.
 - New `usb_driver.py`. Add runs `virtmenu-gpu usb-take PORT` before the VM gets the device, Remove runs `virtmenu-gpu usb-back`. Both go through pkexec, only when there is a
   driver to take off or put back. Without the password, other devices are added as before, Bluetooth adapters are not.

@@ -25,5 +25,5 @@ Patch against the released 1.34.0 (`wip/next-source.tar.gz`, sha256 afb18617...)
 
 # Addition: short-screen-buttons.patch
 
-Apply after `full-screen-bar-2.patch`. Hollis chose the short buttons (All, 1, 2, 3) for every VM, instead of only where the long names do not fit.
+Apply after `full-screen-bar-2.patch`. The owner chose the short buttons (All, 1, 2, 3) for every VM, instead of only where the long names do not fit.
 The tooltip has the whole name, such as "Screen 1, main". Tested in the same window test and with all unit tests.

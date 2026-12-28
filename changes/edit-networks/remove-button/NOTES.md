@@ -12,7 +12,7 @@ Tested with a real NetworkManager and libvirt, virtual network cards, Ubuntu 24.
 
 ## no-locks.patch, on top of remove-button.patch
 
-Hollis: no network is ever locked. Edit…, Restart and Remove are active on every network.
+The owner: no network is ever locked. Edit…, Restart and Remove are active on every network.
 
 - Docker, LXD, Podman, systemd-networkd and unknown programs: changed on the running device (`direct()`), with the way to make it last on the page (`lasting()`). NetworkManager doesn't take these over, because that would clash with the program at the next start.
 - Remove asks Docker or LXD to remove its own network first and shows the reason if it refuses. docker0 and Podman's bridges are deleted directly.

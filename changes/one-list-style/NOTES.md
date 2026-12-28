@@ -1,7 +1,7 @@
 # One style for every list
 
 `one-list-style.patch` goes on 1.32.0 (`patch -p1`). The version number is unchanged.
-Hollis wants the bold frame with the desktop's own colours, see `desktop-colors.png` (`less-orange.png` is an older version).
+The owner wants the bold frame with the desktop's own colours, see `desktop-colors.png` (`less-orange.png` is an older version).
 
 - `look.py`: `frames()` is the frame, mixed from the theme's colours. Highlighted lines, links and the main buttons are exactly the theme's, so the main buttons are green in Ubuntu's standard theme. Those no longer have the contrast of 7 to 1; text on a page still does. README says so. Checked with Yaru, Yaru-dark, Yaru-blue-dark and Adwaita-dark.
 - `ui.py`: `Sunken` (the frame), `Lines` and `add_line()` (a list and its lines), `beside()` (buttons at the right of the list). `Facts` and `Table` use them.

@@ -2,7 +2,7 @@
 
 Made against virtmenu/wip/next-source.tar.gz of 23:33 UTC (sha256 3776cddd…). Run inside the source folder: `patch -p1`. The version number is left alone. Python only, no new package, no helper.
 
-## What happened on Hollis's computer
+## What happened on the owner's computer
 Both Ubuntu Studio VMs have ubuntu-studio-26.04-1.qcow2 as their disk (Debug report of December 23). QEMU refused the second one, and Virt Menu passed on its raw words. How the second VM was made isn't known.
 
 ## What changes

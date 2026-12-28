@@ -1,6 +1,6 @@
 # Handing a card's monitors between Ubuntu and a VM, with the desktop open
 
-**State: stopped twice on 26 December 2026, the second time after the code was begun (see the end).** Hollis prefers to keep the cards hidden from Ubuntu and to let the VMs start them, as Virt Menu does today.
+**State: stopped twice on 26 December 2026, the second time after the code was begun (see the end).** The owner prefers to keep the cards hidden from Ubuntu and to let the VMs start them, as Virt Menu does today.
 No release was changed and nothing was tested. These are findings from reading the 1.50.4 source and Mutter 50.1 (Ubuntu 26.04), and a plan.
 
 ## The idea
@@ -10,7 +10,7 @@ The whole card moves, so all of its monitors go together. The built-in graphics 
 ## What the computer looks like (debug report of 23 December)
 - RTX 3050 at 01:00.0 and RX 6800 XT at 04:00.0, both on vfio-pci. The kernel options also name them: `vfio_pci.ids=10de:2507,10de:228e,1002:73bf,1002:ab28`.
   Removing Virt Menu's udev rule alone may therefore not give them back to Ubuntu.
-- The desktop is GNOME (gnome-shell in the slowdown report of 23 December). Hollis reports that both cards went to VMs and came back, but gdm3 had to be stopped.
+- The desktop is GNOME (gnome-shell in the slowdown report of 23 December). The owner reports that both cards went to VMs and came back, but gdm3 had to be stopped.
 
 ## What the program does already (gpu.py)
 - `detach()` and `attach()` take a card from Ubuntu's driver at the VM's start and give it back at its end.
@@ -34,7 +34,7 @@ Mutter 50.1 adds a card that appears, but has no code that drops one that disapp
 
 ## Second round: unfinished code, never run
 `unfinished-on-1.50.6.patch` goes on the 1.50.6 source with `patch -p1`. **Do not release it as it is.** It compiles, but no test was run, not even the old unit tests.
-It takes the way with closing GNOME, which Hollis has done by hand.
+It takes the way with closing GNOME, which the owner has done by hand.
 
 Written:
 - `hand_over.py`: the choice per card, giving a card back to Ubuntu's driver, a second try for a card that doesn't return, checks before the desktop closes (IOMMU, memory).

@@ -4,7 +4,7 @@ One patch against 1.33.0 (`wip/next-source.tar.gz`, sha256 c6b11937...). It CONT
 
 ## What it changes
 - Virt Menu asks the running helper for its version (private network, or the Linux helper's log) and no longer relies on its own note.
-  The note missed helpers from the disc and from All Shot: Hollis's VM runs 2.6.3 while the note said 2.6.0.
+  The note missed helpers from the disc and from All Shot: The owner's VM runs 2.6.3 while the note said 2.6.0.
 - Below the screen, on the page of Direct Access and in the advice: which helper runs and which one is needed, the same for every VM.
   With an old helper, "Set up again" and "Insert the helper disc" are offered. It is written to the log and the Debug report, too.
 - Linux helper 2.6.5: when the pointer cannot be followed on a real monitor, its place is worked out from the others.

@@ -6,5 +6,5 @@
 - **Screen:** a computer that was cut off or reset left its last picture there for ever. Now the page says so after 20 seconds and the screen comes back by itself, for up to 10 minutes. Only an agent that answers the question for a sign of life is ever given up. While no picture comes at all, a line says that the other screen may be asleep.
 - **Doubles:** joining keeps the entry that is connected. An old entry without a known account that the server refuses goes when another one for the same server works.
 
-Tested against a real MeshCentral 1.3.3 with a line that goes dead, for the server and for a computer (back after 10 and after 35 seconds), a restart of the server, new computers and groups, a new name, and removal. That these faults are what Hollis saw is likely, not proven: there is no log from that computer.
+Tested against a real MeshCentral 1.3.3 with a line that goes dead, for the server and for a computer (back after 10 and after 35 seconds), a restart of the server, new computers and groups, a new name, and removal. That these faults are what the owner saw is likely, not proven: there is no log from that computer.
 The same 4 tests fail here as before: test_assistant 1, test_share_foreign 2, test_identify 1.

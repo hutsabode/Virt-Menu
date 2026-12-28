@@ -1,6 +1,6 @@
 # by-itself.patch, on top of 1.40.0
 
-Hollis: "shouldnt installing the helper do it?" A VM with the helper is in the grid by itself.
+The owner: "shouldnt installing the helper do it?" A VM with the helper is in the grid by itself.
 
 - Add Deskflow puts the VM into the grid when it went through (`helper_added`, called in gpu_pages.put_helper; share_pages did it already).
 - A helper that came another way, such as from the disc: the program in the background now lets every VM on the private network connect, and the
