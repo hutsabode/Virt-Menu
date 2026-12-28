@@ -1,0 +1,54 @@
+diff --git a/tests/conftest.py b/tests/conftest.py
+index b277591..a9eaceb 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -1,4 +1,14 @@
+-"""The tests read the texts of the program, which name the system of this computer. With this they read the same on Ubuntu, Fedora and openSUSE."""
++"""What holds for every test file, before it loads a part of Virt Menu."""
+ import os
+ 
++# The tests read the texts of the program, which name the system of this computer. With this they read the same on Ubuntu, Fedora and openSUSE.
+ os.environ.setdefault("VIRTMENU_HOST", "Ubuntu")
++
++# Virt Menu uses GTK 3, and app.py says so when it starts. Tests load single parts without app.py. On a computer that also has GTK 4, Python would
++# then take the newest version, and whether a test file loads depended on which one ran before it.
++try:
++    import gi
++    gi.require_version("Gdk", "3.0")
++    gi.require_version("Gtk", "3.0")
++except (ImportError, ValueError):       # no GTK here. The tests that need it skip themselves
++    pass
+diff --git a/tests/test_identify.py b/tests/test_identify.py
+index 6f766ee..72d44e3 100644
+--- a/tests/test_identify.py
++++ b/tests/test_identify.py
+@@ -215,10 +215,12 @@ def test_a_label_can_stand_in_the_upper_left_corner():
+         assert lab.follow()
+         assert went == [(round(100 + (800 - lab.size[0]) / 2), round(200 + (600 - lab.size[1]) / 2)) if corner is None else (240, 262)]
+         lab.destroy()
+-    for wide, high, corner, at in ((800, 600, 90, (140, 102)), (100, 600, 0, (12, 62))):    # a taller bar of ours, and a screen with little room
++    for wide, high, corner, at in ((800, 600, 90, 102), (100, 600, 0, 62)):    # a taller bar of ours, and a screen with little room
+         lab = identify.Label(w, "vm", ["1 of 4"], lambda wide=wide, high=high: (0, 0, wide, high), corner)
+         went = []
+         lab.move = lambda *to, went=went: went.append(to)
+-        assert lab.follow() and went == [at]
++        # How wide the text is depends on the fonts of the computer that runs this. So the place on the narrow screen is worked out from its real width.
++        aside = max(lab.AWAY, min(lab.ASIDE, wide - lab.size[0] - lab.AWAY))
++        assert lab.follow() and went == [(aside, at)]
+         lab.destroy()
+     w.destroy()
+diff --git a/virtmenu/share_foreign.py b/virtmenu/share_foreign.py
+index 2291944..4dc66eb 100644
+--- a/virtmenu/share_foreign.py
++++ b/virtmenu/share_foreign.py
+@@ -293,7 +293,9 @@ class Foreign(share.Line):
+                 self.write(message(b"EICV", "hh", 1, 6))
+                 raise ValueError(f"it only speaks version {major}.{minor}")
+             name = re.sub(r"[^\w .()-]", "?", body[15:15 + size].decode("utf-8", "replace"))[:64].strip() or self.address
+-            proof = self.tls.get_peer_certificate(as_cryptography=False) if self.tls else None
++            # Without an argument, because pyOpenSSL knows as_cryptography only from 24.3 on. An older one, as in Ubuntu 24.04, would turn every such
++            # computer away. False is its default, so newer ones do the same as before.
++            proof = self.tls.get_peer_certificate() if self.tls else None
+             if proof is not None:
+                 from OpenSSL import crypto
+                 mark = fingerprint(crypto.dump_certificate(crypto.FILETYPE_ASN1, proof))

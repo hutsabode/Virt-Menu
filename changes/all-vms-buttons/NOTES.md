@@ -41,3 +41,5 @@ Tested in the real window under Xvfb with five VMs, light and dark. Not tested: 
 `click-shows-screen.patch` goes on top of 1.55.0: a left click on a running VM in the list always shows its screen (`OverviewPages.clicked_vm()`). Arrow keys, and clicks on VMs that are off, work as before.
 
 `warnings-button.patch` goes on top of 1.64.0: the Advice panel is gone. `WarningsPage` in advice.py is a page of the left window. Its buttons (`door()`) are in each VM's row and in `warn_line` below other pages, see `place_warnings()`.
+
+`send-key.patch` goes on top of the 1.65.0 source of 2026-12-28 11:16 UTC: Key is now Send Key, in the row below the screen. The words in that row can be cut short, so it no longer keeps the window wide.

@@ -5,7 +5,7 @@ with the window. Beside it is the hardware of the chosen VM, and at the far edge
 It opens with the list of your virtual machines.
 
 The buttons above the display switch one VM between **Direct Access**, **QEMU Screen**, **RDP**, **SPICE**, **VNC**,
-and **Terminal**. In the same row, **Key** sends the VM a key that Ubuntu would keep for itself, and **Full screen** enlarges the display. Its arrow chooses which of the VM's screens you see.
+and **Terminal**. In the same row, **Full screen** enlarges the display. Its arrow chooses which of the VM's screens you see. **Send Key**, below the picture, sends the VM a key that Ubuntu would keep for itself.
 Below the display are the button for the helper, **More** (scaling, a screenshot, the XML, and turning displays on or off), and what there is to know. The display comes first:
 it always has the area of a 1920 x 1080 screen, whatever resolution the VM uses, and text only gets the room that is left. In a low window, **More and notes** at the bottom brings it up.
 
@@ -101,7 +101,7 @@ If the VM's system shows the same picture on several monitors, the arrow beside 
 
 ## Install
 
-    sudo apt install ./virtmenu-drivers_0.1.302_all.deb ./virtmenu_1.65.0_amd64.deb
+    sudo apt install ./virtmenu-drivers_0.1.302_all.deb ./virtmenu_1.65.1_amd64.deb
 
 The first file holds Fedora's drivers and the helper for VMs. You need it only once, later updates are just the second file.
 
@@ -109,7 +109,7 @@ This also updates older versions. Looking Glass is no longer used, and its packa
 
 On Fedora:
 
-    sudo dnf install ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.65.0-1.x86_64.rpm
+    sudo dnf install ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.65.1-1.x86_64.rpm
 
 Use `dnf`, not `rpm -i`: it fetches what Virt Menu needs from Fedora.
 
@@ -119,7 +119,7 @@ not needed, and updating turns it off again.
 
 On openSUSE Tumbleweed and Leap 16:
 
-    sudo zypper install --allow-unsigned-rpm ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.65.0-1.x86_64.rpm
+    sudo zypper install --allow-unsigned-rpm ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.65.1-1.x86_64.rpm
 
 These are the same files as for Fedora. They carry no signature, which is why zypper needs that option.
 

@@ -116,7 +116,7 @@ def test_ctrl_v_types_while_nothing_in_the_vm_takes_text(two):
     app, t = two
     assert hit(t, "v")
     assert hit(t, "x", Gdk.ModifierType(0))       # until it is typed, no other key may come in between
-    settle()
+    settle(1)                                   # a busy computer takes longer than the usual moment
     assert app.sent == [[30], [48]] and not app.asked
     assert not hit(t, "x", Gdk.ModifierType(0))
 

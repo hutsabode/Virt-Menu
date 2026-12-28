@@ -12,7 +12,7 @@ from .displays import Pane
 from .distro import HOST
 from .here import HERE
 from .miniatures import decoded
-from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD, WARNINGS
+from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD, SEND_KEY, WARNINGS
 from .usb_panel import UsbPanel
 from .ui import Facts, Form, Page, Scroll, button, label, menu_button, on_a_monitor, row
 
@@ -133,7 +133,7 @@ def fill(menu_of, items):
 
 
 class ScreenButtons(Gtk.Box):
-    """Key and Full screen, for the display that is open. They stay in their place for every VM, and are never grey: while there is no live display, a click says
+    """Full screen above the display that is open, and Send Key, which is made here and stands in the row below the display. They stay in their place for every VM, and are never grey: while there is no live display, a click says
     what is missing, and the arrow still has the choices about monitors, which count from the next start."""
 
     def __init__(self, app, uri="", uuid=""):
@@ -141,9 +141,8 @@ class ScreenButtons(Gtk.Box):
         super().__init__(spacing=6)
         self.app, self.uri, self.uuid = app, uri, uuid
         self.view = None
-        self.keys = menu_button("Key", [(k, lambda n=n: self.send(n)) for k, n in displays.KEYS.items()])
+        self.keys = menu_button(SEND_KEY, [(k, lambda n=n: self.send(n)) for k, n in displays.KEYS.items()])
         self.keys.set_tooltip_text(f"Send a key to the VM that {HOST} would keep for itself, for example Ctrl+Alt+Delete")
-        self.pack_start(self.keys, False, False, 0)
         # One button in two parts: the words enlarge the display, and the arrow chooses which of the VM's screens it shows.
         both = Gtk.Box()
         both.get_style_context().add_class("linked")
@@ -166,12 +165,12 @@ class ScreenButtons(Gtk.Box):
         self.which.set_tooltip_text("Which screen of the VM to see here, and which one is the main one" + (f". Now: {now}" if now else ""))
 
     def send(self, key):
-        """An entry of Key."""
+        """An entry of Send Key."""
         pane = self.view and self.view.pane
         if pane and pane.can_send_keys:
             pane.send(key)
         else:
-            self.app.say("This display can't send keys. Direct Access, QEMU Screen, SPICE and VNC can" if pane else "There is no screen that could get the key now. Start the VM first")
+            self.app.say("This display can't send keys. Direct Access, QEMU Screen, SPICE and VNC can" if pane else "No screen is open that could get the key. Start the VM, or choose another display above the picture")
 
     def enlarge(self):
         """The words Full screen."""
@@ -203,7 +202,7 @@ class ScreenButtons(Gtk.Box):
 
 class ScreenView(Gtk.Box):
     """A live display. Fills whatever space it gets. In a VM's display area the buttons belong to that area, see VmDesk. A remote desktop
-    has no such area, so it brings its own: Key and Full screen above, and the rest below."""
+    has no such area, so it brings its own: Full screen above, and Send Key and the rest below."""
 
     def __init__(self, app, node, title, make, extra=(), desk=None):
         """make: a function that opens the display. It is kept, so that "Connect again" can open a new one. extra: further entries for "More",
@@ -220,6 +219,7 @@ class ScreenView(Gtk.Box):
             low = Gtk.Box(spacing=8, margin=6)
             for text, fn in extra:
                 low.pack_start(button(text, fn), False, False, 0)
+            low.pack_start(self.top.keys, False, False, 0)
             low.pack_end(self.more, False, False, 0)
             self.rows = [self.top, low]
             self.pack_start(self.top, False, False, 0)
@@ -579,7 +579,7 @@ class VmDesk(Gtk.Box):
         self.pack_start(self.stack, True, True, 0)
         # What is to be said about the display is below it, so that a picture neither moves nor gets smaller when
         # a text comes. See PageBox. First come the buttons, which so keep their place, too: Add Drivers, Add Deskflow, Put in a CD, Insert Deskflow CD,
-        # Warnings and More. Then the text, and under it what to do about it. Those buttons have a line of their own, because their words can be long, and in the first
+        # Warnings, Send Key and More. Then the text, and under it what to do about it. Those buttons have a line of their own, because their words can be long, and in the first
         # line they would make the whole window wider.
         self.note = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=6, spacing=4, no_show_all=True)
         self.text, self.acts, self.more = label(""), Gtk.Box(spacing=8), Gtk.MenuButton(label="More")
@@ -587,7 +587,7 @@ class VmDesk(Gtk.Box):
         self.adders = [button(ADD_DRIVERS, lambda: app.add_drivers(uri, uuid), tip="Puts Red Hat's newest virtio drivers into the VM"),
                        button(ADD_HELPER, lambda: app.add_helper(uri, uuid),
                               tip="Puts Virt Menu's own helper into the VM, or a newer one. It does the work of Deskflow and brings the graphics card's picture")]
-        low = Gtk.Box(spacing=8)
+        low = Gtk.Box(spacing=6)
         low.get_style_context().add_class("top-row")        # its text gets smaller together with that of the top row
         for b in self.adders:
             b.set_visible(uri == gpu.URI)       # they work through this computer's libvirt, not on another computer
@@ -602,7 +602,13 @@ class VmDesk(Gtk.Box):
         by_hand.set_no_show_all(True)
         low.pack_start(by_hand, False, False, 0)
         low.pack_start(app.advice.door(), False, False, 0)      # what the checks say about this VM, on a page of its own
+        low.pack_start(self.top.keys, False, False, 0)
         low.pack_end(self.more, False, False, 0)
+        # Without this, the row would keep the window from getting narrow. fit_top() gives it a size at which nothing is cut short, as far as that is readable.
+        for b in low.get_children():
+            words = b.get_child() if isinstance(b.get_child(), Gtk.Label) else next((w for w in b.get_child().get_children() if isinstance(w, Gtk.Label)), None)
+            if words:
+                words.set_ellipsize(Pango.EllipsizeMode.END)
         self.usb = UsbPanel(app, uri, uuid)     # below all that, with a heading and a line above it
         for w in (low, self.text, self.acts):   # those lines go from edge to edge, so everything else keeps the distance by itself
             w.set_margin_start(6)
@@ -639,7 +645,7 @@ class VmDesk(Gtk.Box):
         self.app.place_warnings()               # in a terminal, the line below it has that button
 
     def refresh(self):
-        """Bring Key, Full screen and More in line with what is open now."""
+        """Bring Send Key, Full screen and More in line with what is open now."""
         view = self.stack.get_visible_child()
         view = view if isinstance(view, ScreenView) else None
         self.top.follow(view)
@@ -1124,7 +1130,7 @@ class Screens:
             return
         size = self.points()
         # Beside the words there are the edges of each button, 8 + 1 on both sides, the gaps and the margins, and in the top row an arrow.
-        for words, more in (([b.get_label() for b in desk.buttons.values()] + ["Key", "Full screen"], 16 + 14 + 2 * 6 + 2 * 6 + 8), ((ADD_DRIVERS, ADD_HELPER, PUT_CD, HELPER_DISC, WARNINGS, "More"), 5 * 8 + 2 * 6 + 8)):
+        for words, more in (([b.get_label() for b in desk.buttons.values()] + ["Full screen"], 16 + 14 + 6 + 2 * 6 + 8), ((ADD_DRIVERS, ADD_HELPER, PUT_CD, HELPER_DISC, WARNINGS, SEND_KEY, "More"), 6 * 6 + 2 * 6 + 8)):
             layout = self.create_pango_layout("".join(words))
             layout.set_font_description(Pango.FontDescription(f"{self.family} {self.points():.1f}"))
             size = min(size, self.points() * (room - len(words) * 18 - more) / layout.get_pixel_size()[0])
