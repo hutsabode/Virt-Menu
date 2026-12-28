@@ -1,0 +1,2088 @@
+diff --git a/README.md b/README.md
+index 9f96ffd..db59a31 100644
+--- a/README.md
++++ b/README.md
+@@ -4,15 +4,26 @@ A virtual machine manager for Ubuntu 26.04. The display area is below the back a
+ with the window. Beside it is the hardware of the chosen VM, and at the far edge the list of your VMs (**Computer > Virt Menu itself > Layout** mirrors the window, for example for left-handed use).
+ It opens with the list of your virtual machines.
+ 
+-The buttons above the display switch one VM between **Direct Access**, **RDP**, **SPICE**, **VNC**,
++The buttons above the display switch one VM between **Direct Access**, **QEMU Screen**, **RDP**, **SPICE**, **VNC**,
+ and **Terminal**. In the same row, **Key** sends the VM a key that Ubuntu would keep for itself, and **Full screen** enlarges the display. Its arrow chooses which of the VM's screens you see.
+ Below the display are the button for the helper, **More** (scaling, a screenshot, the XML, and turning displays on or off), and what there is to know. The display comes first:
+ it always has the area of a 1920 x 1080 screen, whatever resolution the VM uses, and text only gets the room that is left. In a low window, **More and notes** at the bottom brings it up.
+ 
+ A click on a VM that runs opens the fastest display that works, in this order: Direct Access (the picture of the graphics card that the
+-VM owns), RDP, SPICE, VNC. A display that isn't set up or doesn't answer yet is skipped, so you also see the VM while it starts.
++VM owns), or QEMU Screen for a VM without a card of its own, then RDP, SPICE, VNC. A display that isn't set up or doesn't answer yet is skipped, so you also see the VM while it starts.
+ Each VM's VNC has a port of its own, counted up from 5900, which only this computer can reach. That port has the virtual screen.
+ 
++**QEMU Screen** takes the picture straight from QEMU, the program that runs the VM and draws its virtual screen. So you see the VM from the moment it gets power: its BIOS, the boot
++menu, an installer, and every error. Mouse and keyboard work there, too. It needs nothing inside the VM: no helper, no RDP, and SPICE and VNC can both be off. Every VM with a virtual screen has it.
++
++- A VM without a graphics card of its own opens with it. When you start such a VM in Virt Menu, its definition gets one line for this, `<graphics type="dbus" p2p="yes"/>`. It opens no port. To do
++  without it for one VM, press **Single pictures only…** under **Turn on or off, set up**, and Virt Menu does not add it again.
++- A VM that started without that line, and one on another computer, shows as single pictures, a few each second. They are smooth from the next start on this computer.
++- With a card of its own, a VM shows only its virtual screen there, as over SPICE. Direct Access shows the card.
++- In Arrange, too, a VM without a card comes straight from QEMU, on as many monitors as you like, also on monitors at another VM's card. Only the VM that owns such a card needs the helper.
++- Sound and copy and paste of pictures come over SPICE beside it, while the VM has SPICE. The helper still adds copy and paste of text, and the shared mouse and keyboard.
++- Before the VM's system runs, the VM's mouse can't tell places. A click into the picture then holds the mouse, and Ctrl+Alt lets it go.
++
+ **RDP and VNC show the VM's main screen**, also when that is on a graphics card of its own:
+ 
+ - **VNC** shows the virtual screen while the VM starts, and changes to the main screen by itself a few seconds after the VM's system runs. It follows when you make another screen the main one.
+@@ -396,7 +407,7 @@ It has no paid signature, so Windows may warn about it.
+   and copies it, so that you can paste it. It works with every display.
+   The arrangement comes from the display settings in the VM, and follows when you change it there. In a Linux VM whose desktop is neither
+   GNOME nor KDE Plasma, the pointer hops around for a moment instead, because the helper finds out where each screen sits.
+-- **Copy and paste** works for text with Direct Access, SPICE and VNC. Virt Menu's helper in the VM does it, or SPICE's agent if the VM has that. Copy on
++- **Copy and paste** works for text with Direct Access, QEMU Screen, SPICE and VNC. Virt Menu's helper in the VM does it, or SPICE's agent if the VM has that. Copy on
+   Ubuntu, click into the VM's screen and paste. The other way round, copy in the VM and click outside its screen. A VM can neither see nor change what is
+   copied here while you do not work in it. **Copy and paste…** under **More** says whether it works for the VM, and what is missing if not.
+ - **Ctrl+V during an installation:** Windows Setup, an Ubuntu installer, a BIOS screen and a sign-in have nothing that takes copied text. As long as that is so,
+@@ -428,7 +439,7 @@ It has no paid signature, so Windows may warn about it.
+ **If you see SPICE instead of the card:** the VM may have put its desktop on the emulated screen. Turn the virtual screen off under **Display**,
+ then let Virt Menu restart the VM. **Advice** tells you when the card has no driver or no monitor in the VM.
+ 
+-**All four screens together:** Direct Access, RDP, SPICE and VNC can all be set up on one VM, and the buttons above the screen change between them at any time. The one you choose stays chosen,
++**All screens together:** Direct Access, QEMU Screen, RDP, SPICE and VNC can all be set up on one VM, and the buttons above the screen change between them at any time. The one you choose stays chosen,
+ also when the VM or Virt Menu starts again. Every VM shows all of these buttons. When SPICE or VNC is off, its button opens a page that turns it on, or both together. RDP comes from the system in the VM (Windows Pro, not Home), so it is not in the VM's definition. QEMU allows one SPICE and one VNC screen per VM.
+ 
+ ## Boot messages
+diff --git a/debian/control b/debian/control
+index 9df2a60..b749d3e 100644
+--- a/debian/control
++++ b/debian/control
+@@ -4,7 +4,7 @@ Architecture: amd64
+ Maintainer: Virt Menu <noreply@localhost>
+ Section: admin
+ Priority: optional
+-Depends: python3 (>= 3.12), python3-gi, python3-gi-cairo, liblz4-1, python3-xlib, python3-libvirt, python3-websocket, gir1.2-gtk-3.0, gir1.2-gtk-vnc-2.0, gir1.2-spiceclientgtk-3.0, gir1.2-vte-2.91, gir1.2-gtksource-4, gir1.2-nm-1.0, gir1.2-secret-1, qemu-system-gui, freerdp3-x11, libvirt-daemon-system, libvirt-clients, virtinst, qemu-system-x86, qemu-system-modules-spice, qemu-utils, ovmf, swtpm-tools, virtiofsd, pkexec, polkitd, pciutils, openssh-client, libosinfo-bin, python3-opengl, libarchive-tools, openssl, acl, mtools, dosfstools, libguestfs0t64, python3-guestfs, ntfs-3g, 7zip, xorriso, gpgv, ubuntu-keyring, libei1, libxkbcommon0, python3-openssl, iproute2, xdg-desktop-portal, udisks2, pipewire-bin
++Depends: python3 (>= 3.12), python3-gi, python3-gi-cairo, liblz4-1, python3-xlib, python3-libvirt, python3-websocket, gir1.2-gtk-3.0, gir1.2-gtk-vnc-2.0, gir1.2-spiceclientgtk-3.0, gir1.2-vte-2.91, gir1.2-gtksource-4, gir1.2-nm-1.0, gir1.2-secret-1, qemu-system-gui, freerdp3-x11, libvirt-daemon-system, libvirt-clients, virtinst, qemu-system-x86, qemu-system-modules-spice, qemu-system-modules-opengl, qemu-utils, ovmf, swtpm-tools, virtiofsd, pkexec, polkitd, pciutils, openssh-client, libosinfo-bin, python3-opengl, libarchive-tools, openssl, acl, mtools, dosfstools, libguestfs0t64, python3-guestfs, ntfs-3g, 7zip, xorriso, gpgv, ubuntu-keyring, libei1, libxkbcommon0, python3-openssl, iproute2, xdg-desktop-portal, udisks2, pipewire-bin
+ Conflicts: virtmenu-looking-glass
+ Replaces: virtmenu-looking-glass
+ Recommends: virtmenu-drivers, tigervnc-standalone-server, llama.cpp-tools, network-manager, iputils-ping, gstreamer1.0-plugins-good, spice-client-glib-usb-acl-helper, dnsmasq-base
+diff --git a/tests/test_qemu_screen.py b/tests/test_qemu_screen.py
+new file mode 100644
+index 0000000..e056e3f
+--- /dev/null
++++ b/tests/test_qemu_screen.py
+@@ -0,0 +1,260 @@
++"""The virtual screen straight from QEMU: the line in the definition, the pixels, sharing one feed, and the slower way over single pictures. QEMU's own line was tried with real QEMUs."""
++import json
++import time
++import xml.etree.ElementTree as ET
++from types import SimpleNamespace as N
++
++import cairo
++import libvirt
++import pytest
++
++from virtmenu import core, lend, qemu_line, qemu_screen, virtual_screen
++from virtmenu.picture_memory import BUTTON, KEY, MOVE_TO, WHEEL
++
++
++def vm(*devices, chip="virtio"):
++    return ET.fromstring("<domain><devices>" + "".join(devices) + f"<video><model type='{chip}'/></video></devices></domain>")
++
++
++SPICE, VNC, LINE = "<graphics type='spice'/>", "<graphics type='vnc' port='5901'/>", "<graphics type='dbus' p2p='yes'/>"
++kinds = lambda root: [g.get("type") for g in root.findall("devices/graphics")]
++
++
++def until(fn, seconds=3):
++    end = time.monotonic() + seconds
++    while not fn() and time.monotonic() < end:
++        time.sleep(0.01)
++    assert fn()
++
++
++# ---- the definition
++
++def test_the_line_comes_once_and_goes():
++    root = qemu_line.add_line(qemu_line.add_line(vm(SPICE, VNC)))
++    assert kinds(root) == ["spice", "vnc", "dbus"] and qemu_line.has_line(root)
++    assert kinds(qemu_line.drop_line(root)) == ["spice", "vnc"]
++
++
++def test_a_line_for_the_systems_bus_makes_way():
++    """QEMU has one of this kind, and that one can't be handed to this program."""
++    root = vm("<graphics type='dbus' address='unix:path=/x'/>")
++    assert not qemu_line.has_line(root)
++    assert kinds(qemu_line.add_line(root)) == ["dbus"] and qemu_line.has_line(root)
++
++
++def test_a_screen_that_a_card_draws_is_known():
++    assert qemu_line.draws_3d(vm("<graphics type='spice'><gl enable='yes'/></graphics>")) and not qemu_line.draws_3d(vm(SPICE))
++    assert qemu_line.draws_3d(ET.fromstring("<domain><devices><video><model type='virtio'><acceleration accel3d='yes'/></model></video></devices></domain>"))
++
++
++def test_whether_qemu_offers_it():
++    text = "<domainCapabilities><devices><graphics><enum name='type'><value>vnc</value>{}</enum></graphics></devices></domainCapabilities>"
++    assert qemu_line.offered(text.format("<value>dbus</value>")) and not qemu_line.offered(text.format("")) and not qemu_line.offered("nonsense <")
++
++
++def test_spice_and_vnc_can_both_go_while_qemu_shows_the_screen():
++    root = vm(VNC, LINE)
++    assert virtual_screen.state(virtual_screen.set_server(root, "vnc", False)) == virtual_screen.ON and kinds(root) == ["dbus"]
++    assert virtual_screen.state(virtual_screen.set_server(vm(VNC), "vnc", False)) == virtual_screen.OFF       # nothing would show it then
++
++
++def test_the_line_goes_and_comes_with_the_virtual_screen():
++    root = virtual_screen.change(vm(SPICE, LINE), virtual_screen.OFF)
++    assert kinds(root) == []
++    assert sorted(kinds(virtual_screen.change(root, virtual_screen.ON))) == ["dbus", "spice"] and qemu_line.has_line(root)
++
++
++def test_turning_it_on_brings_the_virtual_screen():
++    root = virtual_screen.set_server(vm(chip="none"), "qemu", True)
++    assert virtual_screen.state(root) == virtual_screen.ON and qemu_line.has_line(root)
++
++
++@pytest.mark.parametrize("change,lacks", [({}, True), (dict(active=True), False), (dict(saved=True), False), (dict(devices=(SPICE, LINE)), False), (dict(chip="none"), False), (dict(offer=False), False)])
++def test_which_vms_get_it_at_their_start(change, lacks):
++    """Not one that goes on from its saved state: that only fits the hardware it was saved with."""
++    d = N(isActive=lambda: change.get("active", False), isPersistent=lambda: True, hasManagedSaveImage=lambda _f: change.get("saved", False), UUIDString=lambda: "u")
++    host = N(xml=lambda _u: vm(*change.get("devices", (SPICE,)), chip=change.get("chip", "virtio")), offers_line=lambda: change.get("offer", True))
++    assert core.Host.lacks_line(host, d) == lacks
++
++
++# ---- pixels
++
++def test_pixels_of_every_kind():
++    blue_red = b"\xff\0\0\0" + b"\0\0\xff\0"                    # two pixels, as blue, green, red and an unused byte
++    assert qemu_screen.plain(blue_red + b"gap!" + blue_red, 2, 2, 12, qemu_screen.XRGB) == blue_red * 2
++    assert qemu_screen.plain(b"\xff\0\0\0\0\xff", 2, 1, 6, qemu_screen.BGR24) == blue_red
++    low = qemu_screen.plain(b"\x1f\0\0\xf8", 2, 1, 4, qemu_screen.RGB16)
++    assert (low[0], low[2], low[4], low[6]) == (255, 0, 0, 255)
++    with pytest.raises(ValueError):
++        qemu_screen.plain(blue_red, 2, 2, 8, qemu_screen.XRGB)          # less than it says
++    with pytest.raises(ValueError):
++        qemu_screen.plain(blue_red, 2, 1, 8, 0x12345678)
++
++
++def picture(w, h, red):
++    """The bytes of a picture in one colour, as libvirt gives them."""
++    import io
++    s, out = cairo.ImageSurface(cairo.Format.RGB24, w, h), io.BytesIO()
++    cr = cairo.Context(s)
++    cr.set_source_rgb(red, 0, 0)
++    cr.paint()
++    s.write_to_png(out)
++    return out.getvalue()
++
++
++class Vm:
++    """Stands in for libvirt's object of a VM without the line."""
++    def __init__(self):
++        self.on, self.now, self.asked, self.start = True, picture(4, 2, 1), 0, 1
++
++    def ID(self):
++        return self.start if self.on else -1
++
++    def connect(self):
++        return self
++
++    def newStream(self):
++        self.left = [self.now]
++        return self
++
++    def screenshot(self, _s, _screen):
++        self.asked += 1
++        if not self.on:
++            raise libvirt.libvirtError("off")
++
++    def recv(self, _n):
++        return self.left.pop() if self.left else b""
++
++    def finish(self):
++        pass
++
++    abort = finish
++
++    def isActive(self):
++        return self.on
++
++
++@pytest.fixture
++def shown():
++    d = Vm()
++    f = qemu_screen.Feed("a", lambda: d)
++    yield d, f
++    f.close()
++    f.thread.join(3)
++    assert not f.thread.is_alive()
++
++
++def test_single_pictures(shown):
++    d, f = shown
++    until(lambda: f.count)
++    assert f.size == (4, 2) and bytes(f.pixels)[:4] == b"\0\0\xff\0"
++    f.watch(lambda _a: None)
++    until(lambda: d.asked > 4)
++    assert f.count == 1                         # the same picture again is no change
++    d.now = picture(6, 2, 0)
++    until(lambda: f.size == (6, 2))
++    d.on = False
++    until(lambda: f.over)
++    assert "off" in f.why
++
++
++def test_nothing_is_fetched_while_nobody_looks(shown):
++    d, f = shown
++    until(lambda: f.count)
++    time.sleep(0.3)
++    before = d.asked
++    time.sleep(0.3)
++    assert d.asked == before
++
++
++def test_a_feed_ends_with_its_start_of_the_vm(shown):
++    """The next start may have the line, which a feed that went on with pictures would never use."""
++    d, f = shown
++    until(lambda: f.count)
++    d.start = 2                                 # off and on again while nobody looked
++    f.watch(lambda _a: None)                    # and now somebody does
++    until(lambda: f.over)
++    assert "started again" in f.why and d.asked == 1
++
++
++def test_mouse_and_keys_without_the_line(shown, monkeypatch):
++    d, f = shown
++    sent = []
++    monkeypatch.setattr(qemu_screen, "libvirt_qemu", N(qemuMonitorCommand=lambda _d, text, _f: sent.append(json.loads(text)) or '{"return": [{"current": true, "absolute": true}]}'))
++    until(lambda: f.count)
++    f.move(3, 1)
++    f.button(qemu_screen.RIGHT, True)
++    f.key(105, True)                            # the left arrow, which has an extended number
++    until(lambda: len(sent) >= 4)
++    events = [s["arguments"]["events"] for s in sent if s["execute"] == "input-send-event"]
++    assert [e["data"]["value"] for e in events[0]] == [0x7fff, 0x7fff] and events[1][0]["data"] == {"button": "right", "down": True}
++    assert events[2][0]["data"]["key"]["data"] == 0xcb
++
++
++def test_pieces_go_to_their_place(shown):
++    _d, f = shown
++    until(lambda: f.count)
++    f.whole(3, 2, bytes(24))
++    f.piece(1, 1, 2, 1, b"abcdefgh")
++    assert bytes(f.pixels) == bytes(16) + b"abcdefgh"
++    with pytest.raises(ValueError):
++        f.piece(-1, 1, 2, 1, b"abcdefgh")
++
++
++def test_a_new_size_that_only_shows_in_the_pieces(shown):
++    """The BIOS goes from one text screen to a larger one, and QEMU sends the lines before anybody says how large it is."""
++    _d, f = shown
++    until(lambda: f.count)
++    f.whole(2, 1, b"aaaabbbb")
++    f.piece(0, 1, 3, 1, b"ccccddddeeee")        # wider and lower than what is there
++    assert f.size == (3, 2) and bytes(f.pixels) == b"aaaabbbb" + bytes(4) + b"ccccddddeeee"
++    f.fit(2, 2)                                 # and QEMU's answer, which counts
++    assert f.size == (2, 2) and bytes(f.pixels) == b"aaaabbbbccccdddd"
++    with pytest.raises(ValueError):
++        f.piece(0, 0, qemu_screen.BIGGEST + 1, 1, b"")
++
++
++def test_one_feed_for_all_who_show_a_vm():
++    made = []
++
++    def make():
++        made.append(N(over=False, closed=False))
++        made[-1].close = lambda f=made[-1]: setattr(f, "closed", True)
++        return made[-1]
++    feeds = qemu_screen.Feeds()
++    a, b = feeds.take("x", make), feeds.take("x", make)
++    assert a is b and feeds.take("y", make) is not a
++    feeds.give_back("x", a)
++    assert not a.closed
++    a.over = True                               # the VM went off and is on again: who comes now gets a new one
++    c = feeds.take("x", make)
++    feeds.give_back("x", b)
++    assert c is not a and not c.closed
++    feeds.give_back("x", c)
++    assert c.closed and "x" not in feeds.there
++
++
++def test_a_monitor_at_another_vms_card(shown):
++    """What the helper there sends goes on to QEMU, and nothing stays pressed when the monitor is given back."""
++    _d, f = shown
++    until(lambda: f.count)
++    done, back = [], []
++    for name in ("move", "button", "click", "key"):
++        setattr(f, name, lambda *a, name=name: done.append((name, *a)))
++    source = lend.FromFeed(lambda: f, back.append)
++    assert source.state(0)[1:3] == (4, 2) and source.pointer()[0][1]
++    source.send(MOVE_TO, 3, 1, 0)
++    source.send(BUTTON, 2, 1, 0)
++    source.send(WHEEL, 240, 0, 0)
++    source.send(KEY | 30 << 16, 30, 1, 0)
++    source.close()
++    assert done == [("move", 3, 1), ("button", qemu_screen.MIDDLE, True), ("click", qemu_screen.UP), ("click", qemu_screen.UP), ("key", 30, True), ("key", 30, False)] and back == [f]
++
++
++# ---- which display opens
++
++@pytest.mark.parametrize("types,smooth,rdp,view", [(["spice", "vnc", "qemu"], True, None, "qemu"), (["spice", "vnc", "qemu"], True, "login", "qemu"), (["spice", "vnc", "qemu"], False, None, "spice"),
++                                                   (["spice", "qemu"], False, "login", "rdp"), (["qemu"], False, None, "qemu"), ([], False, None, "console")])
++def test_what_opens_for_a_vm_without_a_card(types, smooth, rdp, view):
++    app = N(will_be_smooth=lambda *_a: smooth)
++    assert virtual_screen.VirtualScreenPages.first_view(app, "here", "u", N(rdp=rdp, card_on=False), [], False, True, types) == view
+diff --git a/tests/test_virtual_screen.py b/tests/test_virtual_screen.py
+index d593704..1889c9e 100644
+--- a/tests/test_virtual_screen.py
++++ b/tests/test_virtual_screen.py
+@@ -183,8 +183,8 @@ def test_which_servers_show_the_screen():
+     xml = lambda chip, *kinds: ("<domain><devices>" + "".join(f"<graphics type='{k}'/>" for k in kinds) + f"<video><model type='{chip}'/></video></devices></domain>")
+     assert look(xml("none"), xml("none")) == ([], [])
+     assert look(xml("none", "spice"), xml("none", "spice")) == ([], [])
+-    assert look(xml("none"), xml("virtio", "vnc", "spice")) == ([], ["spice", "vnc"])
+-    assert look(xml("virtio", "vnc"), xml("virtio", "vnc")) == (["vnc"], ["vnc"])
++    assert look(xml("none"), xml("virtio", "vnc", "spice")) == ([], ["spice", "vnc", "qemu"])
++    assert look(xml("virtio", "vnc"), xml("virtio", "vnc")) == (["vnc", "qemu"], ["vnc", "qemu"])
+ 
+ 
+ @pytest.mark.parametrize("version, warned", [([2, 3, 0], True), ([9, 0, 0], False)])
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 5efbeda..6eb334a 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -13,7 +13,7 @@ gi.require_version("Gtk", "3.0")
+ gi.require_version("Gdk", "3.0")
+ from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+ 
+-from . import __version__, copying, core, debug, full_screen, gpu, in_vm, in_vm_pages, patient, room, share, typist, usb, watch  # noqa: E402
++from . import __version__, copying, core, debug, full_screen, gpu, in_vm, in_vm_pages, patient, qemu_screen, room, share, typist, usb, watch  # noqa: E402
+ from .advice import AdvicePages, AdvicePanel  # noqa: E402
+ from .ai_room import AiRoom  # noqa: E402
+ from .ai_pages import AiPages  # noqa: E402
+@@ -115,6 +115,7 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
+         super().__init__(title=f"Virt Menu {__version__}")
+         self.cfg = core.load_config()
+         self.spread, self.wall = Spread(self), Wall(self)
++        self.feeds = qemu_screen.Feeds()        # the screens that come straight from QEMU, shared by all that show them
+         XmlEditor.look = self.cfg.setdefault("editor", dict(XmlEditor.look))
+         XmlEditor.remember = staticmethod(lambda: self.save())
+         self.hosts = {u: core.Host(u) for u in self.cfg["connections"]}
+@@ -548,6 +549,10 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
+         without = self.leave_out.pop(uuid, ())
+         debug.log.info("Start %s, from %s%s", name, self.current, f", without {', '.join(without)}" if without else "")
+ 
++        # A VM without a card of its own shows its virtual screen, and that comes straight from QEMU, which needs one line in its definition. The person wanted this for all of
++        # them, so nobody is asked at each VM. Under Turn displays on or off it can be turned off for one, which then stays so
++        direct = uuid not in self.cfg["no_line"] and not self.vm_gpus(uri, uuid)
++
+         def cancelled():
+             self.launched.pop(uuid, None)
+             self.poll()
+@@ -558,10 +563,10 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
+                 emptying = threading.Thread(target=self.engine.make_room, daemon=True)
+                 emptying.start()
+                 emptying.join(8)                # an answer that is on its way can take longer
+-            return h.port_conflict(uuid), room.look(h, uuid), uuid not in self.cfg.get("no_boot_text", []) and h.lacks_boot(h.dom(uuid))
++            return h.port_conflict(uuid), room.look(h, uuid), uuid not in self.cfg.get("no_boot_text", []) and h.lacks_boot(h.dom(uuid)), direct and h.lacks_line(h.dom(uuid))
+ 
+         def free(got):
+-            found, short, silent = got
++            found, short, silent, slow = got
+             less = 0
+             if found and not self.ask(f"Give {name} another VNC port?", f"Port {found[0]} is used by something else right now, so {name} could not start. "
+                                       f"Port {found[1]} is free.", f"Use {found[1]} and start"):
+@@ -584,7 +589,7 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
+             if keep == "other":
+                 self.cfg.setdefault("no_boot_text", []).append(uuid)        # asked once
+                 self.save()
+-            self.bg(lambda: (found and h.define(core.set_vnc(h.xml(uuid), found[1])), keep is True and h.keep_boot(h.dom(uuid)), h.start_once(uuid, less, without) if less or without else h.power(uuid, "start")), started, f"Starting {name}", failed)
++            self.bg(lambda: (found and h.define(core.set_vnc(h.xml(uuid), found[1])), keep is True and h.keep_boot(h.dom(uuid)), slow and h.give_line(h.dom(uuid)), h.start_once(uuid, less, without) if less or without else h.power(uuid, "start")), started, f"Starting {name}", failed)
+         self.launched = {**self.launched, uuid: float("inf")}
+         self.take(uri, copy.deepcopy(self.data[uri]))
+ 
+diff --git a/virtmenu/copying.py b/virtmenu/copying.py
+index c52a302..471c15a 100644
+--- a/virtmenu/copying.py
++++ b/virtmenu/copying.py
+@@ -23,7 +23,7 @@ from . import core, gpu, patient, share  # noqa: E402
+ from .debug import log  # noqa: E402
+ from .names import ADD_HELPER, HELPER_DISC
+ 
+-KINDS = ("gpu", "spice", "vnc")                 # the displays that leave the copying to us
++KINDS = ("gpu", "qemu", "spice", "vnc")                 # the displays that leave the copying to us
+ 
+ 
+ class Copies:
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index 8bd9018..d09e1cf 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
+ 
+ import libvirt
+ 
+-from . import bootlog, discs, display, drivers, firmware, gpu, in_vm, patient, sound, vm_order
++from . import bootlog, discs, display, drivers, firmware, gpu, in_vm, patient, qemu_line, sound, vm_order
+ from .debug import log
+ from .gpu import HELPER_DISC, _hostdev_addr  # importing gpu also registers the qemu XML namespace
+ 
+@@ -115,6 +115,7 @@ DEFAULTS = dict(advice=True, advice_screens=False, connections=["qemu:///system"
+                 next_wheel_here=False,           # whether the wheel's click counts on this computer's desktop, too, see WheelHere there
+                 at_edge={},                      # {VM: what the mouse does at the edge of full screen when the VM has another screen there}, see beyond.py
+                 spread={},                       # {VM: {monitor of this computer: number of the VM's screen, from 0}} for full screen, see spread.py and wall.of_vm(). Or "here", see like_here.py
++                no_line=[],                     # the VMs that shall not get QEMU's own line for their screen, see qemu_screen.py
+                 joins=[],                       # the VMs whose virtual screen shall join their desktop when they run next, see more_screens.py
+                 stood={},                        # {VM: [[screen, area]]}: how the screens stood on its desktop before full screen arranged them like this computer's
+                 wall={},                         # the page that arranges the screens of all VMs on all monitors, see wall.py
+@@ -493,6 +494,30 @@ class Host:
+         except libvirt.libvirtError as e:
+             log.info("The console of %s cannot be kept: %s", d.name(), e)
+ 
++    def offers_line(self):
++        """Whether QEMU here can hand a VM's screen to Virt Menu, see qemu_screen.py. Only on this computer, because the line can't go over the network. Asked once."""
++        if self.has_offer is None and self.local:
++            found = _try(lambda: self.open().getDomainCapabilities(None, None, None, None, 0))
++            self.has_offer = qemu_line.offered(found) if found else None      # no answer is no "no", so it is asked again
++        return bool(self.has_offer)
++
++    has_offer = None
++
++    def lacks_line(self, d):
++        """Would this VM's screen come straight from QEMU, if its definition had the line for it? Not for one that goes on from its saved state, which only fits the hardware it was saved with."""
++        if d.isActive() or not d.isPersistent() or d.hasManagedSaveImage(0) or not self.offers_line():
++            return False
++        root = self.xml(d.UUIDString())
++        return has_chip(root) and not qemu_line.has_line(root) and not qemu_line.draws_3d(root)
++
++    def give_line(self, d):
++        """Before a VM starts: give it that line. If this fails, the VM starts without it."""
++        try:
++            self.define(qemu_line.add_line(self.xml(d.UUIDString())))
++            log.info("The screen of %s comes straight from QEMU from now on", d.name())
++        except libvirt.libvirtError as e:
++            log.info("The screen of %s can't come straight from QEMU: %s", d.name(), e)
++
+     def start_smaller(self, uuid, mib):
+         """Start a VM with less memory."""
+         self.start_once(uuid, mib)
+@@ -823,6 +848,9 @@ class Host:
+         elif a["graphics"] != "none" and self.virtio_display(a):
+             args += ["--video", display.VIRTIO]     # virt-install alone would give Windows, and every system it doesn't know, "qxl"
+         args += self.screens(a["graphics"])
++        if a["graphics"] != "none" and self.offers_line():      # virt-install has no option for this kind, so it is written into the XML
++            n = args.count("--graphics") + 1
++            args += ["--xml", f"./devices/graphics[{n}]/@type={qemu_line.GRAPHICS}", "--xml", f"./devices/graphics[{n}]/@p2p=yes"]
+         if a.get("sound", "spice") != "spice" and a["graphics"] != "none" or a.get("sound") in ("pipewire", "jack"):
+             i = args.index("--audio") if "--audio" in args else None
+             if i is not None:
+@@ -1396,6 +1424,11 @@ def port_open(port):
+     return True
+ 
+ 
++def has_chip(root):
++    """Whether a VM has an emulated graphics chip, and so a virtual screen."""
++    return any(v.find("model") is None or v.find("model").get("type") != "none" for v in root.findall("devices/video"))
++
++
+ def set_vnc(root, port):
+     """Give a VM a VNC screen on this port. SPICE gives up its own port, which it could take from another VM's VNC."""
+     devs = root.find("devices")
+diff --git a/virtmenu/identify.py b/virtmenu/identify.py
+index 7785be2..e067ac8 100644
+--- a/virtmenu/identify.py
++++ b/virtmenu/identify.py
+@@ -60,7 +60,7 @@ def of_picture(pane, cards=()):
+ 
+ 
+ def of_other(kind, size, main, known, has_card, helper):
+-    """The lines for a display that shows one screen: SPICE, VNC or RDP, or the boot screen in Direct Access.
++    """The lines for a display that shows one screen: QEMU's own, SPICE, VNC or RDP, or the boot screen in Direct Access.
+ 
+     main: whether VNC shows the VM's main screen, and not the simulated one. known: of_picture(), when the helper has told about the screens.
+     has_card: whether the VM has a graphics card of its own. helper: whether the helper in the VM answers."""
+diff --git a/virtmenu/lend.py b/virtmenu/lend.py
+index 522a620..58c4565 100644
+--- a/virtmenu/lend.py
++++ b/virtmenu/lend.py
+@@ -9,6 +9,7 @@ to the VM that is shown. Nothing inside the lending VM is closed or moved, so gi
+     Loan        one monitor that is lent: a thread that sends what is new
+     FromHelper  a picture that comes from another VM's helper, the shortest way there is
+     FromVnc     a picture that comes from any VNC server: QEMU's for a simulated screen, or the hidden screen of a second Virt Menu
++    FromFeed    a picture that comes straight from QEMU, for a VM without a card of its own. It needs no helper and no server, see qemu_screen.py
+     FromMesh    a picture that comes from a MeshCentral computer, see lend_mesh.py
+ 
+ A VM is not trusted. It can only call from its own address, which libvirt fixes, everything it says is checked, and its keys only go where a loan leads.
+@@ -21,6 +22,7 @@ import struct
+ import threading
+ import time
+ 
++from . import qemu_screen
+ from .card_vnc import BUTTONS, LINUX, ROWS, STEPS, Source, same
+ from .debug import log
+ from .picture_memory import ADAPTER, BUTTON, CURSOR_PIXELS, KEY, MOVE_TO, WHEEL
+@@ -198,6 +200,73 @@ class OwnScreen(FromHelper):
+         return found
+ 
+ 
++class FromFeed:
++    """The virtual screen of a VM, straight from QEMU. The feed is shared with all others who show that VM, see qemu_screen.Feeds."""
++    PRESS = {1: qemu_screen.LEFT, 2: qemu_screen.MIDDLE, 3: qemu_screen.RIGHT, 4: qemu_screen.SIDE, 5: qemu_screen.EXTRA}       # the helper's numbers of the buttons
++
++    def __init__(self, take, give_back):
++        """take: gets the feed. give_back(feed): returns it."""
++        self.feed, self.give_back, self.held = take(), give_back, set()
++        self.feed.watch(self._news)
++
++    def _news(self, _area):
++        """Nothing to do: the loan looks by itself, many times a second. Being here keeps the pictures coming."""
++
++    def state(self, _now):
++        if self.feed.over:
++            raise OSError(self.feed.why or "What it showed is off now.")
++        with self.feed.lock:
++            # The feed replaces the pixels when the size changes. Those that are read now must stay until the next call, or this program would crash
++            self.reading, (w, h) = self.feed.pixels, self.feed.size
++            return (self.feed.count, w, h, ctypes.addressof(self.reading)) if self.feed.count else None
++
++    def pointer(self):
++        number, data, hx, hy, w, h = self.feed.shape
++        return (number, bool(data) and self.feed.seen, *self.feed.at, hx, hy, w, h), lambda: data
++
++    def send(self, kind, a, b, c):
++        """The helper's kind of input, as QEMU has it."""
++        what, code = kind & 0xffff, kind >> 16
++        if what == MOVE_TO:
++            self.feed.move(a, b)
++        elif what == BUTTON and a in self.PRESS:
++            self.feed.button(self.PRESS[a], bool(b))
++        elif what == WHEEL:
++            for turns, less, more in ((a, qemu_screen.DOWN, qemu_screen.UP), (b, qemu_screen.WHEEL_LEFT, qemu_screen.WHEEL_RIGHT)):
++                for _ in range(min(abs(turns) // 120, 10)):
++                    self.feed.click(more if turns > 0 else less)
++        elif what == KEY and code:
++            (self.held.add if b else self.held.discard)(code)
++            self.feed.key(code, bool(b))
++
++    def screens(self):
++        return 0, None
++
++    def times(self):
++        return {}                               # QEMU does not tell
++
++    def close(self):
++        for code in self.held:                  # the monitor was given back with a key down, which would repeat for ever in the VM
++            self.feed.key(code, False)
++        self.feed.leave(self._news)
++        self.give_back(self.feed)
++
++
++def resized_straight(take, give_back, size, wait=5):
++    """As resized(), but asks QEMU itself. That needs QEMU's own line. Not from the window's thread."""
++    source, end = FromFeed(take, give_back), time.monotonic() + wait
++    feed = source.feed
++    try:
++        while not feed.count and not feed.over and time.monotonic() < end:
++            time.sleep(0.05)
++        feed.resize(*size)
++        while feed.size != size and not feed.over and time.monotonic() < end:
++            time.sleep(0.05)
++        return feed.size
++    finally:
++        source.close()
++
++
+ class FromVnc:
+     """The picture of a VNC server without a password, on this computer. Receives in a thread of its own."""
+ 
+diff --git a/virtmenu/lend_pages.py b/virtmenu/lend_pages.py
+index f90894e..51ad94f 100644
+--- a/virtmenu/lend_pages.py
++++ b/virtmenu/lend_pages.py
+@@ -199,19 +199,23 @@ class LendPages:
+                 guest = self.lender and self.lender.guests.get(address)
+                 return list(guest.monitors) if guest else []
+             return lambda: lend.OwnScreen(gpu.P(gpu.frame_path(plan)), window["mib"] << 20, gpu.link_end(window), screen, monitors, n)
+-        if wall.simulated(m):                   # VNC brings the simulated screen, and this is it
++        if wall.simulated(m):                   # what comes from QEMU is the simulated screen, and this is it
+             raise RuntimeError("This monitor is that screen already.")
+         return self.vm_source(uuid, screen)
+ 
+     def vm_source(self, uuid, screen=None):
+-        """A function that opens the picture of a running VM: its card's, straight from its helper, or else its simulated screen over VNC. screen: as in lend_now()."""
++        """A function that opens the picture of a running VM: its card's, straight from its helper, or else its virtual screen, straight from QEMU. A VM that
++        started without QEMU's own line shows over VNC while it has that, which is smoother than single pictures. screen: as in lend_now()."""
+         helper = self.helper_source(uuid, screen)
+         if helper:
+             return helper
+-        connect = self.vnc_connect(uuid)
+-        if not connect:
+-            raise RuntimeError("Only Direct Access and VNC can go to another VM's monitor, and this VM has neither now. Turn on its VNC screen under Turn on or off, set up, or set up Direct Access.")
+-        return lambda: lend.FromVnc(connect)
++        connect = None if self.has_line(gpu.URI, uuid) else self.vnc_connect(uuid)
++        if connect:
++            return lambda: lend.FromVnc(connect)
++        if not self.servers_of(gpu.URI, uuid)[1]:
++            raise RuntimeError("This VM has neither Direct Access nor a virtual screen now. Turn one on under Turn on or off, set up.")
++        ways = self.take_feed(gpu.URI, uuid)
++        return lambda: lend.FromFeed(*ways)
+ 
+     def vnc_connect(self, uuid):
+         """A function that opens a connection to the VNC server of a VM's simulated screen, or None when it has none."""
+@@ -229,8 +233,9 @@ class LendPages:
+         Only the simulated screen can be asked. One at a graphics card has the size of the monitor that is plugged in there, and other people may look at it."""
+         name, (w, h) = self.vm(gpu.URI, uuid)["name"], size
+         by_hand = f"Choose {w} x {h} in the display settings inside {name}."
+-        connect = None if self.sends_main(gpu.URI, uuid) else self.vnc_connect(uuid)
+-        if not connect:
++        by_card, straight = self.sends_main(gpu.URI, uuid), self.has_line(gpu.URI, uuid)
++        connect = None if by_card else self.vnc_connect(uuid)
++        if by_card or not straight and not connect:
+             told(f"Virt Menu can't change the size of this screen of {name} from here. {by_hand}")
+             return
+         log.info("The screen of %s is asked for %d x %d", name, w, h)
+@@ -238,7 +243,8 @@ class LendPages:
+         def done(now):
+             log.info("The screen of %s has %d x %d", name, *now)
+             told(f"The screen of {name} has {w} x {h} now." if now == size else f"{name} was asked for {w} x {h}, but it stays at {now[0]} x {now[1]}. {by_hand}")
+-        self.bg(lambda: lend.resized(connect, size), done, failed=lambda e: told(f"{name} can't be asked for another size: {e}. {by_hand}"))
++        ways = self.take_feed(gpu.URI, uuid) if straight else None
++        self.bg(lambda: lend.resized_straight(*ways, size) if straight else lend.resized(connect, size), done, failed=lambda e: told(f"{name} can't be asked for another size: {e}. {by_hand}"))
+ 
+     def far_source(self, what):
+         """A function that connects to a MeshCentral computer. Like any connection there, it can show a message to whoever sits at it, or have to be allowed by them."""
+diff --git a/virtmenu/made.py b/virtmenu/made.py
+index aad5c32..f5505b8 100644
+--- a/virtmenu/made.py
++++ b/virtmenu/made.py
+@@ -2,7 +2,7 @@
+ import os
+ import re
+ 
+-from . import details, drivers, firmware, sound
++from . import details, drivers, firmware, qemu_line, sound
+ 
+ 
+ def have(root, disks=()):
+@@ -23,7 +23,7 @@ def have(root, disks=()):
+         machine="q35" if "q35" in osel.find("type").get("machine", "") else "pc", tpm=devs.find("tpm") is not None,
+         bus=next((d.find("target").get("bus") for d in devs.findall("disk") if d.get("device", "disk") == "disk" and d.find("target") is not None), ""),
+         discs=[s.get("file") or "" for d in devs.findall("disk") if d.get("device") == "cdrom" for s in d.findall("source")],
+-        graphics=[g.get("type") for g in devs.findall("graphics")],
++        graphics=[g.get("type") for g in devs.findall("graphics") if g.get("type") != qemu_line.GRAPHICS],      # Virt Menu adds that one by itself
+         cards=[details.pci_address(h) for h in devs.findall("hostdev") if h.get("type") == "pci"],
+         usb=[(h.find("source/vendor").get("id")[2:], h.find("source/product").get("id")[2:]) for h in devs.findall("hostdev")
+              if h.get("type") == "usb" and h.find("source/vendor") is not None])
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index ff8c7e2..a80299d 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -7,7 +7,7 @@ import time
+ 
+ from gi.repository import Gdk, GLib, Gtk, Pango
+ 
+-from . import core, gpu, mesh
++from . import core, gpu, mesh, qemu_line
+ from .in_vm_pages import TITLE
+ from .details import COMPUTERS, KINDS, kind_of
+ from .look import AROUND, LEAST_CHARS, PAGE, lists_width
+@@ -638,7 +638,7 @@ class Menu:
+         """Every way to see and use a VM. The same rows for every VM, the fastest display first."""
+         at = f"{uri}|{v['uuid']}"
+         yield from self.top_rows(uri, v, "screen")
+-        for k, text in ([("gpu", "Direct Access")] if uri == gpu.URI else []) + [("rdp", "RDP"), ("spice", "SPICE"), ("vnc", "VNC")]:
++        for k, text in ([("gpu", "Direct Access")] if uri == gpu.URI else []) + [(qemu_line.KIND, qemu_line.NAME), ("rdp", "RDP"), ("spice", "SPICE"), ("vnc", "VNC")]:
+             yield f"view|{at}|{k}", None, text, "video-single-display-symbolic"
+         yield f"virtual|{at}", None, "Turn on or off, set up", "emblem-system-symbolic"
+         yield "sep-use", None, "", ""
+diff --git a/virtmenu/qemu_line.py b/virtmenu/qemu_line.py
+new file mode 100644
+index 0000000..9aa7e61
+--- /dev/null
++++ b/virtmenu/qemu_line.py
+@@ -0,0 +1,41 @@
++"""The line in a VM's definition with which QEMU hands the VM's screen straight to Virt Menu: <graphics type="dbus" p2p="yes"/>. See qemu_screen.py for what is done with it.
++
++"p2p" means that QEMU talks to the one program that libvirt introduces to it. It opens no port, and it doesn't use the bus of the system or of the desktop."""
++import xml.etree.ElementTree as ET
++
++KIND, NAME, GRAPHICS = "qemu", "QEMU Screen", "dbus"       # Virt Menu's name for this display, what people read, and libvirt's name for the line
++
++
++def has_line(root):
++    """Whether this definition, of a VM that runs or of its next start, has the line."""
++    return any(g.get("type") == GRAPHICS and g.get("p2p") == "yes" for g in root.findall("devices/graphics"))
++
++
++def add_line(root):
++    """Give a VM the line. A VM can have one, so a D-Bus display of another kind, which only programs on the system's bus could use, makes way."""
++    if not has_line(root):
++        drop_line(root)
++        ET.SubElement(root.find("devices"), "graphics", type=GRAPHICS, p2p="yes")
++    return root
++
++
++def drop_line(root):
++    """Take it out again. The screen then still comes as single pictures."""
++    devices = root.find("devices")
++    for g in [g for g in devices.findall("graphics") if g.get("type") == GRAPHICS]:
++        devices.remove(g)
++    return root
++
++
++def draws_3d(root):
++    """Whether the VM's screen is drawn by a graphics card of this computer. QEMU then has no pixels to hand over, and wouldn't start with the line."""
++    return any(e.get("enable") == "yes" for e in root.findall("devices/graphics/gl")) or \
++        any(e.get("accel3d") == "yes" for e in root.findall("devices/video/model/acceleration"))
++
++
++def offered(capabilities):
++    """Whether this libvirt and QEMU have the line. capabilities: the text of getDomainCapabilities()."""
++    try:
++        return any(v.text == GRAPHICS for v in ET.fromstring(capabilities).findall("devices/graphics/enum[@name='type']/value"))
++    except ET.ParseError:
++        return False
+diff --git a/virtmenu/qemu_pane.py b/virtmenu/qemu_pane.py
+new file mode 100644
+index 0000000..3d4915e
+--- /dev/null
++++ b/virtmenu/qemu_pane.py
+@@ -0,0 +1,292 @@
++"""The display that shows a VM's screen straight from QEMU, with mouse and keys. See qemu_screen.py for where the picture comes from.
++
++The mouse goes in and out freely when the VM has a tablet, which every VM made by Virt Menu has. Before the VM's system uses that, and in VMs without one, the VM's mouse only hears how
++far it was moved. Then a click into the picture holds the mouse there, and Ctrl+Alt lets it go, as in SPICE and VNC."""
++import cairo
++import gi
++
++gi.require_version("Gtk", "3.0")
++gi.require_version("Gdk", "3.0")
++from gi.repository import Gdk, GLib, Gtk  # noqa: E402
++
++from . import qemu_screen as qemu  # noqa: E402
++from .displays import ACTUAL, GUEST, Beside, HoldKeys  # noqa: E402
++
++CODES = {"Control_L": 29, "Alt_L": 56, "Delete": 111, "BackSpace": 14, "Print": 99, "F11": 87, "F12": 88, **{f"F{n}": 58 + n for n in range(1, 11)}}    # what displays.KEYS sends, as Linux's numbers
++BUTTONS = {1: qemu.LEFT, 2: qemu.MIDDLE, 3: qemu.RIGHT, 8: qemu.SIDE, 9: qemu.EXTRA}         # GTK's numbers
++WHEEL = {Gdk.ScrollDirection.UP: qemu.UP, Gdk.ScrollDirection.DOWN: qemu.DOWN, Gdk.ScrollDirection.LEFT: qemu.WHEEL_LEFT, Gdk.ScrollDirection.RIGHT: qemu.WHEEL_RIGHT}
++CTRL, ALT = (29, 97), (56, 100)
++X_OFFSET = 8                                    # GTK's hardware numbers of keys are Linux's plus this
++SETTLE = 300                                    # milliseconds that the window has to keep its size before the VM is asked for the same one
++
++
++class QemuPane(Beside):
++    """One view of a Feed. Several can show the same VM at once."""
++
++    def __init__(self, on_end, mode, take, give_back, sound=None):
++        """take: gets the feed, and give_back(feed) returns it. sound: opens the connection for the sound over SPICE, or None."""
++        super().__init__(on_end, mode)
++        self.get_sound, self.give_back = sound, give_back
++        self.held, self.pressed, self.wheel = set(), set(), [0.0, 0.0]     # the keys and buttons that the VM believes to be down, and parts of a step of the wheel
++        self.locked, self.back = False, None    # whether the mouse is held here, and the place on the monitor that it is put back to after each move
++        self.waiting, self.dirty = False, []    # whether the window's thread is about to look, and which parts are new. None among them: everything
++        self.drawn_shape, self.asked, self.timer = None, None, 0
++        a = self.area = Gtk.DrawingArea(can_focus=True)
++        a.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK |
++                     Gdk.EventMask.KEY_PRESS_MASK | Gdk.EventMask.KEY_RELEASE_MASK | Gdk.EventMask.FOCUS_CHANGE_MASK)
++        self.keys = HoldKeys(a)
++        for name, fn in (("draw", self._draw), ("button-press-event", self._button), ("button-release-event", self._button), ("motion-notify-event", self._motion), ("scroll-event", self._scroll),
++                         ("key-press-event", self._key), ("key-release-event", self._key), ("focus-out-event", self._left), ("size-allocate", self._sized)):
++            a.connect(name, fn)
++        for name, looks in (("map", True), ("unmap", False)):
++            a.connect(name, lambda _a, looks=looks: self._looks(looks))
++        self.set_can_focus(True)                # until there is a picture that can have the keyboard
++        self.feed = take()
++        self.talk(True)
++        self.feed.watch(self._news)             # it counts as seen until the first picture is there, because the area is only shown then
++        self._news(None)                        # another view may have it already
++
++    # -- the picture
++
++    def _looks(self, on):
++        if not self.ended:
++            self.feed.watch(self._news, on)
++        if not on:
++            self._let_go()
++
++    def _news(self, area):
++        """In the feed's thread. Many changes in a row become one drawing."""
++        self.dirty.append(area)
++        if not self.waiting:
++            self.waiting = True
++            GLib.idle_add(self._look)
++
++    def _look(self):
++        """In the window's thread: draw what is new."""
++        self.waiting = False
++        parts, self.dirty = self.dirty, []
++        if self.ended:
++            return False
++        if self.feed.over:
++            self.end(self.feed.why)
++            return False
++        if not self.feed.count:
++            return False
++        if not self.area.get_parent():
++            focused = self.is_focus()           # grab() came before the picture did
++            self.show_widget(self.area)
++            if focused:
++                self.area.grab_focus()
++            self.set_can_focus(False)
++        if None in parts:
++            self._measure()
++            self.reshape()
++            self.area.queue_draw()
++        else:
++            x0, y0, k = self._place()
++            for x, y, w, h in parts:
++                # one more pixel on each side, because a scaled picture mixes neighbours
++                self.area.queue_draw_area(int(x0 + x * k) - 2, int(y0 + y * k) - 2, int(w * k) + 5, int(h * k) + 5) if w and h else None
++        if self.feed.shape[0] != self.drawn_shape:
++            self._dress_pointer()
++        return False
++
++    def _place(self):
++        """(left, top, scale): where the picture is in the area, in GTK's units. As large as fits and in the middle, or in its real size."""
++        a, (w, h) = self.area.get_allocation(), self.feed.size
++        if self.mode == ACTUAL:
++            k = 1 / self.get_scale_factor()     # one pixel of the VM is one of the monitor
++        else:
++            k = min(a.width / max(w, 1), a.height / max(h, 1))
++        return (a.width - w * k) / 2, (a.height - h * k) / 2, k
++
++    def _draw(self, _area, cr):
++        with self.feed.lock:
++            pixels, (w, h) = self.feed.pixels, self.feed.size
++        if pixels is None:
++            return False
++        surface = cairo.ImageSurface.create_for_data(pixels, cairo.Format.RGB24, w, h)
++        x, y, k = self._place()
++        cr.translate(x, y)
++        cr.scale(k, k)
++        cr.set_source_surface(surface)
++        # Sharp in its real size. Made much smaller, the quick way would leave out lines of small text
++        real = k * self.get_scale_factor()
++        cr.get_source().set_filter(cairo.Filter.NEAREST if abs(real - 1) < 0.001 else cairo.Filter.GOOD if real < 0.6 else cairo.Filter.BILINEAR)
++        cr.paint()
++        if self.locked and self.feed.shape[1] and self.feed.seen:       # the computer's own pointer is hidden then
++            _n, data, hx, hy, sw, sh = self.feed.shape
++            cr.set_source_surface(cairo.ImageSurface.create_for_data(bytearray(data), cairo.Format.ARGB32, sw, sh), self.feed.at[0] - hx, self.feed.at[1] - hy)
++            cr.paint()
++        surface.finish()                        # the pixels are the feed's, which may replace them any time
++        return False
++
++    def _dress_pointer(self):
++        """This computer's pointer looks like the VM's, when the VM's screen has one of its own. Otherwise the VM draws it into the picture, or nothing is known of it."""
++        self.drawn_shape, data, hx, hy, w, h = self.feed.shape
++        gdk = self.area.get_window()
++        if not gdk:
++            self.drawn_shape = None
++            return
++        pointer = None
++        if self.locked:
++            pointer = Gdk.Cursor.new_from_name(gdk.get_display(), "none")
++            self.area.queue_draw()
++        elif self.feed.smooth and data and any(data[3::4]):
++            pix = Gdk.pixbuf_get_from_surface(cairo.ImageSurface.create_for_data(bytearray(data), cairo.Format.ARGB32, w, h), 0, 0, w, h)
++            pointer = Gdk.Cursor.new_from_pixbuf(gdk.get_display(), pix, min(hx, w - 1), min(hy, h - 1))
++        gdk.set_cursor(pointer)
++
++    def source_size(self):
++        return self.feed.size if self.feed.count else None
++
++    def _measure(self):
++        """In its real size the area is as large as the picture, and scrolls."""
++        if self.mode == ACTUAL and self.feed.count:
++            s = self.get_scale_factor()
++            self.area.set_size_request(round(self.feed.size[0] / s), round(self.feed.size[1] / s))
++        else:
++            self.area.set_size_request(-1, -1)
++
++    def set_mode(self, mode):
++        super().set_mode(mode)
++        self._measure()
++        self.asked = None
++        self._sized()
++        self.area.queue_draw()
++
++    def _sized(self, *_):
++        """When the VM shall follow the window, it is asked once the window has settled. Each size on the way would make the VM's desktop flicker."""
++        if self.timer:
++            GLib.source_remove(self.timer)
++            self.timer = 0
++        if self.mode == GUEST and self.scroll:
++            self.timer = GLib.timeout_add(SETTLE, self._ask_size)
++
++    def _ask_size(self):
++        self.timer = 0
++        a, s = self.area.get_allocation(), self.get_scale_factor()
++        want = a.width * s // 8 * 8, a.height * s       # many drivers only take widths that eight divides
++        if self.mode == GUEST and min(want) >= 200 and want != self.asked and not self.ended:
++            self.asked = want
++            self.feed.resize(*want)
++        return False
++
++    def screenshot(self):
++        with self.feed.lock:
++            pixels, (w, h) = self.feed.pixels, self.feed.size
++            if pixels is None:
++                return None
++            surface = cairo.ImageSurface.create_for_data(bytearray(bytes(pixels)), cairo.Format.RGB24, w, h)
++        return Gdk.pixbuf_get_from_surface(surface, 0, 0, w, h)
++
++    # -- the mouse
++
++    def _spot(self, e):
++        """The pixel of the VM's screen under the mouse."""
++        x, y, k = self._place()
++        return (e.x - x) / k, (e.y - y) / k
++
++    def _button(self, _w, e):
++        if e.type not in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE):        # a double click comes a third time, as one of its own
++            return True
++        down, number = e.type == Gdk.EventType.BUTTON_PRESS, BUTTONS.get(e.button)
++        if down:
++            self.area.grab_focus()
++            if not self.feed.absolute and not self.locked:
++                self._hold(e)                   # that click only takes the mouse, as in SPICE and VNC
++                return True
++        if number is not None and (down or number in self.pressed):
++            if not self.locked:
++                self.feed.move(*self._spot(e))
++            (self.pressed.add if down else self.pressed.discard)(number)
++            self.feed.button(number, down)
++        return True
++
++    def _motion(self, _w, e):
++        if self.locked:
++            if self.feed.absolute:              # the VM's system has come up and takes places now, so nothing needs to be held any more
++                self._let_go()
++                return True
++            dx, dy = round(e.x_root - self.back[0]), round(e.y_root - self.back[1])
++            if dx or dy:
++                self.feed.shift(dx, dy)
++                e.device.warp(self.area.get_screen(), *self.back)       # or it would soon stand at the edge of the monitor
++        elif self.feed.absolute:
++            self.feed.move(*self._spot(e))
++        return False                            # HoldKeys looks at it, too
++
++    def _scroll(self, _w, e):
++        if e.direction in WHEEL:
++            self.feed.click(WHEEL[e.direction])
++            return True
++        _ok, dx, dy = e.get_scroll_deltas()     # a touchpad sends parts of a step
++        for i, (d, less, more) in enumerate(((dx, qemu.WHEEL_LEFT, qemu.WHEEL_RIGHT), (dy, qemu.UP, qemu.DOWN))):
++            self.wheel[i] += d
++            while abs(self.wheel[i]) >= 1:
++                self.feed.click(more if self.wheel[i] > 0 else less)
++                self.wheel[i] -= 1 if self.wheel[i] > 0 else -1
++        return True
++
++    def _hold(self, e):
++        """Keep the mouse here, for a VM that only hears how far it moved."""
++        self.keys.pause = True                  # it holds the keyboard by a grab of its own, and one seat can only have one
++        self.keys.release()
++        got = e.device.get_seat().grab(self.area.get_window(), Gdk.SeatCapabilities.ALL_POINTING | Gdk.SeatCapabilities.KEYBOARD, True, Gdk.Cursor.new_from_name(self.get_display(), "none"), None, None)
++        if got == Gdk.GrabStatus.SUCCESS:
++            self.locked, self.back, self.drawn_shape = True, (round(e.x_root), round(e.y_root)), None
++            self._dress_pointer()
++        else:
++            self.keys.pause = False
++
++    def _let_go(self):
++        if self.locked:
++            self.locked, self.drawn_shape = False, None
++            self.get_display().get_default_seat().ungrab()
++            self._dress_pointer()
++            self.keys.pause = False
++            self.keys.look()
++
++    # -- the keys
++
++    def _key(self, _w, e):
++        code, down = e.hardware_keycode - X_OFFSET, e.type == Gdk.EventType.KEY_PRESS
++        if down or code in self.held:           # the end of a press that began elsewhere is not the VM's business
++            (self.held.add if down else self.held.discard)(code)
++            self.feed.key(code, down)
++        if self.locked and down and self.held & set(CTRL) and self.held & set(ALT) and code in CTRL + ALT:
++            self._let_go()
++        return True
++
++    def _left(self, *_):
++        """The keyboard goes elsewhere. The VM would go on repeating what is held down."""
++        for code in self.held:
++            self.feed.key(code, False)
++        for number in self.pressed:
++            self.feed.button(number, False)
++        self.held, self.pressed = set(), set()
++        self._let_go()
++        return False
++
++    def send(self, names):
++        """names: as in displays.KEYS. The keys go down in this order, and up again in the other one."""
++        codes = [CODES[n] for n in names if n in CODES]
++        for code in codes:
++            self.feed.key(code, True)
++        for code in reversed(codes):
++            self.feed.key(code, False)
++
++    def grab(self):
++        (self.area if self.area.get_parent() else self).grab_focus()
++
++    def close(self):
++        """Give the feed back. Another view may go on with it."""
++        self._left()
++        super().close()
++        if self.timer:
++            GLib.source_remove(self.timer)
++            self.timer = 0
++        give, self.give_back = self.give_back, None
++        if give:                                # once, although this may be called again
++            self.feed.leave(self._news)
++            give(self.feed)
+diff --git a/virtmenu/qemu_screen.py b/virtmenu/qemu_screen.py
+new file mode 100644
+index 0000000..4c369c8
+--- /dev/null
++++ b/virtmenu/qemu_screen.py
+@@ -0,0 +1,493 @@
++"""The virtual screen of a VM, taken straight from QEMU, which draws it: from the moment the VM gets power, with the BIOS, the boot menu, an installer and every error.
++
++Nothing in the VM takes part, so it needs neither our helper nor RDP, and it works while SPICE and VNC are turned off. There are two ways to QEMU:
++
++    the line    QEMU's own D-Bus display. QEMU tells of every change at once, takes keys and the mouse, and can ask the VM for another size. The VM's definition needs one line
++                for it, see qemu_line.py, and the VM has to start with it. Nothing listens on the network: libvirt hands the connection over
++    pictures    What libvirt's screenshots give, fetched again and again. That works with every VM that has an emulated screen, at once and also on another computer, but it is
++                slower. QEMU halts the VM's devices while it packs a picture, so this way never takes more than a third of the time
++
++A Feed is one VM's screen. QEMU gives the line to one program only and drops the one before, so everything in Virt Menu that shows this VM shares one Feed: the main window, the
++monitors that got the VM in Arrange, and the monitors at other VMs' cards. A Feed has a thread of its own, so none of them waits for another one."""
++import collections
++import ctypes
++import json
++import queue
++import socket
++import threading
++import time
++
++import cairo
++import gi
++import libvirt
++
++gi.require_version("Gdk", "3.0")
++gi.require_version("GdkPixbuf", "2.0")
++from gi.repository import Gdk, GdkPixbuf, Gio, GLib  # noqa: E402
++
++from .card_vnc import LINUX  # noqa: E402
++from .debug import log  # noqa: E402
++
++try:                                            # takes keys and the mouse to a VM without the line. It belongs to python3-libvirt
++    import libvirt_qemu
++except ImportError:
++    libvirt_qemu = None
++
++QNUM = {linux: number for number, linux in LINUX.items()}  # QEMU counts keys as an old PC keyboard sends them, like VNC does
++LEFT, MIDDLE, RIGHT, UP, DOWN, SIDE, EXTRA, WHEEL_LEFT, WHEEL_RIGHT = range(9)      # QEMU's numbers of the buttons. A turn of the wheel is a button, too
++QMP_BUTTONS = "left", "middle", "right", "wheel-up", "wheel-down", "side", "extra", "wheel-left", "wheel-right"     # the same in QEMU's other language
++WHOLE = 0x7fff                                  # QMP gives places as a part of this, whatever size the screen has
++BIGGEST = 16384                                 # pixels in one direction. More is nonsense
++FASTEST, REST, STILL = 0.04, 2, 0.25            # pictures: seconds between two at least, the pause as a multiple of what one took, and the longest pause while nothing changes
++WAKE = 1.0                                      # seconds after a key or a click in which no longer pause is made, because an answer is expected
++
++ROOT = "/org/qemu/Display1"
++CONSOLE, KEYBOARD, MOUSE = (f"org.qemu.Display1.{n}" for n in ("Console", "Keyboard", "Mouse"))
++# What QEMU calls in this program. Interfaces names further ways to hand pictures over, of which none is offered, so QEMU sends the pixels themselves
++LISTENER = """<node><interface name="org.qemu.Display1.Listener">
++<method name="Scanout"><arg type="u"/><arg type="u"/><arg type="u"/><arg type="u"/><arg type="ay"/></method>
++<method name="Update"><arg type="i"/><arg type="i"/><arg type="i"/><arg type="i"/><arg type="u"/><arg type="u"/><arg type="ay"/></method>
++<method name="Disable"/>
++<method name="MouseSet"><arg type="i"/><arg type="i"/><arg type="i"/></method>
++<method name="CursorDefine"><arg type="i"/><arg type="i"/><arg type="i"/><arg type="i"/><arg type="ay"/></method>
++<property name="Interfaces" type="as" access="read"/>
++</interface></node>"""
++
++
++# ----------------------------------------------------------------- pixels
++
++XRGB, ARGB, BGR24, RGB16 = 0x20020888, 0x20028888, 0x18020888, 0x10020565          # pixman's numbers for the ways to store a pixel
++
++
++def plain(data, w, h, stride, kind):
++    """The same pixels as blue, green, red and an unused byte, without gaps between the lines, which is what cairo and the VMs' helpers take.
++
++    QEMU nearly always has them like this. Old systems with fewer colours are the exception."""
++    if len(data) < stride * (h - 1) + w * (kind >> 24) // 8 or w < 1 or h < 1:
++        raise ValueError("QEMU sent less than a picture")
++    if kind in (XRGB, ARGB):
++        return data[:w * h * 4] if stride == w * 4 else b"".join(data[y * stride:y * stride + w * 4] for y in range(h))
++    if kind == BGR24:
++        out = bytearray(w * h * 4)
++        for y in range(h):
++            line = data[y * stride:y * stride + w * 3]
++            for part in range(3):
++                out[y * w * 4 + part:(y + 1) * w * 4:4] = line[part::3]
++        return bytes(out)
++    if kind == RGB16:
++        step = cairo.Format.RGB16_565.stride_for_width(w)
++        old = bytearray(b"".join(data[y * stride:y * stride + w * 2].ljust(step, b"\0") for y in range(h)))
++        out = bytearray(w * h * 4)
++        cr = cairo.Context(cairo.ImageSurface.create_for_data(out, cairo.Format.RGB24, w, h))
++        cr.set_source_surface(cairo.ImageSurface.create_for_data(old, cairo.Format.RGB16_565, w, h, step))
++        cr.paint()
++        cr.get_target().flush()
++        return bytes(out)
++    raise ValueError(f"unknown colours {kind:#x}")
++
++
++def of_file(data):
++    """(width, height, pixels as plain() gives them) out of the bytes of an image file. This runs without the window's thread."""
++    loader = GdkPixbuf.PixbufLoader()
++    try:
++        loader.write(data)
++    finally:
++        loader.close()
++    pix = loader.get_pixbuf()
++    w, h = pix.get_width(), pix.get_height()
++    out = bytearray(w * h * 4)
++    surface = cairo.ImageSurface.create_for_data(out, cairo.Format.RGB24, w, h)
++    cr = cairo.Context(surface)
++    Gdk.cairo_set_source_pixbuf(cr, pix, 0, 0)
++    cr.paint()
++    surface.flush()
++    return w, h, bytes(out)
++
++
++def arrow():
++    """A pointer for where none is known, as Feed.shape has it after its number: the pictures that libvirt gives often leave out the VM's own."""
++    out = bytearray(16 * 24 * 4)
++    surface = cairo.ImageSurface.create_for_data(out, cairo.Format.ARGB32, 16, 24)
++    cr = cairo.Context(surface)
++    for i, (x, y) in enumerate(((1, 1), (1, 17), (5, 13.5), (8, 20), (10.5, 19), (7.8, 12.5), (13, 12.5))):
++        (cr.line_to if i else cr.move_to)(x, y)
++    cr.close_path()
++    cr.fill_preserve()
++    cr.set_source_rgb(1, 1, 1)
++    cr.set_line_width(1)
++    cr.stroke()
++    surface.flush()
++    return bytes(out), 1, 1, 16, 24
++
++
++# ------------------------------------------------------------------ the feed
++
++class Ended(Exception):
++    """The start of the VM that a feed belongs to is over. Its text is for the person."""
++
++
++class Feed:
++    """The screen of one running VM, for everybody in this program who shows it."""
++
++    failed = None                               # why the line can't be used any more
++
++    def __init__(self, name, dom, index=None):
++        """name: for the log. dom: a function that gives libvirt's object of the VM, in whatever thread asks. index: the number of the line among the VM's graphics, or None for pictures."""
++        self.vm_name, self.dom, self.index = name, dom, index
++        self.size, self.count, self.pixels, self.lock = (0, 0), 0, None, threading.Lock()   # count: how often the picture changed. 0: there is none yet
++        self.shape, self.at, self.seen = (0, b"", 0, 0, 0, 0), (0, 0), True      # the VM's own pointer: (number, pixels, its middle, its size), where it is, whether it shows
++        self.absolute = True                    # whether the VM's mouse takes places. If not, it only hears how far the mouse went, as from a real one
++        self.smooth = False                     # whether the line is there
++        self.over, self.why = False, ""         # it has ended, and why
++        self.watchers = {}                      # {function: whether somebody looks at it now}, see watch()
++        self.closed, self.poke, self.woken = False, threading.Event(), 0.0
++        self.jobs, self.console, self.context, self.loop = queue.Queue(), None, None, None
++        self.thread = threading.Thread(target=self._run, daemon=True, name=f"QEMU screen {name}")
++        self.thread.start()
++
++    # -- for those who show it
++
++    def watch(self, fn, looks=True):
++        """fn(area) is called in the feed's thread after each change. area: (x, y, width, height), or None for everything, also when the size changed or the feed ended.
++        looks: whether the picture is to be seen now. While nobody looks, no pictures are fetched."""
++        self.watchers = {**self.watchers, fn: looks}
++        self.poke.set()
++
++    def leave(self, fn):
++        self.watchers = {f: x for f, x in self.watchers.items() if f != fn}
++
++    def _tell(self, area=None):
++        for fn in self.watchers:
++            fn(area)
++
++    # -- the mouse and the keys. All of these may be called from any thread
++
++    def move(self, x, y):
++        """The mouse is at this pixel of the VM's screen."""
++        w, h = self.size
++        if w < 1 or h < 1:
++            return
++        before, self.at = self.at, (max(0, min(int(x), w - 1)), max(0, min(int(y), h - 1)))
++        if self.absolute:
++            self._send(MOUSE, "SetAbsPosition", "(uu)", self.at, [
++                {"type": "abs", "data": {"axis": axis, "value": n * WHOLE // max(1, size - 1)}} for axis, n, size in zip("xy", self.at, self.size, strict=True)])
++        elif self.at != before:
++            self.shift(self.at[0] - before[0], self.at[1] - before[1])
++
++    def shift(self, dx, dy):
++        """The mouse went this far, for a VM whose mouse only knows that."""
++        self._send(MOUSE, "RelMotion", "(ii)", (int(dx), int(dy)), [{"type": "rel", "data": {"axis": axis, "value": int(n)}} for axis, n in (("x", dx), ("y", dy))])
++
++    def button(self, number, down):
++        """number: LEFT and so on."""
++        self._send(MOUSE, "Press" if down else "Release", "(u)", (number,), [{"type": "btn", "data": {"button": QMP_BUTTONS[number], "down": bool(down)}}])
++
++    def click(self, number):
++        """For the wheel: one step."""
++        self.button(number, True)
++        self.button(number, False)
++
++    def key(self, code, down):
++        """code: Linux's number of the key. One that a PC keyboard never had is left out."""
++        number = QNUM.get(code)
++        if number is not None:
++            self._send(KEYBOARD, "Press" if down else "Release", "(u)", (number,), [{"type": "key", "data": {"key": {"type": "number", "data": number}, "down": bool(down)}}])
++
++    def resize(self, w, h):
++        """Ask the VM for a screen of this size. Its system decides, and needs a driver for its emulated chip that can do this. Only the line can ask."""
++        if self.smooth and 0 < w <= BIGGEST and 0 < h <= BIGGEST:
++            self._send(CONSOLE, "SetUIInfo", "(qqiiuu)", (round(w * 0.2646), round(h * 0.2646), 0, 0, w, h), None)      # the first two: millimetres, at 96 dots per inch
++
++    def _send(self, interface, method, types, values, events):
++        """On the line, or as QEMU's own command for a VM without it. Neither waits for an answer."""
++        self.woken = time.monotonic()
++        console = self.console
++        if console:
++            try:
++                console.call(None, f"{ROOT}/Console_0", interface, method, GLib.Variant(types, values), None, Gio.DBusCallFlags.NONE, -1, None, None)
++            except GLib.Error:                  # it has just ended, which the feed's own thread notices
++                pass
++        elif events and not self.over:
++            self.jobs.put(events)
++            self.poke.set()
++
++    # -- the thread
++
++    def _run(self):
++        try:
++            if self.index is not None:
++                try:
++                    self._by_line()
++                except (OSError, ValueError, GLib.Error, libvirt.libvirtError) as e:
++                    log.warning("QEMU's own line to the screen of %s can't be used, so single pictures have to do: %s", self.vm_name, getattr(e, "message", None) or e)
++                self.console, self.smooth = None, False
++            if not self.closed:
++                self._by_pictures()
++        except libvirt.libvirtError as e:
++            log.info("The screen of %s from QEMU ended: %s", self.vm_name, e)
++            self.why = "The VM is off, or its virtual screen is gone." if not self._runs() else f"QEMU gives no picture of this VM's screen: {e.get_error_message()}"
++        except Ended as e:
++            log.info("The screen of %s from QEMU ended: %s", self.vm_name, e)
++            self.why = str(e)
++        except Exception as e:                  # whatever it was, the display has to say something
++            log.exception("The screen of %s from QEMU", self.vm_name)
++            self.why = f"QEMU's picture of this VM's screen can't be shown: {e}"
++        self.over = True
++        self.jobs.put(None)
++        self._tell()
++
++    def _runs(self):
++        try:
++            return bool(self.dom().isActive())
++        except libvirt.libvirtError:
++            return False
++
++    def _by_line(self):
++        """Show what QEMU tells, until the connection ends. It does when the VM goes off, and when another program takes the line."""
++        self.context = GLib.MainContext.new()   # so that all answers and calls come to this thread, and never to the window's
++        self.context.push_thread_default()
++        self.loop = GLib.MainLoop.new(self.context, False)
++        client = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
++        console = pictures = None
++        try:
++            console = Gio.DBusConnection.new_sync(_stream(self.dom().openGraphicsFD(self.index, libvirt.VIR_DOMAIN_OPEN_GRAPHICS_SKIPAUTH)), None, client, None, None)
++            console.connect("closed", lambda *_: self.loop.quit())
++            mine, theirs = socket.socketpair()
++            with theirs:                        # QEMU gets a copy of it, so this end is not needed afterwards
++                try:
++                    fds = Gio.UnixFDList.new()
++                    fds.append(theirs.fileno())
++                    console.call_with_unix_fd_list_sync(None, f"{ROOT}/Console_0", CONSOLE, "RegisterListener", GLib.Variant("(h)", (0,)), None, Gio.DBusCallFlags.NONE, 5000, fds, None)
++                except BaseException:
++                    mine.close()
++                    raise
++            pictures = Gio.DBusConnection.new_sync(_stream(mine.detach()), None, client | Gio.DBusConnectionFlags.DELAY_MESSAGE_PROCESSING, None, None)
++            pictures.connect("closed", lambda *_: self.loop.quit())
++            pictures.register_object(f"{ROOT}/Listener", Gio.DBusNodeInfo.new_for_xml(LISTENER).interfaces[0], self._called, lambda *_: GLib.Variant("as", []), None)
++            console.signal_subscribe(None, "org.freedesktop.DBus.Properties", "PropertiesChanged", f"{ROOT}/Console_0", None, Gio.DBusSignalFlags.NONE,
++                                     lambda *_: (self._ask_mouse(console), self._ask_size(console)))
++            self._ask_mouse(console)
++            self.smooth, self.console, self.failed = True, console, None
++            pictures.start_message_processing()
++            log.info("The screen of %s comes straight from QEMU", self.vm_name)
++            if not self.closed:                 # close() may have looked for the loop before it was there
++                self.loop.run()
++            if self.failed:
++                raise self.failed
++        finally:
++            self.console = None
++            for c in (pictures, console):
++                if c and not c.is_closed():
++                    c.close_sync(None)
++            self.context.pop_thread_default()
++            self.loop = None
++
++    def _ask_mouse(self, console):
++        """Whether the VM's mouse takes places now. That changes when its system starts to use the tablet."""
++        def got(c, result):
++            try:
++                self.absolute = c.call_finish(result).unpack()[0]
++            except GLib.Error:                  # it ends just now
++                pass
++        console.call(None, f"{ROOT}/Console_0", "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (MOUSE, "IsAbsolute")), None, Gio.DBusCallFlags.NONE, 5000, None, got)
++
++    def _ask_size(self, console):
++        """How large the VM's screen is now. QEMU sends a whole picture only once all of it was drawn anew. When the BIOS goes from one text screen to another, it draws line by line,
++        and then only the pieces come, with no word of the new size."""
++        def got(c, result):
++            try:
++                about = c.call_finish(result).unpack()[0]
++                self.fit(about["Width"], about["Height"])
++            except (GLib.Error, KeyError, ValueError):      # it ends just now, or tells no size. The next whole picture brings one
++                pass
++        console.call(None, f"{ROOT}/Console_0", "org.freedesktop.DBus.Properties", "GetAll", GLib.Variant("(s)", (CONSOLE,)), None, Gio.DBusCallFlags.NONE, 5000, None, got)
++
++    def _called(self, _connection, _sender, _path, _interface, method, values, invocation):
++        """QEMU has something new. The pixels are taken out as bytes, because unpacking them into a list of numbers would take seconds."""
++        try:
++            n = values.n_children()
++            has = method in ("Scanout", "Update", "CursorDefine")
++            data = values.get_child_value(n - 1).get_data_as_bytes().get_data() if has else None
++            numbers = [values.get_child_value(i).unpack() for i in range(n - has)]
++            if method == "Scanout":
++                w, h, stride, kind = numbers
++                self.whole(w, h, plain(data, w, h, stride, kind))
++            elif method == "Update":
++                x, y, w, h, stride, kind = numbers
++                self.piece(x, y, w, h, plain(data, w, h, stride, kind))
++            elif method == "Disable":           # the VM turned its screen off
++                w, h = self.size
++                self.whole(w or 640, h or 480, bytes((w or 640) * (h or 480) * 4))
++            elif method == "MouseSet":
++                x, y, on = numbers
++                self.seen = bool(on)
++                if not self.absolute and on:    # otherwise the hand is ahead of what comes back from the VM
++                    self.at = x, y
++            elif method == "CursorDefine":
++                w, h, hx, hy = numbers
++                if 0 < w <= 256 and 0 < h <= 256 and len(data) >= w * h * 4:
++                    self.shape = self.shape[0] + 2, data[:w * h * 4], hx, hy, w, h
++                    self._tell((0, 0, 0, 0))    # nothing of the picture changed, but the pointer did
++        except (ValueError, GLib.Error) as e:   # this QEMU does something unknown. The pictures of libvirt still work then
++            self.failed = e
++            self.loop.quit()
++        invocation.return_value(None)
++
++    def whole(self, w, h, data):
++        """A new picture in a size that may be new."""
++        if not (0 < w <= BIGGEST and 0 < h <= BIGGEST):
++            raise ValueError("impossible size")
++        with self.lock:
++            if (w, h) != self.size or self.pixels is None:
++                self.pixels, self.size = (ctypes.c_char * (w * h * 4))(), (w, h)    # a new place, because somebody may still draw from the old one
++            ctypes.memmove(self.pixels, data, w * h * 4)
++            self.count += 1
++        self._tell()
++
++    def fit(self, w, h):
++        """The screen has this size now, but its new picture only comes in pieces. What is there stays, because some of those pieces may have come before the size did."""
++        wide, high = self.size
++        if (w, h) == self.size or self.pixels is None:
++            return
++        if not (0 < w <= BIGGEST and 0 < h <= BIGGEST):
++            raise ValueError("impossible size")
++        new, row = (ctypes.c_char * (w * h * 4))(), min(w, wide) * 4
++        old, to = memoryview(self.pixels).cast("B"), memoryview(new).cast("B")
++        for y in range(min(h, high)):
++            to[y * w * 4:y * w * 4 + row] = old[y * wide * 4:y * wide * 4 + row]
++        with self.lock:
++            self.pixels, self.size = new, (w, h)
++            self.count += 1
++        self._tell()
++
++    def piece(self, x, y, w, h, data):
++        """A part of the picture is new. One that lies outside means that the screen became larger, see _ask_size(), whose answer may still be on its way."""
++        if x < 0 or y < 0 or self.pixels is None:
++            raise ValueError("a piece outside the picture")
++        self.fit(max(self.size[0], x + w), max(self.size[1], y + h))
++        wide = self.size[0]
++        with self.lock:
++            view = memoryview(self.pixels).cast("B")
++            if w == wide:
++                view[y * wide * 4:(y + h) * wide * 4] = data
++            else:
++                for row in range(h):
++                    at = ((y + row) * wide + x) * 4
++                    view[at:at + w * 4] = data[row * w * 4:(row + 1) * w * 4]
++            self.count += 1
++        self._tell((x, y, w, h))
++
++    def _by_pictures(self):
++        """Fetch one picture after the other."""
++        threading.Thread(target=self._commands, daemon=True, name=f"QEMU keys {self.vm_name}").start()
++        self.shape, self.seen, last, pause = (self.shape[0] + 2, *arrow()), True, None, FASTEST
++        log.info("The screen of %s comes from QEMU as single pictures", self.vm_name)
++        start = self.dom().ID()                 # libvirt gives a VM a new number at each start
++        while not self.closed:
++            self.poke.clear()
++            began = time.monotonic()
++            # Also while nobody looks: a VM that went off and on again meanwhile may have the line now. This feed would never
++            # learn of it and go on with pictures, so it ends, and whoever shows the VM next takes a new one.
++            if self.dom().ID() != start:
++                raise Ended("The VM is off, or was started again.")
++            if last is None or any(self.watchers.values()):
++                data = self._picture()
++                took = time.monotonic() - began
++                if data != last:                # the same bytes are the same picture, and unpacking it would be for nothing
++                    last, pause = data, FASTEST
++                    self.whole(*of_file(data))
++                else:
++                    pause = FASTEST if began - self.woken < WAKE else min(pause * 1.5, STILL)
++                least = max(FASTEST, took * REST)       # the VM gets this much in any case. A key or a click only ends the rest of the pause
++                time.sleep(least)
++                if pause > least:
++                    self.poke.wait(pause - least)
++            else:
++                self.poke.wait(3)               # watch() ends this at once when somebody looks again
++
++    def _picture(self):
++        """What libvirt gets from QEMU: the bytes of an image file."""
++        d = self.dom()
++        s, out = d.connect().newStream(), []
++        try:
++            d.screenshot(s, 0)
++            while data := s.recv(262144):
++                out.append(data)
++            s.finish()
++        except libvirt.libvirtError:
++            try:
++                s.abort()
++            except libvirt.libvirtError:
++                pass
++            raise
++        return b"".join(out)
++
++    def _commands(self):
++        """The mouse and keys of a VM without the line, in a thread of their own, because each command waits for QEMU. Of several moves that wait, only the last one counts."""
++        looked, said = 0.0, False
++        waiting = collections.deque()
++        while not self.closed and not self.over:
++            waiting.append(self.jobs.get())
++            while not self.jobs.empty():
++                waiting.append(self.jobs.get())
++            while waiting:
++                events = waiting.popleft()
++                if events is None or self.closed:
++                    return
++                if events[0]["type"] == "abs" and waiting and waiting[0] and waiting[0][0]["type"] == "abs":
++                    continue
++                try:
++                    if not libvirt_qemu:
++                        raise libvirt.libvirtError("python3-libvirt lacks its part for QEMU")
++                    d = self.dom()
++                    if time.monotonic() - looked > 1:       # the VM's system may have begun to use the tablet
++                        looked = time.monotonic()
++                        mice = json.loads(libvirt_qemu.qemuMonitorCommand(d, '{"execute": "query-mice"}', 0)).get("return", [])
++                        self.absolute = next((m["absolute"] for m in mice if m.get("current")), True)
++                    libvirt_qemu.qemuMonitorCommand(d, json.dumps({"execute": "input-send-event", "arguments": {"events": events}}), 0)
++                except (libvirt.libvirtError, ValueError) as e:
++                    if not said:                # once, not for each key
++                        log.warning("Mouse and keys don't reach %s through QEMU: %s", self.vm_name, e)
++                    said = True
++
++    def close(self):
++        """Nobody shows it any more."""
++        self.closed = True
++        self.poke.set()
++        self.jobs.put(None)
++        if self.context:
++            source = GLib.idle_source_new()     # in the feed's thread, and also when its loop is only about to begin
++            source.set_callback(lambda *_: self.loop and self.loop.quit() and False)
++            source.attach(self.context)
++
++
++def _stream(fd):
++    """What D-Bus needs around a connection that is open already. It closes it, too."""
++    return Gio.Socket.new_from_fd(fd).connection_factory_create_connection()
++
++
++class Feeds:
++    """All feeds of this program, by VM. Everybody who shows a VM takes its feed and gives it back, and the last one ends it."""
++
++    def __init__(self):
++        self.lock, self.there = threading.Lock(), {}        # {VM: [feed, how many have it]}. Loans take and give back in threads of their own
++
++    def take(self, key, make):
++        """make: opens the feed when there is none yet, or when the one that is there has ended. That one still belongs to those who have it."""
++        with self.lock:
++            entry = self.there.get(key)
++            if not entry or entry[0].over or entry[0].closed:
++                entry = self.there[key] = [make(), 0]
++            entry[1] += 1
++            return entry[0]
++
++    def give_back(self, key, feed):
++        with self.lock:
++            entry = self.there.get(key)
++            if not entry or entry[0] is not feed:
++                return                          # an ended one, whose place another one has by now
++            entry[1] -= 1
++            if entry[1]:
++                return
++            del self.there[key]
++        feed.close()
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 1809c19..74ca065 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -7,14 +7,17 @@ import time
+ import cairo
+ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+ 
+-from . import beyond, card_vnc, core, debug, displays, flip, full_screen, gpu, in_vm, keep_secret, like_here, rdp_inside
++from . import beyond, card_vnc, core, debug, displays, flip, full_screen, gpu, in_vm, keep_secret, like_here, qemu_line, qemu_screen, rdp_inside
+ from .displays import Pane
+ from .here import HERE
+ from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
+ from .usb_panel import UsbPanel
+ from .ui import Facts, Form, Page, button, label, menu_button, row
+ 
+-SERVERS = ("spice", "vnc")                     # the virtual screens, the one to open first
++SERVERS = ("spice", "vnc")                     # the servers that show the virtual screen, the one to open first
++STRAIGHT = qemu_line.KIND                    # the same screen straight from QEMU, see qemu_screen.py. It needs no server
++EVERY_VIRTUAL = (STRAIGHT, *SERVERS)           # every display of the virtual screen
++NAMES = {STRAIGHT: qemu_line.NAME, "spice": "SPICE", "vnc": "VNC"}
+ 
+ 
+ class PageBox(Gtk.Box):
+@@ -153,7 +156,7 @@ class ScreenButtons(Gtk.Box):
+         if pane and pane.can_send_keys:
+             pane.send(key)
+         else:
+-            self.app.say("This display can't send keys. Direct Access, SPICE and VNC can" if pane else "There is no screen that could get the key now. Start the VM first")
++            self.app.say("This display can't send keys. Direct Access, QEMU Screen, SPICE and VNC can" if pane else "There is no screen that could get the key now. Start the VM first")
+ 
+     def enlarge(self):
+         """The words Full screen."""
+@@ -224,7 +227,7 @@ class ScreenView(Gtk.Box):
+             return []
+         items = [(text, lambda k=k: self.set_mode(k), k == p.mode) for k, text in displays.MODES if k in p.modes] if len(p.modes) > 1 else []
+         items += [None] if items else []
+-        items += [("Identify", lambda: self.app.identify(self))] if self.node.split("view|")[0] in ("gpu", "spice", "vnc", "rdp") else []
++        items += [("Identify", lambda: self.app.identify(self))] if self.node.split("view|")[0] in ("gpu", *EVERY_VIRTUAL, "rdp") else []
+         items += [("Take a screenshot", self.screenshot)] if p.can_screenshot else []
+         items += [("Copy and paste…", lambda: self.app.message("Copy and paste with this VM", self.app.copying.state(self), Gtk.MessageType.INFO)),
+                   ("Type the copied text…", lambda: self.app.typist.asked(self))] if self.desk else []
+@@ -277,7 +280,7 @@ class ScreenView(Gtk.Box):
+         if not self.app.covers_all():
+             self.app.toggle_fullscreen("the choice to show the VM as if it ran on this computer")
+         if self.pane and not hasattr(self.pane, "share_out") and not hasattr(self.pane, "spread_over"):
+-            self.app.message("This display shows one screen.", "SPICE and VNC bring the picture of one screen, so it fills one monitor. With Direct Access or RDP, the VM fills "
++            self.app.message("This display shows one screen.", "QEMU Screen, SPICE and VNC bring the picture of one screen, so it fills one monitor. With Direct Access or RDP, the VM fills "
+                              "all monitors of this computer.", Gtk.MessageType.INFO)
+         elif hasattr(self.pane, "share_out") and self.pane.monitors[0] > 1 and not self.pane.memory.can_place():
+             self.app.message("The VM's own desktop keeps its arrangement.", "Its screens are on the monitors where they fit best. With the newer helper in the VM, its desktop is also "
+@@ -1348,7 +1351,8 @@ class Screens:
+             self.stack.set_visible_child(desk)
+         if not desk:                            # a remote desktop. For a VM's display, _open_screen() does this
+             self.timers.append(GLib.timeout_add(300, self.fit_around))
+-        if fresh:
++        # QEMU Screen also opens anew when it ended out of sight: the VM went off and on again meanwhile, and needs nothing but a new picture
++        if fresh or not view.pane and node.startswith(f"{STRAIGHT}view|"):
+             view.start()
+         elif view.pane:
+             self.give_keys(view.pane)
+@@ -1374,15 +1378,15 @@ class Screens:
+             GLib.idle_add(lambda: self.current == node and self.go(to) and False)
+ 
+     def dark_screen(self, uri, v, missing):
+-        """The screen of a VM that isn't on. missing: SPICE or VNC, when the person chose that and the VM will not have it at the next start."""
++        """The screen of a VM that isn't on. missing: the display of the virtual screen, when the person chose that and the VM will not have it at the next start."""
+         state, text = {"starting": ("Starting", "The screen opens here by itself. With a graphics card or a lot of memory that can take a minute."),
+                        "shut off": ("Off", "")}.get(v["state"], (core.shown(v["state"]).capitalize(), ""))
+         buttons = self.power_buttons(uri, v)
+         if v["state"] in ("shut off", "crashed", "no state"):
+             buttons[0].set_label("Start")
+             if missing:
+-                text = f"{missing.upper()} is turned off for this VM."
+-                buttons.append(button(f"Turn on {missing.upper()}…", lambda: self.turn_server(uri, v["uuid"], missing, True, self.vm_gpus(uri, v["uuid"]), f"view|{uri}|{v['uuid']}|{missing}")))
++                text = f"{NAMES[missing]} is turned off for this VM."
++                buttons.append(button(f"Turn on {NAMES[missing]}…", lambda: self.turn_server(uri, v["uuid"], missing, True, self.vm_gpus(uri, v["uuid"]), f"view|{uri}|{v['uuid']}|{missing}")))
+         return DarkScreen(v["name"], state, text, buttons)
+ 
+     def page_screen(self, uri, uuid, kind=None):
+@@ -1392,8 +1396,8 @@ class Screens:
+         ready = uri == gpu.URI and bool(self.gpu_plans().get(uuid, {}).get("window")) and not in_vm.SHOWN_IN
+         found, types, later = self.servers_of(uri, uuid)
+         # The same for every VM, also what is turned off: then its page offers to turn it on.
+-        kinds = ([("gpu", "Direct Access")] if uri == gpu.URI else []) + [("rdp", "RDP"), ("spice", "SPICE"), ("vnc", "VNC")]
+-        kinds += [("console", "VM screen")] if "rdp" in found and not types else []       # libvirt's own RDP server, which is rare
++        kinds = ([("gpu", "Direct Access")] if uri == gpu.URI else []) + [(STRAIGHT, NAMES[STRAIGHT]), ("rdp", "RDP"), ("spice", "SPICE"), ("vnc", "VNC")]
++        kinds += [("console", "VM screen")] if "rdp" in found and not any(k in SERVERS for k in types) else []       # libvirt's own RDP server, which is rare
+         kinds += [("terminal", "Terminal")]
+         desk.show_all()
+         desk.offer(kinds)
+@@ -1406,12 +1410,12 @@ class Screens:
+         from_inside = on and self.sends_main(uri, uuid)         # then VNC works without the simulated screen, too
+         if from_inside and "vnc" in types:
+             self.main_door(uri, uuid)           # so that any other VNC viewer finds it, too
+-        if desk.picked in (*SERVERS, "console") and not (desk.picked == "vnc" and from_inside) and desk.picked not in (types if on else later) and not asked:
++        if desk.picked in (*EVERY_VIRTUAL, "console") and not (desk.picked == "vnc" and from_inside) and desk.picked not in (types if on else later) and not asked:
+             desk.picked = None                  # it is off now. When it is on again, it is the choice again
+         kind = kind if kind == "terminal" else desk.picked or self.first_view(uri, uuid, desk, cards, ready, on, types)
+         if kind == "console" and "rdp" not in found:
+             kind = SERVERS[0]                   # nothing is on, and the page says so
+-        desk.missing = kind in SERVERS and kind not in (types if on else later) and not (kind == "vnc" and from_inside)
++        desk.missing = kind in EVERY_VIRTUAL and kind not in (types if on else later) and not (kind == "vnc" and from_inside)
+         desk.mark(kind)
+         node = f"{kind}view|{uri}|{uuid}"
+         own = on and in_vm.SHOWN_IN == uuid and not self.own_shown and kind != "terminal"
+@@ -1434,10 +1438,11 @@ class Screens:
+         else:
+             self.show_view(node, v["name"], lambda on_end, mode: self.open_console(uri, uuid, kind, on_end, mode), desk=desk)
+         self.desk_note(uri, uuid, desk, kind, cards, ready)
+-        if on and ready and kind in ("gpu", *SERVERS):
++        if on and ready and kind in ("gpu", *EVERY_VIRTUAL):
+             self.watch_card(uri, uuid, desk)
+         # In a VM's own Virt Menu, Remote Desktop never opens by itself: in Windows it locks the VM's monitors, and somebody may sit there.
+-        if on and kind in (*SERVERS, "console", "rdp") and (desk.picked == "rdp" or not in_vm.SHOWN_IN):
++        # Nor does it take the place of a picture that comes straight from QEMU, which is as fast.
++        if on and (kind in (*SERVERS, "console", "rdp") or desk.picked == "rdp") and (desk.picked == "rdp" or not in_vm.SHOWN_IN):
+             self.watch_rdp(uri, uuid, desk)
+         self.stack.set_visible_child(desk)
+         # The advice stays as wide as the picture. A timer looks after that, because the picture changes for many reasons that nothing
+@@ -1456,7 +1461,7 @@ class Screens:
+         return f"screen|{uri}|{uuid}"
+ 
+     def servers_of(self, uri, uuid):
+-        """(every kind of graphics that the VM has now, SPICE and VNC that show its screen now, and those that do from the next start)."""
++        """(every kind of graphics that the VM has now, the displays that show its virtual screen now, and those that do from the next start). QEMU itself always does when there is one."""
+         h = self.hosts[uri]
+         try:
+             now, then, _name = self.virtual_state(uri, uuid)
+@@ -1464,7 +1469,7 @@ class Screens:
+         except core.libvirt.libvirtError:
+             return set(), [], []
+         # Without the emulated chip, SPICE only carries sound and the clipboard.
+-        return found, [k for k in SERVERS if k in found and now == "on"], [k for k in SERVERS if k in next_ and then == "on"]
++        return found, *([*(k for k in SERVERS if k in there), STRAIGHT] if state == "on" else [] for there, state in ((found, now), (next_, then)))
+ 
+     def desk_of(self, uri, uuid):
+         """The display area of a VM. It is made once and kept."""
+@@ -1507,11 +1512,11 @@ class Screens:
+         self.bg(look, got, failed=lambda _e: setattr(desk, "trying_rdp", None))
+ 
+     def share_spice(self, uri, uuid, desk, kind, ready):
+-        """SPICE serves one window at a time: its own screen, or the sound beside the card's picture or VNC."""
++        """SPICE serves one window at a time: its own screen, or the sound beside the card's picture, QEMU's or VNC."""
+         at = f"{uri}|{uuid}"
+-        if kind not in ("gpu", *SERVERS) or kind == "gpu" and not ready:
++        if kind not in ("gpu", *EVERY_VIRTUAL) or kind == "gpu" and not ready:
+             return
+-        for k in ("gpu", "vnc"):
++        for k in ("gpu", STRAIGHT, "vnc"):
+             view = self.panes.get(f"{k}view|{at}")
+             if k != kind and view and hasattr(view.pane, "talk"):
+                 view.pane.talk(False)
+@@ -1544,6 +1549,8 @@ class Screens:
+         host = self.hosts[uri]
+         if kind == "gpu":
+             return self.open_picture(uri, uuid, on_end)
++        if kind == STRAIGHT:
++            return self.open_straight(uri, uuid, on_end, mode)
+         screens = host.graphics(uuid)
+         if kind == "vnc" and not view and self.sends_main(uri, uuid):
+             return self.open_main(uri, uuid, on_end, mode, next((g for g in screens if g[0] == "vnc"), None), next((g[1] for g in screens if g[0] == "spice"), None))
+@@ -1580,6 +1587,32 @@ class Screens:
+             return displays.Pane(on_end, mode)
+         return cls(on_end, mode, host="127.0.0.1", port=view.tunnel.port)
+ 
++    # -- the virtual screen straight from QEMU ---------------------------
++
++    def has_line(self, uri, uuid):
++        """Whether this running VM has QEMU's own line for its screen, so that the picture is smooth. The Virt Menu on a VM's monitors leaves the line to the first one, because QEMU
++        gives it to one program only."""
++        try:
++            return self.hosts[uri].local and not in_vm.SHOWN_IN and qemu_line.GRAPHICS in {g[0] for g in self.hosts[uri].graphics(uuid)}
++        except core.libvirt.libvirtError:
++            return False
++
++    def take_feed(self, uri, uuid):
++        """(a function that gives the VM's qemu_screen.Feed, a function that takes it back). Everything that shows this VM shares it. Both may be called from any thread."""
++        host, key = self.hosts[uri], f"{uri}|{uuid}"
++        index = next(g[1] for g in host.graphics(uuid) if g[0] == qemu_line.GRAPHICS) if self.has_line(uri, uuid) else None
++        name = (self.vm(uri, uuid) or {}).get("name", uuid)
++        return (lambda: self.feeds.take(key, lambda: qemu_screen.Feed(name, lambda: host.dom(uuid), index))), lambda feed: self.feeds.give_back(key, feed)
++
++    def open_straight(self, uri, uuid, on_end, mode):
++        """Open QEMU Screen. The sound comes through SPICE when the VM has it, as beside VNC."""
++        from .qemu_pane import QemuPane
++        host = self.hosts[uri]
++        dom, spice = host.dom(uuid), next((g[1] for g in host.graphics(uuid) if g[0] == "spice"), None)
++        if not dom.isActive():
++            raise RuntimeError("The VM is off.")
++        return QemuPane(on_end, mode, *self.take_feed(uri, uuid), sound=(lambda: dom.openGraphicsFD(spice, 1)) if spice is not None and host.local and not in_vm.SHOWN_IN else None)
++
+     # -- the main screen over VNC ----------------------------------------
+ 
+     def sends_main(self, uri, uuid):
+@@ -1704,8 +1737,8 @@ class Screens:
+                                both=lambda: uuid in self.cfg.get("both_screens", []),
+                                # With several monitors, the monitors beside ours belong to the same desk, unless the person chose otherwise
+                                at_edge=lambda: self.spread.at_edge(uuid),
+-                               # VNC gets the main screen from the helper, so only SPICE is left
+-                               repeat=lambda: self.desks[f"{uri}|{uuid}"].picked == "spice")
++                               # VNC gets the main screen from the helper, so SPICE and QEMU's own are left
++                               repeat=lambda: self.desks[f"{uri}|{uuid}"].picked in ("spice", STRAIGHT))
+         except (OSError, ValueError) as e:
+             raise RuntimeError("The picture memory cannot be opened. Shut the VM down fully and start it again. If that does "
+                                f"not help, log out and back in once.\n{e}") from e
+diff --git a/virtmenu/typist.py b/virtmenu/typist.py
+index ade15f5..2f20972 100644
+--- a/virtmenu/typist.py
++++ b/virtmenu/typist.py
+@@ -240,7 +240,7 @@ class Typist:
+         if view.node.split("view|")[0] == "rdp":
+             # The VM's own keyboard belongs to its own screen, which Remote Desktop locks. The text would land in the sign-in there.
+             self.app.message("Remote Desktop pastes by itself.", "Press Ctrl+V in the VM. To type into the VM's own screen instead, for example to sign in there, open "
+-                             "Direct Access, SPICE or VNC above the display and choose this entry again.", Gtk.MessageType.INFO)
++                             "Direct Access, QEMU Screen, SPICE or VNC above the display and choose this entry again.", Gtk.MessageType.INFO)
+         else:
+             self.stop.clear()                   # an Esc from an earlier time does not count
+             self.fetch(view, True)
+diff --git a/virtmenu/virtual_screen.py b/virtmenu/virtual_screen.py
+index 536ad59..7d98286 100644
+--- a/virtmenu/virtual_screen.py
++++ b/virtmenu/virtual_screen.py
+@@ -11,12 +11,12 @@ import xml.etree.ElementTree as ET
+ 
+ from gi.repository import GLib, Gtk
+ 
+-from . import compare, core, card_reset, display, gpu, guest, identify, in_vm, keep_secret, patient, rdp_inside, tools_disc
++from . import compare, core, card_reset, display, gpu, guest, identify, in_vm, keep_secret, patient, qemu_line, rdp_inside, tools_disc
+ from .debug import log
+ from .details import system_of
+ from .names import ADD_HELPER, HELPER_DISC
+ from .picture_memory import VIRTUAL
+-from .screens import SERVERS
++from .screens import EVERY_VIRTUAL, NAMES, SERVERS, STRAIGHT
+ from .ui import Lines, Options, Page, button, label, pretty, row
+ 
+ NS = "https://virtmenu.invalid/screen"
+@@ -31,7 +31,7 @@ AGENT = "org.qemu.guest_agent.0"
+ def state(root):
+     """"on", "sound" (SPICE runs, but the VM has no emulated chip) or "off"."""
+     devices = root.find("devices")
+-    if any(v.find("model") is None or v.find("model").get("type") != "none" for v in devices.findall("video")):
++    if core.has_chip(root):
+         return ON
+     return SOUND if any(g.get("type") == "spice" for g in devices.findall("graphics")) else OFF
+ 
+@@ -90,7 +90,7 @@ def change(root, want, before=()):
+             devices.append(d)
+ 
+     def is_server(d):
+-        return d.tag == "graphics" and d.get("type") in SERVERS + ("egl-headless",)
++        return d.tag == "graphics" and d.get("type") in SERVERS + ("egl-headless", qemu_line.GRAPHICS)
+ 
+     def is_extra(d):
+         return d.get("type") in ("spicevmc", "spiceport") or d.tag == "audio" and d.get("type") == "spice"
+@@ -130,10 +130,12 @@ def change(root, want, before=()):
+ 
+ 
+ def set_server(root, kind, on, port=0):
+-    """Turn only SPICE or only VNC on or off."""
++    """Turn only SPICE, only VNC or only QEMU's own line on or off. SPICE and VNC can both be off when that line shows the screen."""
+     devices = root.find("devices")
++    if kind == STRAIGHT:
++        return qemu_line.add_line(change(root, ON) if state(root) != ON else root) if on else qemu_line.drop_line(root)
+     if not on:
+-        if not any(g.get("type") in SERVERS and g.get("type") != kind for g in devices.findall("graphics")):
++        if not any(g.get("type") in (*SERVERS, qemu_line.GRAPHICS) and g.get("type") != kind for g in devices.findall("graphics")):
+             return change(root, OFF)
+         for g in [g for g in devices.findall("graphics") if g.get("type") == kind]:
+             devices.remove(g)
+@@ -321,11 +323,11 @@ class VirtualScreenPages:
+         return uuid in self.cfg.get("cards_seen", [])
+ 
+     def page_virtual(self, uri, uuid):
+-        """All four ways to see the VM, the same for every VM, and the choice for the virtual screen."""
++        """All ways to see the VM, the same for every VM, and the choice for the virtual screen."""
+         now, then, name = self.virtual_state(uri, uuid)
+         h, v, cards = self.hosts[uri], self.vm(uri, uuid), self.vm_gpus(uri, uuid)
+         on = v["state"] != "shut off"
+-        p = Page(f"Screens of {v['name']}", "Every way to see this VM. Virt Menu opens the fastest one that works: Direct Access to the graphics card, then RDP, then SPICE, then VNC.")
++        p = Page(f"Screens of {v['name']}", "Every way to see this VM. Virt Menu opens the fastest one that works: Direct Access to the graphics card, or QEMU Screen for a VM without a card of its own, then RDP, then SPICE, then VNC.")
+         root = h.xml(uuid)
+         self.screen_lines(p, uri, uuid, root, then, cards)
+         if any(k.upper() in lacks(root) for k in SERVERS):
+@@ -335,7 +337,7 @@ class VirtualScreenPages:
+             p.add_row(label(two_monitors(root)))
+         p.heading("Virtual screen")
+         p.add_row(label("The emulated screen that every VM can have without a graphics card. When it is on, a VM with a real card may put its "
+-                        "desktop on the emulated screen and leave the card dark. SPICE shows this screen, and VNC until the VM sends its main one."))
++                        "desktop on the emulated screen and leave the card dark. QEMU Screen and SPICE show this screen, and VNC until the VM sends its main one."))
+         rows = [(ON, WHAT[ON], "The VM shows here from the moment it starts, also before its system runs.", not cards)]
+         if "SPICE" in name:
+             rows.append((SOUND, WHAT[SOUND], "The VM sees only its real card. Its sound still plays here, copy and paste works and USB devices can be lent.", bool(cards)))
+@@ -393,10 +395,15 @@ class VirtualScreenPages:
+             box.line(b)
+         look = lambda k: button("Open", lambda: self.go(f"view|{at}|{k}"))
+         ready = bool(plan.get("window"))
+-        # every VM shows the same four lines, also one that can't use all of them yet
++        # every VM shows the same lines, also one that can't use all of them yet
+         line("Direct Access", "Set up. The fastest, without loss." if ready else "Not set up yet, so it shows only on the card's own monitor." if cards else
+              "Shows the picture of a graphics card that the VM owns. This VM has none yet.",
+              *([look("gpu")] if ready else []), button("Set up…", lambda: self.go(f"picture|{at}")))
++        smooth, can = qemu_line.has_line(root), self.hosts[uri].local
++        line(NAMES[STRAIGHT], "Off, because it shows the virtual screen, which is off." if then != ON else "The virtual screen straight from QEMU, from the moment the VM starts. It needs nothing in the VM. " +
++             ("Smooth, over QEMU's own line." if smooth else "It comes as single pictures, a few each second." + ("" if can else " The smooth way works only on the computer that the VM runs on.")),
++             *([look(STRAIGHT)] if then == ON else []), *([button("Turn on…", lambda: self.turn_line(uri, uuid, True))] if then != ON else
++                                                          [button("Single pictures only…" if smooth else "Make it smooth…", lambda: self.turn_line(uri, uuid, not smooth))] if can else []))
+         line("RDP", "The VM's main screen. " + (("Signs in by itself when it answers." if saved.get("remember") else "Opens after you type the password.") if saved else
+              "Comes from the system in the VM, so it works once that has started."), look("rdp"), button("Turn on in the VM…", lambda: self.rdp_inside(uri, uuid)),
+              *([button("Turn off in the VM…", lambda: self.rdp_inside(uri, uuid, False))] if saved else []))
+@@ -426,11 +433,24 @@ class VirtualScreenPages:
+         """SPICE or VNC on its own. Without the last of them nothing would show the emulated screen, so it goes, too."""
+         h, v = self.hosts[uri], self.vm(uri, uuid)
+         root = h.xml(uuid)
+-        others = [g for g in root.findall("devices/graphics") if g.get("type") in SERVERS and g.get("type") != kind]
+-        if not on and not others and not self.ask(f"Turn off {kind.upper()} of {v['name']}?", self.without_screen(uri, uuid, cards), "Turn off"):
++        others = [g for g in root.findall("devices/graphics") if g.get("type") in (*SERVERS, qemu_line.GRAPHICS) and g.get("type") != kind]
++        if not on and not others and not self.ask(f"Turn off {NAMES[kind]} of {v['name']}?", self.without_screen(uri, uuid, cards), "Turn off"):
+             return
+         port = h.free_port(uuid) if on and kind == "vnc" else 0
+-        self.approve_settings(uri, uuid, f"{kind.upper()} {'on' if on else 'off'}", lambda r: set_server(r, kind, on, port), lambda _r: self.screens_saved(uri, uuid, back))
++        self.approve_settings(uri, uuid, f"{NAMES[kind]} {'on' if on else 'off'}", lambda r: set_server(r, kind, on, port), lambda _r: self.screens_saved(uri, uuid, back))
++
++    def turn_line(self, uri, uuid, on, back=""):
++        """QEMU's own line for the virtual screen. Off is remembered, because a start would add it again to a VM without a card."""
++        root = self.hosts[uri].xml(uuid)
++        if on and qemu_line.draws_3d(root) and not self.ask("Turn it on with 3D acceleration?", "The virtual screen of this VM is drawn by a graphics card of this computer. QEMU may then refuse to start "
++                                                              "the VM with this line. If that happens, turn it off here again.", "Turn it on"):
++            return
++
++        def saved(_r):
++            self.cfg["no_line"] = [u for u in self.cfg["no_line"] if u != uuid] + ([] if on else [uuid])
++            self.save()
++            self.screens_saved(uri, uuid, back)
++        self.approve_settings(uri, uuid, NAMES[STRAIGHT], lambda r: set_server(r, STRAIGHT, on), saved)
+ 
+     def turn_on_all(self, uri, uuid, back=""):
+         h = self.hosts[uri]
+@@ -438,16 +458,16 @@ class VirtualScreenPages:
+         self.approve_settings(uri, uuid, "SPICE and VNC", lambda r: every_screen(r, port), lambda _r: self.screens_saved(uri, uuid, back))
+ 
+     def page_server_off(self, uri, uuid, kind, saved, other):
+-        """SPICE or VNC was chosen, but this running VM does not have it. For one that is off, see Screens.dark_screen(). saved: it comes on at the next start. other: the other one is on."""
+-        h, v, cards, name = self.hosts[uri], self.vm(uri, uuid), self.vm_gpus(uri, uuid), kind.upper()
++        """A display of the virtual screen was chosen, but this running VM does not have it. For one that is off, see Screens.dark_screen(). saved: it comes on at the next start. other: the other one is on."""
++        h, v, cards, name = self.hosts[uri], self.vm(uri, uuid), self.vm_gpus(uri, uuid), NAMES[kind]
+         root, back = h.xml(uuid), f"view|{uri}|{uuid}|{kind}"
+         if saved:
+             p = Page(f"{name} is on from the next start", f"{v['name']} still runs without it. Shut the VM down and start it again, and its {name} screen opens here.")
+             p.add_row(row(button("Shut it down and start it again…", lambda: self.screens_saved(uri, uuid, back), "suggested-action")))
+         else:
+-            p = Page(f"{name} is turned off for this VM", f"Turn it on here. You see every change before it is saved, and {name} is there when the VM starts the next time.")
++            p = Page(f"{name} is turned off for this VM", ("It shows the virtual screen, which is off. " if kind == STRAIGHT else "") + f"Turn it on here. You see every change before it is saved, and {name} is there when the VM starts the next time.")
+             one = button(f"Turn on {name}…", lambda: self.turn_server(uri, uuid, kind, True, cards, back), "suggested-action")
+-            both = all(k.upper() in lacks(root) for k in SERVERS)
++            both = kind in SERVERS and all(k.upper() in lacks(root) for k in SERVERS)
+             p.add_row(row(one, *([button("Turn on SPICE and VNC together…", lambda: self.turn_on_all(uri, uuid, back))] if both else [])))
+             if cards and state(root) != ON:
+                 p.add_row(label(two_monitors(root)))
+@@ -612,9 +632,12 @@ class VirtualScreenPages:
+     def first_view(self, uri, uuid, desk, cards, ready, on, types):
+         """Which view opens when the person has not chosen one."""
+         if in_vm.SHOWN_IN:
+-            return "vnc"                        # the only one that several windows can show at once without taking it from each other
++            return "vnc" if "vnc" in types else types[-1] if types else "vnc"         # VNC is the only server that several windows can show at once without taking it from each other
+         screen = types[0] if types else "console"
+         if not ready and not cards:
++            # Straight from QEMU, when that is smooth or nothing else is there. RDP doesn't take its place: it is no faster, and it can't show the VM's start or a sign-in
++            if STRAIGHT in types and (screen == STRAIGHT or self.will_be_smooth(uri, uuid, on)):
++                return STRAIGHT
+             return "rdp" if on and desk.rdp else screen
+         try:
+             virtual = self.virtual_state(uri, uuid)[0] == ON
+@@ -624,6 +647,14 @@ class VirtualScreenPages:
+             return "gpu"
+         return "rdp" if desk.rdp else screen
+ 
++    def will_be_smooth(self, uri, uuid, on):
++        """Whether the VM's screen comes over QEMU's own line, now or, for a VM that is off, once it is started here."""
++        h = self.hosts[uri]
++        try:
++            return self.has_line(uri, uuid) if on else h.offers_line() and (qemu_line.has_line(h.xml(uuid)) or uuid not in self.cfg["no_line"] and not qemu_line.draws_3d(h.xml(uuid)))
++        except core.libvirt.libvirtError:
++            return False
++
+     helpers_now = {}                # by VM: the version that its running helper gave itself, see watch_card(). Replaced, never changed
+ 
+     installs_by_hand = frozenset()  # VMs whose helper is being installed from the disc, so their screens say how. Replaced, never changed
+@@ -693,7 +724,13 @@ class VirtualScreenPages:
+         view = self.panes.get(f"vncview|{at}") if kind == "vnc" else None
+         over_vnc = bool(view and getattr(view.pane, "main", False))         # the main screen comes over VNC now, so there is a helper
+         off = ("Turn off the virtual screen…", lambda: self.go(f"virtual|{at}"))
+-        if desk.missing or not self.vm(uri, uuid)["state"] in ("running", "paused") or not cards and not ready:
++        if kind == STRAIGHT and not desk.missing and self.hosts[uri].local and not in_vm.SHOWN_IN and self.vm(uri, uuid)["state"] in ("running", "paused") and not self.has_line(uri, uuid) \
++                and uuid not in self.cfg["no_line"]:
++            if qemu_line.has_line(self.hosts[uri].xml(uuid)) or not cards:         # a start from here gives it to every VM without a card
++                desk.say("The picture comes a few times a second. It is smooth from the next start of the VM.", [("Shut down and start again", lambda: self.start_afresh(uri, uuid))])
++            else:
++                desk.say(f"The picture comes a few times a second, and it is the virtual screen. The VM has its own card, {cards[0].name}.", [("Make it smooth…", lambda: self.turn_line(uri, uuid, True, f"view|{at}|{kind}"))])
++        elif desk.missing or not self.vm(uri, uuid)["state"] in ("running", "paused") or not cards and not ready:
+             desk.say("")
+         elif now != then:
+             desk.say(f"The virtual screen is {'on' if then == ON else 'off'} from the next start.", [("Shut down and start again", lambda: self.start_afresh(uri, uuid))])
+@@ -706,7 +743,7 @@ class VirtualScreenPages:
+                 desk.say("")
+             else:
+                 desk.say(f"This is the virtual screen. The VM's main screen takes its place as soon as the VM sends it. {desk.vnc_why}".strip() if now == ON else "")
+-        elif kind in SERVERS and not ready:
++        elif kind in EVERY_VIRTUAL and not ready:
+             desk.say(f"This is the virtual screen. The VM has its own card, {cards[0].name}. Press {ADD_HELPER} to see its picture here.",
+                      [off] if now == ON else [])
+         elif kind == "gpu" and not ready:
+@@ -726,12 +763,12 @@ class VirtualScreenPages:
+                                             "the boot screen, although the VM is up.", desk.inside_vm, f"{ADD_HELPER} puts it in again, which usually helps."))))
+         elif kind == "gpu" and not desk.card_on and not desk.draws_virtual and now == ON and desk.picked:
+             desk.say(f"You chose Direct Access, and it stays chosen. {desk.inside_vm or desk.why}".strip(), [("Show SPICE or VNC meanwhile", lambda: self.pick_view(desk, None))])
+-        elif kind == "spice" and desk.picked and desk.card_on and desk.repeats:
+-            desk.say("You chose SPICE. It shows the virtual screen, which repeats the picture of the graphics card in the same size.", [("Show the main screen", lambda: self.pick_view(desk, "gpu"))])
+-        elif kind in SERVERS and desk.picked and desk.card_on:
+-            desk.say("You chose SPICE, which shows only the VM's virtual screen. It can stand still at the boot screen while the desktop is on the graphics card. "
++        elif kind in ("spice", STRAIGHT) and desk.picked and desk.card_on and desk.repeats:
++            desk.say(f"You chose {NAMES[kind]}. It shows the virtual screen, which repeats the picture of the graphics card in the same size.", [("Show the main screen", lambda: self.pick_view(desk, "gpu"))])
++        elif kind in EVERY_VIRTUAL and desk.picked and desk.card_on:
++            desk.say(f"You chose {NAMES[kind]}, which shows only the VM's virtual screen. It can stand still at the boot screen while the desktop is on the graphics card. "
+                      "Direct Access shows the main screen.", [("Show the main screen", lambda: self.pick_view(desk, "gpu"))] + ([off] if now == ON else []))
+-        elif kind in SERVERS and not desk.picked:
++        elif kind in EVERY_VIRTUAL and not desk.picked:
+             desk.say(f"This is the virtual screen. The card's picture takes its place as soon as it answers. {desk.inside_vm or desk.why}".strip() + (f" If it never does, press {ADD_HELPER}." if desk.no_helper else ""),
+                      [off] if now == ON else [])
+         elif kind == "gpu" and ready and now == ON and desk.draws_virtual:
+@@ -792,7 +829,7 @@ class VirtualScreenPages:
+         def tick():
+             view = self.panes.get(gpu_node)
+             pane = view.pane if view else None
+-            if pane is None or not hasattr(pane, "follow") or desk.kind not in ("gpu", *SERVERS):
++            if pane is None or not hasattr(pane, "follow") or desk.kind not in ("gpu", *EVERY_VIRTUAL):
+                 desk.watching = False
+                 return False
+             ticks[0] += 1
+@@ -839,8 +876,8 @@ class VirtualScreenPages:
+                 self.desk_note(uri, uuid, desk, desk.kind, self.vm_gpus(uri, uuid), True)
+             if picture and not virtual:
+                 self.keep_size(uuid, pane)
+-            if desk.card_on and desk.picked == "spice" and pane.memory.can_only() and not pane.both():
+-                # SPICE shows only the virtual screen. The helper lets that repeat the card's picture, and this view stays open until it has said so.
++            if desk.card_on and desk.picked in ("spice", STRAIGHT) and pane.memory.can_only() and not pane.both():
++                # SPICE and QEMU Screen show only the virtual screen. The helper lets that repeat the card's picture, and this view stays open until it has said so.
+                 desk.same_until = desk.same_until or ticks[0] + 60          # 15 seconds: two tries, and the desktop needs a moment
+                 done = pane.repeated()
+                 if done is None and ticks[0] < desk.same_until:
+@@ -851,7 +888,7 @@ class VirtualScreenPages:
+             desk.same_until = None
+             if desk.kind == "gpu":
+                 desk.repeats = False
+-            if desk.card_on and desk.picked in SERVERS and desk.kind == desk.picked:
++            if desk.card_on and desk.picked in EVERY_VIRTUAL and desk.kind == desk.picked:
+                 # It was only opened to find out whether the card shows the desktop. Going on would let the VM copy pictures for nobody.
+                 desk.watching = False
+                 desk.known = identify.of_picture(pane, [d.name for d in self.vm_gpus(uri, uuid)])
+diff --git a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+index e255117..d787f32 100644
+--- a/virtmenu/vm_pages.py
++++ b/virtmenu/vm_pages.py
+@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
+ from gi.repository import GLib, Gtk
+ 
+ from . import assistant as ai
+-from . import bootlog, bridge, builder, core, debug, devices, discs, drivers, firmware, gpu, in_vm, made, networks, possible, room, share, sound, virtual_screen
++from . import bootlog, bridge, builder, core, debug, devices, discs, drivers, firmware, gpu, in_vm, made, networks, possible, qemu_line, room, share, sound, virtual_screen
+ from .advice import better, from_records, tip
+ from .cards import ask_card
+ from .details import device_keys, kind_of, mib, put_part, system_of, take_part, thread_count
+@@ -150,7 +150,7 @@ class VmPages:
+         shown = [(names[c], k) for k, c in zip(cards, now["cards"], strict=True) if c in names] or [(c, k) for k, c in zip(cards, now["cards"], strict=True)]
+         lines += [("Graphics card", t, k) for t, k in shown] or [("Graphics card", "none", "gpu")]
+         lines += [("USB device", core.device_label(d), k) for k, d in keys.items() if d.tag == "hostdev" and d.get("type") == "usb"]
+-        lines += [("Screen", d.get("type", "").upper() + (f" on port {d.get('port')}" if d.get("type") == "vnc" and d.get("autoport") != "yes" and d.get("port") else ""), k) for k, d in keys.items() if d.tag == "graphics"] or [("Screen", "none", "virtual")]
++        lines += [("Screen", (qemu_line.NAME if d.get("type") == qemu_line.GRAPHICS else d.get("type", "").upper()) + (f" on port {d.get('port')}" if d.get("type") == "vnc" and d.get("autoport") != "yes" and d.get("port") else ""), k) for k, d in keys.items() if d.tag == "graphics"] or [("Screen", "none", "virtual")]
+         lines.append(("Virtual screen", virtual_screen.WHAT[virtual_screen.state(root)], "virtual"))
+         lines.append(("Firmware", made.FIRMWARE[now["firmware"]] + (", TPM 2.0" if firmware.tpm(root) == firmware.TPM2 else ", TPM" if now["tpm"] else ""), "firmware"))
+         return lines
+@@ -449,7 +449,7 @@ class VmPages:
+         network = part("network", "network-wired-symbolic", "Network", "How is the VM connected?").options("network", "Network", (), given.get("network"))
+         d.networks = networks.add_to(forms["network"], self, uri, network, nets, lambda: refresh(True))
+         disp = part("display", "video-display-symbolic", "Screen", "How is the VM's screen shown in Virt Menu? A graphics card can be added after the VM is created.")
+-        disp.options("graphics", "Screen", [("both", "SPICE and VNC", "SPICE shows the screen first and adds copy and paste and USB, VNC has a port of its own", True),
++        disp.options("graphics", "Screen", [("both", "SPICE and VNC", "beside QEMU Screen, which every VM has. SPICE adds copy and paste and USB, VNC has a port of its own", True),
+                                             ("vnc", "VNC", "simple, works with every system", False), ("spice", "SPICE", "fits its size to the window, shares the clipboard and sound", False),
+                                             ("none", "None", "only a text console", False)], self.cfg["screens"])
+         voice = part("sound", "audio-card-symbolic", "Sound", "How does the VM's sound reach you?").options("sound", "Sound", sound.rows() if uri == gpu.URI else [r for r in sound.rows() if r[0] == "spice"], given.get("sound"))
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index 420657f..463796b 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -504,7 +504,7 @@ class WallPages:
+             if m.owner:
+                 return CARD.format(owner=owner(m)) + f" {owner(m)} has to run, and could see what is on this monitor, and click and type in it."
+             if what and what[0] == "vm" and not self.wall.by_card(*what[1:3]) and sum(wall.parsed(s)[:3] == what[:3] for s in current().values()) > 1:
+-                return "This VM shows here over VNC or SPICE, which bring one screen. So its monitors show the same."
++                return "This VM shows here from QEMU, or over VNC or SPICE, which bring one screen. So its monitors show the same."
+             return ""
+ 
+         def by_now(key):
+@@ -1050,7 +1050,7 @@ class WallPages:
+             about_kinds = p.add_row(label("Direct Access: a monitor whose screen the VM doesn't have stays as it is.\n"
+                             "RDP: Windows makes a screen for each of this computer's monitors that you choose, whatever its number. It connects anew when full screen begins and ends, which "
+                             "takes a few seconds. Your programs go on running.\n"
+-                            "SPICE and VNC show one screen, so they use one monitor of this computer."))
++                            "QEMU Screen, SPICE and VNC show one screen, so they use one monitor of this computer."))
+         self.on_miniature = paint               # only one such page is there at a time
+         p.after_show = [lambda: draw() and tell()]
+         vm, self.view_first = self.view_first, None
+diff --git a/virtmenu/wall_windows.py b/virtmenu/wall_windows.py
+index e7b944b..d92e5b3 100644
+--- a/virtmenu/wall_windows.py
++++ b/virtmenu/wall_windows.py
+@@ -509,7 +509,8 @@ class Wall:
+         return self.app.sends_main(uri, uuid)
+ 
+     def make(self, w, source, on_end, mode):
+-        """Open the display for a window: the card's picture where the VM has one, or else VNC, which any number of windows can watch, or else SPICE."""
++        """Open the display for a window: the card's picture where the VM has one, or else what comes straight from QEMU, which any number of windows can watch.
++        A VM that started without QEMU's own line shows over VNC while it has that, which is smoother than single pictures, or else over SPICE."""
+         app, what = self.app, wall.parsed(source)
+         title = self.title_of(source)
+         if not self.available(source):
+@@ -527,13 +528,14 @@ class Wall:
+             if f"gpuview|{uri}|{uuid}" not in app.panes:        # the main window's display has the sound if there is one, and SPICE carries it only once
+                 pane.talk(True)
+             return pane
+-        kinds = {g[0] for g in app.hosts[uri].graphics(uuid)}
+-        if "vnc" in kinds:
++        there = app.servers_of(uri, uuid)[1]
++        if "vnc" in there and not app.has_line(uri, uuid):
+             return app.open_console(uri, uuid, "vnc", on_end, displays.FIT, w.view)
+-        if "spice" not in kinds:
+-            raise RuntimeError(f"{title} has neither Direct Access nor VNC nor SPICE now. Turn one on under Turn on or off, set up.")
+-        if any(o is not w and o.view and o.view.pane and wall.parsed(o.source)[:3] == what[:3] for o in self.windows.values()):
+-            raise RuntimeError("SPICE shows a VM in one place at a time. Turn on VNC for this VM to have it on several monitors.")
+-        if f"spiceview|{uri}|{uuid}" in app.panes:
+-            app.panes[f"spiceview|{uri}|{uuid}"].shut()
+-        return app.open_console(uri, uuid, "spice", on_end, displays.FIT, w.view)
++        if not there:
++            raise RuntimeError(f"{title} has neither Direct Access nor a virtual screen now. Turn one on under Turn on or off, set up.")
++        elsewhere = any(o is not w and o.view and o.view.pane and wall.parsed(o.source)[:3] == what[:3] for o in self.windows.values())
++        if "spice" in there and not app.has_line(uri, uuid) and not elsewhere:         # SPICE shows a VM in one place at a time, and is smoother than single pictures
++            if f"spiceview|{uri}|{uuid}" in app.panes:
++                app.panes[f"spiceview|{uri}|{uuid}"].shut()
++            return app.open_console(uri, uuid, "spice", on_end, displays.FIT, w.view)
++        return app.open_straight(uri, uuid, on_end, displays.FIT)

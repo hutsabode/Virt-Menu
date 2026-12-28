@@ -1,0 +1,201 @@
+diff --git a/README.md b/README.md
+index 9a76cae..8293647 100644
+--- a/README.md
++++ b/README.md
+@@ -602,6 +602,9 @@ also when the VM hangs. So does the mouse: move the pointer to the middle of the
+ It goes again when the mouse leaves it, or rests on it beside the buttons, so that you get to the VM's own menus. F11 also works while the mouse is locked for a game.
+ A note says this for a few seconds each time that full screen starts. The desktop's own keys work, too, when you use them twice.
+ 
++If this computer has more than one monitor, full screen opens on another one than the main one, so that you keep your own desktop beside the VM. If Virt Menu's window is on another one already,
++it stays there. The arrow beside *Full screen* lets you choose a monitor for each VM, also the main one, and Virt Menu keeps that. *Arrange* still starts on the main monitor.
++
+ ## Virt Menu on a VM's own monitors
+ 
+ ### Take a whole monitor
+diff --git a/tests/test_spread.py b/tests/test_spread.py
+index abf5283..879c1c6 100644
+--- a/tests/test_spread.py
++++ b/tests/test_spread.py
+@@ -64,3 +64,16 @@ def told(own, over, monitors=("HDMI-1", "DP-1"), monkeypatch=None):
+     ({}, {}, True), (None, {"far": 1}, False), ("here", {"far": 1}, False)])
+ def test_this_computers_monitors_are_left_alone(own, over, only, monkeypatch):
+     assert told(own, over, monkeypatch=monkeypatch) is only
++
++
++def test_full_screen_leaves_the_main_monitor_free():
++    """One monitor for a VM: beside the main one where that is possible, and what the person chose goes first."""
++    from virtmenu.spread import STAYS, best_monitor
++    areas = {"main": (0, 1080, 1920, 1080), "left": (-1280, 0, 1280, 1024), "up": (0, 0, 1920, 1080), "right": (1920, 0, 1920, 1080)}
++    assert best_monitor(areas, "main", "main") == "up"                      # the largest, and then the leftmost
++    assert best_monitor(areas, "main", "left") == "left"                    # Virt Menu is beside the main one already
++    assert best_monitor(areas, "main", "left", "main") == "main"
++    assert best_monitor(areas, "main", "main", STAYS) == "main"
++    assert best_monitor(areas, "main", "main", "unplugged") == "up"
++    assert best_monitor({"main": areas["main"]}, "main", "main") == "main"  # there is no other
++    assert best_monitor(areas, None, None) in areas                         # a desktop that names no main one
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index 319a778..853bc47 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -113,6 +113,7 @@ DEFAULTS = dict(advice=True, advice_screens=False, connections=["qemu:///system"
+                 next_key=None, next_wheel=True,     # the ways to the next VM, see flip.py. None: the Pause key
+                 next_here=True,                  # whether this computer is a stop on that way, see here.py
+                 next_wheel_here=False,           # whether the wheel's click counts on this computer's desktop, too, see WheelHere there
++                full_on={},                      # {VM: the monitor of this computer for its full screen, or spread.STAYS}. Without an entry, see spread.best_monitor()
+                 at_edge={},                      # {VM: what the mouse does at the edge of full screen when the VM has another screen there}, see beyond.py
+                 spread={},                       # {VM: {monitor of this computer: number of the VM's screen, from 0}} for full screen, see spread.py and wall.of_vm(). Or "here", see like_here.py
+                 no_line=[],                     # the VMs that shall not get QEMU's own line for their screen, see qemu_screen.py
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 74ca065..d2c3bb5 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -170,12 +170,18 @@ class ScreenButtons(Gtk.Box):
+         if not self.uuid:
+             return [("There is no screen now", lambda: None)]
+         way = self.app.cfg["spread"].get(self.uuid)
+-        return [("Full screen on one monitor", lambda: self.keep(None), way is None),
++        return [*self.app.spread.places(self.uuid, self.keep_place),
+                 ("Full screen as if the VM ran on this computer", lambda: self.keep(like_here.WAY), way == like_here.WAY),
+                 ("Choose where each screen goes…", lambda: self.app.go(f"spread|{self.uri}|{self.uuid}"), isinstance(way, dict), True),
+                 ("Arrange the screens of all VMs…", self.app.arrange_viewed),
+                    ("Choose the layout of the monitors…", self.app.place_monitors)]
+ 
++    def keep_place(self, to):
++        """One monitor for the next full screen of this VM."""
++        self.app.spread.keep_place(self.uuid, to)
++        self.app.say("Full screen uses that monitor when the VM runs")
++        self.follow(self.view)
++
+     def keep(self, way):
+         """Remember it for the next full screen of this VM. See ScreenView.use_spread() for a VM that runs."""
+         self.app.cfg["spread"] = {**{u: c for u, c in self.app.cfg["spread"].items() if u != self.uuid}, **({self.uuid: way} if way else {})}
+@@ -240,7 +246,7 @@ class ScreenView(Gtk.Box):
+         screen has one entry."""
+         # On its own page, because each of this computer's monitors is a choice of its own. For every VM and every kind of display.
+         way = self.app.cfg["spread"].get(self.node.split("|")[-1])
+-        several = [None, ("Full screen on one monitor", lambda: self.use_spread(None), way is None),
++        several = [None, *self.app.spread.places(self.node.split("|")[-1], self.use_place),
+                    ("Full screen as if the VM ran on this computer", lambda: self.use_spread(like_here.WAY), way == like_here.WAY),
+                    ("Choose where each screen goes…", lambda: self.app.go("spread|" + "|".join(self.node.split("|")[1:3])), isinstance(way, dict), True),
+                    ("Arrange the screens of all VMs…", self.app.arrange_viewed),
+@@ -265,18 +271,24 @@ class ScreenView(Gtk.Box):
+                             (beyond.CARD, "At the edge of full screen: the mouse goes on to the VM's own monitor"),
+                             (beyond.SHOW, "At the edge of full screen: the VM's next screen shows here")))]
+ 
++    def use_place(self, to):
++        """Full screen on one monitor. to: which one, as in Spread.places(). It moves there at once if it is on."""
++        self.app.spread.keep_place(self.node.split("|")[-1], to)
++        self.dress()
++        self.app.spread.changed()
++        if self.app.full and self.app.full.view is self:
++            self.app.spread.go_there(self)
++        self.app.say("Full screen uses this monitor from now on" if to else "Full screen uses another monitor than the main one, if there is one")
++
+     def use_spread(self, way):
+-        """Full screen on one monitor (None), or on all real ones as if the VM ran right on this computer. That one starts it at once, because it is what
++        """Full screen on all real monitors as if the VM ran right on this computer. That one starts it at once, because it is what
+         the person wants to see. Virt Menu keeps the choice for this VM."""
+         uuid = self.node.split("|")[-1]
+-        self.app.cfg["spread"] = {**{u: c for u, c in self.app.cfg["spread"].items() if u != uuid}, **({uuid: way} if way else {})}
++        self.app.cfg["spread"] = {**{u: c for u, c in self.app.cfg["spread"].items() if u != uuid}, uuid: way}
+         self.app.save()
+-        debug.log.info("Full screen uses %s", "all real monitors, as if the VM ran on this computer" if way else "one monitor")
++        debug.log.info("Full screen uses all real monitors, as if the VM ran on this computer")
+         self.dress()
+         self.app.spread.changed()
+-        if not way:
+-            self.app.say("Full screen uses one monitor")
+-            return
+         if not self.app.covers_all():
+             self.app.toggle_fullscreen("the choice to show the VM as if it ran on this computer")
+         if self.pane and not hasattr(self.pane, "share_out") and not hasattr(self.pane, "spread_over"):
+diff --git a/virtmenu/spread.py b/virtmenu/spread.py
+index cfddee1..1ba8260 100644
+--- a/virtmenu/spread.py
++++ b/virtmenu/spread.py
+@@ -30,6 +30,7 @@ from .number_card import FromNumber
+ LOOK = 200                                      # milliseconds between two looks at whether all is still as it should be
+ NUMBERS = 8                                     # seconds that each monitor shows its number
+ ASK_AGAIN = 2                                   # seconds between two tries to get a monitor of a VM that didn't answer
++STAYS = "stays"                                 # what the settings have under "full_on" for a VM whose full screen comes where Virt Menu's window is
+ WHOLE = 3                                       # seconds to wait at the start for screens of the VM that have no picture yet
+ 
+ 
+@@ -46,6 +47,22 @@ def monitors_of(display):
+     return out
+ 
+ 
++def best_monitor(areas, main, here, chosen=None):
++    """The monitor for a full screen that takes only one of them. areas: {monitor: (x, y, width, height)}, main: this computer's main one, here: the one with Virt Menu's window, chosen: what
++    the person picked for this VM, which always counts while that monitor is there.
++
++    Otherwise it is not the main monitor, if there is another one, so that this computer's own panel and windows stay in sight beside the VM. A window that is on another one already stays
++    there, because the person put it there. Of several, it is the largest, and then the leftmost."""
++    if chosen == STAYS:
++        return here
++    if chosen in areas:
++        return chosen
++    if here in areas and here != main:
++        return here
++    others = [m for m in areas if m != main]
++    return min(others, key=lambda m: (-areas[m][2] * areas[m][3], areas[m][:2])) if others else here
++
++
+ def usable(chosen, monitors, screens):
+     """{monitor: screen of the VM} without what is not there now: a monitor that is off, or a screen that the VM does not have. chosen comes from the
+     settings file, so nothing about its form is taken for granted."""
+@@ -158,6 +175,7 @@ class Spread:
+         self.at, self.windows = {}, {}          # {monitor: screen}, {monitor: Further}
+         self.home, self.shown, self.before = None, None, None       # the main window's monitor, the screen that it showed last, and what it showed before full screen
+         self.timer, self.moved_from = 0, None
++        self.normal_at = None                   # where the normal window was when full screen began, for one that changes its monitor only later, see go_there()
+         self.stood = {}                         # {VM: its display}, for the VMs whose desktop stands like this computer's monitors now
+         self.since, self.fitted = 0, None       # when this VM's turn began, and for which monitors and screens the places were worked out
+         self.loans, self.lent_to = [], None     # monitors at other VMs' cards that show this VM, see lend.py, and the display that they belong to
+@@ -416,11 +434,44 @@ class Spread:
+             self.app.start_lending()            # the helpers tell which monitors are at their cards, see desk_of()
+         self.borrow(view)                       # first, because a question would be hidden behind the full screen
+         at, monitors, here = self.chosen(view), monitors_of(self.app.get_display()), self.main_monitor()
+-        if not at or here in at:
++        # What was chosen for several monitors goes first. "As if it ran here" may not know its places yet, and is about all monitors, the main one too
++        to = here if here in at or not at and self.way(view) else next(iter(at)) if at else self.one_monitor(view.node.split("|")[-1], monitors, here)
++        log.info("Full screen comes on %s. The main monitor is %s, and Virt Menu's window is on %s", to, self.main_of_all(monitors), here)
++        self.normal_at = self.app.get_position()
++        if to == here:
+             self.app.fullscreen()
+             return
+         self.moved_from = self.app.get_position()
+-        self.app.fullscreen_on_monitor(self.app.get_screen(), monitors[next(iter(at))][0])
++        self.app.fullscreen_on_monitor(self.app.get_screen(), monitors[to][0])
++
++    def one_monitor(self, uuid, monitors, here):
++        """Where this VM's full screen comes when it takes one monitor."""
++        return best_monitor({m: area for m, (_n, area) in monitors.items()}, self.main_of_all(monitors), here, self.app.cfg["full_on"].get(uuid))
++
++    def places(self, uuid, pick):
++        """The entries of the arrow beside Full screen for one monitor, for every VM and display the same. pick(what goes into the settings)."""
++        monitors, now = monitors_of(self.app.get_display()), self.app.cfg["full_on"].get(uuid)
++        one = self.app.cfg["spread"].get(uuid) is None
++        now = now if now == STAYS or now in monitors else None      # one that is unplugged now is not forgotten, but the rule counts meanwhile
++        names = {p.mine: p.name for p in self.app.wall_pieces() if p.mine}
++        return [(text, lambda to=to: pick(to), one and to == now) for text, to in (
++            ("Full screen beside this computer's main monitor, if there is another one", None), ("Full screen on the monitor with Virt Menu's window", STAYS),
++            *((f"Full screen on {names[m]} ({m})" if names.get(m, m) != m else f"Full screen on {m}", m) for m in monitors))]
++
++    def keep_place(self, uuid, to):
++        """Remember such an entry for this VM. One that is about a single monitor also ends the choice for several, which would go first."""
++        for key, value in (("full_on", to), ("spread", None)):
++            self.app.cfg[key] = {**{u: c for u, c in self.app.cfg[key].items() if u != uuid}, **({uuid: value} if value else {})}
++        self.app.save()
++        log.info("Full screen of VM %s on one monitor: %s", uuid[:8], to or "not the main one, if there is another")
++
++    def go_there(self, view):
++        """The person chose the monitor while full screen is on, so it goes there now."""
++        monitors, here = monitors_of(self.app.get_display()), self.main_monitor()
++        to = self.one_monitor(view.node.split("|")[-1], monitors, here)
++        if to in monitors and to != here:
++            self.moved_from = self.moved_from or self.normal_at
++            self.app.fullscreen_on_monitor(self.app.get_screen(), monitors[to][0])
+ 
+     def main_monitor(self):
+         """The name of the monitor that has the main window."""

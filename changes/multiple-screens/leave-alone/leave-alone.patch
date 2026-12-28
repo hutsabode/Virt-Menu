@@ -1,0 +1,182 @@
+diff --git a/tests/test_wall.py b/tests/test_wall.py
+index 1093f0c..2d45d4d 100644
+--- a/tests/test_wall.py
++++ b/tests/test_wall.py
+@@ -317,3 +317,17 @@ def test_a_monitor_goes_with_the_card_to_the_vm_that_runs():
+     assert wall.follow(kept, cards, {"new", "old"}, {"old"}) is None                # the monitor's own VM answers
+     two = {**cards, "05:00.0": ("NVIDIA Corporation GA102 [GeForce RTX 3080]", "amd")}
+     assert wall.follow(kept, two, {"new", "amd"}, set()) is None                    # which of the two cards it is, nobody knows
++
++
++def test_windows_that_stay():
++    """Show leaves a monitor alone whose source is the same, so that a MeshCentral computer isn't connected anew because of another monitor."""
++    pytest.importorskip("gi")
++    wall_windows = pytest.importorskip("virtmenu.wall_windows")
++    window = lambda source, pane=True, leader=None: type("W", (), {"source": source, "leader": leader, "pane": lambda _s: pane})()
++    owner = wall_windows.Wall.__new__(wall_windows.Wall)
++    first = window("vm|q|a|0")
++    owner.windows = {"A": first, "B": window("vm|q|a|1", leader=first), "C": window("mesh|s|n"), "D": window("mesh|s|m", pane=None)}
++    now = lambda *also: sorted(owner.staying([(m, w.source) for m, w in owner.windows.items() if m not in also]))
++    assert now() == ["A", "B", "C"]             # D failed, and Show tries it again
++    assert now("A") == ["C"]                    # B only draws from A's display, which goes
++    assert owner.staying([("C", "vm|q|a|"), ("E", "mesh|s|n")]) == {}
+diff --git a/virtmenu/lend.py b/virtmenu/lend.py
+index 844b8f7..c961ceb 100644
+--- a/virtmenu/lend.py
++++ b/virtmenu/lend.py
+@@ -420,6 +420,8 @@ class Loan:
+         for _ in range(min(n, len(self.sent_at))):
+             at, large = self.sent_at.popleft()
+             self.times.add("large" if large else "small", now - at)
++            if not self.pictures:
++                log.info("Lending: %s, and the VM has drawn the first picture", self.times.title)     # only this proves it. Everything before can go well while the monitor stays black
+             self.pictures += 1
+         self.times.add("draw", drawing / 1e6)
+         self.flying = len(self.sent_at)
+diff --git a/virtmenu/mesh.py b/virtmenu/mesh.py
+index eff4423..d92e5a3 100644
+--- a/virtmenu/mesh.py
++++ b/virtmenu/mesh.py
+@@ -519,16 +519,24 @@ class Screen:
+         self.ws, self.over, self.live, self.said = None, False, False, ""
+         self.sized = 0                          # when the agent said how large the screen is. 0 before that, None once a picture has come
+         self.dark = False                       # the person was told that no picture comes
++        self.began, self.pictured = time.monotonic(), False     # when it was asked for, and whether a picture has come, both for the log
+ 
+     def start(self):
+         threading.Thread(target=self.run, daemon=True, name="MeshCentral screen").start()
+         return self
+ 
++    def note(self, text):
++        """A step for the log. Between a click and a picture there are the server, the agent and sometimes a person who has to agree, and a black screen doesn't tell which one is missing."""
++        c = self.server and self.server.computer(self.node)
++        log.info("MeshCentral: the screen of %s: %s, after %.1f s", c.name if c else "a computer", text, time.monotonic() - self.began)
++
+     def run(self):
+         """Have the server connect us with the agent, then receive until it ends."""
+         why, how = "", "end"
+         try:
++            self.note("connecting")
+             self.join()
++            self.note("the server has asked its agent")
+             self.receive()
+             if not (self.live or self.over or self.said):      # the server gave up waiting. An agent that has just started is there before it can do this
+                 raise Silent("The agent on this computer does not answer.")
+@@ -539,6 +547,7 @@ class Screen:
+             log.exception("A screen through MeshCentral")
+             why = "Something unexpected came from this computer. The debug report has the details."
+         self.live = False
++        self.note("closed here" if self.over else f"ended: {why}")
+         if not self.over:
+             self.heard(how, why)
+ 
+@@ -600,6 +609,7 @@ class Screen:
+             if not self.live:
+                 if data in (b"c", b"cr"):       # cr: the server records the session
+                     self.live = True
++                    self.note("its agent is there")
+                     self.post("2")              # what we want: 2 is the screen
+                     if data == b"cr":
+                         self.heard("say", "The server records this session.")
+@@ -620,6 +630,7 @@ class Screen:
+             self.refresh()
+             if not self.dark and not self.said:
+                 self.dark = True
++                self.note("no picture comes, so its screen may be asleep")
+                 self.heard("say", "No picture comes from this computer. Its screen may be asleep. A key or a click can wake it.")
+ 
+     def control(self, data):
+@@ -634,6 +645,7 @@ class Screen:
+             raise refused(m)
+         if m.get("type") == "console":
+             self.said = m.get("msg") or ""
++            self.note(f"it says: {self.said or 'nothing any more'}")
+             self.heard("say", self.said)
+         elif m.get("type") == "ping":
+             self.post(json.dumps({"ctrlChannel": "102938", "type": "pong"}))
+@@ -642,6 +654,9 @@ class Screen:
+         """One message of the agent. Unknown ones are left alone, because newer agents may send more."""
+         if what == PICTURE and len(b) > 4:
+             self.sized = None                   # from now on it is not looked for any more
++            if not self.pictured:
++                self.pictured = True
++                self.note("the first part of its picture is here")
+             if self.dark:
+                 self.dark = False
+                 self.heard("say", self.said)
+@@ -668,6 +683,7 @@ class Screen:
+             self.heard("cursor", b[0])
+         elif what == ALERT and b[:1] not in (b".", b""):
+             self.said = b.rstrip(b"\0").decode("utf-8", "replace")
++            self.note(f"it says: {self.said}")
+             self.heard("say", self.said)
+ 
+     # -- what we send ----------------------------------------------------
+diff --git a/virtmenu/wall_windows.py b/virtmenu/wall_windows.py
+index 8435c37..70505e8 100644
+--- a/virtmenu/wall_windows.py
++++ b/virtmenu/wall_windows.py
+@@ -215,8 +215,10 @@ class Wall:
+ 
+     def show(self, windows, loans):
+         """windows, loans: as wall.plan() returns them. Returns what could not be shown, as sentences."""
+-        before, self.lent, self.loans = self.lent, {}, []       # what stays the same goes on, so that a change on one monitor is not seen on the others
+-        self.end(quiet=True)
++        # What stays the same goes on, so that a change on one monitor is not seen on the others. Above all a MeshCentral computer would tell whoever sits there of each new connection, or ask
++        before, self.lent, self.loans = self.lent, {}, []
++        stay = self.staying(windows)
++        self.end(quiet=True, stay=stay)
+         trouble = []
+         for owner, number, source in loans:     # first, because these may ask, and a question would be hidden behind the windows
+             what, old = before.get((owner, number), (None, None))
+@@ -232,22 +234,27 @@ class Wall:
+             trouble += [why] if why else []
+         self.hopes, self.trouble, self.next, self.tries = bool(loans), trouble, time.monotonic() + 1, 0
+         if loans:
+-            log.info("Arranged screens: %d of %d monitors at VMs' cards got a picture. %s", len(self.loans), len(loans), " ".join(trouble))
++            log.info("Arranged screens: %d of %d monitors at VMs' cards get a picture now. %s", len(self.loans), len(loans), " ".join(trouble))
+         for key, (_source, old) in before.items():
+             if not any(old is loan for loan in self.loans):         # also one that was taken over from, where this changes nothing any more
+                 old.stop()
+         if windows:
+             if self.app.covers_all():
+                 self.app.leave_full("the arranged screens")
+-            self.wanted = list(windows)
++            self.wanted = sorted(windows, key=lambda one: one[0] not in stay or not stay[one[0]].view)   # a display that is open stays the one that others of its VM draw from, see look()
+             self.there = {s: self.available(s) for _m, s in windows}
+             self.bar = Bar(self)
+-            log.info("Arranged screens: %s", "; ".join(f"{m} shows {self.title_of(s)}" for m, s in windows))
++            log.info("Arranged screens: %s", "; ".join(f"{m} {'still shows' if m in stay else 'shows'} {self.title_of(s)}" for m, s in windows))
+             self.look()
+             self.timers = [GLib.timeout_add(STEP, self.pointer)]
+         self.timers.append(GLib.timeout_add(LOOK, self.again))
+         return trouble
+ 
++    def staying(self, windows):
++        """{monitor: its window} for those that go on as they are: the same source, and a display that is open. One that failed begins anew, because Show also means "try again"."""
++        same = {m: self.windows[m] for m, s in windows if m in self.windows and self.windows[m].source == s and self.windows[m].pane()}
++        return {m: w for m, w in same.items() if not w.leader or w.leader in same.values()}     # a window without a display of its own needs the one that it draws from
++
+     def try_lend(self, owner, number, source, again=False):
+         """lend(), which also says what lend_now() left in lent_over. Without a loan and without a reason, the person said no."""
+         self.app.lent_over.pop((owner, number), None)
+@@ -320,15 +327,15 @@ class Wall:
+             return None, f"{self.title_of(source)} is not running here, so the monitor of {name} stays as it is."
+         return self.app.lend_now(owner, name, number, guest.monitors[number], uuid, screen, again, told=True), ""
+ 
+-    def end(self, quiet=False, why="Virt Menu closes"):
+-        """Close all of it. What was on the monitors is there again. why: for the log, because a showing that ended by itself would look the same there."""
++    def end(self, quiet=False, why="Virt Menu closes", stay=()):
++        """Close all of it. What was on the monitors is there again. why: for the log, because a showing that ended by itself would look the same there. stay: the monitors whose windows go on."""
+         was = self.on
+         for t in self.timers:
+             GLib.source_remove(t)
+         self.timers, self.wanted = [], []
+-        for w in sorted(self.windows.values(), key=lambda w: w.leader is None):     # those that draw from another one's display first
++        for w in sorted((w for m, w in self.windows.items() if m not in stay), key=lambda w: w.leader is None):     # those that draw from another one's display first
+             w.close_down()
+-        self.windows = {}
++        self.windows = {m: w for m, w in self.windows.items() if m in stay}
+         if self.bar:
+             self.bar.destroy()
+             self.bar = None

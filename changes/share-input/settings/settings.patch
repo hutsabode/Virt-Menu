@@ -1,0 +1,1937 @@
+diff --git a/README.md b/README.md
+index 3e1a176..62bcc63 100644
+--- a/README.md
++++ b/README.md
+@@ -416,8 +416,11 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   the edge. The squares shrink so that all of them stay in the window, as far as the names stay readable. Beyond that, the grid scrolls. Point at a square to see its
+   whole name. The grid is under **All VMs**, **Mouse and keyboard for all**.
+ - A VM is shown with its title, also when it joins with Deskflow or Barrier, and the grid follows when you change the title. Copies of a VM, which have the same name and certificate, get a square each. A VM that joined with the helper and with Deskflow counts once.
+-- To remove a VM or computer, click it in the grid, then click **Remove** below the grid. The Delete key and a right click on it do the same. It asks first. A VM itself is not deleted.
+-- A VM with Virt Menu's helper is in the grid by itself, unless you removed it there.
++- To remove a VM or computer, click it in the grid, then click **Remove** below the grid. The Delete key does the same, and so does **Remove** in the menu of a right click. It asks first. A VM itself is not deleted.
++- A VM with Virt Menu's helper is in the grid by itself, unless you removed it there. When **Add Deskflow** has put the helper into a new VM, Virt Menu
++  opens the grid with that VM marked, so that you can drag it to where its monitor stands.
++- Right click a square and choose **Edit** for its settings, as Deskflow's server has them: name, other modifier keys, dead corners and fixes. A VM's new name is
++  its title everywhere. **Settings for all screens** has the switch delay, double tap, copied text, hotkeys and the locks. Hotkeys work while the mouse is on another screen.
+ - To add a VM or computer, drag the empty computer below the grid into a free square. Its setup opens: choose a VM, or allow a computer with Deskflow or Barrier.
+   The square stays in the grid until that is done. Click it to go on with the setup or to remove it.
+ - Copied text goes along with Windows and KDE, not with GNOME inside the VM.
+diff --git a/tests/test_add_buttons.py b/tests/test_add_buttons.py
+index f566f9b..fe70f10 100644
+--- a/tests/test_add_buttons.py
++++ b/tests/test_add_buttons.py
+@@ -40,9 +40,15 @@ class Window(gpu_pages.GpuPages, driver_pages.DriverPages, virtual_screen.Virtua
+     message = lambda self, text, detail="", kind=None: self.said.append(text)       # noqa: E731
+     finish_picture = lambda self, _uri, _uuid, later: self.finished.append(later)   # noqa: E731
+ 
++    new = True                                  # the VM was not in the grid before
++
+     def helper_added(self, uuid, _name):
+         self.placed = uuid
+ 
++    def show_in_grid(self, uuid):
++        self.went += [f"others|{uuid}"] if self.new else []
++        return self.new
++
+     def ask(self, text, *_more, **_other):
+         self.asked.append(text)
+         return self.yes
+@@ -58,7 +64,10 @@ def test_writing_over_the_helper_needs_no_question(state):
+     w = Window(state, WINDOW)
+     w.add_helper(gpu.URI, "u")
+     assert not w.asked and w.ran == [["helper-put", "u", "now", "over"]] and not w.finished and w.discs == [names.HELPER_DISC]
+-    assert w.placed == "u", "the helper is all that it takes to be in the grid"
++    assert w.placed == "u" and w.went == ["others|u"], "a new one is in the grid, and the person can drag it into place"
++    w.new = False
++    w.add_helper(gpu.URI, "u")
++    assert w.went[1:] == ["here"], "whoever renews the helper stays"
+ 
+ 
+ @pytest.mark.parametrize("yes", [True, False])
+diff --git a/tests/test_share.py b/tests/test_share.py
+index 667c987..5a5cc21 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -2,9 +2,11 @@
+ import json
+ import os
+ import re
++import time
+ import xml.etree.ElementTree as ET
+ 
+ import pytest
++from gi.repository import GLib
+ from test_gpu import DOM, UUID, Conn, Dom, Other, intel, k, nvidia, windowed  # noqa: F401
+ 
+ from virtmenu import gpu, share
+@@ -21,7 +23,8 @@ def home(tmp_path, monkeypatch):
+ 
+ 
+ def test_nothing_is_chosen_at_first_and_a_damaged_file_does_no_harm(home):
+-    empty = {"text": True, "asked": 0, "others": False, "port": 24800, "unasked": False, "vms": {}, "empty": {}, "out": []}
++    from virtmenu import share_options
++    empty = {"options": share_options.ALL, "own": {}, "freed": 0, "text": True, "asked": 0, "others": False, "port": 24800, "unasked": False, "vms": {}, "empty": {}, "out": []}
+     assert share.load() == empty
+     for text in ("", "[]", '{"vms": 3}', '{"vms": {"a": {"side": "up", "address": "10.213.77.2"}, "b": {"side": "left", "address": "1.2.3.4"}}}'):
+         share.write(share.config_path(), text)
+@@ -205,7 +208,7 @@ def test_what_the_page_says():
+ 
+ class Screen:
+     """A VM as the agent sees it."""
+-    size, left = (1000, 500), float("-inf")
++    size, left, most = (1000, 500), float("-inf"), share.MOST_TEXT
+ 
+     def __init__(self, uuid):
+         self.uuid, self.did, self.on = uuid, [], True
+@@ -227,8 +230,8 @@ def agent(home, monkeypatch):
+         def release(self, side=None, along=0.0):
+             self.released = side, along
+ 
+-        def use(self, sides, full=()):
+-            self.sides, self.full = set(sides), set(full)
++        def use(self, sides, full=(), corners=None):
++            self.sides, self.full, self.corners = set(sides), set(full), corners
+     monkeypatch.setattr(share_agent.Gdk.Display, "get_default", staticmethod(lambda: None))
+     a = share_agent.Agent(lambda: None)
+     a.capture, a.state = Capture(), "ready"
+@@ -494,3 +497,166 @@ def test_a_number_behind_a_name_goes_when_it_is_not_needed():
+     vms["other:AB:win11"]["name"] = "Gaming PC"
+     share.tell_apart(vms)
+     assert [v["name"] for v in vms.values()] == ["Gaming PC", "win11", "Office (2)"]
++
++
++# ------------------------------------------------ Deskflow's settings
++
++def chosen(agent, **options):
++    from virtmenu import share_options
++    agent.config["options"] = {**share_options.ALL, **options}
++
++
++def wait(seconds):
++    until, loop = time.monotonic() + seconds, GLib.MainContext.default()
++    while time.monotonic() < until:
++        if not loop.iteration(False):
++            time.sleep(0.002)
++
++
++def test_settings_from_a_damaged_file_fall_back_to_the_defaults(home):
++    from virtmenu import share_options
++    config = share.load()
++    assert config["options"] == share_options.ALL and config["own"] == {}
++    share.place(config, "a", "a", "10.213.77.9")
++    config["own"] = {"a": {"keys": {"ctrl": "super", "alt": "alt", "shift": "nonsense"}, "corners": ["br", "x", "tl"], "corner": -4}, "gone": {"corner": 9}, "here": {"corner": 7}}
++    config["options"] = {"delay": "5", "tap": 250, "hotkeys": [{"key": {"code": 30}, "do": "tap"}, {"key": {"code": 59, "mods": 6}, "do": "next"}, 5]}
++    share.save(config)
++    config = share.load()
++    assert config["own"]["a"]["keys"] == {"ctrl": "super"} and config["own"]["a"]["corners"] == ["tl", "br"] and config["own"]["a"]["corner"] == 0
++    assert set(config["own"]) == {"a", "here"} and config["options"]["delay"] == 0 and config["options"]["tap"] == 250
++    assert [h["do"] for h in config["options"]["hotkeys"]] == ["next"]
++    share.save(config)
++    assert share.load() == config
++
++
++def test_the_gate_wants_a_wait_or_a_second_tap():
++    from virtmenu.share_options import Gate
++    g = Gate()
++    assert g.push("left", 0, 0, 0)
++    assert not g.push("left", 1.0, 0.25, 0) and not g.push("left", 1.2, 0.25, 0) and g.push("left", 1.3, 0.25, 0)
++    assert not g.push("left", 2.0, 0.25, 0)
++    g.away()
++    assert not g.push("left", 2.3, 0.25, 0), "it left the edge, so it begins again"
++    g.forget()
++    assert not g.push("left", 3.0, 0, 0.25) and not g.push("left", 3.1, 0, 0.25), "pushing on is no second tap"
++    g.away()
++    assert not g.push("right", 3.2, 0, 0.25), "another edge"
++    g.away()
++    assert g.push("right", 3.4, 0, 0.25)
++    assert not g.push("right", 4.0, 0, 0.25)
++    g.away()
++    assert not g.push("right", 5.0, 0, 0.25), "too late"
++
++
++def test_a_delay_keeps_the_pointer_at_the_edge(agent):
++    agent.capture.along = lambda _side, pixels: pixels / 1000
++    chosen(agent, delay=60)
++    agent.on_entered("right", 0.5)
++    assert agent.inside is None and agent.capture.released is None
++    agent.on_moved(3, 100)
++    wait(0.15)
++    assert agent.inside.uuid == "a" and agent.way == ("right", 0.6), "it crossed where the hand had moved it"
++    agent.on_moved(2000, 0)
++    assert agent.inside.uuid == "a"
++    wait(0.15)
++    assert agent.inside.uuid == "b", "also between two others, without another movement"
++    agent.leave()
++    agent.on_entered("right", 0.5)
++    agent.on_key(30, True)
++    assert agent.capture.released == ("right", 0.5) and agent.waiting is None, "whoever types wants to stay"
++    agent.on_entered("right", 0.5)
++    agent.on_moved(-20, 0)
++    wait(0.15)
++    assert agent.inside is None and agent.waiting is None
++
++
++def test_a_double_tap_at_the_edge(agent):
++    agent.capture.along = lambda _side, pixels: pixels / 1000
++    chosen(agent, tap=200)
++    agent.on_entered("right", 0.5)
++    assert agent.inside is None
++    agent.on_moved(-10, 0)
++    assert agent.capture.released == ("right", 0.5)
++    agent.on_entered("right", 0.5)
++    assert agent.inside.uuid == "a"
++    agent.on_moved(2000, 0)
++    agent.on_moved(5, 0)
++    assert agent.inside.uuid == "a"
++    agent.on_moved(-50, 0)
++    agent.on_moved(100, 0)
++    assert agent.inside.uuid == "b"
++    agent.leave()
++    agent.capture.released = None
++    agent.on_entered("right", 0.5)
++    wait(0.25)
++    assert agent.capture.released and agent.waiting is None, "a pointer that rests at the edge gives the keyboard back"
++
++
++def test_dead_corners(agent):
++    from virtmenu import share_options
++    agent.config["own"] = {"a": {**share_options.SCREEN, "corners": ["tr"], "corner": 50}}
++    agent.on_entered("right", 0.02)
++    agent.on_moved(5000, 0)
++    assert agent.inside.uuid == "a"
++    agent.on_moved(0, 100)
++    agent.on_moved(5000, 0)
++    assert agent.inside.uuid == "b"
++    outer = [(0, 0, 0, 1079)]
++    assert share.still_open(outer, set(), (0, 200)) == [(0, 0, 0, 879)] and share.still_open(outer, set(), (2000, 2000)) == [(0, 539, 0, 540)]
++
++
++def test_locks(agent):
++    agent.on_entered("right", 0.5)
++    chosen(agent, relative=False)
++    agent.on_key(70, True)
++    agent.on_moved(9000, 0)
++    assert agent.locked and agent.inside.uuid == "a" and agent.inside.did[-1][0] == "move"
++    agent.on_key(70, True)
++    chosen(agent, lock_off=True)
++    agent.on_key(70, True)
++    assert not agent.locked and agent.inside.did[-1][:3] == ("press", 70, True)
++    agent.home = True
++    agent.changed()
++    assert agent.capture.sides == set()
++
++
++def test_hotkeys(agent):
++    def hot(code, do, to="", mods=6, up=False, keys=None):
++        return {"key": {"code": code, "mods": mods, "what": 0, "name": "x"}, "up": up, "do": do, "to": to, "keys": keys}
++    chosen(agent, hotkeys=[hot(59, "screen", "c"), hot(60, "screen", "here"), hot(61, "side", "right"), hot(62, "next"), hot(63, "toggle", up=True),
++                           hot(64, "tap", keys={"code": 111, "mods": 6, "what": 0xefff, "name": "Delete"})])
++    agent.on_entered("right", 0.5)
++    agent.on_key(59, True, 0, 0)
++    assert agent.inside.uuid == "a" and agent.inside.did[-1][:2] == ("press", 59), "without its modifiers it is an ordinary key"
++    agent.on_key(59, True, 0, 6 | 0x1000)
++    assert agent.inside.uuid == "c" and not agent.hot[59], "Caps Lock does not matter"
++    agent.on_key(59, False, 0, 6)
++    assert not any(d[0] == "press" for d in agent.inside.did)
++    agent.on_key(62, True, 0, 6)
++    assert agent.inside is None, "after the last of the upper row comes this computer"
++    agent.on_entered("right", 0.5)
++    agent.on_key(61, True, 0, 6)
++    assert agent.inside.uuid == "b"
++    agent.on_key(63, True, 0, 6)
++    assert not agent.locked
++    agent.on_key(63, False, 0, 6)
++    assert agent.locked
++    agent.inside.did.clear()
++    agent.on_key(64, True, 0, 6)
++    assert [d[1:3] for d in agent.inside.did if d[0] == "press"] == [(29, True), (56, True), (111, True), (111, False), (56, False), (29, False)]
++    agent.on_key(29, True, 0xefe3, 0)
++    agent.inside.did.clear()
++    agent.on_key(64, True, 0, 6)
++    keys = [d[1:3] for d in agent.inside.did if d[0] == "press"]
++    assert keys[0] == (29, False) and keys[-1] == (29, True), "the finger on Ctrl is not part of the keys that the hotkey types"
++    agent.on_key(60, True, 0, 6)
++    assert agent.inside is None and agent.capture.released and not agent.fingers
++
++
++def test_swapped_modifier_keys():
++    from virtmenu.share_options import Swapped
++    s = Swapped()
++    keys = {"ctrl": "super", "alt": "none"}
++    assert s.key(97, True, 0, keys) == 126 and s.key(97, False, 0, {}) == 126, "it comes up as what it went down"
++    assert s.key(56, True, 0, keys) is None and s.key(56, False, 0, keys) is None
++    assert s.key(100, True, 0xef7e, keys) == 100 and s.key(30, True, 0, keys) == 30 and s.key(30, False, 0, keys) == 30
+diff --git a/tests/test_share_foreign.py b/tests/test_share_foreign.py
+index 91f1787..0d2a4ba 100644
+--- a/tests/test_share_foreign.py
++++ b/tests/test_share_foreign.py
+@@ -362,7 +362,7 @@ def test_a_vm_twice_and_another_one_without_a_square(monkeypatch, tmp_path):
+     monkeypatch.setattr(share, "running", lambda: status)
+ 
+     class Window(pages.ShareOthersPages):
+-        went = ""
++        went = current = ""
+ 
+         def card_owners(self, _others):
+             return {"52:54:00:00:00:09": ("win11", "Win11 Nvidia Display")}
+@@ -406,6 +406,15 @@ def test_a_vm_twice_and_another_one_without_a_square(monkeypatch, tmp_path):
+     config = share.load()
+     assert config["vms"]["amd"] == {"name": "windows11-AMDGPU", "address": "10.213.77.8", "spot": [-2, 0]} and not config["empty"]
+     assert w.went == "others|amd" and pages.unplaced(status, config) == []
++    # Add Deskflow shows a new one in the grid, once, and leaves alone who only renews the helper
++    config["vms"].pop("amd")
++    share.save(config)
++    w.went = ""
++    w.helper_added("amd", "windows11-AMDGPU")
++    assert w.show_in_grid("amd") and w.went == "others|amd" and not w.show_in_grid("amd")
++    w.helper_added("amd", "windows11-AMDGPU")
++    assert not w.show_in_grid("amd")
++    config = share.load()
+ 
+ 
+ def test_the_key_file_is_private(others):
+@@ -459,3 +468,40 @@ def test_only_deskflow_keeps_the_program_running(tmp_path, monkeypatch):
+     assert "other:AB:desk" in share.load()["vms"] and not share.wanted(share.load())
+     share.save(config | {"others": True})
+     assert share.wanted(share.load())
++
++
++def test_deskflow_gets_the_settings_that_it_has_to_obey(others):
++    from virtmenu import share_options
++    client, guest = connected(others)
++    codes(client)
++    config = others.agent.config
++    config["own"] = {guest.uuid: {**share_options.SCREEN, "keys": {"ctrl": "super", "alt": "none"}, "half": ["caps"]}}
++    config["options"] = {**share_options.ALL, "beat": 2000, "front": True}
++    guest.tell_options()
++    turn()
++    (reset, _), (code, data) = [c for c in codes(client) if c[0] != b"CALV"]
++    n = struct.unpack_from(">I", data)[0]
++    pairs = {data[4 + i * 8:8 + i * 8]: struct.unpack_from(">I", data, 8 + i * 8)[0] for i in range(n // 2)}
++    assert (reset, code, len(data)) == (b"CROP", b"DSOP", 4 + 4 * n)
++    assert pairs == {b"MMFC": 5, b"MMFA": 0, b"HDCL": 1, b"_KFW": 1, b"HART": 2000, b"CLPS": 1, b"CLSZ": 1024}
++    guest.tell_options()
++    turn()
++    assert not [c for c in codes(client) if c[0] == b"DSOP"], "only when something is new"
++    guest.beat()
++    guest.beat()
++    turn()
++    assert len(codes(client)) == 1, "as often as chosen"
++
++
++def test_an_alias_only_counts_for_the_same_computer(others):
++    from virtmenu import share_options
++    vms = others.agent.config["vms"]
++    vms["other:192.168.122.5:old"] = {"name": "Desk", "spot": [1, 0], "address": ""}
++    others.agent.config["own"] = {"other:192.168.122.5:old": {**share_options.SCREEN, "aliases": ["desk"]}}
++    client, guest = join(others)
++    turn()
++    client.sendall(HELLO_BACK)
++    turn()
++    assert guest.uuid == "other:192.168.122.5:old"
++    guest.first = "other:192.168.122.6:desk"
++    assert others.alias(guest) == guest.first
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 3319c75..601c0b7 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -32,6 +32,7 @@ from .nested_pages import InsidePages  # noqa: E402
+ from .networks import NetworkPages  # noqa: E402
+ from .problem_pages import ProblemPages  # noqa: E402
+ from .screens import PageBox, Screens  # noqa: E402
++from .share_options_pages import ShareOptionsPages  # noqa: E402
+ from .share_others_pages import ShareOthersPages  # noqa: E402
+ from .share_pages import SharePages  # noqa: E402
+ from .identify import Identify  # noqa: E402
+@@ -84,7 +85,7 @@ def f11_counts(now, did, seen, left, full):
+     return full or now - left > 1
+ 
+ 
+-class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, LayoutPages, Identify, Look, Screens):
++class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+     def __init__(self):
+diff --git a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+index 77c65a7..03977cb 100644
+--- a/virtmenu/gpu_pages.py
++++ b/virtmenu/gpu_pages.py
+@@ -558,7 +558,8 @@ class GpuPages:
+                 self.say(f"{name} was left as it is, without the new helper")
+             else:
+                 self.say(f"The helper is in {name}")
+-                self.go(self.current)           # the texts about the helper are read again
++                if not self.show_in_grid(uuid):
++                    self.go(self.current)       # the texts about the helper are read again
+         # No question here: writing over a helper does no harm.
+         self.root_steps(f"{ADD_HELPER} to {name}", steps + [(["helper-put", uuid, "now", "over"], None)], done, disc=self.by_hand_helper(uri, uuid))
+ 
+@@ -587,6 +588,7 @@ class GpuPages:
+ 
+         The next step is inside the VM, so nothing may stand in front of its screen. What to do there is said below it, see desk_note()."""
+         share.welcome(uuid)                     # it gets its square when the helper answers, see share_others_pages.place_new
++        self.by_disc = uuid
+ 
+         def inserted(_r):
+             self.installs_by_hand = self.installs_by_hand | {uuid}
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 835eded..c4b5f1b 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -572,7 +572,7 @@ class Menu:
+         kind, *args = (node or "home").split("|")
+         at = "|".join(args[:2])
+         near = [node, {"picture": f"virtual|{at}", "add": f"add|{at}", "netxml": f"net|{at}", "poolxml": f"pool|{at}", "awake": "gpu-status",
+-                       "images": "gpu-status", "square": "others", "others": "others"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
++                       "images": "gpu-status", "square": "others", "edit": "others", "options": "others", "hotkey": "others", "others": "others"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
+         return next((self.nodes[n] for n in near if n in self.nodes), None)
+ 
+     def up_from(self, node):
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index 72b3bcf..c09493d 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
+ 
+ from gi.repository import GLib
+ 
+-from . import gpu
++from . import gpu, share_options
+ 
+ PORT = 48055                                    # within the range that gpu.link_firewall opens. The same for all VMs
+ HELLO = b"VMSHARE1"
+@@ -85,7 +85,9 @@ def load():
+     A spot is where it is in the grid, seen from this computer: [right, down]. Up to 1.10.0 there was a "side" instead.
+     The empty ones are squares that the person put into the grid and did not set up yet. "for" is the VM that was chosen for one, or "". They are kept
+     apart from the VMs, so that the program in the background never takes one for a screen.
+-    "out" are the VMs that the person took out of the grid. All others with our helper get a square by themselves."""
++    "out" are the VMs that the person took out of the grid. All others with our helper get a square by themselves.
++    "options" and "own" are Deskflow's settings for all screens and for each one, see share_options.py. "freed" counts up when the person locks the
++    mouse to this computer on the page, or lets it out."""
+     data = read(config_path())
+     vms, good = data.get("vms"), {}
+     for u, v in vms.items() if isinstance(vms, dict) else ():
+@@ -101,7 +103,10 @@ def load():
+     for i, v in kept.items() if isinstance(kept, dict) else ():
+         if i.startswith(EMPTY) and isinstance(v, dict) and in_grid(v.get("spot")):
+             empty[i] = {"name": str(v.get("name") or NEW), "spot": free_spot(good | empty, v["spot"]), "for": str(v.get("for") or "")}
+-    return {"text": data.get("text") is not False, "asked": int(data.get("asked") or 0), "others": data.get("others") is True, "unasked": data.get("unasked") is True,
++    own, chosen = data.get("own"), data.get("options")
++    own = {u: share_options.checked_screen(v) for u, v in own.items() if isinstance(v, dict) and (u in good or u == share_options.HERE)} if isinstance(own, dict) else {}
++    return {"options": share_options.checked_all(chosen if isinstance(chosen, dict) else {}), "own": own, "freed": int(data.get("freed") or 0),
++            "text": data.get("text") is not False, "asked": int(data.get("asked") or 0), "others": data.get("others") is True, "unasked": data.get("unasked") is True,
+             "port": port if type(port := data.get("port")) is int and 1024 <= port <= 65535 else OTHERS_PORT, "vms": good, "empty": empty,
+             "out": sorted({u for u in out if isinstance(u, str) and u not in good}) if isinstance(out, list) else []}
+ 
+@@ -323,17 +328,21 @@ def edge(zones, side):
+ CORNER = 90                                     # pixels of the desktop: GNOME's top bar and the title bar of a window below it
+ 
+ 
+-def still_open(parts, full, corner=0):
++def still_open(parts, full, corners=0):
+     """The parts of an edge where the pointer may leave this computer. full: the monitors that Virt Menu's window fills. While there is one, no part
+     of any monitor is open. Closing only the edges of the filled one is not enough: nothing stops the pointer between two monitors, so one that is
+     thrown at the bar on top of the VM flies on over the monitor above, to that one's outer edge. Mouse and keyboard were gone then, and F11 with them.
+-    corner: how much of each end stays closed as well. The buttons of a large window are there, and the desktop's own menus. Whoever reaches for
++    corners: how much of each end stays closed as well, or (at the beginning, at the end) when the person chose that. The buttons of a large window are there, and the desktop's own menus. Whoever reaches for
+     them pushes the pointer against the edge, and would lose mouse and keyboard to the next computer without wanting to."""
+     if full:
+         return []
+-    # On a very small monitor the corners give way, so that two thirds of the edge stay open
+-    cut = [(p, min(corner, (p[2] - p[0] + p[3] - p[1]) // 6)) for p in parts]
+-    return [(a, b + c, x, y - c) if a == x else (a + c, b, x - c, y) for (a, b, x, y), c in cut]
++    chosen, out = isinstance(corners, tuple), []
++    for a, b, x, y in parts:
++        # On a very small monitor our own corners give way, so that two thirds of the edge stay open. Those that the person chose only leave a gap
++        most = (x - a + y - b) // (2 if chosen else 6)
++        first, last = (min(c, most) for c in (corners if chosen else (corners, corners)))
++        out.append((a, b + first, x, y - last) if a == x else (a + first, b, x - last, y))
++    return out
+ 
+ 
+ class Pointer:
+@@ -357,6 +366,10 @@ class Pointer:
+         self._keep_in()
+         return [(side, self.along(side)) for side in sorted(push, key=push.get, reverse=True) if push[side] > 0]
+ 
++    def from_edge(self, side):
++        """How many pixels it is away from this side."""
++        return {"left": self.x, "right": self.w - 1 - self.x, "top": self.y, "bottom": self.h - 1 - self.y}[side]
++
+     def along(self, side):
+         return self.y / self.h if side in ("left", "right") else self.x / self.w
+ 
+@@ -378,6 +391,7 @@ def key_message(code, down, scancodes):
+ class Line:
+     """A connection that never waits. Below it, _take() reads self.read and raises ValueError for nonsense, and gone(why) hears the end."""
+     left = float("-inf")                        # when the mouse was in it last
++    most = MOST_TEXT                            # how much copied text it takes, in bytes
+     uuid = None
+ 
+     def __init__(self, sock):
+@@ -398,7 +412,7 @@ class Line:
+         if self.sock is None:
+             return
+         self.unsent += data
+-        if len(self.unsent) > 3 * MOST_TEXT:
++        if len(self.unsent) > 3 * max(self.most, MOST_TEXT):
+             self.close("it takes nothing any more")
+         elif not self.writing and self._out():
+             self.writing = GLib.io_add_watch(self.sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.OUT, self._more)
+diff --git a/virtmenu/share_agent.py b/virtmenu/share_agent.py
+index 56dbe73..ee56278 100644
+--- a/virtmenu/share_agent.py
++++ b/virtmenu/share_agent.py
+@@ -11,7 +11,7 @@ gi.require_version("Gdk", "3.0")
+ gi.require_version("Gtk", "3.0")
+ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+ 
+-from . import __version__, copying, debug, gpu, share  # noqa: E402
++from . import __version__, copying, debug, gpu, share, share_options  # noqa: E402
+ from .debug import log  # noqa: E402
+ from .scancodes import SCANCODES  # noqa: E402
+ from .share import SILENT  # noqa: E402
+@@ -27,7 +27,7 @@ class Guest(share.Line):
+     """The connection to the helper in one VM. Whatever it says is checked, because a VM is not trusted."""
+ 
+     def __init__(self, agent, uuid, sock):
+-        self.agent, self.uuid, self.known = agent, uuid, False
++        self.agent, self.uuid, self.known, self.swapped = agent, uuid, False, share_options.Swapped()
+         super().__init__(sock)
+ 
+     def _take(self):
+@@ -90,8 +90,11 @@ class Guest(share.Line):
+     def scroll(self, right, down):
+         self.send(share.packed(share.WHEEL, -down, right))
+ 
+-    def press(self, code, down, _what=0, _mask=0, again=False):  # noqa: ARG002
+-        self.send(share.key_message(code, down, SCANCODES))
++    def press(self, code, down, what=0, _mask=0, again=False):  # noqa: ARG002
++        """The helper gets the key that the person wants in its place, or none."""
++        code = self.swapped.key(code, down, what, share_options.of(self.agent.config, self.uuid)["keys"])
++        if code is not None:
++            self.send(share.key_message(code, down, SCANCODES))
+ 
+     def text(self, data):
+         self.send(share.packed(share.TEXT, data=data))
+@@ -110,6 +113,11 @@ class Agent:
+         self.locked, self.state, self.trouble, self.said = False, "waiting", "", None
+         self.repeat, self.retry_at, self.retries, self.away = 0, 0.0, 0, set()
+         self.no_direct = False                  # GNOME's own interface failed, so the portal has to do until the person chooses again
++        self.home = share_options.for_all(self.config)["lock_start"]     # the mouse stays on this computer
++        self.restart = False                    # main() begins anew after the end
++        self.gate, self.waiting, self.timer = share_options.Gate(), None, 0     # see on_entered
++        self.fingers = {}                       # modifier keys that are down on the screen with the mouse: {key: how X11 names it}
++        self.hot = {}                           # hotkeys that are down: {key: what is to be done when it comes up}
+         self.texts = {}                         # uuid -> what was copied last on either side, so that nothing goes back and forth
+         self.clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD) if Gdk.Display.get_default() else None
+         # Virt Menu's window leaves copy and paste to us while we run, since the helpers call only one port. See copying.py.
+@@ -150,6 +158,10 @@ class Agent:
+                 self.capture.stop()
+             self.capture, self.no_direct = None, False
+             self.state, self.trouble, self.retry_at, self.retries = "waiting", "", 0.0, 0
++        if self.config["freed"] > old["freed"]:
++            self.home = not self.home
++            if self.home:
++                self.leave()
+         for uuid, guest in list(self.guests.items()):
+             if self.config["vms"].get(uuid, {}).get("address") != old["vms"].get(uuid, {}).get("address"):
+                 guest.close("not chosen any more")
+@@ -160,6 +172,9 @@ class Agent:
+         if not share.wanted(self.config):
+             self.stop()
+         self.others.look()
++        for guest in self.others.guests:
++            if guest.uuid:
++                guest.tell_options()
+         self.changed()
+ 
+     def tick(self):
+@@ -234,8 +249,9 @@ class Agent:
+             self.state, self.capture = "starting" if direct else "asking", (Direct if direct else Capture)(self.heard)
+             self.capture.start()
+         if self.capture:
+-            self.capture.use(here, share.filled())
+-        status = {"pid": os.getpid(), "version": __version__, "state": self.state, "trouble": self.trouble, "locked": self.locked,
++            mine = self.config["own"].get(share_options.HERE)
++            self.capture.use([] if self.home else here, share.filled(), {c: mine["corner"] for c in mine["corners"]} if mine else None)
++        status = {"pid": os.getpid(), "version": __version__, "state": self.state, "trouble": self.trouble, "locked": self.locked, "home": self.home,
+                   "inside": self.inside.uuid if self.inside else None,
+                   "others": self.others.status() if self.config["others"] else {},
+                   "vms": {u: g.size for u, g in self.guests.items() if g.alive()}}
+@@ -278,15 +294,79 @@ class Agent:
+         """The pointer pushed against an edge of this computer's screens. If a screen stands there, it gets the mouse, at the same height.
+         Otherwise the desktop gets it back at once. side: which edge. along: how far along it, from 0 to 1."""
+         guest = share.neighbour(self.spots(), share.HERE, side)
+-        if not guest:
++        if not guest or self.home:
+             self.capture.release(side, along)
+             return
++        if not self.may_cross(side):
++            self.wait(side, along)
++            return
+         self.way = side, along
+         self.enter(guest, share.OPPOSITE[side], along)
+ 
++    def may_cross(self, side):
++        """Ask the gate, with what the person chose for all screens."""
++        chosen = share_options.for_all(self.config)
++        return self.gate.push(side, time.monotonic(), chosen["delay"] / 1000, chosen["tap"] / 1000)
++
++    # From this computer, the desktop only tells us that the pointer hit an edge, and gives us mouse and keyboard at once. So for a delay or a double
++    # tap we keep them for a moment, with the pointer standing at the edge, and see what the hand does. They go back as soon as it moves away from the
++    # edge, clicks or types.
++
++    def wait(self, side, along):
++        self.waiting = [side, along, 0.0]       # the last is how far the hand moved away from the edge
++        self.set_timer()
++
++    def set_timer(self):
++        """Look again after the delay, or soon when only a double tap counts: nothing comes from standing still then, and the keyboard is missing."""
++        self.stop_timer()
++        self.timer = GLib.timeout_add(share_options.for_all(self.config)["delay"] or 150, self.waited)
++
++    def stop_timer(self):
++        if self.timer:
++            GLib.source_remove(self.timer)
++            self.timer = 0
++
++    def stop_waiting(self):
++        """Give mouse and keyboard back to this computer, where the hand has moved the pointer."""
++        self.stop_timer()
++        waiting, self.waiting = self.waiting, None
++        if waiting and self.capture:
++            self.capture.release(waiting[0], waiting[1])
++
++    def waited(self):
++        """The delay is over. The pointer crosses if it is still at the edge."""
++        self.timer = 0
++        if self.waiting:
++            side, along, _away = self.waiting
++            guest = share.neighbour(self.spots(), share.HERE, side)
++            if guest and self.gate.since is not None and self.may_cross(side):
++                self.waiting, self.way = None, (side, along)
++                self.enter(guest, share.OPPOSITE[side], along)
++            else:
++                self.stop_waiting()
++        elif self.inside and self.gate.since is not None and not self.locked and not self.held:
++            self.push(self.gate.side, self.pointer.along(self.gate.side))
++        return False
++
++    def moved_waiting(self, dx, dy):
++        """The hand moves while the pointer stands at the edge of this computer."""
++        side, along, away = self.waiting
++        right, down = share.SIDES[side]
++        along += self.capture.along(side, dx * abs(down) + dy * abs(right))
++        self.waiting = [side, min(max(along, 0.0), 1.0), max(away - dx * right - dy * down, 0.0)]
++        if self.waiting[2] >= self.gate.FAR:
++            self.gate.away()
++            self.stop_waiting()
++        elif self.gate.since is None:           # only a double tap: each movement gives it another moment
++            self.set_timer()
++
+     def enter(self, guest, side, along):
+-        """The pointer comes into a VM at one of its sides."""
+-        self.inside, self.pointer, self.locked = guest, share.Pointer(side, guest.size, along), False
++        """The pointer comes into a VM at one of its sides, or into the middle when a hotkey brings it there (side is None)."""
++        self.stop_timer()
++        self.gate.forget()
++        self.inside, self.pointer, self.locked = guest, share.Pointer(side or "left", guest.size, along), False
++        if side is None:
++            self.pointer.x = guest.size[0] / 2
+         guest.enter(self.pointer, self.capture.keys.mask() if self.capture.keys else 0)
+         if self.config["text"] and self.clipboard:
+             count = self.copied                 # what comes from the VM before, a moment from now, is newer than this
+@@ -294,10 +374,17 @@ class Agent:
+         self.changed()
+ 
+     def on_taken_back(self):
++        """Super+Shift+Escape, or the screen was locked. The desktop has mouse and keyboard already."""
++        self.stop_timer()
++        self.waiting = None
++        self.gate.forget()
+         self.leave()
+ 
+     def leave(self, side=None, along=0.0):
+         """Ubuntu gets the mouse and keyboard, at one side of its screens, or where they went out."""
++        self.stop_waiting()
++        self.gate.forget()
++        self.hot = {}
+         if self.let_go() and self.capture:
+             self.capture.release(*((side, along) if side else self.way))
+         self.changed()
+@@ -306,7 +393,7 @@ class Agent:
+         """The VM loses the mouse. The helper lets go of every key by itself. Returns whether it had it."""
+         guest, self.inside = self.inside, None
+         self.stop_repeating()
+-        self.locked, self.held = False, frozenset()
++        self.locked, self.held, self.fingers = False, frozenset(), {}
+         if not guest:
+             return False
+         guest.left = time.monotonic()
+@@ -320,6 +407,12 @@ class Agent:
+         Locked in, for games, the VM gets the movement instead of a place. The movement comes in parts of a pixel, so the rest is kept for the
+         next time, or slow movements would be lost. While a button is held the pointer stays, so that a window can be dragged against the edge."""
+         if not self.inside:
++            if self.waiting:
++                self.moved_waiting(dx, dy)
++            return
++        if self.locked and not share_options.for_all(self.config)["relative"]:
++            self.pointer.move(dx, dy)           # it stops at the edges
++            self.inside.move(self.pointer)
+             return
+         if self.locked:
+             self.rest = self.rest[0] + dx, self.rest[1] + dy
+@@ -329,28 +422,49 @@ class Agent:
+                 self.inside.by(x, y)
+             return
+         pushed = self.pointer.move(dx, dy)
++        if self.gate.side and self.pointer.from_edge(self.gate.side) > self.gate.FAR:
++            self.gate.away()
+         for side, along in () if self.held else pushed:
+-            there = share.neighbour(self.spots(), tuple(self.config["vms"][self.inside.uuid]["spot"]), side)
+-            if there == share.HERE:
+-                self.leave(share.OPPOSITE[side], along)
+-                return
+-            if there:                           # straight on to the next one
+-                self.let_go()
+-                self.enter(there, share.OPPOSITE[side], along)
++            if self.push(side, along):
+                 return
+         self.inside.move(self.pointer)
+ 
++    def push(self, side, along):
++        """The pointer is pushed against a side of the VM's screen. Returns whether it went to what stands there."""
++        there = share.neighbour(self.spots(), tuple(self.config["vms"][self.inside.uuid]["spot"]), side)
++        mine = share_options.of(self.config, self.inside.uuid)
++        if not there or share_options.corner_at(side, along, self.inside.size, mine["corner"]) in mine["corners"]:
++            return False
++        if not self.may_cross(side):
++            if self.gate.since is not None and not self.timer:
++                self.set_timer()
++            return False
++        self.cross(there, share.OPPOSITE[side], along)
++        return True
++
++    def cross(self, there, side=None, along=0.5):
++        """The mouse goes to this computer or to the next screen, at one of its sides or into the middle."""
++        if there == share.HERE:
++            self.leave(side, along)
++        elif there is not self.inside:          # straight on to the next one
++            self.let_go()
++            self.enter(there, side, along)
++
+     way = "right", 0.5                          # where the pointer went out of Ubuntu's screens
+     copied = 0                                  # how often text came from a VM
+     held = frozenset()                          # mouse buttons that are down: what is dragged stays in the VM
+     rest = (0.0, 0.0)
+ 
+     def on_click(self, button, down):
++        if self.waiting:
++            self.stop_waiting()
+         if self.inside and button in BUTTONS:
+             self.held = self.held | {button} if down else self.held - {button}
+             self.inside.click(BUTTONS[button], down)
+ 
+     def on_scrolled(self, right, down):
++        if self.waiting:
++            self.stop_waiting()
+         if self.inside:
+             self.inside.scroll(right, down)
+ 
+@@ -358,14 +472,20 @@ class Agent:
+         """A key for the VM that has the mouse. Scroll Lock is ours: it locks the mouse in and frees it. A key that stays down is repeated from
+         here, after half a second and then 30 times a second, like a keyboard does."""
+         if not self.inside:
++            if self.waiting:
++                self.stop_waiting()
+             return
+         self.stop_repeating()
+-        if code == SCROLL_LOCK:
++        if self.hotkey(code, down, mask):
++            return
++        if code == SCROLL_LOCK and not share_options.for_all(self.config)["lock_off"]:
+             if down:
+-                self.locked, self.rest = not self.locked, (0.0, 0.0)
+-                log.info("Sharing the mouse: %s", "locked into the VM" if self.locked else "free again")
+-                self.changed()
++                self.lock(not self.locked)
+             return
++        if code in MODIFIERS and down:
++            self.fingers[code] = what
++        else:
++            self.fingers.pop(code, None)
+         self.inside.press(code, down, what, mask)
+         if down and code not in MODIFIERS:      # Windows does not repeat keys that a program presses. Linux ignores ours
+             def again():
+@@ -378,6 +498,85 @@ class Agent:
+                 return self.inside is not None
+             self.repeat = GLib.timeout_add(500, again)
+ 
++    def lock(self, on):
++        """Lock the mouse into the screen that has it, or free it."""
++        self.locked, self.rest = on, (0.0, 0.0)
++        log.info("Sharing the mouse: %s", "locked into the VM" if on else "free again")
++        self.changed()
++
++    # -- hotkeys. They count while the mouse is on another screen. On this computer the desktop gives no program all keys
++
++    def hotkey(self, code, down, mask):
++        """Do what the person chose for this key. Returns whether it is a hotkey, which the other screen then does not get. Several can have the same
++        key, and all of them count."""
++        if not down:
++            if code not in self.hot:
++                return False
++            for h in self.hot.pop(code):
++                self.do(h)
++            return True
++        found = [h for h in share_options.for_all(self.config)["hotkeys"] if h["key"]["code"] == code and h["key"]["mods"] == mask & share_options.THOSE]
++        if not found:
++            return code in self.hot
++        self.hot[code] = [h for h in found if h["up"]]
++        for h in found:
++            if not h["up"]:
++                self.do(h)
++        return True
++
++    def do(self, h):
++        """One action of a hotkey. A screen that is off or gone is passed over."""
++        what, spots = h["do"], self.spots()
++        if what == "restart":
++            self.restart = True
++            self.stop()
++        elif what in ("lock", "unlock", "toggle"):
++            if self.inside:
++                self.lock(what == "lock" or what == "toggle" and not self.locked)
++        elif what in share_options.WITH_KEYS:
++            for guest in self.guests_for(h["to"]):
++                # The modifiers of the hotkey itself are still down there. Ctrl+Alt+F4 that types Shift+Delete would become Ctrl+Alt+Shift+Delete,
++                # which Deskflow even drops. So they come up first, and go down again afterwards, because the fingers are still on them.
++                held = list(self.fingers.items()) if guest is self.inside else []
++                for down in (False, True):
++                    for code, name in held:
++                        guest.press(code, down, name, 0)
++                    if not down:
++                        self.type_keys(guest, what, h["keys"])
++        elif self.inside:
++            now = tuple(self.config["vms"][self.inside.uuid]["spot"])
++            if what == "side" and h["to"] in share.SIDES:
++                there, side = share.neighbour(spots, now, h["to"]), share.OPPOSITE[h["to"]]
++            elif what == "next":                # from left to right and from top to bottom, and then again from the start
++                order, side = sorted(spots, key=lambda s: (s[1], s[0])), None
++                there = spots[order[(order.index(now) + 1) % len(order)]] if now in order else share.HERE
++            else:
++                side = None
++                there = share.HERE if h["to"] == share_options.HERE else next((g for g in spots.values() if g != share.HERE and g.uuid == h["to"]), None)
++            if there:
++                self.cross(there, side)
++
++    def guests_for(self, to):
++        """The screens that the keys of a hotkey go to: all, one, or the one that has the mouse."""
++        if to == share_options.EVERY:
++            return [g for s, g in self.spots().items() if s != share.HERE]
++        guest = self.guests.get(to) if to else self.inside
++        return [guest] if guest and guest.alive() else []
++
++    @staticmethod
++    def type_keys(guest, what, keys):
++        """Press and release a key with its modifiers there. They come up in the opposite order, like fingers do it."""
++        order, mask = [], 0
++        for _role, bit, code, name in share_options.MODIFIERS:
++            if keys["mods"] & bit:
++                order.append((code, name, mask))
++                mask |= bit
++        order.append((keys["code"], keys["what"], mask))
++        for down in (True, False):
++            if what != ("release" if down else "press"):
++                for code, name, held in order if down else reversed(order):
++                    guest.press(code, down, name, held)
++
+     def stop_repeating(self):
+         """End the repeating of a key. The timer may just have ended by itself, and removing it then would be an error, so it is looked up first."""
+         if self.repeat:
+@@ -389,7 +588,7 @@ class Agent:
+     # -- copied text
+ 
+     def text_to(self, guest, text):
+-        if text and len(data := text.encode("utf-8", "replace")) <= share.MOST_TEXT and self.texts.get(guest.uuid) != text:
++        if text and len(data := text.encode("utf-8", "replace")) <= min(guest.most, share_options.for_all(self.config)["most"] << 20) and self.texts.get(guest.uuid) != text:
+             self.texts[guest.uuid] = text
+             guest.text(data)
+ 
+@@ -447,4 +646,8 @@ def main():
+     loop.run()
+     agent.close()
+     Gio.bus_get_sync(Gio.BusType.SESSION).flush_sync()
++    if agent.restart:                           # in the same process, whose lock ends with the old program
++        log.info("Sharing the mouse: starting again")
++        lock.close()
++        os.execv(share.AGENT, [share.AGENT])
+     return 0
+diff --git a/virtmenu/share_foreign.py b/virtmenu/share_foreign.py
+index 30005eb..2291944 100644
+--- a/virtmenu/share_foreign.py
++++ b/virtmenu/share_foreign.py
+@@ -23,7 +23,7 @@ import time
+ 
+ from gi.repository import GLib
+ 
+-from . import share
++from . import share, share_options
+ from .debug import log
+ 
+ PATIENCE, FAR = 0.4, 1.0                        # an encrypted client speaks first, at once. One without encryption waits for us. Wi-Fi can be slow
+@@ -153,6 +153,27 @@ class Foreign(share.Line):
+         self.start = GLib.timeout_add(int((PATIENCE if trusted_way else FAR) * 1000), self._greet)
+ 
+     rest = (0, 0)
++    told, beaten = None, 0.0                    # the options that it has, and when it got the last sign of life
++
++    @property
++    def most(self):
++        """How much copied text the person allows, in bytes."""
++        return share_options.for_all(self.others.agent.config)["most"] << 20
++
++    def pause(self):
++        """Seconds between two signs of life, when the person chose them, else 0 for every time."""
++        return share_options.for_all(self.others.agent.config)["beat"] / 1000
++
++    def alive(self):
++        """A computer that is asked less often may also be silent for longer. Deskflow waits for three signs as well."""
++        return self.size is not None and time.monotonic() - self.heard < max(share.SILENT, 3 * self.pause())
++
++    def tell_options(self):
++        """Hand on the settings that the other side has to obey, when they are not what it knows already."""
++        new = share_options.wire(self.others.agent.config, self.uuid)
++        if self.size is not None and new != self.told:
++            self.told = new
++            self.write(message(b"CROP") + message(b"DSOP", data=new))
+ 
+     def label(self):
+         """What the log calls it: as in the grid, once it is there. The names that computers give themselves are often the same."""
+@@ -173,7 +194,8 @@ class Foreign(share.Line):
+ 
+     def _hello(self):
+         self.greeted = True
+-        self.write(message(b"Barrier", "hh", 1, 6))       # Deskflow takes this name, too
++        name = share_options.for_all(self.others.agent.config)["greeting"]      # Deskflow takes both
++        self.write(message(name.encode(), "hh", 1, 6))
+ 
+     def plain_outside(self):
+         """Whether what goes there can be read on the way."""
+@@ -291,8 +313,8 @@ class Foreign(share.Line):
+                 raise ValueError("impossible size")
+             first, self.corner, self.size = self.size is None, (x, y), (w, h)
+             self.write(message(b"CIAK"))
++            self.tell_options()
+             if first:
+-                self.write(message(b"CROP") + message(b"DSOP", "I", 0))
+                 log.info("Sharing the mouse: %s has %d x %d", self.label(), w, h)
+             self.others.agent.changed()
+         elif code == b"DCLP" and self.asked:
+@@ -311,11 +333,11 @@ class Foreign(share.Line):
+             self.clip = bytearray()
+         elif step == 2 and self.clip is not None:
+             self.clip += data
+-            if len(self.clip) > 2 * share.MOST_TEXT:        # pictures and the like
++            if len(self.clip) > 2 * self.most:        # pictures and the like
+                 self.clip = None
+         elif step == 3 and self.clip is not None:
+             text, self.clip = text_of(bytes(self.clip)).replace("\0", ""), None
+-            if len(text.encode()) <= share.MOST_TEXT:
++            if len(text.encode()) <= self.most:
+                 self.others.agent.text_from(self, text)
+ 
+     def allow(self, uuid):
+@@ -331,7 +353,9 @@ class Foreign(share.Line):
+     # -- what the agent wants of it
+ 
+     def beat(self):
+-        if self.name is not None:
++        now = time.monotonic()
++        if self.name is not None and now - self.beaten > self.pause() - 0.1:     # we are called twice a second, never quite on time
++            self.beaten = now
+             self.write(message(b"CALV"))
+ 
+     def enter(self, pointer, mask=0):
+@@ -428,7 +452,7 @@ class Others:
+             self.next_try = now + 5
+             self._open()
+         for guest in list(self.guests):
+-            if guest.name is None and now - guest.born > 10 or guest.name is not None and now - guest.heard > 9:
++            if guest.name is None and now - guest.born > 10 or guest.name is not None and now - guest.heard > max(9, 3 * guest.pause()):
+                 guest.close("it says nothing")
+             else:
+                 guest.beat()
+@@ -479,11 +503,20 @@ class Others:
+         """What this computer is known by: its certificate and name, as long as nobody else here has the same. When another one has, it is a copy, and
+         its network card goes into the id as well. Without that, the two would push each other out again and again, and share one square. The
+         first one keeps the short id, so nothing changes for whoever has no copies."""
++        guest.first = self.alias(guest)
+         who = guest.mac or guest.address
+         copy = f"{guest.first}@{who}"
+         taken = any(g is not guest and g.key == guest.first and (g.mac or g.address) != who for g in self.guests)
+         return copy if taken or copy in self.agent.config["vms"] else guest.first
+ 
++    def alias(self, guest):
++        """The id of a screen that the person gave this name as a second one. It has to be the same computer by its certificate, or by its address when it
++        has none. A name alone would let in anybody who calls himself like that."""
++        config, (mark, _, name) = self.agent.config, guest.first.rpartition(":")
++        if guest.first in config["vms"]:
++            return guest.first
++        return next((u for u in config["vms"] if u.startswith(mark + ":") and "@" not in u and name in share_options.of(config, u)["aliases"]), guest.first)
++
+     def look(self):
+         """Let in those that the person has allowed by now. A copy may meanwhile be the only one that is here, and then it is simply that computer:
+         for example a laptop that went from Wi-Fi to a cable, while its old connection had not ended yet."""
+diff --git a/virtmenu/share_grid.py b/virtmenu/share_grid.py
+index e7399a9..1d00dad 100644
+--- a/virtmenu/share_grid.py
++++ b/virtmenu/share_grid.py
+@@ -9,6 +9,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+ 
+ from . import share  # noqa: E402
+ from .look import highlight  # noqa: E402
++from .share_options import HERE  # noqa: E402
+ 
+ BELOW = 14                                      # between the grid and the empty computer, as between all rows of a page
+ WIDE, HIGH = 150, 84                            # a spot at its largest, unless the text needs more
+@@ -26,24 +27,29 @@ class Grid(Gtk.DrawingArea):
+ 
+     An empty square in the grid is a VM or computer that is still to be set up. A click on it opens that."""
+ 
+-    def __init__(self, vms, on_move, chosen=None, on_new=None, on_open=None, on_remove=None):
++    def __init__(self, vms, on_move, chosen=None, on_new=None, on_open=None, on_remove=None, on_edit=None):
+         """vms: {id: dict with name and spot}, for the screens around this computer. on_move: called with (id, spot) after the person moved one.
+         chosen: the one that is marked at first. on_new: called with the spot where the person dropped the empty computer. on_open: called with
+         the id of an empty square that was clicked. on_remove: called with the id of what the person wants out of the grid.
++        on_edit: called with the id whose settings are wanted, share_options.HERE for this computer, or "" for those of all screens.
+ 
+         The area draws everything itself and is in a scrolled window, .frame, because the grid can become larger than the page."""
+         super().__init__(can_focus=True, halign=Gtk.Align.START, valign=Gtk.Align.START)
+         self.vms, self.on_move, self.chosen, self.drag, self.over = vms, on_move, chosen, None, None
+-        self.on_new, self.on_open, self.on_remove = on_new, on_open, on_remove
++        self.on_new, self.on_open, self.on_remove, self.on_edit = on_new, on_open, on_remove, on_edit
+         self.held = None                        # the empty computer is in the hand: where the pointer holds it, seen from its corner
+         self.sizes, self.inside = {}, None
+         self.spare = Spare(self)
+         # One large button with the name on it, not a small cross in each square, which would be hard to see and to hit, and easy to hit by mistake.
+         # It is there from the start, so that nobody has to know about it, and nothing on the page jumps when something is chosen.
+-        self.remover = Gtk.Button(halign=Gtk.Align.START)
+-        self.remover.set_size_request(200, 48)  # easy to hit also for someone who does not see well
+-        self.remover.add(Gtk.Label(ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=60))
+-        self.remover.connect("clicked", lambda *_: self.remove())
++        # The same goes for the settings, which are behind the right mouse button as well.
++        self.editor, self.remover = (Gtk.Button(halign=Gtk.Align.START) for _ in range(2))
++        self.buttons = Gtk.Box(spacing=10)      # both side by side, for the page
++        for b, act in ((self.editor, self.edit), (self.remover, self.remove)):
++            b.set_size_request(200, 48)         # easy to hit also for someone who does not see well
++            b.add(Gtk.Label(ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=40))
++            b.connect("clicked", lambda *_, act=act: act())
++            self.buttons.pack_start(b, False, False, 0)
+         self.choose(chosen)
+         self.page, self.listens = None, 0       # see _find_page()
+         self.room = {"left": share.ACROSS, "right": share.ACROSS, "top": share.UP_DOWN, "bottom": share.UP_DOWN}
+@@ -72,7 +78,7 @@ class Grid(Gtk.DrawingArea):
+     def _describe(self):
+         def where(x, y):
+             return ", ".join(t for t in (f"{abs(x)} {'left' if x < 0 else 'right'}" if x else "", f"{abs(y)} {'up' if y < 0 else 'down'}" if y else "") if t)
+-        self.get_accessible().set_description("Press Delete to remove the chosen one. Seen from this computer: " + ("; ".join(f"{v['name']}: {where(*v['spot'])}" for v in self.vms.values()) or "nothing yet"))
++        self.get_accessible().set_description("Press Enter for the settings of the chosen one, and Delete to remove it. Seen from this computer: " + ("; ".join(f"{v['name']}: {where(*v['spot'])}" for v in self.vms.values()) or "nothing yet"))
+ 
+     def choose(self, uuid):
+         """Mark this one, or none. The button below the grid says what it would remove."""
+@@ -81,8 +87,36 @@ class Grid(Gtk.DrawingArea):
+         self.remover.get_child().set_text("Click a computer in the grid to remove it" if not name else
+                                           "Remove the empty square" if self.chosen.startswith(share.EMPTY) and name == share.NEW else f"Remove {name}")
+         self.remover.set_sensitive(bool(name))
++        self.editor.get_child().set_text(self._edit_text())
+         self.queue_draw()
+ 
++    def _edit_text(self):
++        """What the edit button and the menu say. With nothing chosen they are about this computer, which cannot be dragged or removed."""
++        if not self.chosen:
++            return "Edit this computer"
++        return "Set up the empty square" if self.chosen.startswith(share.EMPTY) else f"Edit {self.vms[self.chosen]['name']}"
++
++    def edit(self):
++        """Open the settings of the chosen one, or go on with the setup of an empty square."""
++        if (self.chosen or "").startswith(share.EMPTY):
++            self.on_open(self.chosen)
++        elif self.on_edit:
++            self.on_edit(self.chosen or HERE)
++
++    def _menu(self, e):
++        """The menu of the right mouse button, for the screen below it. On a free place it has only what is for all."""
++        spot = self.spot_at(e.x, e.y)
++        self.choose(self.at(spot))
++        self.menu = Gtk.Menu(attach_widget=self)                # kept, or Python would throw it away while it is open
++        entries = [(self._edit_text() + "…", self.edit)] if self.chosen or spot == share.HERE else []
++        entries += [(self.remover.get_child().get_text(), self.remove)] if self.chosen else []
++        for text, act in [*entries, ("Settings for all screens…", lambda: self.on_edit and self.on_edit(""))]:
++            entry = Gtk.MenuItem(label=text)
++            entry.connect("activate", lambda *_, act=act: act())
++            self.menu.append(entry)
++        self.menu.show_all()
++        self.menu.popup_at_pointer(e)
++
+     def remove(self):
+         """Ask for the chosen one to be taken out. The page does it, because it knows what else belongs to it."""
+         if self.chosen in self.vms and self.on_remove:
+@@ -300,14 +334,7 @@ class Grid(Gtk.DrawingArea):
+     def _press(self, _w, e):
+         """Take hold of a screen. A click on a free place lets go of the chosen one. The right button opens a menu for the screen below it."""
+         if e.button == 3 and e.type == Gdk.EventType.BUTTON_PRESS and not self.drag:
+-            self.choose(self.at(self.spot_at(e.x, e.y)))
+-            if self.chosen:
+-                self.menu = Gtk.Menu(attach_widget=self)        # kept, or Python would throw it away while it is open
+-                entry = Gtk.MenuItem(label=self.remover.get_child().get_text())
+-                entry.connect("activate", lambda *_: self.remove())
+-                self.menu.append(entry)
+-                self.menu.show_all()
+-                self.menu.popup_at_pointer(e)
++            self._menu(e)
+             return True
+         if e.button == 1 and e.type == Gdk.EventType.BUTTON_PRESS:
+             self.grab_focus()
+@@ -346,13 +373,13 @@ class Grid(Gtk.DrawingArea):
+         return True
+ 
+     def _key(self, _w, e):
+-        """The arrows move the chosen one. Without one, they go on to the next widget as everywhere. Enter opens the setup of an empty square,
+-        and Delete removes the chosen one."""
++        """The arrows move the chosen one. Without one, they go on to the next widget as everywhere. Enter opens its settings, or the
++        setup of an empty square, and Delete removes the chosen one."""
+         if e.keyval in DELETE and self.chosen:
+             self.remove()
+             return True
+-        if e.keyval in ENTER and (self.chosen or "").startswith(share.EMPTY) and self.on_open:
+-            self.on_open(self.chosen)
++        if e.keyval in ENTER and self.chosen:
++            self.edit()
+             return True
+         side = ARROWS.get(e.keyval)
+         if not side or self.chosen not in self.vms:
+@@ -393,12 +420,14 @@ class Grid(Gtk.DrawingArea):
+                 cr.set_source_rgba(*((blue.red, blue.green, blue.blue, 0.25) if strong else (ink.red, ink.green, ink.blue, 0.05)))
+                 cr.fill()
+         self._screen(cr, *self._corner(share.HERE), "This computer", "Ubuntu", *shade(blue, 0.9))
+-        for uuid, v in sorted(self.vms.items(), key=lambda i: i[0] == self.chosen):     # the chosen one on top
++        # The chosen one is on top. Its frame is always there, not only with the keyboard on the grid: the buttons below are about this one, and after
++        # Add Deskflow it shows which one is new.
++        for uuid, v in sorted(self.vms.items(), key=lambda i: i[0] == self.chosen):
+             left, top = self._corner(v["spot"])
+             if self.drag and not self.held and uuid == self.chosen:
+                 left, top = left + self.drag[2] - self.drag[0], top + self.drag[3] - self.drag[1]
+             self._screen(cr, left, top, v["name"], self._state(uuid), *(shade(blue, 0.3) if uuid == self.inside else shade(ink, 0.18 if uuid in self.sizes else 0.09)),
+-                         blue if uuid == self.chosen and (self.has_focus() or self.drag) else None, uuid.startswith(share.EMPTY))
++                         blue if uuid == self.chosen else None, uuid.startswith(share.EMPTY))
+         if self.held:
+             self.empty_one(cr, self.drag[2] - self.held[0], self.drag[3] - self.held[1], True)
+         return False
+@@ -427,7 +456,7 @@ class Grid(Gtk.DrawingArea):
+         cr.set_source_rgb(*fill)
+         cr.fill_preserve()
+         cr.set_source_rgba(*((ring.red, ring.green, ring.blue, 1) if ring else (*ink, 0.45)))
+-        cr.set_line_width(2.5 if ring else 1.5 if empty else 1)
++        cr.set_line_width(4 if ring else 1.5 if empty else 1)
+         cr.set_dash([6, 4] if empty else [])
+         cr.stroke()
+         lines = [self.create_pango_layout(text) for text in (name, below)]      # in the size that the person chose for all text
+diff --git a/virtmenu/share_input.py b/virtmenu/share_input.py
+index ce9a7da..2e8f585 100644
+--- a/virtmenu/share_input.py
++++ b/virtmenu/share_input.py
+@@ -11,6 +11,7 @@ from gi.repository import Gio, GLib
+ 
+ from .debug import log
+ from .share import CORNER, edge, still_open
++from .share_options import ENDS
+ from .share_keys import Keys
+ 
+ NAME, PATH, INPUT = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.InputCapture"
+@@ -60,6 +61,7 @@ class Capture:
+         self.zones, self.ways, self.sides, self.barriers, self.watches, self.asking = [], {}, set(), {}, [], False
+         # GNOME takes a part of an edge. That is not known of other desktops, and one that refuses would leave no way out at all, so they get whole edges
+         self.corner = CORNER if "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "") else 0
++        self.corners = None                     # {corner: pixels} when the person chose them, see share_options.py
+         self.full, self.sent = set(), None      # monitors in full screen, and what the edges were worked out from the last time
+         self.rest = [0.0, 0.0]
+         self.stopping = self.armed = self.setting = False
+@@ -161,16 +163,26 @@ class Capture:
+             self.zones, self.zone_set = list(results["zones"]), results["zone_set"]
+             self._set_ways()
+ 
+-    def use(self, sides, full=()):
+-        """The sides on which a VM waits now. full: the monitors that a VM fills, whose edges stay closed."""
+-        if set(sides) != self.sides or set(full) != self.full:
+-            self.sides, self.full = set(sides), set(full)
++    def use(self, sides, full=(), corners=None):
++        """The sides on which a VM waits now. full: the monitors that a VM fills, whose edges stay closed. corners: {corner: pixels that stay closed},
++        or None for what this desktop needs."""
++        if set(sides) != self.sides or set(full) != self.full or corners != self.corners:
++            self.sides, self.full, self.corners = set(sides), set(full), corners
+             if self.session and self.zones and self.activation is None:
+                 self._set_ways()
+ 
+     def _basis(self):
+         """What the edges depend on. When it is not what was sent last, they have to be sent anew."""
+-        return self.zone_set, frozenset(self.sides), frozenset(self.full)
++        return self.zone_set, frozenset(self.sides), frozenset(self.full), frozenset((self.corners or {}).items())
++
++    def closed(self, side):
++        """How much of the two ends of this edge stays closed."""
++        return self.corner if self.corners is None else tuple(self.corners.get(c, 0) for c in ENDS[side])
++
++    def along(self, side, pixels):
++        """What part of this whole edge so many pixels are."""
++        a, b = self.ways.get(side, (0, 1000))
++        return pixels / max(b - a, 1)
+ 
+     def _set_ways(self):
+         """Tell the desktop the edges. It takes new ones only while it does not watch the old ones."""
+@@ -189,7 +201,7 @@ class Capture:
+         self.ways, barriers, self.barriers, self.sent = {}, [], {}, self._basis()
+         for side in sorted(self.sides):
+             parts, self.ways[side] = edge(self.zones, side)
+-            for part in still_open(parts, self.full, self.corner):
++            for part in still_open(parts, self.full, self.closed(side)):
+                 n = len(barriers) + 1
+                 self.barriers[n] = side
+                 barriers.append({"barrier_id": GLib.Variant("u", n), "position": GLib.Variant("(iiii)", part)})
+@@ -211,6 +223,8 @@ class Capture:
+         """The pointer hit one of our edges, and from now on the mouse and keyboard come to us. Work out how far along the edge it was, from 0 to
+         1, so that it comes out at the same height."""
+         self.activation = options.get("activation_id", 0)
++        if self.keys:
++            self.keys.let_go()
+         x, y = options.get("cursor_position", (0, 0))
+         side = self.barriers.get(options.get("barrier_id"))
+         if side is None:                        # older desktops do not say which
+@@ -374,7 +388,7 @@ class Direct(Capture):
+         self.ways, self.barriers, parts, self.sent = {}, {}, [], self._basis()
+         for side in sorted(self.sides):
+             pieces, self.ways[side] = edge(self.zones, side)
+-            parts += [(side, piece) for piece in still_open(pieces, self.full, self.corner)]
++            parts += [(side, piece) for piece in still_open(pieces, self.full, self.closed(side))]
+ 
+         def add(*_):
+             if not parts:
+diff --git a/virtmenu/share_keys.py b/virtmenu/share_keys.py
+index ec5dafe..206b383 100644
+--- a/virtmenu/share_keys.py
++++ b/virtmenu/share_keys.py
+@@ -60,6 +60,15 @@ class Keys:
+             self.told = True
+             self.xkb.xkb_state_update_mask(self.state, down, latched, locked, 0, 0, group)
+ 
++    def let_go(self):
++        """Mouse and keyboard come to us anew, and nothing is down that we know of. The keys that were down when they went back to the desktop came up
++        there, for example those of Super+Shift+Escape. GNOME does not tell us that. Super and Shift would count as held from then on, and Deskflow
++        would press them with every letter."""
++        for code in self.down:
++            if not self.told:
++                self.xkb.xkb_state_update_key(self.state, code + 8, 0)
++        self.down = {}
++
+     def mask(self):
+         return sum(bit for name, bit in MASKS if self.xkb.xkb_state_mod_name_is_active(self.state, name, EFFECTIVE) == 1) if self.state else 0
+ 
+diff --git a/virtmenu/share_options.py b/virtmenu/share_options.py
+new file mode 100644
+index 0000000..df245d0
+--- /dev/null
++++ b/virtmenu/share_options.py
+@@ -0,0 +1,168 @@
++"""The settings that Deskflow's own server has. Virt Menu takes the place of that server, so this is the only place where they can be chosen.
++
++There are two kinds: those of one screen, in config["own"][id], and those for all screens, in config["options"]. A few are obeyed by the other side
++and are only handed on (wire()). The rest is done in share_agent.py. Everything comes from a file, so everything is checked here, once."""
++import struct
++
++HERE = "here"                                   # the id of this computer, which has dead corners too
++CORNERS = {"tl": "Top left", "tr": "Top right", "bl": "Bottom left", "br": "Bottom right"}
++ENDS = {"left": ("tl", "bl"), "right": ("tr", "br"), "top": ("tl", "tr"), "bottom": ("bl", "br")}       # the corners where each edge begins and ends
++ROLES = {"shift": "Shift", "ctrl": "Ctrl", "alt": "Alt", "altgr": "Alt Gr", "meta": "Meta", "super": "Super (Windows key)"}
++NONE = "none"                                   # a key that does nothing there
++LOCKS = {"caps": "Caps Lock", "num": "Num Lock", "scroll": "Scroll Lock"}
++LARGEST = 2000                                  # pixels of a dead corner
++MOST = 100                                      # MiB of copied text
++SCREEN = {"keys": {}, "corners": [], "corner": 0, "half": [], "xtest": False, "focus": False, "aliases": []}
++ALL = {"delay": 0, "tap": 0, "lock_off": False, "lock_start": False, "relative": True, "front": False, "most": 1, "beat": 0, "greeting": "Barrier", "hotkeys": []}
++GREETINGS = ("Barrier", "Synergy")
++# What a hotkey can do. "to" is a screen, a side, or "" for the screen that has the mouse
++ACTIONS = {"screen": "Switch to a computer", "side": "Switch in a direction", "next": "Switch to the next computer",
++           "toggle": "Lock or unlock the mouse", "lock": "Lock the mouse", "unlock": "Unlock the mouse",
++           "tap": "Press and release keys", "press": "Press keys", "release": "Release keys", "restart": "Restart the sharing"}
++WITH_KEYS = ("tap", "press", "release")
++EVERY = "*"                                     # all screens, for the keys of a hotkey
++
++# The keys as the kernel counts them, left and right. A PC keyboard has no Meta key, and in a VM the key next to Alt is the only one like it
++CODES = {"shift": (42, 54), "ctrl": (29, 97), "alt": (56, 100), "altgr": (100, 100), "meta": (125, 126), "super": (125, 126)}
++ROLE_OF = {42: ("shift", 0), 54: ("shift", 1), 29: ("ctrl", 0), 97: ("ctrl", 1), 56: ("alt", 0), 100: ("alt", 1), 125: ("super", 0), 126: ("super", 1)}
++ALTGR = 0xef7e                                  # what the right Alt key is called where it is Alt Gr, see share_keys.py
++# The modifiers of a hotkey: (role, bit in the protocol's mask, key, Deskflow's number of that key)
++MODIFIERS = (("ctrl", 2, 29, 0xefe3), ("alt", 4, 56, 0xefe9), ("shift", 1, 42, 0xefe1), ("super", 0x10, 125, 0xefeb))
++THOSE = 0x17                                    # the bits of these four. Caps Lock and the like do not count
++
++
++# ------------------------------------------------ reading them
++
++def whole(value, low, high, other):
++    return value if type(value) is int and low <= value <= high else other
++
++
++def some(value, known):
++    """The known ones of a list, in our order."""
++    return [k for k in known if k in value] if isinstance(value, list) else []
++
++
++def checked_screen(data):
++    """The settings of one screen, with everything in them that is missing or makes no sense left at Deskflow's default."""
++    keys, aliases = data.get("keys"), data.get("aliases")
++    return {"keys": {k: v for k, v in keys.items() if k in ROLES and (v in ROLES or v == NONE) and k != v} if isinstance(keys, dict) else {},
++            "corners": some(data.get("corners"), CORNERS), "corner": whole(data.get("corner"), 0, LARGEST, 0), "half": some(data.get("half"), LOCKS),
++            "xtest": data.get("xtest") is True, "focus": data.get("focus") is True,
++            "aliases": [a for a in aliases if isinstance(a, str) and a][:20] if isinstance(aliases, list) else []}
++
++
++def checked_keys(data):
++    """A key with its modifiers, or None. code: the kernel's number. what: Deskflow's. name: for the eye."""
++    if not isinstance(data, dict) or not whole(data.get("code"), 1, 767, 0):
++        return None
++    return {"code": data["code"], "mods": whole(data.get("mods"), 0, THOSE, 0) & THOSE, "what": whole(data.get("what"), 0, 0xffff, 0), "name": str(data.get("name") or data["code"])[:40]}
++
++
++def checked_all(data):
++    """The settings for all screens, in the same way."""
++    out = {k: data[k] if isinstance(data.get(k), bool) else v for k, v in ALL.items() if isinstance(v, bool)}
++    out.update(delay=whole(data.get("delay"), 0, 60000, 0), tap=whole(data.get("tap"), 0, 60000, 0), most=whole(data.get("most"), 1, MOST, ALL["most"]),
++               beat=whole(data.get("beat"), 500, 60000, 0), greeting=data["greeting"] if data.get("greeting") in GREETINGS else ALL["greeting"], hotkeys=[])
++    for h in data["hotkeys"] if isinstance(data.get("hotkeys"), list) else ():
++        if isinstance(h, dict) and (key := checked_keys(h.get("key"))) and h.get("do") in ACTIONS:
++            keys = checked_keys(h.get("keys"))
++            if keys or h["do"] not in WITH_KEYS:
++                out["hotkeys"].append({"key": key, "up": h.get("up") is True, "do": h["do"], "to": str(h.get("to") or ""), "keys": keys})
++    return out
++
++
++def of(config, uuid):
++    """What is chosen for one screen."""
++    return {**SCREEN, **config.get("own", {}).get(uuid, {})}
++
++
++def for_all(config):
++    return {**ALL, **config.get("options", {})}
++
++
++def shown(key):
++    """A key with its modifiers, for people."""
++    return "+".join([ROLES[role].split(" (")[0] for role, bit, _c, _w in MODIFIERS if key["mods"] & bit] + [key["name"]])
++
++
++# ------------------------------------------------ what Deskflow and Barrier do themselves
++
++def wire(config, uuid):
++    """The options for a computer with Deskflow or Barrier, as the protocol packs them: how many numbers follow, then a name of four letters and a value
++    each. Relative movements are not among them: Deskflow would then come in where the mouse was the last time, and not where it crossed."""
++    mine, everyone = of(config, uuid), for_all(config)
++    pairs = [(code, mine["keys"][role]) for code, role in ((b"MMFS", "shift"), (b"MMFC", "ctrl"), (b"MMFA", "alt"), (b"MMFG", "altgr"), (b"MMFM", "meta"), (b"MMFR", "super")) if role in mine["keys"]]
++    pairs = [(code, 0 if to == NONE else NUMBERS[to]) for code, to in pairs]
++    pairs += [(code, 1) for code, lock in ((b"HDCL", "caps"), (b"HDNL", "num"), (b"HDSL", "scroll")) if lock in mine["half"]]
++    pairs += [(code, 1) for code, on in ((b"XTXU", mine["xtest"]), (b"SFOC", mine["focus"]), (b"_KFW", everyone["front"])) if on]
++    if everyone["beat"]:
++        pairs.append((b"HART", everyone["beat"]))
++    pairs += [(b"CLPS", int(config.get("text", True))), (b"CLSZ", everyone["most"] * 1024)]
++    return struct.pack(">I", 2 * len(pairs)) + b"".join(code + struct.pack(">I", value) for code, value in pairs)
++
++
++NUMBERS = {"shift": 1, "ctrl": 2, "alt": 3, "meta": 4, "super": 5, "altgr": 6}
++
++
++class Swapped:
++    """The swapped modifier keys for a VM with our helper, which knows nothing of that. A key that comes up is what it was when it went down, also when
++    the person changes the settings in between. Otherwise it would stay down in the VM."""
++
++    def __init__(self):
++        self.down = {}
++
++    def key(self, code, down, what, keys):
++        """The key to press instead, or None for none."""
++        if not down:
++            return self.down.pop(code, code)
++        if code not in ROLE_OF:
++            return code
++        role, right = ROLE_OF[code]
++        if what == ALTGR:
++            role = "altgr"
++        to = keys.get(role, role)
++        self.down[code] = code if to == role else None if to == NONE else CODES[to][right]
++        return self.down[code]
++
++
++# ------------------------------------------------ when the pointer may cross
++
++class Gate:
++    """Whether a push against an edge is meant to go to the next screen. With a delay, the pointer has to stay at the edge that long. With a double
++    tap, it has to leave the edge and come back in time. When both are chosen, either will do, as in Deskflow. All times are in seconds."""
++    FAR = 5                                     # pixels from the edge until it counts as gone from there. A hand is never quite still
++
++    def __init__(self):
++        self.forget()
++
++    def forget(self):
++        self.side = self.since = self.tapped = None
++        self.gone = False
++
++    def push(self, side, now, delay, tap):
++        """The pointer is pushed against this side. Returns whether it may cross now."""
++        if side != self.side:
++            self.forget()
++            self.side = side
++        good = not delay and not tap
++        if tap:
++            good = self.gone and now - self.tapped <= tap
++            self.tapped, self.gone = now, False
++        if delay:
++            self.since = now if self.since is None else self.since
++            good = good or now - self.since >= delay
++        if good:
++            self.forget()
++        return good
++
++    def away(self):
++        """The pointer left the edge."""
++        self.since, self.gone = None, self.tapped is not None
++
++
++def corner_at(side, along, size, most):
++    """Which corner of a screen the pointer is in, or None. It is pushed against this side, that far along it (0 to 1). size: the screen's.
++    most: how many pixels belong to a corner."""
++    length = size[1] if side in ("left", "right") else size[0]
++    at = along * length
++    return ENDS[side][0] if at < most else ENDS[side][1] if at >= length - most else None
+diff --git a/virtmenu/share_options_pages.py b/virtmenu/share_options_pages.py
+new file mode 100644
+index 0000000..f83f23e
+--- /dev/null
++++ b/virtmenu/share_options_pages.py
+@@ -0,0 +1,292 @@
++"""The pages with Deskflow's settings: one for each screen in the grid, one for all screens, and one for a hotkey. What the settings mean and do is
++in share_options.py. Nothing here is greyed out. Where a setting has no effect on a screen, a note says so once it is chosen."""
++import gi
++
++gi.require_version("Gtk", "3.0")
++from gi.repository import Gdk, Gtk  # noqa: E402
++
++from . import __version__, gpu, share, share_foreign, share_options  # noqa: E402
++from .share_keys import key_id  # noqa: E402
++from .share_options import HERE  # noqa: E402
++from .ui import Form, Page, button, label, row  # noqa: E402
++
++X_KEYCODES = 8                                  # what X adds to the kernel's number of a key
++GTK_MODIFIERS = {"ctrl": Gdk.ModifierType.CONTROL_MASK, "alt": Gdk.ModifierType.MOD1_MASK, "shift": Gdk.ModifierType.SHIFT_MASK, "super": Gdk.ModifierType.MOD4_MASK}
++SIDES = {"left": "to the left", "right": "to the right", "top": "up", "bottom": "down"}
++
++
++class KeyField(Gtk.Box):
++    """A key with its modifiers. Click the button and press the key. The modifiers can also be ticked, because the desktop keeps some shortcuts for
++    itself, such as those with the Super key, and they would never arrive here."""
++
++    def __init__(self, key=None):
++        super().__init__(spacing=10)
++        self.key, self.waits = dict(key or {}), False
++        self.ticks = {role: Gtk.CheckButton(label=share_options.ROLES[role].split(" (")[0], active=bool(self.key.get("mods", 0) & bit)) for role, bit, _c, _w in share_options.MODIFIERS}
++        for tick in self.ticks.values():
++            self.pack_start(tick, False, False, 0)
++        self.button = Gtk.Button()
++        self.button.set_size_request(200, 40)
++        self.button.connect("clicked", lambda *_: self.wait(True))
++        self.button.connect("key-press-event", self._pressed)
++        self.button.connect("focus-out-event", lambda *_: self.wait(False))
++        self.pack_start(self.button, False, False, 0)
++        self.wait(False)
++
++    def wait(self, on):
++        """Wait for the key, or show the one that there is."""
++        self.waits = on
++        self.button.set_label("Press the key now…" if on else self.key.get("name") or "Click, then press a key")
++        return False
++
++    def _pressed(self, _w, e):
++        """The key is known by its place on the keyboard, like the program in the background sees it, and by what it means, for Deskflow."""
++        if not self.waits:
++            return False
++        code = e.hardware_keycode - X_KEYCODES
++        if code in share_options.ROLE_OF:       # the modifier comes first, and the key is still to follow
++            return True
++        plain = Gdk.keyval_to_lower(e.keyval)
++        self.key = {"code": code, "what": key_id(e.keyval, Gdk.keyval_to_unicode(e.keyval)), "name": Gtk.accelerator_get_label(plain, 0) or Gdk.keyval_name(plain) or str(code)}
++        for role, tick in self.ticks.items():
++            tick.set_active(bool(e.state & GTK_MODIFIERS[role]))
++        self.wait(False)
++        return True
++
++    def get(self):
++        """The key as share_options.py keeps it, or None when none was pressed yet."""
++        return share_options.checked_keys(dict(self.key, mods=sum(bit for role, bit, _c, _w in share_options.MODIFIERS if self.ticks[role].get_active())))
++
++
++def note(form, key, text, when=lambda answer: answer):
++    """A line below a setting that appears once something is chosen there. key: the field. when: whether its answer needs the note."""
++    w, words = form.rows[key][1], label(text, "caution")
++    form.attach(words, 1, form.n, 1, 1)
++    form.n += 1
++    words.set_no_show_all(True)
++
++    def look(*_):
++        words.set_visible(bool(when(form.fields[key]())))
++    w.connect("toggled" if isinstance(w, Gtk.CheckButton) else "value-changed" if isinstance(w, Gtk.SpinButton) else "changed", look)
++    look()
++
++
++def keep(uuid, chosen):
++    """Save the settings of one screen, as long as it is still there."""
++    config = share.load()
++    config["own"][uuid] = chosen
++    share.save(config)                          # load() leaves out what belongs to a screen that is gone
++
++
++class ShareOptionsPages:
++    """Each page is saved with its button. The program in the background sees the changed file and obeys at once."""
++
++    def page_edit(self, uuid):
++        """The settings of one screen. uuid: its id in the grid, or HERE."""
++        config = share.load()
++        if uuid != HERE and uuid not in config["vms"]:
++            p = Page("Edit a screen", "")
++            p.add_row(label("This screen is not in the grid any more."))
++            p.add_row(row(button("Back to the grid", lambda: self.go("others"))))
++            return p
++        own = share_options.of(config, uuid)
++        if uuid == HERE:
++            if HERE not in config["own"]:       # what counts as long as nothing was chosen
++                own = dict(own, corners=list(share_options.CORNERS), corner=share.CORNER)
++            p = Page("Edit this computer", "Where the pointer must not leave this computer.")
++            f = p.add_row(Form())
++            self.corner_rows(f, own)
++            p.add_row(label("They keep the pointer here when you reach for the desktop's own menus, or for the buttons of a large window. They count on each monitor.", "dim-label"))
++            p.add_row(row(button("Save", lambda: self.save_screen(uuid, f), "suggested-action"), button("Back to the grid", lambda: self.go("others"))))
++            return p
++        entry = config["vms"][uuid]
++        vm, foreign = self.vm(gpu.URI, entry.get("vm") or uuid), uuid.startswith("other:")
++        name = vm["name"] if vm else entry["name"]
++        p = Page(f"Edit {name}", "These are the settings that Deskflow has for each computer.")
++        f = p.add_row(Form())
++        f.entry("name", "Name", name, hint="This is the VM's title, so it changes everywhere in Virt Menu. Leave it empty for the VM's own name." if vm else
++                "It is only for you, and changes nothing on that computer. Leave it empty for the computer's own name.")
++        f.entry("aliases", "Aliases", ", ".join(own["aliases"]), hint="Other names that this computer may call itself in Deskflow or Barrier, with commas between them. It then keeps its place and need not be allowed again.")
++        helper = f"This has no effect while {name} uses Virt Menu's helper. It counts for Deskflow and Barrier."
++        if not foreign:
++            note(f, "aliases", helper)
++        p.heading("Modifier keys")
++        p.add_row(label("What a key of your keyboard does over there. This swaps Ctrl and Super for a Mac, for example."))
++        k = p.add_row(Form())
++        choices = [*share_options.ROLES.items(), (share_options.NONE, "None")]
++        for role, text in share_options.ROLES.items():
++            k.combo(role, text, choices, own["keys"].get(role, role))
++            if not foreign:
++                note(k, role, "In a VM with Virt Menu's helper, Meta is the same key as Super.", lambda to, role=role: to == "meta" and role != "meta")
++        p.heading("Dead corners")
++        p.add_row(label("The pointer does not leave this screen in these corners."))
++        c = p.add_row(Form())
++        self.corner_rows(c, own)
++        p.heading("Fixes")
++        x = p.add_row(Form())
++        fixes = [(lock, f"Fix the {text} key", lock in own["half"], "For a computer where this key only works every second time.") for lock, text in share_options.LOCKS.items()]
++        fixes += [("xtest", "Fix XTest for Xinerama", own["xtest"], "For a Linux computer with X11 and several monitors where the pointer lands in the wrong place."),
++                  ("focus", "Weaken X11 focus", own["focus"], "For a Linux computer with X11 where a window loses the keyboard when the mouse comes in.")]
++        for key, text, on, hint in fixes:
++            x.check(key, text, on, hint=hint)
++            if not foreign:
++                note(x, key, helper)
++
++        def save():
++            self.save_screen(uuid, f, k, c, x)
++        p.add_row(row(button("Save", save, "suggested-action"), button("Back to the grid", lambda: self.go("others")), button(f"Remove {name}", lambda: self.remove_screen(uuid))))
++        return p
++
++    @staticmethod
++    def corner_rows(f, own):
++        """The four corners and how large they are. Whoever ticks the first corner gets a size with it, because a corner without one does nothing."""
++        ticks = [f.check(corner, text, corner in own["corners"]) for corner, text in share_options.CORNERS.items()]
++        size = f.spin("corner", "Corner size", own["corner"], 0, share_options.LARGEST, hint="In pixels. With 0, no corner is dead.")
++        for tick in ticks:
++            tick.connect("toggled", lambda t: t.get_active() and not size.get_value_as_int() and size.set_value(share.CORNER))
++
++    def save_screen(self, uuid, *forms):
++        """Save what the forms say, and then the name, which can take a moment because it is libvirt's when this is a VM."""
++        a = {k: v for f in forms for k, v in f.answers().items()}
++        keep(uuid, {"keys": {r: a[r] for r in share_options.ROLES if a.get(r, r) != r}, "corners": [c for c in share_options.CORNERS if a[c]], "corner": a["corner"],
++                    "half": [k for k in share_options.LOCKS if a.get(k)], "xtest": bool(a.get("xtest")), "focus": bool(a.get("focus")),
++                    "aliases": [n.strip() for n in a.get("aliases", "").split(",") if n.strip()]})
++        if uuid != HERE:
++            self.name_screen(uuid, a["name"])
++        self.go("others" if uuid == HERE else f"others|{uuid}")
++
++    def name_screen(self, uuid, name):
++        """Call a screen something else: a VM by its title, which is the same everywhere, and another computer only here."""
++        config = share.load()
++        entry = config["vms"].get(uuid)
++        if not entry:
++            return
++        if vm := self.vm(gpu.URI, entry.get("vm") or uuid):
++            if (name or vm["real"]) != vm["name"]:
++                self.change_title(gpu.URI, vm, name or vm["real"])
++            return
++        entry["name"] = name or (share.own_name(uuid) if uuid.startswith("other:") else entry["name"])
++        share.tell_apart(config["vms"])
++        share.save(config)
++
++    # -- for all screens
++
++    def page_options(self):
++        config = share.load()
++        now = share_options.for_all(config)
++        p = Page("Settings for all screens", "These are the settings that Deskflow has for its server, which Virt Menu takes the place of.")
++        p.heading("Switching")
++        f = p.add_row(Form())
++        f.spin("delay", "Switch after waiting", now["delay"], 0, 60000, 50, hint="Milliseconds that the pointer has to stay at the edge. 0 switches at once. Deskflow suggests 250.")
++        f.spin("tap", "Switch on double tap within", now["tap"], 0, 60000, 50, hint="Milliseconds in which the pointer has to hit the edge twice. 0 is off. Deskflow suggests 250. With both, either one is enough.")
++        p.heading("Locking")
++        k = p.add_row(Form())
++        k.check("lock_off", "Scroll Lock does not lock the mouse", now["lock_off"], hint="Scroll Lock otherwise keeps the mouse in the screen that has it. With this, the other screen gets the key.")
++        note(k, "lock_off", "The mouse can then only be locked with a hotkey, which you can add below. Super+Shift+Escape still brings it back.")
++        k.check("lock_start", "Start with the mouse locked to this computer", now["lock_start"], hint="After every sign-in, the mouse stays here until you let it out.")
++        note(k, "lock_start", "To let the mouse out, open Mouse and keyboard for all and click Let the mouse out again. Scroll Lock cannot do it here, because Ubuntu does not show the keys of this computer to other programs.")
++        k.check("relative", "Use relative mouse movements while locked", now["relative"], hint="Most games need this. Turn it off if the pointer jumps or does not follow in a program.")
++        p.heading("Copied text")
++        c = p.add_row(Form())
++        c.check("text", "Share copied text", config["text"])
++        c.spin("most", "At most", now["most"], 1, share_options.MOST, hint="In MB. A longer text is not shared.")
++        note(c, "most", "More than 1 MB only goes to and from computers with Deskflow or Barrier. Virt Menu's helper in a VM takes 1 MB at most.", lambda n: n > 1)
++        p.heading("Deskflow and Barrier")
++        d = p.add_row(Form())
++        d.check("front", "Don't take the foreground window", now["front"], hint="On Windows, Deskflow then leaves the window in front that is there.")
++        note(d, "front", "This has no effect on Linux, on a Mac, or on VMs with Virt Menu's helper.")
++        d.check("beats", "Choose how often the computers are checked", bool(now["beat"]), hint="Without this, twice a second, and the mouse comes back after 3 seconds from a computer that does not answer.")
++        d.spin("beat", "Check every", now["beat"] or 5000, 500, 60000, 500, hint="In milliseconds. It counts only when it is chosen above.")
++        note(d, "beats", "The mouse comes back only after three checks without an answer. If a computer hangs, Super+Shift+Escape brings it back sooner. VMs with Virt Menu's helper are always checked twice a second.")
++        d.combo("greeting", "Network protocol", share_options.GREETINGS, now["greeting"], hint="Deskflow, Barrier and Input Leap work with Barrier. Old versions of Synergy need Synergy.")
++        note(d, "greeting", "Barrier and Input Leap may not connect with this. It counts for computers that connect from now on.", lambda name: name == "Synergy")
++
++        def save():
++            config, a = share.load(), {k: v for form in (f, k, c, d) for k, v in form.answers().items()}
++            config["text"] = a.pop("text")
++            a["beat"] = a["beat"] if a.pop("beats") else 0
++            config["options"].update(a)
++            share.save(config)
++            share.keep_running(__version__)
++
++        def done():
++            save()
++            self.go("others")
++        p.add_row(row(button("Save", done, "suggested-action"), button("Back to the grid", lambda: self.go("others"))))
++        self.hotkey_rows(p, config, save)
++        return p
++
++    # -- hotkeys
++
++    def hotkey_rows(self, p, config, save):
++        """All hotkeys. They are saved one by one on a page of their own. save: keeps what was changed above, which would be lost with this page."""
++        def leave(act):
++            save()
++            act()
++        p.heading("Hotkeys")
++        p.add_row(label("They work while the mouse is on another screen. While it is on this computer, Ubuntu does not show its keys to other programs."))
++        for n, h in enumerate(share_options.for_all(config)["hotkeys"]):
++            p.add_row(row(label(f"{share_options.shown(h['key'])}{' (when released)' if h['up'] else ''}:  {self.told_action(config, h)}"),
++                          button("Edit", lambda n=n: leave(lambda: self.go(f"hotkey|{n}"))), button("Remove", lambda n=n, h=h: leave(lambda: self.save_hotkey(n, h, None)))))
++        p.add_row(row(button("Add a hotkey", lambda: leave(lambda: self.go("hotkey|new")))))
++
++    @staticmethod
++    def told_action(config, h):
++        """What a hotkey does, in words."""
++        what, to = share_options.ACTIONS[h["do"]], h["to"]
++        name = "this computer" if to == HERE else "all screens" if to == share_options.EVERY else config["vms"].get(to, {}).get("name", "a screen that is gone")
++        if h["do"] == "screen":
++            return f"Switch to {name}"
++        if h["do"] == "side":
++            return f"Switch to the computer {SIDES.get(to, '')}"
++        if h["do"] in share_options.WITH_KEYS:
++            return f"{what}: {share_options.shown(h['keys'])}" + (f", on {name}" if to else "")
++        return what
++
++    def page_hotkey(self, which):
++        """One hotkey. which: its place in the list, or "new"."""
++        config = share.load()
++        keys = share_options.for_all(config)["hotkeys"]
++        old = keys[int(which)] if which.isdigit() and int(which) < len(keys) else None
++        h = old or {"key": None, "up": False, "do": "screen", "to": HERE, "keys": None}
++        p = Page("Edit a hotkey" if old else "New hotkey", "It works while the mouse is on another screen, which then does not get this key.")
++        f, mine, typed = p.add_row(Form()), KeyField(h["key"]), KeyField(h["keys"])
++        f.fields["key"], f.fields["keys"] = mine.get, typed.get
++        f._add("key", "Hotkey", mine, "Tick the modifiers yourself if the desktop takes the shortcut.")
++        f.combo("up", "When", [("down", "When it is pressed"), ("up", "When it is released")], "up" if h["up"] else "down")
++        do = f.combo("do", "Action", list(share_options.ACTIONS.items()), h["do"])
++        screens = [(u, v["name"]) for u, v in config["vms"].items()]
++        f.combo("screen", "Computer", [(HERE, "This computer"), *screens], h["to"] if h["do"] == "screen" else None)
++        f.combo("side", "Direction", list(SIDES.items()), h["to"] if h["do"] == "side" else None)
++        f._add("keys", "Keys", typed, "")
++        f.combo("where", "On", [("now", "The computer that has the mouse"), (share_options.EVERY, "All computers"), *screens], (h["to"] or "now") if h["do"] in share_options.WITH_KEYS else None)
++
++        def look(*_):
++            """Only what belongs to the chosen action."""
++            f.show_rows(f["do"] == "screen", "screen")
++            f.show_rows(f["do"] == "side", "side")
++            f.show_rows(f["do"] in share_options.WITH_KEYS, "keys", "where")
++        do.connect("changed", look)
++        p.after_show = [*getattr(p, "after_show", []), look]
++        look()
++        note(f, "do", "The keys stay down until another hotkey releases them or the mouse leaves that screen.", lambda what: what == "press")
++        note(f, "where", "Deskflow and Barrier on Linux may drop keys that arrive while the mouse is not on their screen.", lambda where: where != "now")
++
++        def save():
++            a = f.answers()
++            if not a["key"] or a["do"] in share_options.WITH_KEYS and not a["keys"]:
++                self.say("Choose a key first: click the button and press the key.")
++                return
++            to = a["screen"] if a["do"] == "screen" else a["side"] if a["do"] == "side" else a["where"] if a["do"] in share_options.WITH_KEYS and a["where"] != "now" else ""
++            self.save_hotkey(which, old, {"key": a["key"], "up": a["up"] == "up", "do": a["do"], "to": to, "keys": a["keys"] if a["do"] in share_options.WITH_KEYS else None})
++        p.add_row(row(button("Save", save, "suggested-action"), button("Back to the settings", lambda: self.go("options"))))
++        return p
++
++    def save_hotkey(self, which, old, new):
++        """Change, add or remove one. old: what was shown for that place, so that nothing else is changed when the list is another one by now."""
++        config = share.load()
++        keys = config["options"]["hotkeys"]
++        at = int(which) if old and int(which) < len(keys) and keys[int(which)] == old else len(keys)
++        keys[at:at + 1] = [new] if new else []
++        share.save(config)
++        self.go("options")
+diff --git a/virtmenu/share_others_pages.py b/virtmenu/share_others_pages.py
+index b8e2670..2d970a8 100644
+--- a/virtmenu/share_others_pages.py
++++ b/virtmenu/share_others_pages.py
+@@ -77,7 +77,7 @@ def unplaced(status, config):
+ def summary(status, config):
+     """What decides how the page looks. When it changes, the page is made again."""
+     others = status.get("others") or {}
+-    return (config["others"], config["port"], bool(status), status.get("state"), tuple(unplaced(status, config)), others.get("trouble"), tuple(sorted((others.get("away") or {}).items())),
++    return (config["others"], config["port"], bool(status), status.get("state"), bool(status.get("home")), tuple(unplaced(status, config)), others.get("trouble"), tuple(sorted((others.get("away") or {}).items())),
+             tuple(sorted((w["key"], w["name"], w["address"]) for w in others.get("waiting", ()))),
+             tuple(sorted((u, now.get("mac", "")) for u, now in (others.get("here") or {}).items())),
+             tuple(sorted((u, v["name"], v.get("vm", ""), u in (status.get("vms") or {})) for u, v in config["vms"].items())))
+@@ -90,7 +90,7 @@ class ShareOthersPages:
+         """The grid with all screens. What is dragged counts at once."""
+         config = share.load()
+         p.heading("Where the screens are")
+-        p.add_row(label("Drag the VMs and computers to where their monitors stand. The pointer goes from each one to the next in its row or column. For more squares, hold one at the edge of the grid. To remove one, click it, then click the button below the grid."))
++        p.add_row(label("Drag the VMs and computers to where their monitors stand. The pointer goes from each one to the next in its row or column. For more squares, hold one at the edge of the grid. Click one to edit or remove it with the buttons below the grid, or click it with the right mouse button."))
+         lost = label("", "caution")
+ 
+         def look():
+@@ -120,9 +120,10 @@ class ShareOthersPages:
+             square = share.add_empty(now, spot)
+             share.save(now)
+             later(square)
+-        grid = Grid(config["vms"] | config["empty"], moved, chosen, new, later, lambda uuid: GLib.idle_add(lambda: self.remove_screen(uuid) and False))
++        grid = Grid(config["vms"] | config["empty"], moved, chosen, new, later, lambda uuid: GLib.idle_add(lambda: self.remove_screen(uuid) and False),
++                    lambda uuid: GLib.idle_add(lambda: self.go(f"edit|{uuid}" if uuid else "options") and False))
+         p.add_row(grid.frame)
+-        p.add_row(grid.remover)
++        p.add_row(grid.buttons)
+         p.add_row(grid.spare)
+         p.add_row(lost)
+         lost.set_no_show_all(True)
+@@ -140,6 +141,16 @@ class ShareOthersPages:
+         f = p.add_row(Form())
+         f.check("text", "Share copied text", config["text"], hint=TEXT_HINT).connect("toggled", switch, "text")
+         f.check("unasked", "Start without Ubuntu's question", config["unasked"], hint=ASK_HINT).connect("toggled", switch, "unasked")
++        home = bool(share.running().get("home"))
++        p.add_row(row(button("Settings for all screens…", lambda: self.go("options")), button("Let the mouse out again" if home else "Lock the mouse to this computer", self.lock_home)))
++        if home:
++            p.add_row(label("!  The mouse is locked to this computer now, so it goes to no other screen.", "caution"))
++
++    def lock_home(self):
++        """The program in the background turns the lock over when this number changes. It knows how it stands, and the page follows its status."""
++        config = share.load()
++        config["freed"] += 1
++        share.save(config)
+ 
+     def page_others(self, chosen=None):
+         """The grid of all screens on top, then Deskflow and Barrier, which only some people need. chosen: the VM whose page led here. It is marked.
+@@ -157,6 +168,8 @@ class ShareOthersPages:
+             self.state_rows(p, status)
+         if config["others"]:                    # whoever asks to join comes first, or nobody would see it below the grid
+             self.waiting_rows(p, others)
++        if self.fresh and self.fresh == chosen and chosen in config["vms"]:
++            p.add_row(label(f"✓  {config['vms'][chosen]['name']} is in the grid now. Drag it to where its monitor stands.", "good"))
+         self.unplaced_rows(p, config, status)
+         self.twice_rows(p, config, status)
+         self.grid_rows(p, chosen)
+@@ -230,17 +243,37 @@ class ShareOthersPages:
+         if found:
+             share.save(config)
+             share.keep_running(__version__)
++            if self.by_disc in [v[0] for v in found]:
++                self.fresh = self.to_show = self.by_disc
++                self.by_disc = None
++                if self.current == f"screen|{gpu.URI}|{self.fresh}" and not share.filled():     # nobody is torn out of anything else
++                    self.show_in_grid(self.fresh)
+             self.say(f"{' and '.join(name for _u, name, _a in found)} can use the mouse and keyboard now. See Mouse and keyboard for all")
+         return True
+ 
++    fresh = ""                                  # the VM that Add Deskflow brought into the grid last. The page with the grid says so
++    to_show = None                              # the same, as long as the person was not taken to the grid yet
++    by_disc = None                              # the VM that got the helper's disc: it comes into the grid when the helper answers
++
+     def helper_added(self, uuid, name):
+-        """Add Deskflow went through. The VM is in the grid from now on, also while it still has to start for the helper to answer."""
++        """Add Deskflow went through. The VM is in the grid from now on, also while it still has to start for the helper to answer. show_in_grid()
++        takes the person there. Not for a VM that has its square already: then the button was pressed to renew the helper."""
+         address = self.link_address(uuid)
+         config = share.load()
+         if address and config["vms"].get(uuid, {}).get("address") != address:
++            self.fresh = self.to_show = uuid if uuid not in config["vms"] else None
+             share.place(config, uuid, name, address)
+             share.save(config)
+-            share.keep_running(__version__)
++        share.keep_running(__version__)
++
++    def show_in_grid(self, uuid):
++        """Once, after a VM came into the grid: open the grid with the VM marked, so that the person can drag it to where its monitor stands. Returns
++        whether it did."""
++        if self.to_show != uuid:
++            return False
++        self.to_show = None
++        self.go(f"others|{uuid}")
++        return True
+ 
+     def unplaced_vms(self, config, status):
+         """[(uuid, title, address)] of the VMs behind unplaced()."""
+@@ -391,12 +424,15 @@ class ShareOthersPages:
+     def allow_other(self, w, square="", owners=()):
+         """w: the one that waits, as the program in the background tells it. owners: card_owners(). Let this computer in from now on. It gets the empty square that waits for it, or the place that it had before under another
+         key, or a free one. The person can change that."""
+-        config, spot, key = share.load(), None, w["key"]
++        config, spot, key, name = share.load(), None, w["key"], w["name"]
+         for old in replaced(config["vms"], key, w.get("mac"), w["address"], share.running().get("vms") or {}):
+-            spot = config["vms"].pop(old)["spot"]
++            entry = config["vms"].pop(old)      # the name and the settings that the person gave it go along
++            spot, name = entry["spot"], entry["name"]
++            if old in config["own"]:
++                config["own"][key] = config["own"].pop(old)
+         if (square or not spot) and (square := square_for(config["empty"], square)):
+             spot = config["empty"].pop(square)["spot"]
+-        share.place(config, key, w["name"], "", spot)
++        share.place(config, key, name, "", spot)
+         recognise(config, {key: w}, dict(owners))
+         share.save(config)
+         share.keep_running(__version__)
+diff --git a/virtmenu/share_pages.py b/virtmenu/share_pages.py
+index 5935500..aa0c49b 100644
+--- a/virtmenu/share_pages.py
++++ b/virtmenu/share_pages.py
+@@ -86,10 +86,7 @@ class SharePages:
+             p.add_row(label(virtual_screen.two_monitors(root), "caution"))
+ 
+         def save():
+-            now = share.load()
+-            share.place(now, uuid, name, share.address_in(self.hosts[uri].dom(uuid).XMLDesc(3)))
+-            share.save(now)
+-            share.keep_running(__version__)
++            self.helper_added(uuid, name)
+ 
+         def set_up():
+             if gpu.link_way() != "6d" and gpu.no_link(xml):
+@@ -97,25 +94,17 @@ class SharePages:
+                 return
+             self.if_installed(uri, uuid, ADD_HELPER, put_in)
+ 
+-        by_hand = self.by_hand_helper(uri, uuid)
+-
+-        def from_disc():
+-            """The helper could not be put in from outside, but the VM has the card by now. It gets its square, so that everything works as soon as
+-            the helper runs. Up to 1.40.0 it stayed out of the grid here, and nothing said so."""
+-            if share.address_in(self.hosts[uri].dom(uuid).XMLDesc(3)):
+-                save()
+-            by_hand[1]()
+-
+         def put_in():
+             # Writing over a helper needs no question. A new network card in the VM does.
+             if address or self.ask_share(name):
+                 self.root_steps("Setting up the mouse and keyboard", [(["share", uuid], None), (["helper-put", uuid, "now", "over"], None)],
+-                                lambda out: self.finish_share(uri, uuid, save, out.split()), disc=(by_hand[0], from_disc))
++                                lambda out: self.finish_share(uri, uuid, save, out.split()), disc=self.by_hand_helper(uri, uuid))
+ 
+         def give_square():
+             """The card is there, so only the grid does not know the VM. This needs no password and changes nothing in the VM."""
+             save()
+-            self.go(f"share|{uri}|{uuid}")
++            if not self.show_in_grid(uuid):
++                self.go(f"share|{uri}|{uuid}")
+ 
+         if address and not done:
+             p.add_row(label(f"!  {name} is not in the grid yet, so the mouse cannot go there. It has the network card for this already.", "caution"))
+@@ -144,12 +133,15 @@ class SharePages:
+         """Everything is in place, or the VM has to be off once for the helper or the card."""
+         save()
+         name, helper_missing = self.vm(uri, uuid)["name"], "LATER" in out
+-        self.go(f"share|{uri}|{uuid}")
+         if not helper_missing and "RESTART" not in out:
++            if not self.show_in_grid(uuid):
++                self.go(f"share|{uri}|{uuid}")
+             return
++        self.go(f"share|{uri}|{uuid}")
+         if not self.ask(f"Restart {name} now?", f"{name} has to be off once for this. It is shut down and started again. Save your work in it first.", "Restart it"):
+             self.message("Not finished yet", f"Shut {name} down when it suits you, then open Mouse and keyboard and click {ADD_HELPER}." if helper_missing else
+                          f"It works after {name} was off once.", Gtk.MessageType.INFO)
++            self.show_in_grid(uuid)
+             return
+ 
+         def is_off():
+diff --git a/virtmenu/virtual_screen.py b/virtmenu/virtual_screen.py
+index 4428e3a..ee1b905 100644
+--- a/virtmenu/virtual_screen.py
++++ b/virtmenu/virtual_screen.py
+@@ -569,7 +569,7 @@ class VirtualScreenPages:
+             v = self.vm(uri, uuid)
+             if v and self.confirm_hand_over(uri, v, start):
+                 self.desks[f"{uri}|{uuid}"].forget() if f"{uri}|{uuid}" in self.desks else None
+-                self.launch(uri, uuid, lambda: self.go(f"screen|{uri}|{uuid}"))
++                self.launch(uri, uuid, lambda: self.show_in_grid(uuid) or self.go(f"screen|{uri}|{uuid}"))
+         self.when_off(uri, uuid, start, "Shut it down from inside, then start it again.")
+ 
+     def when_off(self, uri, uuid, then, otherwise):
+diff --git a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+index 5ac03f6..e0e4238 100644
+--- a/virtmenu/vm_pages.py
++++ b/virtmenu/vm_pages.py
+@@ -205,15 +205,19 @@ class VmPages:
+                 self.take(host, result)
+             if new is None:
+                 return
+-            title = "" if new == v["real"] else new
+-            shown = title or v["real"]
+-
+-            def work():
+-                self.hosts[uri].set_title(v["uuid"], title)
+-                share.renamed(v["uuid"], shown)
+-            self.do(f"Changing the title of {v['name']}", work, lambda _r: self.now_called(uri, v["uuid"], shown))
++            self.change_title(uri, v, new)
+         edit_title(*place, v["name"], ended)
+ 
++    def change_title(self, uri, v, new):
++        """Give a VM another title, also from the grid of the screens. The grid follows."""
++        title = "" if new == v["real"] else new
++        shown = title or v["real"]
++
++        def work():
++            self.hosts[uri].set_title(v["uuid"], title)
++            share.renamed(v["uuid"], shown)
++        self.do(f"Changing the title of {v['name']}", work, lambda _r: self.now_called(uri, v["uuid"], shown))
++
+     def now_called(self, uri, uuid, shown):
+         """Show the new title at once, without waiting for the next look at the computer."""
+         d = self.data[uri]

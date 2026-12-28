@@ -1,0 +1,207 @@
+diff -urN a/README.md b/README.md
+--- a/README.md	2026-12-25 12:31:16.000000000 +0000
++++ b/README.md	2026-12-25 13:03:53.107401034 +0000
+@@ -52,6 +52,9 @@
+   It is a page of its own where you type at the prompt. In Windows, **Get a full prompt** sets up Windows' own SSH server for this computer only. Until then each
+   line runs by itself. **Bring the DOS prompt here** shows the one command that DOS needs (`ctty com1`).
+ - **Disk type** starts at the fastest that the VM's system has a driver for: VirtIO for Linux, BSD and Windows, IDE for DOS, SATA when the system is not known.
++- **Display driver:** new VMs get virtio, also those that Virt Menu builds itself or with the AI. Systems without a driver for it keep the display that suits them, such as
++  Windows 7 and older, DOS, macOS and Linux from before about 2016. Until Windows has Red Hat's driver, virtio shows a plain picture. *Add Drivers* puts the driver in.
++  VMs that exist already keep their display. To change it, open the VM's **Details**, **Display and sound**, and choose another model for the video card.
+ - **Driver disc:** a new VM with a VirtIO disk gets a second CD drive with one disc in it: Fedora's Windows drivers 0.1.302 and the helper, both for Windows
+   and Linux. Windows Setup looks for drivers there by itself. Nothing is downloaded for this. Untick it if you don't want it.
+ - **Text size:** Ctrl and + or - on every page, Ctrl and 0 to go back, or **Preferences**.
+diff -urN a/tests/test_display.py b/tests/test_display.py
+--- a/tests/test_display.py	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/test_display.py	2026-12-25 12:53:43.761994171 +0000
+@@ -0,0 +1,71 @@
++"""New VMs get the virtio display, except for systems that have no driver for it."""
++import os
++import uuid
++import xml.etree.ElementTree as ET
++
++import pytest
++
++from virtmenu import core, display, virtual_screen
++
++
++@pytest.mark.parametrize("name", [
++    "", None, "win11", "win10", "win8.1", "win2k12r2", "win2k25", "Microsoft Windows 11", "Microsoft Windows Server 2022", "http://microsoft.com/win/11",
++    "ubuntu26.04", "ubuntu16.04", "Ubuntu 24.04 LTS", "http://ubuntu.com/ubuntu/24.04", "debian13", "debiantesting", "fedora42", "fedora-rawhide", "archlinux",
++    "linuxmint", "centos-stream9", "Red Hat Enterprise Linux 9.4", "opensuse15.6", "opensuse42.3", "opensusetumbleweed", "sles12sp5", "sle15sp6",
++    "freebsd14.2", "openbsd7.6", "something new"])
++def test_systems_with_a_driver_and_unknown_ones_get_virtio(name):
++    assert display.supports_virtio(name)
++
++
++@pytest.mark.parametrize("name", [
++    "win7", "winxp", "winvista", "win2k8r2", "win2k3", "win98", "winnt4.0", "Microsoft Windows 7", "Microsoft Windows Server 2008 R2", "http://microsoft.com/win/7",
++    "msdos6.22", "freedos1.3", "macosx10.7", "ubuntu14.04", "http://ubuntu.com/ubuntu/14.04", "debian8", "fedora20", "Fedora Core 6", "centos7.0", "rhel6.10",
++    "Red Hat Enterprise Linux 6.5", "opensuse13.2", "opensuse42.1", "sles11sp4", "sles12sp1", "freebsd13.4", "openbsd7.3", "netbsd10.0", "solaris11", "haikur1beta4"])
++def test_systems_without_a_driver(name):
++    assert not display.supports_virtio(name)
++
++
++def test_what_qemu_can_make():
++    caps = "<domainCapabilities><devices><video supported='yes'><enum name='modelType'>{}</enum></video></devices></domainCapabilities>"
++    assert display.offered(caps.format("<value>vga</value><value>virtio</value>")) and not display.offered(caps.format("<value>vga</value>"))
++    assert display.offered("<domainCapabilities/>")                 # an old libvirt says nothing about it
++
++
++def vm(os_id="", machine="pc-q35-10.2", inside=""):
++    meta = f'<metadata><l:libosinfo xmlns:l="http://libosinfo.org/xmlns/libvirt/domain/1.0"><l:os id="{os_id}"/></l:libosinfo></metadata>' if os_id else ""
++    return ET.fromstring(f"<domain>{meta}<os><type machine='{machine}'>hvm</type></os><devices>{inside}</devices></domain>")
++
++
++@pytest.mark.parametrize("root,want", [
++    (vm("http://microsoft.com/win/11"), "virtio"), (vm("http://microsoft.com/win/7"), "vga"), (vm(), "virtio"),
++    (vm(machine="pc-i440fx-10.2"), "vga"), (vm("http://debian.org/debian/12", "pc-i440fx-10.2"), "virtio")])
++def test_a_virtual_screen_that_is_turned_on_follows_the_same_rule(root, want):
++    ET.SubElement(ET.SubElement(root.find("devices"), "video"), "model", type="none")
++    assert virtual_screen.change(root, "on").find("devices/video/model").get("type") == want
++
++
++def test_the_vms_own_chip_comes_back_and_not_the_default():
++    root = vm("http://microsoft.com/win/11", inside="<graphics type='spice'/><video><model type='qxl' heads='1'/></video>")
++    assert virtual_screen.change(virtual_screen.change(root, "off"), "on").find("devices/video/model").get("type") == "qxl"
++
++
++# ------------------------------------------------ with a real libvirt and virt-install
++
++FORM = dict(memory=1024, vcpus=1, virt="auto", cpu="host-model", firmware="uefi", machine="q35", tpm=False, network="none", graphics="both", method="manual",
++            source="", disk="none", size=1, format="qcow2", customize=True, hardware="current", os="")
++
++
++@pytest.mark.skipif("VIRTMENU_TEST_URI" not in os.environ, reason="needs VIRTMENU_TEST_URI")
++@pytest.mark.parametrize("change,want", [
++    (dict(os="win11"), "virtio"), (dict(os="win10"), "virtio"), (dict(os="ubuntu24.04"), "virtio"), (dict(os="ubuntu22.04"), "virtio"), (dict(), "virtio"),
++    (dict(os="win11", graphics="vnc"), "virtio"), (dict(os="win11", graphics="spice", firmware="bios"), "virtio"),
++    (dict(os="win7", firmware="bios"), "qxl vga"), (dict(os="win7", firmware="bios", graphics="vnc"), "vga"),
++    (dict(hardware="older", firmware="bios", machine="pc"), "vga"), (dict(hardware="dos", os="msdos6.22", firmware="bios", machine="pc"), "cirrus"),
++    (dict(os="win11", graphics="none"), "")])
++def test_the_xml_of_a_new_vm(change, want):
++    """Both ways that a VM is made: preview() is what the form shows and creates, draft_vm() is what the automatic builder and the AI use."""
++    host = core.Host(os.environ["VIRTMENU_TEST_URI"])
++    a = {**FORM, "name": "display-" + uuid.uuid4().hex[:8], "uuid": str(uuid.uuid4()), **change}
++    for root in (host.preview(a), ET.fromstring(host.draft_vm(a, a["uuid"], [])[0])):
++        chips = [m.get("type") for m in root.findall("devices/video/model")]
++        assert len(chips) == (1 if want else 0) and all(c in want.split() for c in chips), ET.tostring(root.find("devices"), encoding="unicode")
+diff -urN a/virtmenu/core.py b/virtmenu/core.py
+--- a/virtmenu/core.py	2026-12-25 12:31:16.000000000 +0000
++++ b/virtmenu/core.py	2026-12-25 12:53:15.287330479 +0000
+@@ -16,7 +16,7 @@
+ 
+ import libvirt
+ 
+-from . import bootlog, discs, drivers, gpu, patient, sound, vm_order
++from . import bootlog, discs, display, drivers, gpu, patient, sound, vm_order
+ from .debug import log
+ from .gpu import HELPER_DISC, _hostdev_addr  # importing gpu also registers the qemu XML namespace
+ 
+@@ -627,6 +627,8 @@
+         args += ["--network", a["network"] + (f",model={old['nic']}" if old and a["network"] not in ("none", "passt") else "")]
+         if old:
+             args += ["--video", old["video"], "--sound", old["sound"]]
++        elif a["graphics"] != "none" and self.virtio_display(a):
++            args += ["--video", display.VIRTIO]     # virt-install alone would give Windows, and every system it doesn't know, "qxl"
+         args += self.screens(a["graphics"])
+         if a.get("sound", "spice") != "spice" and a["graphics"] != "none" or a.get("sound") in ("pipewire", "jack"):
+             i = args.index("--audio") if "--audio" in args else None
+@@ -637,6 +639,17 @@
+             args += ["--hostdev", f"0x{u['vendor']}:0x{u['product']}"]
+         return args
+ 
++    def virtio_display(self, a):
++        """Whether a new VM gets the virtio display. Otherwise virt-install chooses, which takes "qxl" beside SPICE and "vga" without it.
++        Both the name in the form and the disc are looked at, because any disc may go with the hardware of any system."""
++        src = (a.get("source") or "").strip()
++        disc = discs.osinfo(src) if self.local and a.get("method") == "iso" and os.path.isfile(src) else ""
++        if not all(map(display.supports_virtio, (a.get("os"), disc))):
++            return False
++        # An older QEMU on another computer may not have it, and the VM would then not start
++        can = _try(lambda: self.open().getDomainCapabilities(None, "x86_64", None if a["machine"] == "default" else a["machine"], None, 0))
++        return not can or display.offered(can)
++
+     def screens(self, which):
+         """virt-install's options for the virtual screens. VNC has a port of its own, SPICE on this computer needs none."""
+         spice = ["--graphics", "spice,listen=none" if self.local else "spice,listen=127.0.0.1", "--audio", "id=1,type=spice"]
+diff -urN a/virtmenu/display.py b/virtmenu/display.py
+--- a/virtmenu/display.py	1970-01-01 00:00:00.000000000 +0000
++++ b/virtmenu/display.py	2026-12-25 12:54:13.257028145 +0000
+@@ -0,0 +1,55 @@
++"""Which display driver a new VM gets: virtio, except for systems that have no driver for it.
++
++The emulated graphics chip in the XML is <video><model type="virtio"/></video>. As a VM's only chip QEMU makes it a "virtio-vga", which is an
++ordinary VGA card until the system loads its virtio driver. So the firmware, the installer and Windows before it has Red Hat's driver all have a
++picture. That is why virtio is also right for a system that nobody recognised, and only the known exceptions are listed here.
++"""
++import re
++import xml.etree.ElementTree as ET
++
++VIRTIO = "virtio"
++FALLBACK = "vga"                                # works with every system, but only as a plain picture
++
++# Red Hat's virtio display driver (viogpudo) begins with Windows 8 and Server 2012. These are all the Windows before that, by the short names of
++# virt-install (win7, win2k8r2) and by their full ones (Microsoft Windows Server 2008 R2).
++OLD_WINDOWS = re.compile(r"\bwin(dows)? ?(nt )?(server )?(1\.0|2\.\d+|3\.\d+|95|98|me|millennium|nt ?(server )?\d[\d.]*|2k|2000|2k3|2003|xp|vista|2k8|2008|7)( ?r2)?\b")
++
++# No version of these has a driver, as far as it is known. The last few are Linux systems that ended before the driver was written.
++NEVER = re.compile(r"\b(ms-?dos|freedos|dos|mac ?os ?x?|solaris|opensolaris|openindiana|omnios|smartos|netware|dragonfly ?bsd|hurd)(?![a-z])|\bhaiku|\bomnios|\b(rhl|red hat linux|mandrake|mandriva|mes)( linux| enterprise server)? ?\d")
++
++# The first version with a driver in its kernel. Linux has it since 4.2, but each distribution turned it on at a time of its own. The dates come from
++# libosinfo's database, from Ubuntu's and Debian's kernels, and for the BSDs from the manual pages virtio_gpu(4) and viogpu(4).
++SINCE = [(re.compile(rf"\b(?:{names})(?: enterprise)?(?: linux)?(?: server)?(?: core)?[ -]?(\d+(?:\.\d+)?)"), first) for names, first in (
++    ("ubuntu", 16.04), ("debian(?: gnu/linux)?", 9), ("fedora", 24), ("mageia", 6), ("slackware", 14.2), ("altlinux|alt linux", 8), ("freebsd", 14), ("openbsd", 7.4), ("netbsd", 11),
++    ("rhel(?:-atomic)?|red hat enterprise|centos|scientific|scientificlinux|ol|oel|oracle|asianux", 8))]
++# SUSE's numbers went 13.2, 42.1, 42.2, 15.0, so they cannot be compared like the others
++OLD_SUSE = re.compile(r"\bopensuse(?: leap)? ?(1[0-3]\.\d|42\.1)|\b(?:sle[sd]|suse linux enterprise (?:server|desktop)) ?(?:9|10|11|12(?!\.[2-9]| ?sp ?[2-9]|-unknown))(?!\d)")
++
++
++def plain(name):
++    """A system's name in one form. libvirt's XML has an address such as http://ubuntu.com/ubuntu/24.04, of which the last two parts count."""
++    name = (name or "").strip().lower()
++    return " ".join(name.rstrip("/").split("/")[-2:]) if "://" in name else name
++
++
++def supports_virtio(name):
++    """Whether this system has a driver for the virtio display. name: as in virt-install, in libvirt's XML or in words. An unknown one counts as
++    yes, because the chip then still works as plain VGA."""
++    name = plain(name)
++    if OLD_WINDOWS.search(name) or NEVER.search(name) or OLD_SUSE.search(name):
++        return False
++    return not any((m := pattern.search(name)) and float(m[1]) < first for pattern, first in SINCE)
++
++
++def offered(capabilities):
++    """Whether this QEMU can make a virtio display, from libvirt's description of what it can do. When that says nothing about it, yes."""
++    models = [v.text for v in ET.fromstring(capabilities).findall("devices/video/enum[@name='modelType']/value")]
++    return not models or VIRTIO in models
++
++
++def of_vm(root):
++    """The chip for a VM that exists and needs a new one, by the system that its definition names."""
++    ids = [e.get("id") or "" for e in root.iter() if e.tag.startswith("{http://libosinfo.org/") and e.tag.endswith("}os")]
++    kind = root.find("os/type")
++    old = kind is not None and "i440fx" in kind.get("machine", "") or any(d.get("bus") == "ide" for d in root.findall("devices/disk/target"))
++    return VIRTIO if all(map(supports_virtio, ids)) and (ids or not old) else FALLBACK
+diff -urN a/virtmenu/virtual_screen.py b/virtmenu/virtual_screen.py
+--- a/virtmenu/virtual_screen.py	2026-12-25 12:31:16.000000000 +0000
++++ b/virtmenu/virtual_screen.py	2026-12-25 12:53:15.288031458 +0000
+@@ -11,7 +11,7 @@
+ 
+ from gi.repository import GLib, Gtk
+ 
+-from . import compare, core, card_reset, gpu, guest, identify, keep_secret, patient, rdp_inside
++from . import compare, core, card_reset, display, gpu, guest, identify, keep_secret, patient, rdp_inside
+ from .debug import log
+ from .details import system_of
+ from .names import ADD_HELPER, HELPER_DISC
+@@ -120,7 +120,7 @@
+         if state(root) != ON:
+             for d in devices.findall("video"):
+                 devices.remove(d)
+-            back(is_chip, ['<video><model type="virtio" heads="1" primary="yes"/></video>'])
++            back(is_chip, [f'<video><model type="{display.of_vm(root)}" heads="1" primary="yes"/></video>'])      # only when the VM's own is not kept
+         store.clear()
+     else:
+         out(is_chip)

@@ -1,0 +1,309 @@
+diff --git a/README.md b/README.md
+index ab861a9..abad0c3 100644
+--- a/README.md
++++ b/README.md
+@@ -333,6 +333,8 @@ It has no paid signature, so Windows may warn about it.
+   *Add Drivers* puts Red Hat's newest virtio drivers into a Windows VM. Linux has its own. *Add Deskflow* puts Virt Menu's own helper in. It does the work of Deskflow,
+   so that program itself is not installed. An older helper, or the same one, is written over without a question. Virt Menu asks only before it shuts the VM down,
+   which a running VM with a guest agent does not need once it is set up, and before it creates the private network.
++- **Put in a CD** is beside them. It opens the choice of files at once. The same window takes a disc out again, and offers the CD drive of your computer if it has one. It works
++  while the VM runs and while it is off. A VM without a free drive gets one more, and a disc that you put in earlier is swapped. The driver disc and the helper disc stay in.
+ - **By hand:** if one of them fails, the window that says so has a button that inserts the disc. *Insert the driver disc* and *Insert the helper disc* are also always
+   under **More**, below the screen, and on the page **Direct Access**. In Windows, open the CD drive and run `virtio-win-guest-tools` or `virtmenu-helper`.
+ - The drivers are taken from the driver disc if `virtmenu-drivers` is installed, otherwise from Fedora, and the program checks who signed them.
+diff --git a/tests/test_put_cd.py b/tests/test_put_cd.py
+new file mode 100644
+index 0000000..bf96037
+--- /dev/null
++++ b/tests/test_put_cd.py
+@@ -0,0 +1,58 @@
++"""Put in a CD: which drive a disc goes into, and what happens to a VM without one."""
++import types
++import xml.etree.ElementTree as ET
++
++import pytest
++
++from virtmenu import core, media_pages
++
++OURS = core.HELPER_DISC
++
++
++def cd(target, path):
++    return dict(kind="cdrom", target=target, path=path)
++
++
++@pytest.mark.parametrize("found, drive", [
++    ([], ""), ([dict(kind="floppy", target="fda", path="")], ""),                     # no CD drive: it gets one
++    ([cd("sda", "")], "sda"), ([cd("sda", "/a.iso"), cd("sdb", "")], "sdb"),          # an empty one comes first
++    ([cd("sda", "/a.iso"), cd("sdb", "/b.iso")], "sdb"),                              # swapped
++    ([cd("sda", OURS)], ""), ([cd("sda", "/a.iso"), cd("sdb", OURS)], "sda")])        # our own disc stays in
++def test_which_drive_a_disc_goes_into(found, drive):
++    done = []
++    host = types.SimpleNamespace(media=lambda _u: found, change_media=lambda _u, t, p: done.append((t, p)), new_usb_drive=lambda _u, p: done.append(("", p)))
++    core.Host.put_disc(host, "u", "/new.iso")
++    assert done == [(drive, "/new.iso")]
++
++
++def test_a_disc_that_is_in_already_stays():
++    host = types.SimpleNamespace(media=lambda _u: [cd("sda", "/a.iso"), cd("sdb", "")])
++    core.Host.put_disc(host, "u", "/a.iso")
++
++
++@pytest.mark.parametrize("path, kind, key", [("/a.iso", "file", "file"), ("/dev/sr0", "block", "dev")])
++def test_a_new_drive_for_an_image_and_for_a_real_cd(path, kind, key):
++    given = []
++    dom = types.SimpleNamespace(isActive=lambda: True, attachDeviceFlags=lambda xml, _f: given.append(ET.fromstring(xml)))
++    host = types.SimpleNamespace(xml=lambda _u: ET.fromstring("<domain><devices/></domain>"), dom=lambda _u: dom)
++    core.Host.new_usb_drive(host, "u", path)
++    assert given[0].get("type") == kind and given[0].find("source").attrib == {key: path} and given[0].find("target").get("bus") == "usb"
++    assert given[0].find("target").get("removable") == "on"       # or QEMU would not let the disc be changed
++
++
++@pytest.mark.parametrize("removable, on, plugged", [("", True, True), ("removable='on'", True, False), ("", False, False)])
++def test_a_usb_drive_that_cannot_let_go_of_its_disc_is_plugged_in_again(removable, on, plugged):
++    """Those of older versions refused every change while the VM ran."""
++    done = []
++    dom = types.SimpleNamespace(isActive=lambda: on, attachDeviceFlags=lambda xml, _f: done.append(("attach", xml)), updateDeviceFlags=lambda xml, _f: done.append(("update", xml)))
++    root = f"<domain><devices><disk type='file' device='cdrom'><source file='/a.iso'/><target dev='sdb' bus='usb' {removable}/></disk></devices></domain>"
++    host = types.SimpleNamespace(xml=lambda _u: ET.fromstring(root), dom=lambda _u: dom, unplug_stick=lambda *_: done.append(("unplug", "")))
++    core.Host.change_media(host, "u", "sdb", "/b.iso")
++    assert [what for what, _xml in done] == (["unplug", "attach"] if plugged else ["update"]) and "/b.iso" in done[-1][1]
++    assert not plugged or 'removable="on"' in done[-1][1]
++
++
++def test_long_names_keep_their_end():
++    assert media_pages.short("/x/a.iso") == "a.iso"
++    a, b = (media_pages.short(f"/x/a-very-long-name-of-a-game-disc-{i}.iso") for i in (1, 2))
++    assert len(a) <= 24 and a != b
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index 731bc73..69cc558 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -158,6 +158,19 @@ def human(n):
+ HARDWARE = {"older": dict(bus="ide", nic="rtl8139", video="vga", sound="ac97"), "dos": dict(bus="ide", nic="pcnet", video="cirrus", sound="sb16")}
+ 
+ 
++
++
++def disc_drive(found):
++    """(drive, disc that is in it now) for the next disc of the person, or ("", "") when the VM needs one more drive. found: from Host.media().
++
++    An empty drive comes first. Then the last one with a disc of the person, because that is the one to swap, as with the discs of a game. Our own
++    two discs stay in, because the person may still be installing from them."""
++    drives = [(m["target"], m["path"]) for m in found if m["kind"] == "cdrom"]
++    empty = [d for d in drives if not d[1]]
++    theirs = [d for d in drives if d[1] and d[1] not in (drivers.disc(), HELPER_DISC)]
++    return empty[0] if empty else theirs[-1] if theirs else ("", "")
++
++
+ OPTIONAL = {True: {"startupPolicy": "optional"}}         # for the driver disc: a VM also starts when its package was removed
+ 
+ 
+@@ -508,14 +521,32 @@ class Host:
+         if empty is not None:
+             self.change_media(uuid, empty.find("target").get("dev"), path)
+             return
++        self.new_usb_drive(uuid, path)
++
++    def put_disc(self, uuid, path):
++        """Put in the disc that the person chose: into the drive that disc_drive() names, or into a new one."""
++        found = self.media(uuid)
++        if any(m["kind"] == "cdrom" and m["path"] == path for m in found):
++            return                              # it is in already
++        target, _there = disc_drive(found)
++        if target:
++            self.change_media(uuid, target, path)
++        else:
++            self.new_usb_drive(uuid, path)
++
++    def new_usb_drive(self, uuid, path):
++        """A CD drive on USB with this disc in it. Unlike the other kinds, it can be plugged in while the VM is on. path: an image, or a drive of this
++        computer, such as /dev/sr0."""
++        block = path.startswith("/dev/")
+         used = {t.get("dev") for t in self.xml(uuid).findall("devices/disk/target")}
+         dev = next(f"sd{c}" for c in "abcdefghijklmnopqrstuvwxyz" if f"sd{c}" not in used)
+         d = self.dom(uuid)
+         flags = libvirt.VIR_DOMAIN_AFFECT_CONFIG | (libvirt.VIR_DOMAIN_AFFECT_LIVE if d.isActive() else 0)
+-        disk = ET.Element("disk", type="file", device="cdrom")
++        disk = ET.Element("disk", type="block" if block else "file", device="cdrom")
+         ET.SubElement(disk, "driver", name="qemu", type="raw")
+-        ET.SubElement(disk, "source", file=path, **OPTIONAL.get(path in (drivers.disc(), HELPER_DISC), {}))
+-        ET.SubElement(disk, "target", dev=dev, bus="usb")
++        ET.SubElement(disk, "source", {"dev" if block else "file": path}, **OPTIONAL.get(path in (drivers.disc(), HELPER_DISC), {}))
++        # Without "removable", QEMU refuses to change or take out the disc while the VM runs.
++        ET.SubElement(disk, "target", dev=dev, bus="usb", removable="on")
+         ET.SubElement(disk, "readonly")
+         d.attachDeviceFlags(ET.tostring(disk, encoding="unicode"), flags)
+ 
+@@ -837,6 +868,16 @@ class Host:
+         flags = libvirt.VIR_DOMAIN_AFFECT_CONFIG | (libvirt.VIR_DOMAIN_AFFECT_LIVE if d.isActive() else 0)
+         disk = next(x for x in self.xml(uuid).findall("devices/disk")
+                     if x.find("target").get("dev") == target)
++        target_ = disk.find("target")
++        # USB drives from before 1.35.0 lack this, and QEMU then keeps their disc while the VM runs. So such a drive is unplugged and comes back
++        # with the other disc in it.
++        stuck = disk.get("device") == "cdrom" and target_.get("bus") == "usb" and target_.get("removable") != "on" and d.isActive()
++        if stuck:
++            before = ET.tostring(disk, encoding="unicode")
++            self.unplug_stick(uuid, target)
++            target_.set("removable", "on")
++            for el in disk.findall("alias") + disk.findall("address"):
++                disk.remove(el)
+         for tag in ("source", "backingStore"):
+             for el in disk.findall(tag):
+                 disk.remove(el)
+@@ -846,8 +887,15 @@ class Host:
+             ET.SubElement(disk, "source", {"dev" if block else "file": path})
+         else:
+             disk.set("type", "file")
+-        d.updateDeviceFlags(ET.tostring(disk, encoding="unicode"),
+-                            flags | libvirt.VIR_DOMAIN_DEVICE_MODIFY_FORCE)
++        text = ET.tostring(disk, encoding="unicode")
++        if stuck:
++            try:
++                d.attachDeviceFlags(text, flags)
++            except libvirt.libvirtError:        # for example a file that can't be read. The VM gets its old disc back
++                d.attachDeviceFlags(before, flags)
++                raise
++        else:
++            d.updateDeviceFlags(text, flags | libvirt.VIR_DOMAIN_DEVICE_MODIFY_FORCE)
+ 
+     def in_use(self):
+         """What the running VMs take from this computer now, and how much memory is left for one more, in GiB."""
+diff --git a/virtmenu/media_pages.py b/virtmenu/media_pages.py
+index 51ea45f..25a77d3 100644
+--- a/virtmenu/media_pages.py
++++ b/virtmenu/media_pages.py
+@@ -1,15 +1,23 @@
+ """The page with a VM's discs, floppies and USB sticks, which can be put in, swapped and taken out while the VM runs."""
++import glob
+ import os
+ 
+-from gi.repository import Gtk
++from gi.repository import GLib, Gtk
+ 
+ from . import drivers, media
++from .names import PUT_CD
+ from .ui import Page, button, label, row
+ 
+ KINDS = {"cdrom": ("CD/DVD drive", "disc", "media-optical-symbolic"), "floppy": ("Floppy drive", "floppy", "media-floppy-symbolic"),
+          "stick": ("USB stick", "stick", "media-removable-symbolic")}
+ 
+ 
++def short(path, most=24):
++    """The name of a file, cut in the middle when it is long. The end stays, because discs of a set differ there."""
++    name = os.path.basename(path)
++    return name if len(name) <= most else f"{name[:most // 2 - 1]}…{name[-(most // 2):]}"
++
++
+ class MediaPages:
+     """Everything that can be put into a VM and taken out again."""
+     def pick_files(self, title, folder=None, several=False):
+@@ -22,6 +30,60 @@ class MediaPages:
+         dlg.destroy()
+         return found
+ 
++    def put_in_cd(self, uri, uuid):
++        """The button Put in a CD, below every VM's screen. It opens the choice of files at once, also when the VM is off.
++
++        Everything about the CD is in that one window: a disc image, the real CD in this computer's drive, and taking out what is in now. The buttons
++        for the last two are only there when they can do something. The VM needs no drive for this, because it gets one when it has none."""
++        h, v = self.hosts[uri], self.vm(uri, uuid)
++        if not v:                               # deleted a moment ago, and the list does not know it yet
++            return
++        name = v["name"]
++        inside = [m for m in h.media(uuid) if m["kind"] == "cdrom" and m["path"]]
++        # The files of another computer can't be shown here, so for a VM there the window has a field to type into, with the same buttons.
++        if h.local:
++            dlg, typed = Gtk.FileChooserDialog(title=f"{PUT_CD}: {name}", transient_for=self, action=Gtk.FileChooserAction.OPEN), None
++        else:
++            dlg, typed = Gtk.Dialog(title=f"{PUT_CD}: {name}", transient_for=self, modal=True), Gtk.Entry(width_chars=50, activates_default=True, margin=12)
++            box = dlg.get_content_area()
++            box.pack_start(label("This VM is on another computer. Type where the disc image is there, for example /var/lib/libvirt/images/disc.iso", margin=12), False, False, 0)
++            box.pack_start(typed, False, False, 0)
++            box.show_all()
++        # Anything from 1 on is free for our own answers, GTK's are below 0.
++        for i, m in enumerate(inside):
++            dlg.add_button(f"Take out {short(m['path'])}", 100 + i)
++        real = sorted(glob.glob("/dev/sr[0-9]*")) if h.local else []
++        for i, path in enumerate(real):
++            dlg.add_button("Use this computer's CD drive" + (f" {i + 1}" if len(real) > 1 else ""), 200 + i)
++        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Put it in", Gtk.ResponseType.OK)
++        dlg.set_default_response(Gtk.ResponseType.OK)
++        for title, patterns in (("Disc images", ("*.[iI][sS][oO]", "*.[iI][mM][gG]")), ("All files", ("*",))) if h.local else ():
++            kind = Gtk.FileFilter()
++            kind.set_name(title)
++            for x in patterns:
++                kind.add_pattern(x)
++            dlg.add_filter(kind)
++        # Where the last disc came from, or where a browser puts downloads.
++        for folder in (self.cfg.get("cd_folder"), GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)) if h.local else ():
++            if folder and os.path.isdir(folder):
++                dlg.set_current_folder(folder)
++                break
++        answer, path = dlg.run(), typed.get_text().strip() if typed else dlg.get_filename()
++        dlg.destroy()
++        if 100 <= answer < 200:
++            m = inside[answer - 100]
++            self.do("Taking out the CD", lambda: h.change_media(uuid, m["target"], ""), lambda _r: self.say(f"{short(m['path'], 60)} is out of {name}"))
++            return
++        if answer >= 200:
++            path = real[answer - 200]
++        elif answer != Gtk.ResponseType.OK or not path:
++            return
++        elif h.local:
++            self.cfg["cd_folder"] = os.path.dirname(path)
++            self.save()
++        self.with_access(uri, [path], lambda: self.do("Putting in the CD", lambda: h.put_disc(uuid, path), lambda _r: self.say(
++            f"{'The CD' if path in real else short(path, 60)} is in {name}" + (". It is there when you start the VM" if v["state"] == "shut off" else ""))))
++
+     def page_media(self, uri, uuid):
+         """The drives with what is in them, and ways to add more. Discs, floppies and sticks can change while the VM runs. A new drive cannot, so
+         those buttons wait until it is off."""
+diff --git a/virtmenu/names.py b/virtmenu/names.py
+index 60517fb..ac4c97f 100644
+--- a/virtmenu/names.py
++++ b/virtmenu/names.py
+@@ -5,5 +5,6 @@ else by now. No GTK is loaded here, because guest.py runs as root without a wind
+ 
+ ADD_DRIVERS = "Add Drivers"             # Red Hat's virtio drivers, for Windows
+ ADD_HELPER = "Add Deskflow"             # Virt Menu's own helper, which does the work of Deskflow. The program Deskflow itself is not installed
++PUT_CD = "Put in a CD"                  # any disc image, or the CD in this computer's own drive
+ DRIVER_DISC = "Insert the driver disc"  # the way by hand, for when Add Drivers fails
+ HELPER_DISC = "Insert the helper disc"  # the same for Add Deskflow
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index b6626bf..bae02d8 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -8,7 +8,7 @@ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+ 
+ from . import card_vnc, core, debug, displays, gpu, keep_secret, rdp_inside
+ from .displays import Pane
+-from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC
++from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
+ from .usb_panel import UsbPanel
+ from .ui import Form, Page, button, label, menu_button, row
+ 
+@@ -370,11 +370,11 @@ class VmDesk(Gtk.Box):
+         self.stack.connect("notify::visible-child", lambda *_: self.refresh())
+         self.pack_start(self.stack, True, True, 0)
+         # What is to be said about the display is below it, together with the advice, so that a picture neither moves nor gets smaller when
+-        # a text comes. See PageBox. First come the buttons, which so keep their place, too: Add Drivers, Add Deskflow, what to do about the
++        # a text comes. See PageBox. First come the buttons, which so keep their place, too: Add Drivers, Add Deskflow, Put in a CD, what to do about the
+         # text, and More.
+         self.note = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=6, spacing=4, no_show_all=True)
+         self.text, self.acts, self.more = label(""), Gtk.Box(spacing=8), Gtk.MenuButton(label="More")
+-        # These two never change their words or their place, whatever the VM runs and has. What is special about a VM is said after the click.
++        # These never change their words or their place, whatever the VM runs and has. What is special about a VM is said after the click.
+         self.adders = [button(ADD_DRIVERS, lambda: app.add_drivers(uri, uuid), tip="Puts Red Hat's newest virtio drivers into the VM"),
+                        button(ADD_HELPER, lambda: app.add_helper(uri, uuid),
+                               tip="Puts Virt Menu's own helper into the VM, or a newer one. It does the work of Deskflow and brings the graphics card's picture")]
+@@ -383,6 +383,8 @@ class VmDesk(Gtk.Box):
+             b.set_visible(uri == gpu.URI)       # they work through this computer's libvirt, not on another computer
+             b.set_no_show_all(True)
+             low.pack_start(b, False, False, 0)
++        # This one works for a VM on another computer, too.
++        low.pack_start(button(PUT_CD, lambda: app.put_in_cd(uri, uuid), tip="Puts a disc image or a real CD into the VM, or takes it out, also while the VM runs"), False, False, 0)
+         low.pack_start(self.acts, False, False, 0)
+         low.pack_end(self.more, False, False, 0)
+         self.usb = UsbPanel(app, uri, uuid)     # between that and the advice, with a heading and a line above it like the advice

@@ -1,0 +1,432 @@
+diff --git a/README.md b/README.md
+index bd57286..f7a2bf6 100644
+--- a/README.md
++++ b/README.md
+@@ -375,9 +375,10 @@ disk, network and memory work in Windows 10 and 11. Linux VMs have them already.
+ 
+ ## Full screen
+ 
+-**Full screen** shows only the VM's display. Move the pointer to the top middle of the
+-screen and a tab drops down with *Back to normal window*. **F11** does the same, also while
+-the VM has the mouse and keyboard.
++**Full screen** shows only the VM's display. **F11** leads back to the normal window, also while the VM has the mouse and keyboard, and
++also when the VM hangs. So does the mouse: move the pointer to the top edge of the screen and a tab drops down with *Back to normal window*,
++at once in the middle and after a moment elsewhere. F11 also works while the mouse is locked for a game.
++A note says this for a few seconds each time that full screen starts. The desktop's own keys work, too, when you use them twice.
+ 
+ ## Text and screens
+ 
+diff --git a/tests/test_identify.py b/tests/test_identify.py
+index e26a1d7..3cf88a3 100644
+--- a/tests/test_identify.py
++++ b/tests/test_identify.py
+@@ -64,3 +64,12 @@ def test_other_displays():
+ def test_the_boot_screen_says_that_there_are_more():
+     assert "helper" in of_other("gpu", None, False, {}, True, False)[-1]
+     assert not any("helper" in line for line in of_other("gpu", None, False, {}, False, False))
++
++
++def test_the_note_of_full_screen_always_names_a_way_out():
++    from virtmenu.screens import way_out
++    for locked in (False, True):
++        for old in (False, True):
++            lines = way_out(locked, old)
++            assert any(line.startswith("F11") for line in lines) and any("Set up again" in line for line in lines) == old
++    assert not any("top edge" in line for line in way_out(True, False))      # a locked mouse cannot get there
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index f67f717..e01ac92 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -51,8 +51,6 @@ CSS = b"""
+ .picture-note.whole { background: @theme_bg_color; padding: 6px; }
+ .vm-full .picture-note.whole { background: #000; }
+ .picture-note button label { color: @theme_text_color; }
+-.identify { background: #1d3557; border: 3px solid #fff; }
+-.identify label { color: #fff; }
+ .picture-line { background: #222; border-radius: 8px; padding: 8px 12px; }
+ .picture-line label { color: #eee; }
+ .picture-line button label { color: @theme_text_color; }
+@@ -95,6 +93,7 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+         self._layout()
+         self.connect("destroy", self._quit)
+         self.connect("key-press-event", self._key)
++        self.connect("key-release-event", self._key_up)
+         self.connect("window-state-event", self.window_changed)
+         self.connect("notify::is-active", self.redraw_soon)
+         self.show_all()
+@@ -203,10 +202,23 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+             self.menu_toggle.set_active(not self.menu_toggle.get_active())
+             return True
+         if ev.keyval == Gdk.KEY_F11 and self.showing_screen():
+-            self.toggle_fullscreen()
++            # A key that stays down comes again and again, after about half a second. It would lead out of full screen and in again. That it
++            # was let go is not always told, when the VM's display has the keyboard, so after a pause it counts as a new press in any case.
++            now, before = time.monotonic(), self.f11_at
++            self.f11_at = now
++            if now - before > 0.8:
++                self.toggle_fullscreen()
+             return True
+         return False
+ 
++    f11_at = -10.0                              # when F11 came last. Long ago once it was let go
++
++    def _key_up(self, _w, ev):
++        """F11 was let go, so the next press is a new one, however soon it comes."""
++        if ev.keyval == Gdk.KEY_F11:
++            self.f11_at = -10.0
++        return False
++
+     def _quit(self, *_):
+         """Keep what is not finished, close the screens and stop the AI."""
+         for d in self.drafts.values():
+diff --git a/virtmenu/glass.py b/virtmenu/glass.py
+index e26d0f3..7d0c97f 100644
+--- a/virtmenu/glass.py
++++ b/virtmenu/glass.py
+@@ -3,7 +3,7 @@ import ctypes
+ import time
+ 
+ import cairo
+-from gi.repository import Gdk, Gtk
++from gi.repository import Gdk, GLib, Gtk
+ from OpenGL import GL
+ 
+ from .arrange import arrange, fit, nearest
+@@ -211,7 +211,10 @@ class Glass(Gtk.GLArea):
+             return True
+         scale, a = self.get_scale_factor(), self.get_allocation()
+         GL.glViewport(0, 0, a.width * scale, a.height * scale)
+-        view = self.laid = self.view()
++        before, view = self.laid, self.view()
++        self.laid = view
++        if before and view != before:
++            GLib.idle_add(self._aim_again)
+         GL.glClearColor(*self._ground(len(view) > 1), 1)
+         GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+         for gone in [h for h in self.drawn if h not in self.heads]:
+@@ -314,6 +317,18 @@ class Glass(Gtk.GLArea):
+         if found:
+             self.pane.memory.send(MOVE_TO, found[1], found[2], found[0].index + 1)
+ 
++    def _aim_again(self):
++        """The screens are drawn elsewhere now, for example since full screen began, so the pointer is over another place of the VM without
++        having moved. Tell the VM, or a click would still go to the old place."""
++        win = self.get_window()
++        if win and self.keys.over and not self.locked and self.get_mapped():
++            _w, x, y, _m = win.get_device_position(self.get_display().get_default_seat().get_pointer())
++            a = self.get_allocation()
++            if a.x <= x < a.x + a.width and a.y <= y < a.y + a.height:      # its window is the one around it
++                self.at = x - a.x, y - a.y
++                self._aim(*self.at)
++        return False
++
+     def _motion(self, _w, e):
+         """The mouse moved. Normally the VM gets the place, so both pointers stay together. While locked it gets only how far the mouse
+         moved, which is what games want, and the pointer here is brought back to the middle before it reaches an edge."""
+@@ -375,8 +390,8 @@ class Glass(Gtk.GLArea):
+             if down:
+                 self.lock(not self.locked)
+             return True
+-        if e.keyval == Gdk.KEY_F11 and not self.locked:
+-            return False                        # full screen, handled by the window
++        if e.keyval == Gdk.KEY_F11:
++            return False                        # full screen. The window sees every key first and acts on this one, see App._key()
+         self.pane.press(e.hardware_keycode - 8, down)
+         return True
+ 
+diff --git a/virtmenu/guest.py b/virtmenu/guest.py
+index 81be9b6..782f8b8 100644
+--- a/virtmenu/guest.py
++++ b/virtmenu/guest.py
+@@ -47,7 +47,9 @@ BY_HAND = "Use the helper disc instead: Virt Menu puts it in the VM's CD drive f
+ 
+ 
+ NETS = {"61:73": "10.213.78", "76:6d": "10.213.77", "76:6e": "10.213.79"}     # All Shot's private network, and ours outside and inside a VM
+-PICTURE_NEEDS = {"linux": (2, 5, 0), "windows": (2, 5, 1)}
++# The oldest helpers that show the card's picture without a known fault. Before 2.5.2, the one for Linux could forget where the desktop has its
++# monitors, for example right after the picture began, and then the mouse landed in wrong places for up to half a minute.
++PICTURE_NEEDS = {"linux": (2, 5, 2), "windows": (2, 5, 1)}
+ MARK = rb"VM-PICTURE-HELPER (\d+)\.(\d+)\.(\d+)"
+ 
+ 
+diff --git a/virtmenu/identify.py b/virtmenu/identify.py
+index 79cfa4a..532f726 100644
+--- a/virtmenu/identify.py
++++ b/virtmenu/identify.py
+@@ -11,7 +11,10 @@ import textwrap
+ import time
+ 
+ import cairo
+-from gi.repository import GLib, Gtk, Pango
++import gi
++
++gi.require_version("PangoCairo", "1.0")
++from gi.repository import GLib, Gtk, Pango, PangoCairo  # noqa: E402
+ 
+ SECONDS = 5                                     # long enough to read four short lines, and then they are out of the way again
+ MAKERS = {"amdgpu": "AMD", "radeon": "AMD", "nvidia": "NVIDIA", "nouveau": "NVIDIA", "i915": "Intel", "xe": "Intel"}    # Linux names cards by their driver
+@@ -72,58 +75,82 @@ def of_other(kind, size, main, known, has_card, helper):
+ 
+ 
+ class Label(Gtk.Window):
+-    """One label. It is a small window of its own, because RDP draws over everything inside Virt Menu's window. The mouse goes through it."""
++    """One label. It is a small window of its own, because RDP draws over everything inside Virt Menu's window. The mouse goes through it.
++
++    It is almost transparent, so that the VM's screen stays visible behind it. That screen can be light or dark, so the letters are white with a
++    dark outline, which can be read on both. GTK's own labels cannot have an outline, so the text is drawn here."""
++    MARGIN, GROUND, SOLID = 14, 0.12, 0.85      # pixels around the text, and how solid the ground is: normally, and on a desktop that has no transparency
+ 
+     def __init__(self, app, vm, lines, place):
+         """vm: its name, which comes first. lines: see screen_lines(). place: a function that gives (x, y, width, height) of the screen that it belongs to, on the monitor, or None when that is gone."""
+-        super().__init__(type=Gtk.WindowType.POPUP, transient_for=app, accept_focus=False, can_focus=False)
++        super().__init__(type=Gtk.WindowType.POPUP, transient_for=app, accept_focus=False, can_focus=False, app_paintable=True)
+         self.place = place
+-        self.get_style_context().add_class("identify")
+-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin=14)
+-        texts = [Gtk.Label(label=text, justify=Gtk.Justification.CENTER) for text in [vm, *broken(lines)]]
+-        for w in texts:
+-            box.add(w)
+-        self.add(box)
+-        box.show_all()
++        visual = self.get_screen().get_rgba_visual()
++        self.clear = bool(visual and self.get_screen().is_composited())
++        if self.clear:
++            self.set_visual(visual)
+         _x, _y, wide, high = place()
++        texts = [vm, *broken(lines)]
+         # As large as is comfortable to read, but what is behind it has to stay visible. So it takes at most a quarter of the screen that it is on.
+         # Three screens side by side are small, and there the letters shrink with them, down to a size that can still be read.
+         for large in range(24, 9, -1):
+-            for i, w in enumerate(texts):
+-                w.set_attributes(letters(large if i == 1 else max(9, large * 0.65), i < 2))
+-            size = self.get_preferred_size()[1]
+-            if size.width * size.height <= wide * high / 4 and size.width <= wide * 0.8:
++            self.text = [self._text(t, large if i == 1 else max(9, large * 0.65), i < 2) for i, t in enumerate(texts)]
++            sizes = [t.get_pixel_size() for t in self.text]
++            self.size = max(w for w, _h in sizes) + 2 * self.MARGIN, sum(h for _w, h in sizes) + 2 * self.MARGIN
++            if self.size[0] * self.size[1] <= wide * high / 4 and self.size[0] <= wide * 0.8:
+                 break
+-        self.set_opacity(0.85)
++        self.set_size_request(*self.size)
++        self.connect("draw", self._draw)
+         self.connect("realize", lambda w: w.get_window().input_shape_combine_region(cairo.Region(), 0, 0))     # an empty area takes no clicks
+         self.follow()
+         self.show()
+ 
++    def _text(self, text, points, bold):
++        """A line ready to be measured and drawn. It can have line breaks of its own."""
++        layout = self.create_pango_layout(text)
++        font = Pango.FontDescription()
++        font.set_size(int(points * Pango.SCALE))
++        if bold:
++            font.set_weight(Pango.Weight.BOLD)
++        layout.set_font_description(font)
++        layout.set_alignment(Pango.Alignment.CENTER)
++        return layout
++
++    def _draw(self, _w, cr):
++        """The ground, and the lines from top to bottom: first the outline of the letters, then the letters on top of it."""
++        cr.set_operator(cairo.OPERATOR_SOURCE)
++        cr.set_source_rgba(0.05, 0.1, 0.2, self.GROUND if self.clear else self.SOLID)
++        cr.paint()
++        cr.set_operator(cairo.OPERATOR_OVER)
++        cr.set_line_join(cairo.LINE_JOIN_ROUND)
++        y = self.MARGIN
++        for layout in self.text:
++            w, h = layout.get_pixel_size()
++            cr.move_to((self.size[0] - w) / 2, y)
++            PangoCairo.layout_path(cr, layout)
++            cr.set_source_rgba(0, 0, 0, 0.9)
++            cr.set_line_width(3)
++            cr.stroke_preserve()
++            cr.set_source_rgb(1, 1, 1)
++            cr.fill()
++            y += h
++        return True
++
+     def follow(self):
+         """Stay in the middle of the screen, also when the window moves or goes to full screen. False when the screen is not there any more."""
+         at = self.place()
+         if not at:
+             return False
+-        size = self.get_preferred_size()[1]
+-        self.resize(max(size.width, 1), max(size.height, 1))
+-        self.move(round(at[0] + (at[2] - size.width) / 2), round(at[1] + (at[3] - size.height) / 2))
++        self.resize(*self.size)
++        self.move(round(at[0] + (at[2] - self.size[0]) / 2), round(at[1] + (at[3] - self.size[1]) / 2))
+         return True
+ 
+ 
+ def broken(lines):
+-    """Long lines broken here and not by GTK, which would reserve the height that a very narrow label needs, and so leave half of it empty."""
++    """Long lines broken here and not by Pango, which would need to be told a width that fits every VM and every font."""
+     return [lines[0]] + ["\n".join(textwrap.wrap(line, 34)) for line in lines[1:]]
+ 
+ 
+-def letters(points, bold):
+-    """How a line of a label is written."""
+-    look = Pango.AttrList()
+-    look.insert(Pango.attr_size_new(int(points * Pango.SCALE)))
+-    if bold:
+-        look.insert(Pango.attr_weight_new(Pango.Weight.BOLD))
+-    return look
+-
+-
+ class Identify:
+     """The entry "Identify" for the window of Virt Menu."""
+     labels, labels_until, labels_clock = (), 0.0, None
+@@ -156,6 +183,14 @@ class Identify:
+         self.labels_until = time.monotonic() + SECONDS
+         self.labels_clock = GLib.timeout_add(100, self._labels_tick, view, pane)
+ 
++    def show_note(self, view, lines):
++        """A label with something else to say about this display, in the middle of it and for as long as the others."""
++        self.unlabel()
++        if view.pane:
++            self._label(view, lines, lambda: on_monitor(view.pane) if view.pane else None)
++            self.labels_until = time.monotonic() + SECONDS
++            self.labels_clock = GLib.timeout_add(100, self._labels_tick, view, view.pane)
++
+     def _label(self, view, lines, place):
+         if view.get_mapped() and place():
+             self.labels = [*self.labels, Label(self, view.title, lines, place)]
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 40ecc1a..53c6255 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -431,12 +431,22 @@ class VmDesk(Gtk.Box):
+             old.destroy()
+ 
+ 
++def way_out(locked, old_helper):
++    """The lines that say how to leave full screen. locked: the mouse belongs to the VM alone. old_helper: the VM has one before the current one.
++    Those have to find out where the VM's screens are by moving the pointer, so the mouse can be beside its place for a while."""
++    return ["Full screen", *(["F11: back to the window", "Scroll Lock only gives the mouse back"] if locked else
++                             ["F11: back to the window", "Or move the mouse to the top edge"]),
++            *(["Mouse off? The VM's helper is an older one, and Set up again helps"] if old_helper else [])]
++
++
+ class FullScreenTab(Gtk.Window):
+     """A tab that drops from the top middle of the screen when the pointer comes near.
+ 
+-    It is a window of its own because RDP and Direct Accesss are drawn over normal widgets.
++    It is a window of its own because RDP and Direct Accesss are drawn over normal widgets. For the mouse it is the only way out of full
++    screen, so nothing in the VM may keep it from coming: it goes by where this computer's pointer is, and not by what the VM makes of that.
+     """
+     NEAR, STEP = 6, 40                          # pixels from the edge, milliseconds per check
++    REST = 0.7                                  # seconds at the edge. Far from the middle, the mouse may only be on its way to a menu of the VM
+ 
+     def __init__(self, app, view):
+         """The tab at the top in full screen. It is a window of its own, because the display would cover anything inside the main one."""
+@@ -459,7 +469,8 @@ class FullScreenTab(Gtk.Window):
+         self.offer()
+         self.shown = 0                          # how many pixels are out
+         self.out, self.hold = True, time.monotonic() + 6   # greet once, so it is known to be there
+-        self.timer = GLib.timeout_add(self.STEP, self.check)
++        self.edge = self.was_locked = None      # since when the pointer is at the edge, and whether the mouse belonged to the VM at the last look
++        self.timer = GLib.timeout_add(self.STEP, self.again)
+ 
+     def offer(self):
+         """The screens of this VM, to go from one to the other without leaving full screen."""
+@@ -478,22 +489,45 @@ class FullScreenTab(Gtk.Window):
+         self.width, self.height = size.width + 4, size.height + 4
+         self.resize(self.width, self.height)
+ 
++    def again(self):
++        """One check, and the next one in any case. GLib ends a timer whose function fails, and then the mouse would have no way out any more."""
++        try:
++            self.check()
++        except Exception:                       # whatever it is, the next check can work
++            if not self.failed:
++                debug.log.exception("The bar of full screen")
++            self.failed = True
++        return True
++
++    failed = False
++
+     def check(self):
+         """Runs many times a second: slide the tab out when the mouse is near the top middle, and in again when it leaves. The mouse is asked for
+         its position, since the display gets all its events."""
+         gdk = self.app.get_window()
+         if gdk is None:
+-            return True
++            return
+         if self.f11():
+             GLib.idle_add(self.app.normal_window)
+-            return True
+-        _s, x, y = self.get_display().get_default_seat().get_pointer().get_position()
++            return
++        locked = getattr(self.view.pane, "locked", False)
++        if locked and self.was_locked is False:     # from now on the pointer cannot come up here
++            self.app.tell_way_out(self.view)
++        self.was_locked = locked
++        mouse = self.get_display().get_default_seat().get_pointer()
++        _s, x, y = mouse.get_position()
+         _o, left, top = gdk.get_origin()
+         mid = left + gdk.get_width() // 2
+         reach = self.width // 2 + 60
+-        if self.app.is_active() or self.shown:
+-            if abs(x - mid) <= reach and top <= y <= top + self.NEAR:
++        # Another program's window can be in front, and then the bar would be in its way. But the desktop is not always right about which window
++        # is the active one, so the pointer over our own window counts, too.
++        if self.app.is_active() or self.shown or mouse.get_window_at_position()[0]:
++            now, at_edge = time.monotonic(), left <= x < left + gdk.get_width() and top <= y <= top + self.NEAR
++            self.edge = (self.edge or now) if at_edge else None
++            if at_edge and abs(x - mid) <= reach:
+                 self.out = True
++            elif at_edge and now - self.edge > self.REST:
++                self.out, self.hold = True, now + 4     # time to get to it
+             elif time.monotonic() > self.hold and (abs(x - mid) > reach or y > top + self.height + 30):
+                 self.out = False
+         want = self.height if self.out else 0
+@@ -506,7 +540,6 @@ class FullScreenTab(Gtk.Window):
+                 self.get_window().raise_()
+             else:
+                 self.hide()
+-        return True
+ 
+     def f11(self):
+         """FreeRDP takes the whole keyboard, so ask the X server whether F11 is down."""
+@@ -590,6 +623,7 @@ class Screens:
+         elif isinstance(view, ScreenView):
+             self.fullscreen()
+             self.full = FullScreenTab(self, view)
++            GLib.timeout_add(400, lambda: self.full and self.tell_way_out(self.full.view))      # the desktop needs a moment to enlarge the window
+         c = self.get_style_context()            # around the picture it is black in full screen only
+         (c.add_class if self.full else c.remove_class)("vm-full")
+         for w in (self.side, self.status, self.advice):
+@@ -635,15 +669,29 @@ class Screens:
+         self.bg(lambda: self.hosts[uri].picture(uuid), got, failed=lambda e: debug.log.info("The VM's screen cannot be read: %s", e))
+ 
+     def window_changed(self, _w, e):
+-        """The desktop took full screen away, or gave the window another state, for example when another window came on top."""
++        """The desktop took full screen away, or gave the window another state, for example when another window came on top.
++
++        It then gets full screen back, once. A second time shortly after is a person who wants to get out with the desktop's own keys, so that has
++        to work, too."""
+         S = Gdk.WindowState
+-        if e.changed_mask & S.FULLSCREEN and self.full and not e.new_window_state & S.FULLSCREEN and time.monotonic() - self.refilled > 3:
+-            self.refilled = time.monotonic()
+-            GLib.timeout_add(200, lambda: self.full and self.fullscreen() and False)
++        if e.changed_mask & S.FULLSCREEN and self.full and not e.new_window_state & S.FULLSCREEN:
++            if time.monotonic() - self.refilled > 10:
++                self.refilled = time.monotonic()
++                GLib.timeout_add(200, lambda: self.full and self.fullscreen() and False)
++            else:
++                GLib.idle_add(self.normal_window)
+         self.redraw_soon()
+         return False
+ 
+-    refilled = 0.0
++    refilled = -10.0
++
++    def tell_way_out(self, view):
++        """Say for a few seconds how to leave full screen, each time that it starts. The same for every VM and every display."""
++        try:
++            old = view.node.startswith("gpuview|") and self.old_helper(*view.node.split("|")[1:3])
++        except (core.libvirt.libvirtError, KeyError):   # a VM that does not answer is no reason to keep the way out secret
++            old = False
++        self.show_note(view, way_out(getattr(view.pane, "locked", False), old))
+ 
+     def redraw_soon(self, *_):
+         """Draw the whole screen again now and after the desktop's animation. Drivers can lose parts of it on the way."""

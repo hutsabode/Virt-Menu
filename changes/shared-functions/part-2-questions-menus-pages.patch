@@ -1,0 +1,862 @@
+diff --git a/tests/test_cards.py b/tests/test_cards.py
+index 22e3167..13ec435 100644
+--- a/tests/test_cards.py
++++ b/tests/test_cards.py
+@@ -1,4 +1,6 @@
+ """Questions inside the window: they wait for an answer, always have a way out, and leave everything as it was."""
++import os
++
+ import pytest
+ 
+ gi = pytest.importorskip("gi")
+@@ -8,7 +10,8 @@ from gi.repository import GLib, Gtk  # noqa: E402
+ if not Gtk.init_check()[0]:
+     pytest.skip("needs a desktop", allow_module_level=True)
+ 
+-from virtmenu.cards import Card, CardPlace, ask_card  # noqa: E402
++from virtmenu.cards import Card, CardPlace, ask_card, choose_path, yes_or_cancel  # noqa: E402
++from virtmenu.ui import make_menu  # noqa: E402
+ 
+ OK, CANCEL, CLOSE = Gtk.ResponseType.OK, Gtk.ResponseType.CANCEL, Gtk.ResponseType.CLOSE
+ 
+@@ -78,3 +81,48 @@ def test_another_window_gets_a_dialog():
+     inside = Gtk.Label()
+     other.add(inside)
+     assert isinstance(ask_card("Go to line", inside), Gtk.Dialog)
++
++
++def test_the_buttons_of_a_question():
++    w = Window()
++    harmless, danger, open_ended = Card("Go?", w), Card("Delete?", w), Card("Bring back?", w)
++    yes = yes_or_cancel(harmless, "Go")
++    assert [a for _b, a in harmless.buttons] == [CANCEL, OK] and harmless.default is yes
++    yes = yes_or_cancel(danger, "Delete", "destructive-action", CANCEL, "Only the definition")
++    assert [a for _b, a in danger.buttons] == [CANCEL, Gtk.ResponseType.NO, OK], "the third answer stands between the two"
++    assert danger.default is danger.buttons[0][0], "Enter leaves everything as it was"
++    assert yes.get_style_context().has_class("destructive-action") and not yes.get_style_context().has_class("suggested-action")
++    assert yes_or_cancel(open_ended, "Bring it back", enter=None).get_style_context().has_class("suggested-action") and open_ended.default is None
++
++
++def choose(w, answer, before=lambda files: None, **how):
++    """What choose_path() gives when the person clicks this answer."""
++    def click():
++        card = w.cards[-1]
++        before(card.files)
++        GLib.timeout_add(400, lambda: card.response(answer) and False)
++    GLib.timeout_add(100, lambda: click() and False)
++    found = choose_path("Which one?", w, **how)
++    assert not w.cards
++    return found
++
++
++def test_choosing_a_folder_or_files(tmp_path):
++    (tmp_path / "a.iso").write_text("")
++    w, one = Window(), dict(action=Gtk.FileChooserAction.OPEN, folder=str(tmp_path))
++    mark = lambda files: files.select_filename(str(tmp_path / "a.iso"))         # noqa: E731
++    assert choose(w, OK, mark, **one) == str(tmp_path / "a.iso")
++    assert choose(w, CANCEL, mark, **one) is None and choose(w, CANCEL, mark, several=True, **one) == []
++    assert choose(w, OK, mark, several=True, **one) == [str(tmp_path / "a.iso")]
++    assert choose(w, OK, folder=str(tmp_path)) == str(tmp_path), "the folder where it begins is chosen until the person goes elsewhere"
++    assert choose(w, OK, action=Gtk.FileChooserAction.SAVE, folder=str(tmp_path), name="b.csv") == os.path.join(tmp_path, "b.csv")
++
++
++def test_a_menu_has_lines_and_grey_entries():
++    did = []
++    m = make_menu([("One", lambda: did.append(1)), None, ("Two", lambda: did.append(2), False), ("Three", lambda: did.append(3), True)])
++    one, line, two, three = m.get_children()
++    assert isinstance(line, Gtk.SeparatorMenuItem) and one.get_sensitive() and not two.get_sensitive() and three.get_sensitive()
++    one.activate()
++    three.activate()
++    assert did == [1, 3], "each entry does its own"
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index fd38c86..4244eb2 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -21,7 +21,7 @@ from .ai_pages import AiPages  # noqa: E402
+ from .backup_pages import BackupPages  # noqa: E402
+ from .bootlog_pages import BootPages  # noqa: E402
+ from .build_pages import BuildPages  # noqa: E402
+-from .cards import Card, CardPlace  # noqa: E402
++from .cards import Card, CardPlace, yes_or_cancel  # noqa: E402
+ from .details import DetailPages  # noqa: E402
+ from .draft import DraftPages  # noqa: E402
+ from .driver_pages import DriverPages  # noqa: E402
+@@ -408,12 +408,10 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
+         """True for yes, False for Cancel. With other, a third button that gives "other"."""
+         dlg = Card(text, self)
+         dlg.get_content_area().add(label(detail))
+-        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+-        if other:
+-            dlg.add_button(other, Gtk.ResponseType.NO)
+-        b = dlg.add_button(yes, Gtk.ResponseType.OK)
+-        b.get_style_context().add_class("destructive-action" if danger else "suggested-action")
+-        dlg.set_default_response(Gtk.ResponseType.CANCEL if danger else Gtk.ResponseType.OK)
++        if danger:
++            yes_or_cancel(dlg, yes, "destructive-action", Gtk.ResponseType.CANCEL, other)
++        else:
++            yes_or_cancel(dlg, yes, other=other)
+         said = dlg.run()
+         dlg.destroy()
+         return "other" if said == Gtk.ResponseType.NO else said == Gtk.ResponseType.OK
+diff --git a/virtmenu/backup_pages.py b/virtmenu/backup_pages.py
+index 3570dc3..adccf95 100644
+--- a/virtmenu/backup_pages.py
++++ b/virtmenu/backup_pages.py
+@@ -10,7 +10,7 @@ from gi.repository import GLib, Gtk
+ 
+ from . import backup, core, debug, gpu
+ from .distro import HOST
+-from .cards import file_card
++from .cards import ask_card, choose_path, yes_or_cancel
+ from .gpu_pages import as_root
+ from .ui import Form, Page, Table, beside, button, label, row
+ 
+@@ -139,13 +139,8 @@ class BackupPages:
+ 
+     def ask_backup_folder(self):
+         """Choose the folder. True when there is one afterwards."""
+-        dlg = file_card("A folder for backups", self, Gtk.FileChooserAction.SELECT_FOLDER)
+-        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Use this folder", Gtk.ResponseType.OK)
+         s = backup.settings()
+-        if s["folder"] and os.path.isdir(s["folder"]):
+-            dlg.set_current_folder(s["folder"])
+-        folder = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+-        dlg.destroy()
++        folder = choose_path("A folder for backups", self, "Use this folder", folder=s["folder"])
+         if not folder:
+             return False
+         trouble = backup.folder_trouble(folder)
+@@ -318,8 +313,7 @@ class BackupPages:
+         box.pack_start(bare, False, False, 0)
+         if b.get("left"):
+             box.pack_start(label("Not in this backup: " + ", ".join(f"{d['target']} ({d['place']})" for d in b["left"]) + ". A new VM comes without them.", "caution"), False, False, 0)
+-        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+-        dlg.add_button("Bring it back", Gtk.ResponseType.OK).get_style_context().add_class("suggested-action")
++        yes_or_cancel(dlg, "Bring it back", enter=None)
+         dlg.show_all()
+         ok = dlg.run() == Gtk.ResponseType.OK
+         how = [*(["beside"] if beside_it.get_active() else []), *(["bare"] if bare.get_active() else []), *(["drop"] if v and instead.get_active() and drop.get_active() else [])]
+@@ -335,7 +329,6 @@ class BackupPages:
+         GLib.timeout_add(900, lambda: (self.current or "").split("|")[0] in ("backups", "allbackups") and self.go(self.current) and False)
+ 
+     def backup_card(self, title):
+-        from .cards import ask_card
+         dlg = ask_card(title, self)
+         dlg.set_default_size(620, -1)
+         return dlg
+@@ -372,10 +365,7 @@ class BackupPages:
+ 
+     def add_backup_folder(self):
+         """List the backups in one more folder, without storing new ones there."""
+-        dlg = file_card("A folder that has backups", self, Gtk.FileChooserAction.SELECT_FOLDER)
+-        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Look there", Gtk.ResponseType.OK)
+-        folder = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+-        dlg.destroy()
++        folder = choose_path("A folder that has backups", self, "Look there")
+         if not folder:
+             return
+         # The person may have picked the folder of a VM or of one backup instead of the one around them
+@@ -449,10 +439,7 @@ class BackupPages:
+                 return
+             if state["busy"]:
+                 return
+-            dlg = file_card(f"Copy {e['name']} to", self, Gtk.FileChooserAction.SELECT_FOLDER)
+-            dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Copy it here", Gtk.ResponseType.OK)
+-            to = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+-            dlg.destroy()
++            to = choose_path(f"Copy {e['name']} to", self, "Copy it here")
+             if to:
+                 state.update(busy=True, to=to)
+                 tell(f"Copying {e['name']}…")
+diff --git a/virtmenu/cards.py b/virtmenu/cards.py
+index 46331a8..a9f03fe 100644
+--- a/virtmenu/cards.py
++++ b/virtmenu/cards.py
+@@ -164,6 +164,38 @@ def file_card(title, parent, action=Gtk.FileChooserAction.OPEN, **kw):
+     return FileCard(title, app, action, **kw) if app else Gtk.FileChooserDialog(title=title, transient_for=parent.get_toplevel(), action=action, **kw)
+ 
+ 
++def yes_or_cancel(dlg, yes, look="suggested-action", enter=Gtk.ResponseType.OK, other=""):
++    """Give a question its buttons, in the same order everywhere: Cancel, then other, when there is a third answer, then yes. Returns the button yes.
++
++    look: how the button yes is coloured, "destructive-action" when it takes something away. enter: the answer that the Enter key gives, or None
++    when the question should not have one that is chosen already."""
++    dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
++    if other:
++        dlg.add_button(other, Gtk.ResponseType.NO)
++    b = dlg.add_button(yes, Gtk.ResponseType.OK)
++    b.get_style_context().add_class(look)
++    if enter is not None:
++        dlg.set_default_response(enter)
++    return b
++
++
++def choose_path(title, parent, yes="Choose", action=Gtk.FileChooserAction.SELECT_FOLDER, folder=None, name="", several=False):
++    """Let the person choose a file or a folder. Returns None after Cancel, else its path, or "" when nothing was marked. several: a list of paths, which
++    is empty in both cases.
++
++    yes: what the button says. folder: where to begin, when that is there. name: the suggested name of a file that is to be saved."""
++    dlg = file_card(title, parent, action, **({"select_multiple": True} if several else {}))
++    dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, yes, Gtk.ResponseType.OK)
++    if folder and os.path.isdir(folder):
++        dlg.set_current_folder(folder)
++    if name:
++        dlg.set_current_name(name)
++    ok = dlg.run() == Gtk.ResponseType.OK
++    found = (dlg.get_filenames() if ok else []) if several else (dlg.get_filename() or "") if ok else None
++    dlg.destroy()
++    return found
++
++
+ class CardPlace:
+     """A part of the program's window: where the cards show."""
+     cards = ()                                  # those that are open, the one that shows last
+diff --git a/virtmenu/details.py b/virtmenu/details.py
+index af96d0e..8889af0 100644
+--- a/virtmenu/details.py
++++ b/virtmenu/details.py
+@@ -5,13 +5,13 @@ import os
+ import re
+ import xml.etree.ElementTree as ET
+ 
+-from gi.repository import Gdk, Gtk
++from gi.repository import Gtk
+ 
+ from . import assistant as ai
+ from . import compare, core, firmware, gpu, qemu_line, vm_order
+ from .gpu_pages import usb_devices
+ from .here import HERE
+-from .ui import Facts, Page, XmlEditor, XmlPage, button, label, pretty, row
++from .ui import Facts, Page, XmlEditor, XmlPage, button, label, make_menu, open_menu, pretty, row
+ 
+ COMPUTERS = ("vm", "here", "mesh", "later")     # rows of the list of all VMs that a click only chooses, see Menu.point()
+ 
+@@ -452,19 +452,10 @@ class DetailPages:
+     def vm_menu(self, uri, v, event=None, widget=None, rect=None):
+         """Show the menu of a VM, at the mouse, or at rect when it was opened with the keyboard. What does not fit the VM's state is grey instead
+         of missing, so that every entry is always in the same place."""
+-        m = Gtk.Menu()
+-        m.attach_to_widget(widget or self)
+-        for it in self.vm_menu_items(uri, v):
+-            w = Gtk.SeparatorMenuItem() if it is None else Gtk.MenuItem(label=it[0], sensitive=it[2])
+-            if it:
+-                w.connect("activate", lambda _w, fn=it[1]: fn())
+-            m.append(w)
+-        m.show_all()
++        m = make_menu(self.vm_menu_items(uri, v), widget or self)
+         m.connect("selection-done", lambda *_: self._mark_quietly())
+-        if event is not None:
+-            m.popup_at_pointer(event)
+-        else:                                   # opened with the keyboard
+-            m.popup_at_rect(widget.get_bin_window(), rect, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
++        open_menu(m, event, widget, rect)
++        if event is None:                       # opened with the keyboard, which goes on from the first entry
+             m.select_first(True)
+         self.open_menu = m
+         return m
+diff --git a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+index 1894991..41b7b60 100644
+--- a/virtmenu/gpu_pages.py
++++ b/virtmenu/gpu_pages.py
+@@ -611,15 +611,16 @@ class GpuPages:
+         if start and self.vm(uri, uuid)["state"] == "shut off":
+             self.start_afresh(uri, uuid)
+ 
+-    def finish_picture(self, uri, uuid, helper_missing):
+-        """The VM must be off once, so that it gets the shared memory. Then it starts."""
++    def finish_picture(self, uri, uuid, helper_missing, then=f"click {ADD_HELPER} again"):
++        """The VM must be off once, so that it gets the shared memory. Then it starts. helper_missing: the helper goes into the VM while it is off.
++        then: what the person does after shutting it down by hand, in words that go on after "then"."""
+         def is_off():
+             if helper_missing:
+                 self.root_steps("Putting the helper into the VM", [(["helper-put", uuid, "over"], None)], lambda _out: self.start_afresh(uri, uuid),
+                                 disc=self.by_hand_helper(uri, uuid))
+             else:
+                 self.start_afresh(uri, uuid)
+-        self.when_off(uri, uuid, is_off, f"Shut it down from inside, then click {ADD_HELPER} again.")
++        self.when_off(uri, uuid, is_off, f"Shut it down from inside, then {then}.")
+ 
+     def approve_setup(self, d, warnings, steps=()):
+         """Show everything that a passthrough setup changes, and make it after the approval. d: the setup. warnings: from gpu.review(), shown with it.
+diff --git a/virtmenu/here_pages.py b/virtmenu/here_pages.py
+index 0fbac75..c4e87c7 100644
+--- a/virtmenu/here_pages.py
++++ b/virtmenu/here_pages.py
+@@ -4,14 +4,9 @@ It gets the same things as a VM as far as they make sense. Its hardware and sett
+ leads there and nothing is there twice. What a VM has and a real computer cannot have, such as clone and delete, is left out.
+ 
+ Its power buttons reach the real computer. Everything on it stops with it, the VMs and Virt Menu included, so each says so and asks first."""
+-import gi
+-
+-gi.require_version("Gtk", "3.0")
+-from gi.repository import Gdk, Gtk  # noqa: E402
+-
+-from . import core, gpu  # noqa: E402
+-from .here import HERE, computer  # noqa: E402
+-from .ui import Page, button, label, row  # noqa: E402
++from . import core, gpu
++from .here import HERE, computer
++from .ui import Page, button, label, make_menu, open_menu, row
+ 
+ # What systemctl is asked for: (the words on the button, what the question says besides the VMs). Suspend stops nothing for good, but VMs with a
+ # graphics card of their own often don't get over it, because the card loses its power and its driver in the VM is not told.
+@@ -62,19 +57,10 @@ class HerePages:
+ 
+     def here_menu(self, event=None, widget=None, rect=None):
+         """Its right-click menu. rect: where it opens without a mouse."""
+-        m = Gtk.Menu()
+-        m.attach_to_widget(widget)
+         entries = [("Show its screen", self.to_desktop), *((text, lambda at=page: self.go(at)) for text, page in self.here_links()),
+                    *((text + "…", lambda w=what: self.here_power(w)) for what, (text, _why) in POWER.items())]
+-        for text, fn in entries:
+-            w = Gtk.MenuItem(label=text)
+-            w.connect("activate", lambda _w, fn=fn: fn())
+-            m.append(w)
+-        m.show_all()
+-        if rect:
+-            m.popup_at_rect(widget.get_bin_window(), rect, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+-        else:
+-            m.popup_at_pointer(event)
++        m = make_menu(entries, widget)
++        open_menu(m, None if rect else event, widget, rect)
+         self.open_menu = m
+         return m
+ 
+diff --git a/virtmenu/host_pages.py b/virtmenu/host_pages.py
+index 3326dcc..2872e96 100644
+--- a/virtmenu/host_pages.py
++++ b/virtmenu/host_pages.py
+@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
+ from gi.repository import Gtk
+ 
+ from . import bridge, core, distro, gpu
+-from .cards import ask_card
++from .cards import ask_card, yes_or_cancel
+ from .distro import HOST
+ from .graphs import Graphs, host_sampler
+ from .ui import Form, Page, Table, XmlEditor, XmlPage, beside, button, label, row
+@@ -311,9 +311,7 @@ class HostPages:
+     def ask_form(self, title, fill, yes):
+         """A small dialog with a form. Returns the answers, or None."""
+         dlg = ask_card(title, self)
+-        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+-        dlg.add_button(yes, Gtk.ResponseType.OK).get_style_context().add_class("suggested-action")
+-        dlg.set_default_response(Gtk.ResponseType.OK)
++        yes_or_cancel(dlg, yes)
+         f = Form()
+         fill(f)
+         dlg.get_content_area().add(f)
+diff --git a/virtmenu/later.py b/virtmenu/later.py
+index cd46fa3..97a45c3 100644
+--- a/virtmenu/later.py
++++ b/virtmenu/later.py
+@@ -6,7 +6,7 @@ import time
+ from gi.repository import GLib, Gtk
+ 
+ from . import debug, own_files
+-from .ui import Options
++from .ui import Options, make_menu, open_menu
+ 
+ FOLDER = os.path.expanduser("~/.local/share/virtmenu/drafts")
+ SECRET = ("password", "again", "key", "db_password")           # never written to a file
+@@ -168,14 +168,8 @@ class LaterPages:
+ 
+     def kept_menu(self, uuid, event, widget):
+         """The right-click menu of a VM that is not built yet. It has fewer entries, because there is nothing yet to start or to clone."""
+-        m = Gtk.Menu()
+-        m.attach_to_widget(widget)
+-        for text, fn in (("Go on", lambda: self.go(f"later|{uuid}")), ("Delete…", lambda: self.ask_forget_kept(uuid))):
+-            w = Gtk.MenuItem(label=text)
+-            w.connect("activate", lambda _w, fn=fn: fn())
+-            m.append(w)
+-        m.show_all()
+-        m.popup_at_pointer(event)
++        m = make_menu([("Go on", lambda: self.go(f"later|{uuid}")), ("Delete…", lambda: self.ask_forget_kept(uuid))], widget)
++        open_menu(m, event)
+         self.open_menu = m
+         return m
+ 
+diff --git a/virtmenu/media_pages.py b/virtmenu/media_pages.py
+index 608c569..a61d715 100644
+--- a/virtmenu/media_pages.py
++++ b/virtmenu/media_pages.py
+@@ -6,7 +6,7 @@ import os
+ from gi.repository import GLib, Gtk
+ 
+ from . import media
+-from .cards import ask_card, file_card
++from .cards import ask_card, choose_path, file_card
+ from .names import PUT_CD
+ from .ui import button, label, row
+ 
+@@ -34,13 +34,8 @@ class MediaPages:
+     """Everything that can be put into a VM and taken out again."""
+     def pick_files(self, title, folder=None, several=False):
+         """Let the person choose files of this computer. Returns a list, empty after Cancel."""
+-        dlg = file_card(title, self, Gtk.FileChooserAction.OPEN, select_multiple=several)
+-        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Choose", Gtk.ResponseType.OK)
+-        if folder and os.path.isdir(folder):
+-            dlg.set_current_folder(folder)
+-        found = dlg.get_filenames() if dlg.run() == Gtk.ResponseType.OK else []
+-        dlg.destroy()
+-        return found
++        found = choose_path(title, self, action=Gtk.FileChooserAction.OPEN, folder=folder, several=several)
++        return found if several else [found] if found else []
+ 
+     def put_in_cd(self, uri, uuid):
+         """The button Put in a CD, below every VM's screen. It opens the choice of files at once, also when the VM is off.
+diff --git a/virtmenu/mesh_pages.py b/virtmenu/mesh_pages.py
+index 5fdfe5a..ce81b0b 100644
+--- a/virtmenu/mesh_pages.py
++++ b/virtmenu/mesh_pages.py
+@@ -16,6 +16,7 @@ from . import distro, keep_secret, mesh_list, mesh_setup, notebook
+ from .cards import ask_card
+ from .debug import log
+ from .share_options_pages import note, only_when
++from .screens import shut_screens
+ from .ui import Form, Page, Table, button, label, row
+ 
+ try:
+@@ -98,11 +99,7 @@ class MeshPages:
+             self.go("meshes")                   # which says how it goes
+             return
+         self.mesh_off.add(s["id"])
+-        for n in [n for n in self.panes if n.startswith(f"mesh|{s['id']}|")]:
+-            self.panes[n].shut()
+-        server = self.mesh_servers.pop(s["id"], None)
+-        if server:
+-            server.close()
++        self.end_mesh(s)
+         self.mesh_news(s["id"])
+         self.go(f"meshserver|{s['id']}")        # has the button Connect now
+ 
+@@ -452,13 +449,16 @@ class MeshPages:
+         self.rebuild_tree()
+         self.go("meshes")
+ 
+-    def forget_mesh(self, s):
+-        """Take a server out of the settings, with its open screens, its connection and its sign-in."""
+-        for n in [n for n in self.panes if n.startswith(f"mesh|{s['id']}|")]:
+-            self.panes[n].shut()
++    def end_mesh(self, s):
++        """Close the screens that are open through a server, then the connection to it. Whether it may connect again is up to whoever calls this."""
++        shut_screens(self.panes, f"mesh|{s['id']}|")
+         server = self.mesh_servers.pop(s["id"], None)
+         if server:
+             server.close()
++
++    def forget_mesh(self, s):
++        """Take a server out of the settings, with its open screens, its connection and its sign-in."""
++        self.end_mesh(s)
+         self.mesh_secrets.pop(s["id"], None)
+         self.bg(lambda: keep_secret.forget("mesh:" + s["id"]))
+         self.cfg["mesh"].remove(s)
+diff --git a/virtmenu/networks.py b/virtmenu/networks.py
+index 181e4d3..d16700f 100644
+--- a/virtmenu/networks.py
++++ b/virtmenu/networks.py
+@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
+ from gi.repository import GLib, Gtk, Pango
+ 
+ from . import bridge, compare, core, gpu, net_change, patient, wifi
+-from .cards import ask_card
++from .cards import ask_card, yes_or_cancel
+ from .distro import HOST
+ from .ui import Form, Lines, Page, Table, add_line, beside, button, label, pretty, row
+ 
+@@ -723,10 +723,7 @@ class NetworkPanel(Gtk.Box):
+     def password(self, n, hidden=False):
+         """The dialog for a name, a password, or both."""
+         dlg = ask_card("Hidden network" if hidden else f"Connect to {n['name']}", self.app)
+-        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+-        go = dlg.add_button("Connect", Gtk.ResponseType.OK)
+-        go.get_style_context().add_class("suggested-action")
+-        dlg.set_default_response(Gtk.ResponseType.OK)
++        go = yes_or_cancel(dlg, "Connect")
+         area = dlg.get_content_area()
+         area.set_spacing(12)
+         f = Form()
+diff --git a/virtmenu/notebook_pages.py b/virtmenu/notebook_pages.py
+index eca44b1..a25dfe2 100644
+--- a/virtmenu/notebook_pages.py
++++ b/virtmenu/notebook_pages.py
+@@ -4,7 +4,7 @@ import os
+ from gi.repository import Gdk, GLib, Gtk, Pango
+ 
+ from . import debug, notebook
+-from .cards import Card, file_card
++from .cards import Card, choose_path, yes_or_cancel
+ from .here import computer
+ from .ui import Form, Page, Sunken, Table, beside, button, label, row
+ 
+@@ -245,9 +245,7 @@ class NotebookPages:
+         field = Gtk.Entry(text=name, width_chars=36, activates_default=True)
+         dlg.get_content_area().add(label("It changes on all computers of this client, and in what was done."))
+         dlg.get_content_area().add(field)
+-        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+-        dlg.add_button("Rename", Gtk.ResponseType.OK).get_style_context().add_class("suggested-action")
+-        dlg.set_default_response(Gtk.ResponseType.OK)
++        yes_or_cancel(dlg, "Rename")
+         dlg.show_all()
+         said, new = dlg.run(), field.get_text().strip()
+         dlg.destroy()
+@@ -258,12 +256,8 @@ class NotebookPages:
+         if not rows:
+             self.say("There is nothing to save.")
+             return
+-        dlg = file_card("Save the work as a table", self, Gtk.FileChooserAction.SAVE)
+-        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
+-        dlg.set_current_folder(os.path.expanduser("~"))     # else it is the folder that the program was started from
+-        dlg.set_current_name(f"work-{notebook.day_of('')}.csv")
+-        path = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+-        dlg.destroy()
++        path = choose_path("Save the work as a table", self, "Save", Gtk.FileChooserAction.SAVE,
++                           os.path.expanduser("~"), f"work-{notebook.day_of('')}.csv")      # without that folder it would begin where the program was started from
+         if not path or os.path.exists(path) and not self.ask("Write over that file?", f"{path} is there already. What it has now would be gone.", "Write over it", danger=True):
+             return
+         try:
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 6cc5271..e5df3fb 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -30,6 +30,12 @@ def no_picture(cards):
+     return "QEMU draws a VM's virtual screen, and this VM's is off."
+ 
+ 
++def shut_screens(panes, start):
++    """Close all displays whose names begin like this. panes: {name: display}. The names are gathered first, because closing takes each out of the list."""
++    for n in [n for n in panes if n.startswith(start)]:
++        panes[n].shut()
++
++
+ class PageBox(Gtk.Box):
+     """The page, and below it the texts: the note about the open display with its buttons.
+ 
+@@ -1942,8 +1948,7 @@ class Screens:
+                 self.open_remote(node, a["name"] or a["host"], a["type"], a, back=lambda: self.go(node))
+ 
+         def remove():
+-            for n in [n for n in self.panes if n.startswith("remote|")]:
+-                self.panes[n].shut()            # indexes shift
++            shut_screens(self.panes, "remote|")        # all of them, because their numbers shift
+             del self.cfg["remotes"][index]
+             self.save()
+             self.rebuild_tree()
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index ed4c6ca..11844bd 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -294,6 +294,15 @@ def say(status):
+     write(status_path(), json.dumps(status) + "\n")
+ 
+ 
++def take_out(uuid, version):
++    """Take one screen out of the grid for good. The settings are read now, because they can have changed while a question was open.
++    version: this Virt Menu's, see keep_running()."""
++    config = load()
++    remove(config, uuid)
++    save(config)
++    keep_running(version)                       # the program in the background ends when nothing is left to share with
++
++
+ def keep_running(version=""):
+     """Have the background program run now and after every sign-in while a VM is chosen, and not otherwise."""
+     needed, now = wanted(load()), running()
+diff --git a/virtmenu/share_grid.py b/virtmenu/share_grid.py
+index df28734..d86d5f9 100644
+--- a/virtmenu/share_grid.py
++++ b/virtmenu/share_grid.py
+@@ -11,6 +11,7 @@ from . import share  # noqa: E402
+ from .distro import HOST  # noqa: E402
+ from .look import highlight  # noqa: E402
+ from .share_options import HERE  # noqa: E402
++from .ui import make_menu, open_menu, round_box  # noqa: E402
+ 
+ BELOW = 14                                      # between the grid and the empty computer, as between all rows of a page
+ WIDE, HIGH = 150, 84                            # a spot at its largest, unless the text needs more
+@@ -108,15 +109,10 @@ class Grid(Gtk.DrawingArea):
+         """The menu of the right mouse button, for the screen below it. On a free place it has only what is for all."""
+         spot = self.spot_at(e.x, e.y)
+         self.choose(self.at(spot))
+-        self.menu = Gtk.Menu(attach_widget=self)                # kept, or Python would throw it away while it is open
+         entries = [(self._edit_text() + "…", self.edit)] if self.chosen or spot == share.HERE else []
+         entries += [(self.remover.get_child().get_text(), self.remove)] if self.chosen else []
+-        for text, act in [*entries, ("Settings for all screens…", lambda: self.on_edit and self.on_edit(""))]:
+-            entry = Gtk.MenuItem(label=text)
+-            entry.connect("activate", lambda *_, act=act: act())
+-            self.menu.append(entry)
+-        self.menu.show_all()
+-        self.menu.popup_at_pointer(e)
++        self.menu = make_menu([*entries, ("Settings for all screens…", lambda: self.on_edit and self.on_edit(""))], self)          # kept, or Python would throw it away while it is open
++        open_menu(self.menu, e)
+ 
+     def remove(self):
+         """Ask for the chosen one to be taken out. The page does it, because it knows what else belongs to it."""
+@@ -445,10 +441,7 @@ class Grid(Gtk.DrawingArea):
+         """The outline of one square with round corners. It only makes the path. The caller fills or draws it."""
+         gap = self.wide * 8 / WIDE
+         x, y, w, h, r = left + gap / 2, top + gap / 2, self.wide - gap, self.high - gap, gap
+-        cr.new_sub_path()
+-        for cx, cy, turn in ((x + w - r, y + r, -1), (x + w - r, y + h - r, 0), (x + r, y + h - r, 1), (x + r, y + r, 2)):
+-            cr.arc(cx, cy, r, turn * math.pi / 2, (turn + 1) * math.pi / 2)
+-        cr.close_path()
++        round_box(cr, x, y, w, h, r)
+ 
+     def _screen(self, cr, left, top, name, below, fill, ink, ring=None, empty=False):
+         """One screen with its name and its state. fill, ink: the colours of the area and the text. ring: the colour of a frame around the chosen
+diff --git a/virtmenu/share_others_pages.py b/virtmenu/share_others_pages.py
+index d74b677..599cb8b 100644
+--- a/virtmenu/share_others_pages.py
++++ b/virtmenu/share_others_pages.py
+@@ -177,12 +177,8 @@ class ShareOthersPages:
+         self.text_row(p, config)
+         p.heading("Deskflow and Barrier")
+         p.add_row(label("Computers and VMs without Virt Menu's helper can join with Deskflow, Barrier or Input Leap on them. Virt Menu takes the place of the server."))
+-        if not config["others"]:
+-            p.add_row(label("This is off. VMs with Virt Menu's helper do not need it."))
+-            p.add_row(row(button("Turn on", self.others_on)))
++        if not self.others_ready(p, config, others, "This is off. VMs with Virt Menu's helper do not need it."):
+             return p
+-        if others.get("trouble"):
+-            p.add_row(label("✗  " + others["trouble"], "bad"))
+         known = {u: v for u, v in config["vms"].items() if u.startswith("other:")}
+         for key, v in known.items():
+             on = key in (status.get("vms") or {})
+@@ -346,12 +342,8 @@ class ShareOthersPages:
+         for uuid, name in free:
+             p.add_row(row(button(name, lambda uuid=uuid, name=name: self.square_vm(square, uuid, name)), *([label("chosen for this square, not set up yet", "caution")] if uuid == mine["for"] else [])))
+         p.heading("A computer or VM with Deskflow or Barrier")
+-        if not config["others"]:
+-            p.add_row(label("Another computer joins with the program Deskflow, Barrier or Input Leap on it. Virt Menu takes the place of the server. This is off now."))
+-            p.add_row(row(button("Turn on", self.others_on)))
++        if not self.others_ready(p, config, others, "Another computer joins with the program Deskflow, Barrier or Input Leap on it. Virt Menu takes the place of the server. This is off now."):
+             return p
+-        if others.get("trouble"):
+-            p.add_row(label("✗  " + others["trouble"], "bad"))
+         if others.get("waiting"):
+             p.add_row(label("The one that you allow here takes this square."))
+         else:
+@@ -453,12 +445,20 @@ class ShareOthersPages:
+                 f"The mouse and keyboard no longer go to {name}. The VM itself is not deleted. It stays out until you put it in again or click {ADD_HELPER} for it.")
+         if not self.ask(f"Remove {name} from the grid?", text, "Remove"):
+             return
+-        config = share.load()                   # it can have changed while the question was open
+-        share.remove(config, uuid)
+-        share.save(config)
+-        share.keep_running(__version__)         # the program in the background ends when nothing is left to share with
++        share.take_out(uuid, __version__)
+         self.go("others")
+ 
++    def others_ready(self, p, config, others, off):
++        """Whether Deskflow and Barrier are let in. While they are not, the page p says so with the words in off and offers to turn it on. When they are,
++        it only says what is wrong, if anything is."""
++        if not config["others"]:
++            p.add_row(label(off))
++            p.add_row(row(button("Turn on", self.others_on)))
++            return False
++        if others.get("trouble"):
++            p.add_row(label("✗  " + others["trouble"], "bad"))
++        return True
++
+     def others_on(self):
+         """Turn it on after the person agreed. This opens a port to the network, unlike everything else here, so it says first what that means. The
+         firewall is asked for a hole only when it is on, because that needs the password."""
+diff --git a/virtmenu/share_pages.py b/virtmenu/share_pages.py
+index 16aab7b..b607e28 100644
+--- a/virtmenu/share_pages.py
++++ b/virtmenu/share_pages.py
+@@ -144,14 +144,7 @@ class SharePages:
+                          f"It works after {name} was off once.", Gtk.MessageType.INFO)
+             self.show_in_grid(uuid)
+             return
+-
+-        def is_off():
+-            if helper_missing:
+-                self.root_steps("Putting the helper into the VM", [(["helper-put", uuid, "over"], None)], lambda _out: self.start_afresh(uri, uuid),
+-                                disc=self.by_hand_helper(uri, uuid))
+-            else:
+-                self.start_afresh(uri, uuid)
+-        self.when_off(uri, uuid, is_off, f"Shut it down from inside, then open Mouse and keyboard and click {ADD_HELPER}.")
++        self.finish_picture(uri, uuid, helper_missing, f"open Mouse and keyboard and click {ADD_HELPER}")
+ 
+     def ask_desktop_again(self):
+         config = share.load()
+@@ -161,8 +154,5 @@ class SharePages:
+ 
+     def share_off(self, uri, uuid):
+         """Stop sharing with this VM. Its network card and helper stay, since the picture may use them too."""
+-        config = share.load()
+-        share.remove(config, uuid)
+-        share.save(config)
+-        share.keep_running(__version__)
++        share.take_out(uuid, __version__)
+         self.go(f"share|{uri}|{uuid}")
+diff --git a/virtmenu/typist.py b/virtmenu/typist.py
+index 2f20972..fd95747 100644
+--- a/virtmenu/typist.py
++++ b/virtmenu/typist.py
+@@ -21,7 +21,7 @@ gi.require_version("Gtk", "3.0")
+ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+ 
+ from . import copying, core, share_keys  # noqa: E402
+-from .cards import ask_card
++from .cards import ask_card, yes_or_cancel
+ from .ui import Form, label  # noqa: E402
+ 
+ # ------------------------------------------------ from text to keys
+@@ -282,10 +282,7 @@ class Typist:
+         """Ask before typing. The choices are the same for every VM and text, and what is special about this text is said below them."""
+         uuid, kept = view.desk.uuid, self.app.cfg.get("vm_keyboards", {})
+         dlg = ask_card("Type the copied text", self.app)
+-        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+-        go = dlg.add_button("Type it", Gtk.ResponseType.OK)
+-        go.get_style_context().add_class("suggested-action")
+-        dlg.set_default_response(Gtk.ResponseType.OK)
++        go = yes_or_cancel(dlg, "Type it")
+         form, lines = Form(), text.count("\n") + 1
+         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+         box.add(label(f"Virt Menu presses the keys for the {len(text)} copied characters on the keyboard of {view.title}. Click the field in the VM first."))
+diff --git a/virtmenu/ui.py b/virtmenu/ui.py
+index ebc8a18..69e70e2 100644
+--- a/virtmenu/ui.py
++++ b/virtmenu/ui.py
+@@ -281,12 +281,10 @@ class Form(Gtk.Grid):
+ 
+         def pick():
+             act = Gtk.FileChooserAction.SELECT_FOLDER if folder else Gtk.FileChooserAction.OPEN
+-            from .cards import file_card        # that file needs this one
+-            dlg = file_card(text, self, act)
+-            dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Choose", Gtk.ResponseType.OK)
+-            if dlg.run() == Gtk.ResponseType.OK:
+-                e.set_text(dlg.get_filename() or "")
+-            dlg.destroy()
++            from .cards import choose_path      # that file needs this one
++            found = choose_path(text, self, action=act)
++            if found is not None:
++                e.set_text(found)
+         if browse:
+             box.pack_start(button("Browse…", pick), False, False, 0)
+         self.fields[key] = e.get_text
+@@ -307,6 +305,14 @@ class Form(Gtk.Grid):
+         return {k: self[k] for k in self.fields}
+ 
+ 
++def round_box(cr, x, y, wide, high, r):
++    """The outline of a rectangle with round corners of radius r. It only makes the path. The caller fills it, draws it or cuts off at it."""
++    cr.new_sub_path()
++    for cx, cy, turn in ((x + wide - r, y + r, -0.5), (x + wide - r, y + high - r, 0), (x + r, y + high - r, 0.5), (x + r, y + r, 1)):
++        cr.arc(cx, cy, r, turn * math.pi, (turn + 0.5) * math.pi)
++    cr.close_path()
++
++
+ class Sunken(Gtk.Box):
+     """The frame of every list in the program: an opening cut into the panel, with the list lying a little deeper.
+ 
+@@ -336,12 +342,8 @@ class Sunken(Gtk.Box):
+             return False
+         look.save()
+         look.add_class("floor")                 # where the list lies, inside of the edge
+-        r = min(look.get_property("border-radius", look.get_state()), wide / 2, high / 2)
+         cr.save()
+-        cr.new_sub_path()
+-        for cx, cy, turn in ((x + wide - r, y + r, -0.5), (x + wide - r, y + high - r, 0), (x + r, y + high - r, 0.5), (x + r, y + r, 1)):
+-            cr.arc(cx, cy, r, turn * math.pi, (turn + 0.5) * math.pi)
+-        cr.close_path()
++        round_box(cr, x, y, wide, high, min(look.get_property("border-radius", look.get_state()), wide / 2, high / 2))
+         cr.clip()                               # GTK 3 does not cut children off at round corners by itself
+         Gtk.render_background(look, cr, x, y, wide, high)
+         for w in self.get_children():
+@@ -1005,19 +1007,33 @@ def pretty(xml):
+     return ET.tostring(root, encoding="unicode") + "\n"
+ 
+ 
+-def menu_button(text, items, *classes):
+-    """items: (label, function) pairs, or None for a separator."""
+-    b = Gtk.MenuButton(label=text)
++def make_menu(items, widget=None):
++    """A menu with these entries: (label, function), or (label, function, whether it can be chosen now), or None for a line in between.
++    widget: what the menu belongs to. It lives as long as that, so nobody has to keep it."""
+     m = Gtk.Menu()
+     for it in items:
+-        if it is None:
+-            m.append(Gtk.SeparatorMenuItem())
+-            continue
+-        mi = Gtk.MenuItem(label=it[0])
+-        mi.connect("activate", lambda _w, fn=it[1]: fn())
+-        m.append(mi)
++        w = Gtk.SeparatorMenuItem() if it is None else Gtk.MenuItem(label=it[0], sensitive=it[2] if len(it) > 2 else True)
++        if it:
++            w.connect("activate", lambda _w, fn=it[1]: fn())
++        m.append(w)
+     m.show_all()
+-    b.set_popup(m)
++    if widget:
++        m.attach_to_widget(widget)
++    return m
++
++
++def open_menu(m, event, widget=None, rect=None):
++    """Open a menu at the mouse, or, when a key asked for it and there is no event of the mouse, below rect in the list widget."""
++    if event is not None:
++        m.popup_at_pointer(event)
++    else:
++        m.popup_at_rect(widget.get_bin_window(), rect, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
++
++
++def menu_button(text, items, *classes):
++    """A button that opens a menu. items: see make_menu()."""
++    b = Gtk.MenuButton(label=text)
++    b.set_popup(make_menu(items))
+     for c in classes:
+         b.get_style_context().add_class(c)
+     return b
+diff --git a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+index c63c483..7e9202e 100644
+--- a/virtmenu/vm_pages.py
++++ b/virtmenu/vm_pages.py
+@@ -12,7 +12,7 @@ from gi.repository import GLib, Gtk
+ from . import assistant as ai
+ from . import bootlog, bridge, builder, core, debug, devices, discs, drivers, firmware, gpu, in_vm, made, networks, possible, qemu_line, room, share, sound, virtual_screen
+ from .advice import better, from_records, tip
+-from .cards import ask_card
++from .cards import ask_card, yes_or_cancel
+ from .details import device_keys, kind_of, mib, put_mib, put_part, system_of, take_part, thread_count
+ from .distro import HOST
+ from .draft import OVERVIEW, Draft, driver_tick
+@@ -1306,10 +1306,7 @@ class VmPages:
+         name, plan = v["name"], self.gpu_plans().get(v["uuid"]) if uri == gpu.URI else None
+         dlg = ask_card(f"Delete {name}?", self)
+         dlg.set_default_size(620, -1)
+-        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+-        yes = dlg.add_button("Delete", Gtk.ResponseType.OK)
+-        yes.get_style_context().add_class("destructive-action")
+-        dlg.set_default_response(Gtk.ResponseType.CANCEL)
++        yes = yes_or_cancel(dlg, "Delete", "destructive-action", Gtk.ResponseType.CANCEL)
+         box = dlg.get_content_area()
+         box.set_spacing(8)
+ 
+diff --git a/virtmenu/wall_board.py b/virtmenu/wall_board.py
+index e28901a..f1694ab 100644
+--- a/virtmenu/wall_board.py
++++ b/virtmenu/wall_board.py
+@@ -15,6 +15,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+ 
+ from . import own_monitors, wall  # noqa: E402
+ from .look import highlight  # noqa: E402
++from .ui import round_box  # noqa: E402
+ 
+ TALL, LEAST = 460, 300                          # the desk's height: at most, and at least, in units of the window
+ SIDE = 0.2                                      # the part of the width that the monitors beside the desk get
+@@ -60,11 +61,7 @@ class Drawing(Gtk.DrawingArea):
+     def box(self, cr, at, fill, frame=None, thick=1, dashes=()):
+         """One rounded rectangle. fill, frame: colours with four numbers."""
+         x, y, w, h = at
+-        r = min(8, w / 6, h / 6)
+-        cr.new_sub_path()
+-        for cx, cy, turn in ((x + w - r, y + r, -1), (x + w - r, y + h - r, 0), (x + r, y + h - r, 1), (x + r, y + r, 2)):
+-            cr.arc(cx, cy, r, turn * math.pi / 2, (turn + 1) * math.pi / 2)
+-        cr.close_path()
++        round_box(cr, x, y, w, h, min(8, w / 6, h / 6))
+         cr.set_source_rgba(*fill)
+         cr.fill_preserve()
+         cr.set_source_rgba(*(frame or fill))

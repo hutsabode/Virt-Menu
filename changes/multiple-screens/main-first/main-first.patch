@@ -1,0 +1,261 @@
+diff --git a/README.md b/README.md
+index 529d105..1c9518c 100644
+--- a/README.md
++++ b/README.md
+@@ -277,9 +277,10 @@ It has no paid signature, so Windows may warn about it.
+   and All Shot uses it too. VMs that don't need it don't get it.
+ - **Mouse and keyboard:** click the picture and type. Scroll Lock locks the mouse into the VM
+   for games, and releases it.
+-- **A VM with several screens:** the window shows all of them in one picture, up to eight, placed as they stand on the VM's desktop.
+-  The button beside **Full screen**, which says **All screens** at first, lets you pick one screen, which then fills the window. **Full screen**
+-  or F11 enlarges what you see, one screen or all of them, and you can also change to another one there. The VM's virtual screen, which SPICE and VNC show, is one of them when the desktop in the VM uses it.
++- **A VM with several screens:** the window opens with the VM's main screen, the one with the task bar or panel.
++  The button beside **Full screen** lets you pick another one, which then fills the window, or **All screens**: one picture of all of them,
++  up to eight, placed as they stand on the VM's desktop. **Full screen** or F11 enlarges what you see, and you can also change to another
++  one there. **All screens** is stretched over the whole monitor then, and the mouse still lands where you point. A single screen keeps its proportions. The VM's virtual screen, which SPICE and VNC show, is one of them when the desktop in the VM uses it.
+   The VM's main screen is always Screen 1. The same button makes another one the main one,
+   where the desktop has its panel and opens new windows. That changes the display settings in the VM, which keeps them. GNOME asks there whether to keep the change.
+   The helper in the VM has to be 2.5.0 or newer: press **Set up again** under **Direct GPU Access** once.
+diff --git a/tests/test_monitors.py b/tests/test_monitors.py
+index 64dcb98..22b89ae 100644
+--- a/tests/test_monitors.py
++++ b/tests/test_monitors.py
+@@ -9,7 +9,7 @@ import time
+ import pytest
+ 
+ from virtmenu import link
+-from virtmenu.arrange import arrange, nearest, numbered
++from virtmenu.arrange import MAIN_SCREEN, arrange, fit, nearest, numbered, picked
+ from virtmenu.picture_memory import FRAMES, GUEST, MAGIC, SPLIT, Memory
+ 
+ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+@@ -174,3 +174,16 @@ def test_which_monitor_is_the_main_one(tmp_path):
+ def test_the_main_monitor_is_screen_1():
+     assert numbered(3, 3) == [2, 0, 1] and numbered(3, 1) == [0, 1, 2]
+     assert numbered(2, 0) == [0, 1] and numbered(1, 5) == [0]       # not known, or gone
++
++
++def test_a_vm_opens_on_its_main_screen_and_all_must_be_picked():
++    assert picked(MAIN_SCREEN, 3, 3) == 2 and picked(MAIN_SCREEN, 3, 1) == 0
++    assert picked(MAIN_SCREEN, 0, 0) == 0 and picked(MAIN_SCREEN, 2, 0) == 0        # nothing known yet, or an older helper
++    assert picked(None, 3, 3) is None and picked(1, 3, 3) == 1
++    assert picked(2, 2, 2) == 1                                                     # that monitor is gone: the main one, not all
++
++
++def test_all_screens_fill_the_monitor_only_when_stretched():
++    two, whole = [(0, 0, 100, 100), (100, 0, 100, 50)], (200, 100)
++    assert fit(two, whole, (400, 400), False) == [(0, 100, 200, 200), (200, 100, 200, 100)]     # in the middle, in proportion
++    assert fit(two, whole, (400, 400), True) == [(0, 0, 200, 400), (200, 0, 200, 200)]          # from edge to edge
+diff --git a/virtmenu/arrange.py b/virtmenu/arrange.py
+index 4bd0d91..d6d654b 100644
+--- a/virtmenu/arrange.py
++++ b/virtmenu/arrange.py
+@@ -36,6 +36,34 @@ def numbered(count, main):
+     return first + [i for i in range(count) if i not in first]
+ 
+ 
++MAIN_SCREEN = "main"      # a choice that follows the VM's main screen, wherever the desktop has it
++
++
++def picked(choice, count, main):
++    """The one monitor to show, from 0, or None for all of them in one picture.
++
++    choice: MAIN_SCREEN, the number of a monitor from 0, or None for all. main: from 1, 0: not known.
++    A monitor that is gone gives way to the main screen and not to all of them, because the person sees all only after picking that.
++    """
++    if choice is None or choice != MAIN_SCREEN and choice < count:
++        return choice
++    return numbered(max(count, 1), main)[0]
++
++
++def fit(places, whole, area, stretch):
++    """Bring the places from arrange() into an area of the window. Returns [(x, y, width, height)] in the area's own units.
++
++    Normally the picture keeps its proportions and stands in the middle, so one scale serves both directions.
++    With stretch it fills the area to all four edges, so across and down each get a scale of their own. The mouse needs no
++    correction for that: it is worked out from these same places, also separately across and down.
++    """
++    across, down = area[0] / whole[0], area[1] / whole[1]
++    if not stretch:
++        across = down = min(across, down)
++    left, top = (area[0] - whole[0] * across) / 2, (area[1] - whole[1] * down) / 2      # both 0 when stretched
++    return [(left + x * across, top + y * down, w * across, h * down) for x, y, w, h in places]
++
++
+ def nearest(places, x, y):
+     """The number of the place that holds this point, or that is closest to it."""
+     def away(r):
+diff --git a/virtmenu/glass.py b/virtmenu/glass.py
+index 0af69e7..88c0098 100644
+--- a/virtmenu/glass.py
++++ b/virtmenu/glass.py
+@@ -6,7 +6,7 @@ import cairo
+ from gi.repository import Gdk, Gtk
+ from OpenGL import GL
+ 
+-from .arrange import arrange, nearest
++from .arrange import arrange, fit, nearest
+ from .debug import log
+ from .displays import HoldKeys
+ from .picture_memory import BUTTON, CURSOR_PIXELS, MOVE_BY, MOVE_TO, READING, WHEEL
+@@ -134,9 +134,16 @@ class Glass(Gtk.GLArea):
+         if not w or not h:
+             return []
+         a = self.get_allocation()
+-        k = min(a.width / w, a.height / h)
+-        left, top = (a.width - w * k) / 2, (a.height - h * k) / 2
+-        return [(head, left + x * k, top + y * k, pw * k, ph * k) for (head, _s), (x, y, pw, ph) in zip(shown, places)]
++        # Several screens together rarely have the shape of the monitor here, so full screen would leave wide empty bars. They are
++        # stretched over them. A single screen keeps its proportions, because it nearly fits and would only look distorted.
++        placed = fit(places, (w, h), (a.width, a.height), len(shown) > 1 and self._full_screen())
++        return [(head, *place) for (head, _s), place in zip(shown, placed)]
++
++    def _full_screen(self):
++        """Whether the window around this area is full screen now. The window itself is asked, instead of keeping a note of it here,
++        so that it is also right for a picture that connects again meanwhile, and when the desktop ends full screen by itself."""
++        win = self.get_toplevel().get_window()
++        return bool(win and win.get_state() & Gdk.WindowState.FULLSCREEN)
+ 
+     def _upload(self, m, d, state):
+         _beat, w, h, _slots, _seq, latest, _fault = state
+@@ -191,7 +198,8 @@ class Glass(Gtk.GLArea):
+                 GL.glDisable(GL.GL_SCISSOR_TEST)
+                 continue
+             GL.glBindTexture(GL.GL_TEXTURE_2D, d.textures[0])
+-            small = w * scale < d.size[0] * 0.75    # much smaller than the original: average, or thin lines vanish
++            # Much smaller than the original in either direction: average, or thin lines vanish. Stretched, the two directions differ.
++            small = min(w / d.size[0], h / d.size[1]) * scale < 0.75
+             if small and d.stale_small:
+                 GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+                 d.stale_small = False
+@@ -201,7 +209,7 @@ class Glass(Gtk.GLArea):
+             for head, x, y, w, h in view:
+                 d = self.drawn.get(head)
+                 if d and d.state:
+-                    self._draw_pointer(a, head.memory, d, x, y, w / d.size[0])
++                    self._draw_pointer(a, head.memory, d, x, y, w / d.size[0], h / d.size[1])
+         return True
+ 
+     def _quad(self, a, x, y, w, h, solid):
+@@ -209,7 +217,9 @@ class Glass(Gtk.GLArea):
+         GL.glUniform1f(self.solid, solid)
+         GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+ 
+-    def _draw_pointer(self, a, m, d, x, y, k):
++    def _draw_pointer(self, a, m, d, x, y, across, down):
++        """The VM's pointer, while the mouse belongs to the VM. across and down: how much its screen is enlarged in each direction,
++        so that the tip points at the right place in a stretched picture, too."""
+         seq, visible, cx, cy, hx, hy, w, h = m.cursor()
+         if not visible or not w or seq & 1:
+             return
+@@ -221,7 +231,7 @@ class Glass(Gtk.GLArea):
+             d.pointer = seq
+         GL.glEnable(GL.GL_BLEND)
+         GL.glBlendFunc(GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+-        self._quad(a, x + (cx - hx) * k, y + (cy - hy) * k, w * k, h * k, 0.0)
++        self._quad(a, x + (cx - hx) * across, y + (cy - hy) * down, w * across, h * down, 0.0)
+         GL.glDisable(GL.GL_BLEND)
+ 
+     def _show_shape(self, again=False, at=None):
+diff --git a/virtmenu/picture.py b/virtmenu/picture.py
+index 928039a..0f0fae9 100644
+--- a/virtmenu/picture.py
++++ b/virtmenu/picture.py
+@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
+ import cairo
+ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+ 
+-from .arrange import arrange, numbered
++from .arrange import MAIN_SCREEN, arrange, numbered, picked
+ from .bootlog_pages import F_NAMES
+ from .debug import log
+ from .displays import FIT, Beside
+@@ -60,7 +60,8 @@ class PicturePane(Beside):
+         self.path, self.bytes, self.stats_at = path, size, time.monotonic()
+         self.link = LinkMemory(*link) if link else None      # for a VM that cannot use the shared memory
+         self.main = Head(0, Memory(path, size))
+-        self.heads, self.division, self.alone = [self.main], None, None      # alone: the number of the one monitor to show, or None
++        self.heads, self.division = [self.main], None
++        self.choice = MAIN_SCREEN               # what the person wants to see, see picked(). At first the screen with the task bar or panel
+         log.info("Direct GPU Access: opened %s, %d MiB", path, self.memory.size >> 20)
+         self.helper, self.get_sound = helper, sound
+         self.lit, self.lit_at, self.dark_since = False, 0.0, None
+@@ -108,6 +109,12 @@ class PicturePane(Beside):
+         over.add_overlay(line)
+         self.talk(talk)
+ 
++    @property
++    def alone(self):
++        """The number of the one monitor to show, from 0, or None for all of them. Worked out afresh each time, because the VM can
++        make another monitor its main one, or lose one, at any moment."""
++        return picked(self.choice, self.monitors[0], self.chief)
++
+     @property
+     def memory(self):
+         """The first monitor's, which also takes the mouse and the keyboard for all of them."""
+@@ -195,7 +202,8 @@ class PicturePane(Beside):
+         seen, chief = self.memory.monitors(), self.memory.main()
+         if (seen, chief) != (self.monitors, self.chief):
+             self.monitors, self.chief = seen, chief
+-            log.info("Direct GPU Access: monitor %d of %d", seen[1] + 1, seen[0])
++            log.info("Direct GPU Access: monitor %d of %d, main one %s", seen[1] + 1, seen[0], chief or "not known")
++            self._choose()                      # the main one may be another one now
+             if self.on_monitors:
+                 self.on_monitors()
+ 
+@@ -249,12 +257,17 @@ class PicturePane(Beside):
+             h.memory.close()
+ 
+     def _choose(self):
+-        """The one monitor that was picked, or all. All as well when that one went away."""
+-        self.area.show_heads([h for h in self.heads if h.index == self.alone] or self.heads)
++        """Give the picture area the one monitor to show, or all of them.
++
++        A further monitor can take a second or two to connect, and an older helper sends only one, always as the first. So the first one
++        stands in when the wanted one is not here: all of them would be a picture that nobody asked for."""
++        alone = self.alone
++        self.area.show_heads(self.heads if alone is None else [h for h in self.heads if h.index == alone] or self.heads[:1])
+ 
+     def show_only(self, index=None):
+-        """One monitor, or with None all of them in one picture."""
+-        self.alone = index
++        """One monitor, or with None all of them in one picture. Whoever picks the main screen stays with the main screen, so the
++        picture follows when the VM makes another one its main screen."""
++        self.choice = MAIN_SCREEN if index is not None and index == self.order()[0] else index
+         self._choose()
+         if self.memory.state():
+             self.ask(time.monotonic())
+@@ -296,7 +309,8 @@ class PicturePane(Beside):
+             self.grab()
+ 
+     def _say_missing(self, s, alive, now):
+-        """A line at the lower edge when a monitor that was asked for does not come."""
++        """A line at the lower edge when a monitor that was asked for does not come. It speaks only of monitors that are to be seen
++        now: with one screen picked, trouble with another one would only be in the way."""
+         count, text = self.monitors[0], ""
+         if alive and not self.waiting.get_visible():
+             if not self.memory.can_all():
+@@ -306,7 +320,10 @@ class PicturePane(Beside):
+                 here, wrong = {h.index: h for h in self.heads}, None
+                 if count <= len(here):
+                     self.short_since = now
++                alone = self.alone
+                 for n, i in enumerate(self.order()[:HEADS], 1):
++                    if alone not in (None, i):
++                        continue
+                     h, state = here.get(i), here[i].memory.state() if i in here else None
+                     if not h:
+                         wrong = "away" if now - self.short_since > 6 else None
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index fa28764..b1a57f9 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -83,7 +83,7 @@ class ScreenView(Gtk.Box):
+ 
+     def _monitors_seen(self):
+         menu, first, names = Gtk.Menu(), None, self.screens()
+-        now = self.pane.alone if self.pane.alone in dict(names) else None
++        now = self.pane.alone                   # the main screen, until something else is picked
+         self.which_text.set_text(dict(names)[now])
+         for i, name in names:
+             item = Gtk.RadioMenuItem.new_with_label_from_widget(first, name)

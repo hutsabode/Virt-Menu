@@ -1,0 +1,305 @@
+diff --git a/README.md b/README.md
+index 1b43dac..9f486f8 100644
+--- a/README.md
++++ b/README.md
+@@ -441,7 +441,7 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   your monitors. Putting the monitor in place is enough: a VM with the helper then gets its square under *All VMs*, *Input* by itself. The delay and
+   double tap chosen there don't count between these monitors. *Super+Shift+Escape* always brings the mouse back. A tick box on the page turns it off.
+ - Two steps: when a monitor at a VM's card has no place yet, both pages first ask where your monitors stand. Each one says which graphics card it is on, and *Show a number on each monitor* puts a
+-  large number on every one for a few seconds. *Next* leads to the screens. The places are kept, so the first step only comes again for a monitor that is new. *Back to step 1* is always there.
++  large number on every one for a few seconds. *Next* leads to the screens. The places are kept, so the first step only comes again for a monitor that is new. *Move the monitors* goes back to it, on the page, in the menu beside *Full screen* and in the bar of the arranged screens.
+ - Cards for VMs: the first step lists every graphics card that is hidden from this computer or that a VM has, with what is known about its monitors and what is missing. Each gets a monitor to
+   drag even while its VM is off. A monitor with cables to both this computer and a VM's card is there once. If you have two of the same kind, click it and press *There are two of this kind*.
+ - *Make it the main screen* on a VM's own monitor moves its taskbar there. If the mouse doesn't go to a monitor, a click on that monitor says why.
+diff --git a/tests/test_own_screen.py b/tests/test_own_screen.py
+index 9383b08..ccef7a2 100644
+--- a/tests/test_own_screen.py
++++ b/tests/test_own_screen.py
+@@ -54,3 +54,47 @@ def test_nothing_is_shown_while_the_place_is_unknown(own):
+     assert s.state(20) is None
+     with pytest.raises(OSError):
+         s.state(20 + lend.PATIENCE + 1)
++
++
++def test_a_second_picture_stays_on_the_monitor(monkeypatch):
++    """The loan before it says GIVE as its last word. When that came after the new one's TAKE, the VM took the window away again and showed its own desktop."""
++    import struct
++    import threading
++    said, slow = [], threading.Event()
++
++    class Wire:
++        def sendall(self, data):
++            if len(data) == 16:
++                kind = struct.unpack("<4I", data)[0] & 255
++                if kind == lend.GIVE and lend.TAKE in said:
++                    slow.wait(0.3)              # the old one is late, as when it was just sending a large picture
++                said.append(kind)
++
++    class Still:
++        """A picture that never changes."""
++        def state(self, _now): return 1, 4, 4, id_of
++        def screens(self): return 0, None
++        def pointer(self): return (1, 0, 0, 0, 0, 0, 0, 0), lambda: b""
++        def times(self): return {}
++        def close(self): pass
++    import ctypes
++    room = (ctypes.c_char * 64)()
++    id_of = ctypes.addressof(room)
++    g = lend.Guest(Wire(), "test", lambda: None)
++    over = []
++    first = g.lend(0, Still, over.append)
++    until(lambda: lend.NOW in said)
++    second = g.lend(0, Still, over.append)
++    until(lambda: said.count(lend.NOW) == 2)
++    assert first.over.is_set() and second.on and g.loans[0] is second
++    assert [k for k in said if k in (lend.TAKE, lend.GIVE)] == [lend.TAKE, lend.GIVE, lend.TAKE]
++    second.stop()
++    assert second.over.wait(3) and said[-1] == lend.GIVE and not g.loans
++
++
++def until(what):
++    import time
++    end = time.monotonic() + 5
++    while not what():
++        assert time.monotonic() < end
++        time.sleep(0.005)
+diff --git a/virtmenu/lend.py b/virtmenu/lend.py
+index 40dd2c8..83539be 100644
+--- a/virtmenu/lend.py
++++ b/virtmenu/lend.py
+@@ -368,18 +368,21 @@ class FromVnc:
+ 
+ # ---- the way to the VM that lends ----
+ 
++TURN = 8                                        # seconds that a loan waits for the one before it on the same monitor
++
++
+ class Loan:
+     """One monitor that shows something else."""
+     only_picture = False                        # whether the mouse and keys on this monitor are left alone, see LendPages.lend_now()
+ 
+-    def __init__(self, guest, monitor, source, ended, title=""):
+-        """title: what is shown where, for the report. source: a function that makes the picture's source. It can take seconds, so it runs in this loan's thread. ended(why): called once, from that thread.
++    def __init__(self, guest, monitor, source, ended, title="", before=None):
++        """before: the loan that had this monitor until now, and may still be ending. title: what is shown where, for the report. source: a function that makes the picture's source. It can take seconds, so it runs in this loan's thread. ended(why): called once, from that thread.
+         why is "" when the monitor was given back on purpose, here or in the VM."""
+         self.guest, self.monitor, self.ended = guest, monitor, ended
+         self.on, self.why, self.source, self.flying = True, "", None, 0
+         self.pictures, self.times = 0, Times(title or f"Monitor {monitor + 1} of the VM at {guest.address}")
+         self.sent_at, self.over = collections.deque(), threading.Event()
+-        threading.Thread(target=self._run, args=(source,), daemon=True, name="lend").start()
++        threading.Thread(target=self._run, args=(source, before), daemon=True, name="lend").start()
+ 
+     def stop(self, why=""):
+         self.why, self.on = self.why or why, False
+@@ -416,7 +419,11 @@ class Loan:
+             except OSError:
+                 pass                            # the picture has just ended, which the other thread notices
+ 
+-    def _run(self, source):
++    def _run(self, source, before=None):
++        # The last word of the one before is GIVE, which takes the window off the monitor. If it came after this one's TAKE, the VM would show its own desktop from then on, while
++        # everything here looks as if the monitor were lent. So that one finishes first. Not for ever, because it can hang in a VM that takes nothing any more
++        if before:
++            before.over.wait(TURN)
+         try:
+             self.source = source()
+             self._send()
+@@ -425,8 +432,8 @@ class Loan:
+             self.why = self.why or str(e)
+         self.on = False
+         log.info("Lending ended. %s", self.times.text())
++        self.guest.say(GIVE, self.monitor)      # before the monitor counts as free, or a new loan could begin in between without knowing of this one
+         self.guest.loans.pop(self.monitor, None) if self.guest.loans.get(self.monitor) is self else None
+-        self.guest.say(GIVE, self.monitor)
+         if self.source:
+             self.source.close()
+         self.over.set()
+@@ -539,7 +546,7 @@ class Guest:
+         old = self.loans.pop(monitor, None)
+         if old:
+             old.stop()
+-        loan = self.loans[monitor] = Loan(self, monitor, source, ended, title)
++        loan = self.loans[monitor] = Loan(self, monitor, source, ended, title, old)
+         return loan
+ 
+     def run(self):
+diff --git a/virtmenu/lend_pages.py b/virtmenu/lend_pages.py
+index 1d4f132..6642803 100644
+--- a/virtmenu/lend_pages.py
++++ b/virtmenu/lend_pages.py
+@@ -32,10 +32,20 @@ class LendPages:
+     lender = None                               # lend.Lender, once somebody has opened the page. Before that nothing listens
+     lent = {}                                   # (uuid of the VM, monitor from 0): (what is shown, lend.Loan)
+ 
++    lent_over = {}                              # {(uuid, monitor from 0): why the last loan there ended, "" when it was on purpose}
++
++    def lent_said(self, uuid, n):
++        """What became of a screen that was put on this monitor, as sentences for the arrangement page. Whether the VM has really drawn it is known only from its answers."""
++        what, loan = self.lent.get((uuid, n), (None, None))
++        if not loan:
++            why = self.lent_over.get((uuid, n))
++            return f"The last picture there ended: {why}" if why else ""
++        return "It shows there now." if loan.pictures else "The picture is on its way, but the VM hasn't said yet that it drew it."
++
+     def start_lending(self):
+         """Begin to listen for the helpers. They call within a second."""
+         if not self.lender:
+-            self.lent = {}
++            self.lent, self.lent_over = {}, {}
+             self.lender = lend.Lender(gpu.LINK_WAYS[gpu.link_way()] + "1")
+             GLib.timeout_add_seconds(1, self.watch_lending)
+ 
+@@ -141,15 +151,17 @@ class LendPages:
+ 
+         def ended(why):                         # comes from the loan's own thread
+             def tell():
+-                if self.lent.get(key, (None, None))[1] is loan:
++                if self.lent.get(key, (None, None))[1] is loan:     # otherwise something else shows there already, and the monitor is not its own again
+                     del self.lent[key]
+-                self.say(f"Monitor {n + 1} is {name}'s own again" + (f": {why}" if why else ""))
++                    self.lent_over[key] = why
++                    self.say(f"Monitor {n + 1} is {name}'s own again" + (f": {why}" if why else ""))
+                 return False
+             GLib.idle_add(tell)
+         loan = guest.lend(n, source, ended, f"Monitor {n + 1} of {name} shows {shown}")
+         # The VM has only one mouse pointer. If a move here went on to the screen that is shown, the pointer would jump there, away from the hand
+         loan.only_picture = what == uuid
+         self.lent[key] = what, loan
++        self.lent_over.pop(key, None)
+         log.info("Lending: monitor %d of %s shows %s", n + 1, name, shown)
+         self.say(f"Monitor {n + 1} of {name} shows {shown}")
+         return loan
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 96987ee..949be51 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -167,7 +167,8 @@ class ScreenButtons(Gtk.Box):
+         return [("Full screen on one monitor", lambda: self.keep(None), way is None),
+                 ("Full screen as if the VM ran on this computer", lambda: self.keep(like_here.WAY), way == like_here.WAY),
+                 ("Choose where each screen goes…", lambda: self.app.go(f"spread|{self.uri}|{self.uuid}"), isinstance(way, dict)),
+-                ("Arrange the screens of all VMs…", lambda: self.app.go("wall"))]
++                ("Arrange the screens of all VMs…", lambda: self.app.go("wall")),
++                   ("Move the monitors: where each one stands…", self.app.place_monitors)]
+ 
+     def keep(self, way):
+         """Remember it for the next full screen of this VM. See ScreenView.use_spread() for a VM that runs."""
+@@ -236,7 +237,8 @@ class ScreenView(Gtk.Box):
+         several = [None, ("Full screen on one monitor", lambda: self.use_spread(None), way is None),
+                    ("Full screen as if the VM ran on this computer", lambda: self.use_spread(like_here.WAY), way == like_here.WAY),
+                    ("Choose where each screen goes…", lambda: self.app.go("spread|" + "|".join(self.node.split("|")[1:3])), isinstance(way, dict)),
+-                   ("Arrange the screens of all VMs…", lambda: self.app.go("wall"))] if self.desk else []
++                   ("Arrange the screens of all VMs…", lambda: self.app.go("wall")),
++                   ("Move the monitors: where each one stands…", self.app.place_monitors)] if self.desk else []
+         if not hasattr(self.pane, "show_only"):
+             return [("Screen 1, main", lambda: None, True), *several]
+         now = self.pane.alone                   # the main screen, until something else is picked
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index 767ae4b..fe35d04 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -300,6 +300,13 @@ class WallPages:
+ 
+     # -- the page
+ 
++    place_first = False                         # whether the page begins with the first step, although every monitor has its place already
++
++    def place_monitors(self):
++        """Straight to the first step, from any menu. It comes by itself only when a monitor has no place yet, and people want to change the places later, too."""
++        self.place_first = True
++        self.go("wall")
++
+     def page_wall(self, one=None):
+         """Everything on this page follows what happens outside of it: monitors, display settings, VMs and servers. one: (uri, uuid) for the full screen of this VM only."""
+         if not in_vm.SHOWN_IN:
+@@ -308,13 +315,14 @@ class WallPages:
+         p = Page(f"Full screen of {vm_name}", "First say where your monitors stand, and then which one shows which screen of this VM.") if one else \
+             Page("Arrange all screens", "First say where your monitors stand, and then what each of them shows.")
+         # placing: the first of the two steps shows. This computer can't find out where a monitor at a VM's card stands, so without it the second one would mean little
+-        state = {"found": [], "groups": [], "filling": False, "place": (), "placing": False, "drawn": None}
++        state = {"found": [], "groups": [], "filling": False, "place": (), "placing": self.place_first, "drawn": None}
++        self.place_first = False                # only for the page that place_monitors() opened
+         step = p.add_row(label(""))
+         show = button("Full screen", lambda: whole(), "suggested-action", tip="This VM on all monitors that you chose. F11 ends it") if one else \
+             button("Show", lambda: start(), "suggested-action", tip="Everything in full screen at once. F11 ends it")
+         forward = button("Next: choose the screens", lambda: placed_all(), "suggested-action")
+         numbers = button("Show a number on each monitor", lambda: self.number_monitors(state["found"]), tip="For a few seconds, to see which one is which")
+-        back = button("Back to step 1", lambda: place_again(), tip="Move the monitors to where they stand")
++        back = button("Move the monitors", lambda: place_again(), tip="Back to step 1: where each monitor stands")
+         for w in (show, forward, numbers, back):
+             w.set_no_show_all(True)
+         p.add_row(row(show, forward, back, numbers))            # above the drawing, because in a small window everything below it is out of sight
+@@ -406,10 +414,19 @@ class WallPages:
+                 return "This VM shows here over VNC or SPICE, which bring one screen. So its monitors show the same."
+             return ""
+ 
++        def by_now(key):
++            """Whether what was put on this monitor is there already, because dragging alone shows nothing yet."""
++            m = of(key)
++            if not m or key not in current():
++                return ""
++            on = self.wall.on or (one and (one[1] in self.spread.elsewhere or self.covers_all()))
++            said = self.lent_said(m.owner, m.number) if m.owner else ""
++            return said or ("" if on else "It is not shown yet. Press " + ("Full screen." if one else "Show."))
++
+         def special(key):
+-            """The same with why the mouse doesn't go there, when it doesn't."""
++            """The same with whether it shows, and why the mouse doesn't go there, when it doesn't."""
+             m = of(key)
+-            return " ".join(t for t in (about_it(key), self.mouse_said(m.owner) if m and m.owner and m.where is not None else "") if t)
++            return " ".join(t for t in (by_now(key), about_it(key), self.mouse_said(m.owner) if m and m.owner and m.where is not None else "") if t)
+ 
+         def paint():
+             """Only the small pictures: those of the rows, and on each monitor that of what it shows."""
+@@ -501,7 +518,7 @@ class WallPages:
+             state["drawn"] = first
+             step.set_text("Step 1 of 2: where do your monitors stand? This computer can't know it for those at the graphics cards of VMs. Drag each of them from the right to where it "
+                           "really stands on your desk. Then press Next. You do this only once." if first else
+-                          "Step 2 of 2: drag a screen from below onto a monitor, or click the screen and then the monitor. Then press " + ("Full screen" if one else "Show") + ". F11 ends it.")
++                          "Step 2 of 2: drag a screen from below onto a monitor, or click the screen and then the monitor. Then press " + ("Full screen" if one else "Show") + ". F11 ends it. Move the monitors goes back to step 1.")
+             for w, on in ((show, not first), (back, not first), (forward, first), (numbers, first), (acts, not first), (rows, not first), (about_kinds, not first), (adding, first)):
+                 if w:
+                     w.set_visible(on)
+@@ -552,7 +569,7 @@ class WallPages:
+                 match.get_child().set_line_wrap(True)       # a long name of a VM would otherwise make the page wider than its window, which cuts off everything on the right
+                 match.connect("toggled", matched)
+                 acts.pack_start(match, False, False, 0)
+-                acts.pack_start(row(button("Only one monitor, as at first", only_one), button("Show the monitors' names", self.name_monitors),
++                acts.pack_start(row(button("Only one monitor, as at first", only_one), button("Move the monitors", lambda: place_again()), button("Show the monitors' names", self.name_monitors),
+                                     button("Add a screen…", lambda: self.add_screen(*one), tip="One more screen for this VM, without a cable"),
+                                     button("Arrange the screens of all VMs…", lambda: self.go("wall"), tip="Different VMs on your monitors at the same time")), False, False, 0)
+                 acts.show_all()
+@@ -563,7 +580,7 @@ class WallPages:
+             mouse.get_child().set_line_wrap(True)       # otherwise this one line makes the page wider than a small window
+             mouse.connect("toggled", lambda c: (self.wall_keep({**self.cfg["wall"], "mouse": c.get_active()}), tell(special(desk.chosen))))
+             acts.pack_start(mouse, False, False, 0)
+-            acts.pack_start(row(one_vm(), more(), button("Clear all", lambda: keep({})), button("Show the monitors' names", self.name_monitors)), False, False, 0)
++            acts.pack_start(row(one_vm(), more(), button("Clear all", lambda: keep({})), button("Move the monitors", lambda: place_again()), button("Show the monitors' names", self.name_monitors)), False, False, 0)
+             acts.pack_start(row(entry, button("Save", store), menu_button("Saved arrangements", items if names else [("Nothing is saved yet", lambda: None)])), False, False, 0)
+             acts.show_all()
+ 
+diff --git a/virtmenu/wall_windows.py b/virtmenu/wall_windows.py
+index 2a6d1cb..c9c55b9 100644
+--- a/virtmenu/wall_windows.py
++++ b/virtmenu/wall_windows.py
+@@ -157,7 +157,7 @@ class Bar(Gtk.Window):
+         self.get_style_context().add_class("full-tab")
+         self.name = Gtk.Label(max_width_chars=40, ellipsize=Pango.EllipsizeMode.MIDDLE)
+         box = Gtk.Box(spacing=10, margin=8)
+-        for w in (self.name, button("End (F11)", owner.end, "suggested-action"), button("Back to the arrangement", owner.back)):
++        for w in (self.name, button("End (F11)", owner.end, "suggested-action"), button("Back to the arrangement", owner.back), button("Move the monitors", owner.move)):
+             box.pack_start(w, False, False, 4)
+         self.add(box)
+         box.show_all()
+@@ -271,6 +271,11 @@ class Wall:
+         self.end()
+         self.app.go("wall")
+ 
++    def move(self):
++        """The same, but to its first step."""
++        self.end()
++        self.app.place_monitors()
++
+     # -- while it shows
+ 
+     def again(self):

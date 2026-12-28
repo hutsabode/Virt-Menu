@@ -1,0 +1,910 @@
+diff --git a/README.md b/README.md
+index e3ae1dd..fb90ca4 100644
+--- a/README.md
++++ b/README.md
+@@ -29,6 +29,7 @@ The virtual screen can be turned off, so that the VM uses only its card, and com
+ - Four buttons stay above the menu: **All VMs**, **This VM**, **Networking** and **Computer**. Each has a short tree of its own, one layer deep. Opening a branch closes the others.
+ - **The list of VMs** has the oldest on top and the newest at the bottom. For VMs that were there before Virt Menu 1.23, that order is an
+   estimate from their files. Right-click a VM and pick **Higher in the list** or **Lower in the list** to correct it.
++- **Every list looks and works the same**: it lies in an opening of the panel, a click highlights the whole line, and the buttons for the chosen line are at its right.
+ - **Click a VM** in the list to see its display. A list of its hardware comes up between the list of VMs and the display. It names the real things, with the cards and USB devices of this computer that the VM gets at the top. **Double-click** it, or press Enter, for a screen of its own, with **Display** and **Details** at the top. **Display** has every way to see
+   and use the VM. **Details** has its hardware, passthrough and tools. The menu is the same for every VM. The arrow at the top left goes back to the screen you were on before, step by step, and names it.
+ - **Details** groups the parts by kind: **Disks**, **Network**, **Cards and USB**, **Display and sound** and **Other devices**. Click a group for all its parts on one page, as
+@@ -408,7 +409,8 @@ A note says this for a few seconds each time that full screen starts. The deskto
+ 
+ ## Text and screens
+ 
+-Text is two sizes larger than Ubuntu's, and every colour is worked out from the background behind it, with a contrast of at least 7 to 1.
++Text is two sizes larger than Ubuntu's. All colours are those of your desktop, light or dark, and follow the accent colour that you choose in Ubuntu's settings. Text on a
++page is made lighter or darker where it needs that to stand out, to a contrast of at least 7 to 1. What is highlighted and the main buttons stay as the desktop has them.
+ The window opens where it was, if that monitor is still there. On a monitor with very small dots the text grows by itself.
+ 
+ ## XML
+diff --git a/tests/test_lists.py b/tests/test_lists.py
+new file mode 100644
+index 0000000..01fcb1f
+--- /dev/null
++++ b/tests/test_lists.py
+@@ -0,0 +1,93 @@
++"""Every list has the same frame, the same space in its lines, and is highlighted by a click."""
++import os
++import re
++
++import pytest
++
++gi = pytest.importorskip("gi")
++gi.require_version("Gtk", "3.0")
++from gi.repository import Gtk  # noqa: E402
++
++from virtmenu import look, ui  # noqa: E402
++
++HERE = os.path.dirname(look.__file__)
++needs_screen = pytest.mark.skipif(not Gtk.init_check(None)[0], reason="needs a display, such as xvfb-run")
++DARK = ((1, 1, 1), (0.17, 0.17, 0.17), (0.15, 0.15, 0.15), (0.91, 0.33, 0.13), (1, 1, 1))
++LIGHT = ((0.2, 0.2, 0.2), (0.98, 0.98, 0.98), (1, 1, 1), (0.91, 0.33, 0.13), (1, 1, 1))
++
++
++def test_no_page_makes_a_list_without_the_frame():
++    """A new list has to go through ui.py. These are the ones that need GTK's list itself, and each of them is put in a Sunken by hand."""
++    by_hand = {"usb_panel.py": 1, "vm_pages.py": 1, "menu.py": 1}
++    for name in sorted(os.listdir(HERE)):
++        if name.endswith(".py") and name != "ui.py":
++            with open(os.path.join(HERE, name), encoding="utf-8") as f:
++                text = f.read()
++            assert len(re.findall(r"Gtk\.(?:ListBox|TreeView)\(", text)) == by_hand.get(name, 0), name
++            assert name not in by_hand or "Sunken(" in text, name
++
++
++@pytest.mark.parametrize("colours", (DARK, LIGHT))
++def test_words_stand_out_from_the_floor_of_the_opening(colours):
++    css = look.sheet(*colours)
++    floor = re.search(r"\.sunken\.floor \{[^}]*background-color: (#\w+)", css).group(1)
++    soft = re.search(r"label\.dim-label \{ opacity: 1; color: (#\w+)", css).group(1)
++    assert look.contrast(look.rgb(soft), look.rgb(floor)) >= 6.9
++    assert look.contrast(colours[0], look.rgb(floor)) >= 7
++
++
++def test_the_frame_has_no_colours_of_its_own():
++    """All of them come from the theme, so a theme in other colours gets a frame in those."""
++    red, blue = look.frames((1, 0.9, 0.9), (0.3, 0.05, 0.05), (0.2, 0.03, 0.03)), look.frames((0.9, 0.9, 1), (0.05, 0.05, 0.3), (0.03, 0.03, 0.2))
++    for css, most in ((red, 0), (blue, 2)):
++        for c in map(look.rgb, re.findall(r"#\w{6}", css)):
++            assert c[most] == max(c) and max(c) > min(c)
++
++
++@needs_screen
++@pytest.mark.parametrize("colours", (DARK, LIGHT))
++def test_gtk_understands_the_style(colours):
++    Gtk.CssProvider().load_from_data(look.sheet(*colours).encode())        # raises when anything is wrong
++
++
++@needs_screen
++def test_the_lines_of_all_lists_have_the_same_space():
++    facts = ui.Facts([("Memory", "16 GiB", lambda: None, False), ("Network", "none", None, False)])
++    lines = facts.list.get_children()
++    assert [w.get_activatable() for w in lines] == [True, False]
++    assert {(w.get_child().get_margin_start(), w.get_child().get_margin_top()) for w in lines} == {(ui.SIDE, ui.ABOVE)}
++    table = ui.Table(["Name"], [(["a"], 1)])
++    cell = table.view.get_column(0).get_cells()[0]
++    assert (cell.get_property("xpad"), cell.get_property("ypad")) == (ui.SIDE, ui.ABOVE)
++
++
++@needs_screen
++def test_any_line_can_be_highlighted_also_one_that_opens_nothing():
++    facts = ui.Facts([("Memory", "16 GiB", lambda: None, False), ("Network", "none", None, False)])
++    facts.list.select_row(facts.list.get_row_at_index(1))
++    assert facts.list.get_selected_row().what == "Network"
++
++
++@needs_screen
++def test_the_edge_is_painted_over_a_highlighted_line():
++    """The shadow falls on the list, and the corners show the panel behind it."""
++    css = Gtk.CssProvider()
++    css.load_from_data((look.sheet(*LIGHT) + ".sunken row { background: #0000ff; min-height: 60px; }").encode())
++    screen = Gtk.Window().get_screen()
++    Gtk.StyleContext.add_provider_for_screen(screen, css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
++    try:
++        w = Gtk.OffscreenWindow()
++        facts = ui.Facts([("a", "", None, False)])
++        facts.list.set_selection_mode(Gtk.SelectionMode.NONE)       # GTK highlights the first line as soon as the keyboard is in the list
++        w.add(facts)
++        w.set_default_size(200, 80)
++        w.show_all()
++        while Gtk.events_pending():
++            Gtk.main_iteration()
++        picture = w.get_pixbuf()
++        high, wide = picture.get_height(), picture.get_width()
++        at = lambda x, y: tuple(picture.get_pixels()[y * picture.get_rowstride() + x * picture.get_n_channels() + i] for i in range(3))
++        assert at(wide // 2, high // 2) == (0, 0, 255)
++        assert at(5, high // 2)[2] < 250         # in the shadow of the left edge
++    finally:
++        Gtk.StyleContext.remove_provider_for_screen(screen, css)
+diff --git a/tests/test_look.py b/tests/test_look.py
+index 78c57b0..4c2065b 100644
+--- a/tests/test_look.py
++++ b/tests/test_look.py
+@@ -12,14 +12,14 @@ THEMES = {"dark, brown": ("#eeeeec", "#353535", "#2d2d2d", "#b39169"), "light":
+ @pytest.mark.parametrize("name", THEMES)
+ def test_every_text_stands_out(name):
+     fg, bg, base, mark = map(look.rgb, THEMES[name])
+-    css = look.sheet(fg, bg, base, mark)
++    css = look.sheet(fg, bg, base, mark, (1, 1, 1))
+     for cls in ("good", "bad", "caution"):
+         c = look.rgb(re.search(rf"\.{cls} {{ color: (#\w+)", css)[1])
+         assert min(look.contrast(c, bg), look.contrast(c, base)) >= 6.8
+     gray = look.rgb(re.search(r"label.dim-label {.*?color: (#\w+)", css)[1])
+     assert min(look.contrast(gray, bg), look.contrast(gray, base)) >= 6.8
+-    for back, text in re.findall(r"background-color: (#\w+); color: (#\w+)", css):
+-        assert look.contrast(look.rgb(back), look.rgb(text)) >= 6.8
++    # what is chosen has the desktop's own colours, unchanged
++    assert set(re.findall(r"background-color: (#\w+); color: (#\w+)", css)) == {(THEMES[name][3], "#ffffff")}
+ 
+ 
+ @pytest.mark.parametrize("kind", ("dark", "light"))
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 0c358bd..53c546f 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -64,7 +64,6 @@ button.choice:hover { border-color: @theme_selected_bg_color; }
+ button.choice:checked { border: 2px solid @theme_selected_bg_color; padding: 8px 11px; }
+ checkbutton.framed { background: @theme_base_color; border: 1px solid @borders; border-radius: 8px; padding: 9px 12px; }
+ checkbutton.framed:checked { border: 2px solid @theme_selected_bg_color; padding: 8px 11px; }
+-.facts { border: 1px solid @borders; border-radius: 8px; }
+ """
+ 
+ 
+diff --git a/virtmenu/host_pages.py b/virtmenu/host_pages.py
+index a9e48cd..6d816e0 100644
+--- a/virtmenu/host_pages.py
++++ b/virtmenu/host_pages.py
+@@ -7,7 +7,7 @@ from gi.repository import Gtk
+ 
+ from . import bridge, core, gpu
+ from .graphs import Graphs, host_sampler
+-from .ui import Form, Page, Table, XmlEditor, XmlPage, button, label, row
++from .ui import Form, Page, Table, XmlEditor, XmlPage, beside, button, label, row
+ 
+ 
+ class HostPages:
+@@ -32,9 +32,9 @@ class HostPages:
+         """The computers whose VMs are in the menu, and adding another one. Which fields are shown depends on the type, so that nobody has to guess
+         what to leave empty."""
+         p = Page("Connections", "Manage VMs on this computer, or on another Linux computer over SSH.")
+-        table = p.add_row(Table(["Computer", "Address", "Status"], [
++        table = Table(["Computer", "Address", "Status"], [
+             ((h.label, u, "Connected" if isinstance(self.data.get(u), dict) else self.data.get(u) or "Connecting"), u)
+-            for u, h in self.hosts.items()], height=140))
++            for u, h in self.hosts.items()], height=140)
+ 
+         def remove():
+             u = table.selected
+@@ -43,7 +43,7 @@ class HostPages:
+             elif self.ask(f"Remove {self.hosts[u].label} from the menu?", "Nothing on that computer changes.",
+                               "Remove"):
+                 self.set_connections([x for x in self.cfg["connections"] if x != u])
+-        p.add_row(row(button("Remove", remove)))
++        p.add_row(beside(table, button("Remove", remove)))
+         p.heading("Add a connection")
+         f = p.add_row(Form())
+         kind = f.combo("kind", "Type", [("ssh", "Another computer over SSH"), ("system", "This computer"),
+@@ -191,10 +191,9 @@ class HostPages:
+     def page_pools(self, uri):
+         """All places for disk images. The list comes from the last look at the computer, so it opens at once."""
+         p = Page("Storage", "Places where disk images and ISO files live.")
+-        p.add_row(Table(["Name", "State"], [((n["name"], "active" if n["active"] else "stopped"), n["name"])
+-                                            for n in self.data[uri]["pools"]],
+-                        on_open=lambda n: self.go(f"pool|{uri}|{n}")))
+-        p.add_row(row(button("Add a storage pool", lambda: self.go(f"newpool|{uri}"), "suggested-action")))
++        table = Table(["Name", "State"], [((n["name"], "active" if n["active"] else "stopped"), n["name"]) for n in self.data[uri]["pools"]],
++                      on_open=lambda n: self.go(f"pool|{uri}|{n}"))
++        p.add_row(beside(table, button("Add a storage pool", lambda: self.go(f"newpool|{uri}"), "suggested-action")))
+         return p
+ 
+     def page_pool(self, uri, name):
+@@ -238,7 +237,7 @@ class HostPages:
+             p.add_row(row(button("Edit XML", lambda: self.go(f"poolxml|{uri}|{name}"))))
+             return p
+         p.heading("Volumes")
+-        table = p.add_row(Table(["Name", "Size", "Used", "Format"], rows, height=240))
++        table = Table(["Name", "Size", "Used", "Format"], rows, height=240)
+ 
+         def with_volume(fn):
+             def inner():
+@@ -280,9 +279,9 @@ class HostPages:
+         def show_path(v):
+             Gtk.Clipboard.get_default(self.get_display()).set_text(v.path(), -1)
+             self.say(f"Copied: {v.path()}")
+-        p.add_row(row(button("Copy", with_volume(clone)), button("Resize", with_volume(resize)),
+-                      button("Copy path", with_volume(show_path)), button("Show XML", with_volume(lambda v: volume_xml(v))),
+-                      button("Delete", with_volume(delete), "destructive-action")))
++        p.add_row(beside(table, button("Copy", with_volume(clone)), button("Resize", with_volume(resize)),
++                         button("Copy path", with_volume(show_path)), button("Show XML", with_volume(lambda v: volume_xml(v))),
++                         button("Delete", with_volume(delete), "destructive-action")))
+         def volume_xml(v):
+             dlg = Gtk.Dialog(title="XML of " + v.name(), transient_for=self, modal=True)
+             dlg.set_default_size(760, 480)
+diff --git a/virtmenu/look.py b/virtmenu/look.py
+index 7066753..5372271 100644
+--- a/virtmenu/look.py
++++ b/virtmenu/look.py
+@@ -13,7 +13,7 @@ STEP = 1.5                  # points per text size
+ CHARS = 40                  # how many characters fit on a line of a list in the menu, until the person drags the border
+ LEAST_CHARS = 18            # a list never gets narrower than this, or names could no longer be told apart
+ PAGE = 42                   # the least width of the page in points of its text: less would cut off its buttons and long lines
+-AROUND = 18                 # what a list needs beside its text: the space at both edges
++AROUND = 38                 # what a list needs beside its text: the space in a line at both edges, the frame, and the panel around it
+ # Forty characters as they occur in the names of VMs and devices. Letters differ in width, so the width of a line has to come from an example.
+ SAMPLE = "ubuntu-studio-26.04 NVIDIA GeForce RTX 3"
+ 
+@@ -59,26 +59,61 @@ def highlight(back, least=LEAST):
+     return back, text
+ 
+ 
+-def sheet(fg, bg, base, selected):
+-    """The style sheet for a theme with these colours."""
+-    backs = (bg, base)
+-    said = lambda c, least=LEAST: hexa(readable(rgb(c) if isinstance(c, str) else c, backs, least))
++# How the opening for a list is milled, in pixels: how round its corners are, as a round cutter leaves them, how wide its slanted edge is, and
++# how far the shadow falls on the list. Then how strong that shadow is, in a dark theme and in a light one.
++ROUND, SLANT, REACH = 13, 3, 11
++CAST = {True: 0.85, False: 0.38}
++
++
++def mix(a, b, part):
++    """The colour that lies between a and b. part: 0 for a itself, 1 for b."""
++    return tuple(x + (y - x) * part for x, y in zip(a, b))
++
++
++def frames(fg, bg, base):
++    """The style of every list, see ui.Sunken: an opening milled out of the panel, which is like a sheet of metal.
++
++    Light comes from above, as everywhere in GTK. So the upper edge of the opening is dark and throws a shadow on the list, and the lower
++    edge faces the light and shines. No colour here is Virt Menu's own: the list lies on the theme's colour for lists, and the edge is the
++    theme's panel in more light or less, so that the frame fits every theme."""
+     dark = luminance(bg) < luminance(fg)
+-    good, bad, caution = ("#7fdc9b", "#ff8f8f", "#ffc266") if dark else ("#1b7f3b", "#c01c28", "#9a5b00")
+-    soft = tuple(f + (b - f) * 0.35 for f, b in zip(fg, bg))
+-    off = tuple(f + (b - f) * 0.5 for f, b in zip(fg, bg))
+-    mark, on = map(hexa, highlight(selected))
+-    danger, on_danger = map(hexa, highlight(rgb("#c01c28")))
++    cast, reach, night = CAST[dark], REACH, hexa(mix(bg, (0, 0, 0), 0.9))
++    lit, dim = (fg, base) if dark else ((1, 1, 1), fg)          # what is lighter than the panel in this theme, and what is darker
++    top, middle, low = (mix(bg, (0, 0, 0), 0.7), mix(bg, lit, 0.07), mix(bg, lit, 0.48)) if dark else (mix(bg, dim, 0.58), mix(bg, dim, 0.23), lit)
++    top, middle, low = map(hexa, (top, middle, low))
+     return f"""
++.sunken {{ background-image: linear-gradient(to bottom, {top}, {middle} 35%, {middle} 65%, {low}); border-radius: {ROUND}px; padding: {SLANT}px;
++  border: 1px solid; border-color: alpha({night}, {cast}) alpha({night}, {cast * 0.5}) alpha({low}, 0.4) alpha({night}, {cast * 0.5}); }}
++.sunken.floor {{ background-image: none; background-color: {hexa(base)}; border: none; border-radius: {ROUND - SLANT}px; }}
++.sunken.floor.shadow {{ background-color: transparent; box-shadow: inset 0 {reach // 2}px {reach}px alpha({night}, {cast}),
++  inset {reach // 2}px 0 {reach}px -{reach // 3}px alpha({night}, {cast * 0.7}), inset -{reach // 2}px 0 {reach}px -{reach // 3}px alpha({night}, {cast * 0.5}); }}
++.sunken list, .sunken treeview.view:not(:selected), .sunken scrolledwindow, .sunken viewport {{ background-color: {hexa(base)}; border: none; }}
++.sunken treeview.view header button {{ background-color: {hexa(base)}; background-image: none; border-width: 0 0 1px 0; box-shadow: none; padding: 5px 10px; }}
++"""
++
++
++def sheet(fg, bg, base, selected, chosen, said_so=None):
++    """The style sheet for a theme with these colours. selected, chosen: the theme's background and text for what is chosen. said_so: its
++    colours for good news, bad news and cautions.
++
++    Every colour is the theme's. Text on the page only gets as much lighter or darker as it needs to stand out from what is behind it.
++    What is chosen and the main buttons stay exactly as the desktop has them, because the person wants the desktop's own colours there."""
++    backs = (bg, base)
++    said = lambda c, least=LEAST: hexa(readable(c, backs, least))
++    good, bad, caution = said_so or ((0.06, 0.61, 0.15), (0.78, 0.09, 0.17), (0.98, 0.61, 0.07))     # Ubuntu's, for a theme that names none
++    soft, off = mix(fg, bg, 0.35), mix(fg, bg, 0.5)
++    mark, on = map(hexa, (selected, chosen))
++    return frames(fg, bg, base) + f"""
+ .good {{ color: {said(good)}; }} .bad {{ color: {said(bad)}; }} .caution {{ color: {said(caution)}; }}
+ .dim-label, .subtitle, label.dim-label {{ opacity: 1; color: {said(soft)}; }}
+ window label:disabled, window button:disabled label, dialog button:disabled label {{ opacity: 1; color: {said(off, 4.5)}; }}
+-treeview.view:selected, treeview.view:selected:focus, row:selected, list row:selected label, selection, *:selected {{ background-color: {mark}; color: {on}; }}
+-row:selected .dim-label {{ color: {on}; }}
+-button.suggested-action:not(:disabled) {{ background-image: none; background-color: {mark}; color: {on}; text-shadow: none; }}
+-button.destructive-action:not(:disabled) {{ background-image: none; background-color: {danger}; color: {on_danger}; text-shadow: none; }}
++treeview.view:selected, treeview.view:selected:focus, row:selected, list row:selected, selection, *:selected {{ background-color: {mark}; color: {on}; }}
++list row:selected label {{ background-color: transparent; color: {on}; }}
++row:selected .dim-label, row:selected .good, row:selected .bad, row:selected .caution {{ color: {on}; }}
++list row:selected button label {{ background-color: transparent; }}
++list row:selected button:not(:disabled):not(.suggested-action):not(.destructive-action) label {{ color: {said(fg)}; }}
++list row:selected button:disabled label {{ color: {said(off, 4.5)}; }}
+ @define-color placeholder_text_color {said(off, 4.5)};
+-*:link, button.link, button.link label {{ color: {said("#6cb2ff" if dark else "#1a5fb4")}; }}
+ button.suggested-action:not(:disabled) label, button.destructive-action:not(:disabled) label {{ color: inherit; }}
+ """
+ 
+@@ -240,7 +275,9 @@ class Look:
+         fg = (fg.red, fg.green, fg.blue)
+         dark = luminance(fg) > 0.4
+         bg = named("theme_bg_color", (0.2, 0.2, 0.2) if dark else (0.96, 0.96, 0.96))
+-        now = (fg, bg, named("theme_base_color", bg), named("theme_selected_bg_color", (0.2, 0.5, 0.9)))
++        selected = named("theme_selected_bg_color", (0.2, 0.5, 0.9))
++        news = [named(n, None) for n in ("success_color", "error_color", "warning_color")]
++        now = (fg, bg, named("theme_base_color", bg), selected, named("theme_selected_fg_color", (1.0, 1.0, 1.0)), tuple(news) if all(news) else None)
+         if now == getattr(self, "theme_now", None):
+             return
+         self.theme_now, self.dark = now, dark
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 6867dd9..eeec099 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -10,13 +10,14 @@ from gi.repository import Gdk, GLib, Gtk, Pango
+ from . import core, gpu
+ from .details import KINDS, kind_of
+ from .look import AROUND, LEAST_CHARS, PAGE, lists_width
+-from .ui import Facts, Page, label
++from .ui import ABOVE, SIDE, Facts, Page, Sunken, label
+ 
+ AREAS = [("run", "All VMs", "Every virtual machine, new ones, and remote desktops"),
+          ("vm", "This VM", "The display and the details of one virtual machine"),
+          ("net", "Networking", "Networks, bridges and Wi-Fi for VMs"),
+          ("pc", "Computer", "This computer: passthrough, storage, checks and preferences")]
+ STATE_ICONS = {"running": "media-playback-start-symbolic", "paused": "media-playback-pause-symbolic"}
++GAP = 6                     # the panel around the buttons and the lists of the menu, in pixels
+ OFF_ICON = "media-playback-stop-symbolic"
+ # Pages that are part of a VM's hardware list, and what they are called there.
+ IN_LIST = {"overview": "overview", "cpu": "cpu", "memory": "memory", "boot": "boot", "hardware": "overview", "xml": "overview"}
+@@ -56,7 +57,7 @@ def lean_tree(store, headed=False):
+     tree = Gtk.TreeView(model=store, headers_visible=False, enable_search=True)
+     tree.set_search_column(1)
+     tree.get_style_context().add_class("menu-tree")
+-    text = Gtk.CellRendererText(xpad=6, ypad=4, yalign=0, wrap_mode=Pango.WrapMode.WORD_CHAR, wrap_width=100)
++    text = Gtk.CellRendererText(xpad=SIDE, ypad=ABOVE, yalign=0, wrap_mode=Pango.WrapMode.WORD_CHAR, wrap_width=100)
+     # A fixed column, or the longest name would decide how narrow the tree can become.
+     col = Gtk.TreeViewColumn()
+     col.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
+@@ -106,7 +107,7 @@ class Menu:
+     def make_tabs(self):
+         """The buttons above the tree. They stay in the same place on every screen."""
+         self.last, self.tabs = {}, {}
+-        grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=True, row_spacing=4, column_spacing=4, margin=6)
++        grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=True, row_spacing=4, column_spacing=4, margin=GAP)
+         first = None
+         for i, (area, text, tip) in enumerate(AREAS):
+             b = Gtk.RadioButton(label=text, draw_indicator=False, tooltip_text=tip)        # words only: icons made the whole menu wider
+@@ -401,20 +402,22 @@ class Menu:
+         VM keeps its place when another one is chosen."""
+         self.parts = Gtk.ListStore(str, str, str)           # id, label, icon, like the tree's store
+         view = self.parts_view = lean_tree(self.parts, headed=True)
+-        # Its rows are buttons that open a page. None of them stays chosen, because the page that is open is the VM's display.
+-        view.get_selection().set_mode(Gtk.SelectionMode.NONE)
++        # Its rows are buttons that open a page. A click highlights the line, as in every list. It does not stay so for the next time,
++        # see rebuild_parts(), because the page that is open then is the VM's display.
+         view.set_activate_on_single_click(True)
+         view.connect("row-activated", lambda _v, path, _c: GLib.idle_add(lambda node: self.go(node) and False, self.parts[path][0]))
+         view.get_accessible().set_name("Hardware of the VM")
+-        self.parts_box, rolling = (Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True) for _ in range(2))
+-        self.parts_box.add(view)
++        scrolls = [Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True) for _ in range(2)]
++        # Each lies in an opening of its own, with some of the panel around it, as wide as around the buttons above.
++        self.parts_box, self.list_box = (Sunken(s, margin=GAP) for s in scrolls)
++        scrolls[0].add(view)
++        scrolls[1].add(self.tree)
+         self.parts_box.set_no_show_all(True)
+-        view.show()
+-        rolling.add(self.tree)
+-        self.list_box = rolling
++        for w in (scrolls[0], view):
++            w.show()                            # show_all() does not reach them while the box is hidden
+         self.lists = Gtk.Box(homogeneous=True)     # both have the same width
+         self.lists.pack_start(self.parts_box, True, True, 0)
+-        self.lists.pack_start(rolling, True, True, 0)
++        self.lists.pack_start(self.list_box, True, True, 0)
+         return self.lists
+ 
+     def rebuild_parts(self):
+@@ -428,6 +431,7 @@ class Menu:
+                 self.parts.append(x)
+         if bool(want) != self.parts_box.get_visible():
+             self.parts_box.set_visible(bool(want))
++            self.parts_view.get_selection().unselect_all()
+             self.fit_side()
+ 
+     def fit_side(self, *_):
+@@ -466,7 +470,7 @@ class Menu:
+     def fit_lists(self):
+         """The least width of both lists. Without one, a small window or a dragged border would leave the names a few letters."""
+         for box in (self.parts_box, self.list_box):
+-            box.set_size_request(self.side_width(LEAST_CHARS) // self.lists_shown(), -1)
++            box.set_size_request(self.side_width(LEAST_CHARS) // self.lists_shown() - 2 * GAP, -1)     # GTK adds the panel around it
+ 
+     def rebuild_tree(self):
+         """Bring the tree in line with the data, keeping what is open and selected."""
+diff --git a/virtmenu/networks.py b/virtmenu/networks.py
+index ed997aa..4dc914d 100644
+--- a/virtmenu/networks.py
++++ b/virtmenu/networks.py
+@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
+ from gi.repository import GLib, Gtk, Pango
+ 
+ from . import bridge, compare, core, gpu, net_change, patient, wifi
+-from .ui import Form, Page, Table, button, label, pretty, row
++from .ui import Form, Lines, Page, Table, add_line, beside, button, label, pretty, row
+ 
+ MODES = [("nat", "NAT: internet through this computer"), ("isolated", "Isolated: only VMs and this computer"), ("bridge", "Bridge: join your home network"),
+          ("route", "Routed: through routing"), ("open", "Open: routed, no firewall rules"), ("hostdev", "SR-IOV: part of a network card")]
+@@ -51,12 +51,9 @@ class NetworkPanel(Gtk.Box):
+         super().__init__(spacing=18)
+         self.app, self.uri, self.use, self.changed, self.alive, self.shape = app, uri, use, changed, True, None
+         self.connect("destroy", lambda *_: setattr(self, "alive", False))
+-        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.START)
+-        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+-        self.list.get_style_context().add_class("framed")
++        lines = Lines(name="Networks")
++        self.list = lines.list
+         self.list.connect("row-selected", lambda _l, r: r and self.show(r.key))
+-        left.pack_start(self.list, False, False, 0)
+-        self.bar = Gtk.Box(spacing=6)
+         self.tools = {}
+         for key, icon, tip, fn in (("add", "list-add-symbolic", "Create a network", lambda: self.pick("new")), ("start", "media-playback-start-symbolic", "Start this network", self.start),
+                                    ("stop", "media-playback-stop-symbolic", "Stop this network", self.stop), ("remove", "user-trash-symbolic", "Remove this network", self.remove)):
+@@ -64,9 +61,9 @@ class NetworkPanel(Gtk.Box):
+             b.set_tooltip_text(tip)
+             b.get_accessible().set_name(tip)
+             b.connect("clicked", lambda _b, fn=fn: fn())
+-            self.bar.pack_start(b, False, False, 0)
+             self.tools[key] = b
+-        left.pack_start(self.bar, False, False, 0)
++        left = beside(lines, *self.tools.values())
++        left.set_valign(Gtk.Align.START)        # the frame ends below the last network, however long the page beside it is
+         self.pack_start(left, False, False, 0)
+         self.side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+         self.pack_start(self.side, True, True, 0)
+@@ -99,17 +96,14 @@ class NetworkPanel(Gtk.Box):
+         if want and want != "new" and want not in [k for k, *_ in items]:
+             want = ""
+         for key, name, state in items:
+-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin=8)
++            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+             top = label(name)
+             top.set_line_wrap(False)
+             top.set_ellipsize(Pango.EllipsizeMode.END)
+             top.set_max_width_chars(18)
+             box.pack_start(top, False, False, 0)
+             box.pack_start(label(state, "dim-label"), False, False, 0)
+-            r = Gtk.ListBoxRow()
+-            r.key = key
+-            r.add(box)
+-            self.list.add(r)
++            add_line(self.list, box, opens=True).key = key
+         self.list.show_all()
+         self.pick(want or (items[0][0] if items else "new"))
+ 
+@@ -539,10 +533,9 @@ class NetworkPanel(Gtk.Box):
+         self.acts(self.air_buttons, lambda: self.edit_dev(dev, "wifi"), lambda: self.app.bg(lambda: self.about_drop(dev), lambda what: self.alive and
+                   self.app.ask(f"Restart Wi-Fi on {dev}?", what, "Restart it") and w.join(self.air_card, now, self.told(f"Connecting to {now['name']}"))), why="" if now else "Connect to a Wi-Fi network first. Then you can edit and restart its connection.")
+         self.air_buttons.show_all()
+-        box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+-        box.get_style_context().add_class("framed")
++        box = Lines(name="Wi-Fi networks")
+         for n in nets:
+-            line = Gtk.Box(spacing=8, margin=8)
++            line = Gtk.Box(spacing=8)
+             words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+             words.pack_start(label(("✓  " if n["now"] else "") + n["name"], *(["good"] if n["now"] else [])), False, False, 0)
+             words.pack_start(label(", ".join(x for x in (next(t for least, t in SIGNAL if n["signal"] >= least), wifi.SAID.get(n["kind"], ""), "remembered" if n["known"] else "") if x),
+@@ -558,7 +551,7 @@ class NetworkPanel(Gtk.Box):
+             for b in acts:
+                 b.set_valign(Gtk.Align.CENTER)
+                 line.pack_start(b, False, False, 0)
+-            box.add(line)
++            box.line(line)
+         self.air_slot.add_row(box if nets else label("No networks found yet." if w.on else "Turn Wi-Fi on to see the networks.", "dim-label"))
+         self.air_slot.show_all()
+ 
+diff --git a/virtmenu/ui.py b/virtmenu/ui.py
+index d81b532..19ef7f8 100644
+--- a/virtmenu/ui.py
++++ b/virtmenu/ui.py
+@@ -1,4 +1,5 @@
+ """Small GTK building blocks shared by every page."""
++import math
+ import weakref
+ import xml.etree.ElementTree as ET
+ 
+@@ -8,6 +9,10 @@ gi.require_version("Gtk", "3.0")
+ gi.require_version("GtkSource", "4")
+ from gi.repository import Gdk, GLib, Gtk, GtkSource, Pango  # noqa: E402
+ 
++# One look for all lists. The frame around them is in look.frames().
++SIDE, ABOVE = 10, 5         # the space in a line: left and right of its contents, above and below them
++FREE = 6                    # above the first line and below the last one, so that the shadow of the edge falls there and not on the words
++
+ 
+ def label(text, *classes, **kw):
+     """A text that wraps. classes: names from the style sheet, such as "caution"; empty ones are skipped. Lines stay under 90 letters, because
+@@ -178,30 +183,110 @@ class Form(Gtk.Grid):
+         return {k: self[k] for k in self.fields}
+ 
+ 
+-class Facts(Gtk.ListBox):
+-    """A framed list of (what, value, function or None, needs attention). A click on a line runs its function."""
++class Sunken(Gtk.Box):
++    """The frame of every list in the program: an opening cut into the panel, with the list lying a little deeper.
++
++    What it looks like is in the style sheet, see look.frames(). This class only paints it at the right moment. GTK paints the
++    shadow of a widget below its children, where a list with highlighted lines would cover it. A real edge casts its shadow on whatever
++    lies in the opening, so here the edge is painted last, over the list."""
++
++    def __init__(self, inside, name="", **kw):
++        """inside: the list, or the scrolled window around it. name: what a screen reader calls the list, where no heading says it."""
++        super().__init__(**kw)
++        self.get_style_context().add_class("sunken")
++        if name:
++            inside.get_accessible().set_name(name)
++        inside.set_margin_top(FREE)
++        inside.set_margin_bottom(FREE)
++        self.pack_start(inside, True, True, 0)
++
++    def do_draw(self, cr):
++        """From the bottom up: the slanted edge that the cutter left, the list, cut off at the round corners, and the shadow on it."""
++        wide, high, look = self.get_allocated_width(), self.get_allocated_height(), self.get_style_context()
++        Gtk.render_background(look, cr, 0, 0, wide, high)
++        Gtk.render_frame(look, cr, 0, 0, wide, high)
++        gap, line = look.get_padding(look.get_state()), look.get_border(look.get_state())
++        x, y = gap.left + line.left, gap.top + line.top
++        wide, high = wide - x - gap.right - line.right, high - y - gap.bottom - line.bottom
++        if wide <= 0 or high <= 0:
++            return False
++        look.save()
++        look.add_class("floor")                 # where the list lies, inside of the edge
++        r = min(look.get_property("border-radius", look.get_state()), wide / 2, high / 2)
++        cr.save()
++        cr.new_sub_path()
++        for cx, cy, turn in ((x + wide - r, y + r, -0.5), (x + wide - r, y + high - r, 0), (x + r, y + high - r, 0.5), (x + r, y + r, 1)):
++            cr.arc(cx, cy, r, turn * math.pi, (turn + 0.5) * math.pi)
++        cr.close_path()
++        cr.clip()                               # GTK 3 does not cut children off at round corners by itself
++        Gtk.render_background(look, cr, x, y, wide, high)
++        for w in self.get_children():
++            self.propagate_draw(w, cr)
++        look.add_class("shadow")
++        Gtk.render_background(look, cr, x, y, wide, high)
++        cr.restore()
++        look.restore()
++        return False
++
++
++def add_line(rows, inside, opens=False):
++    """Add a line with this widget in it to a Gtk.ListBox, and return it. The space around it is the same in all lists. opens: a click on it
++    does something."""
++    inside.set_margin_start(SIDE)
++    inside.set_margin_end(SIDE)
++    inside.set_margin_top(ABOVE)
++    inside.set_margin_bottom(ABOVE)
++    w = Gtk.ListBoxRow(activatable=opens)
++    w.add(inside)
++    rows.add(w)
++    return w
++
++
++class Lines(Sunken):
++    """A list in its frame, made of lines that can hold anything. A click highlights the whole line, as in every list of the program."""
++
++    def __init__(self, mode=Gtk.SelectionMode.SINGLE, name=""):
++        """mode: how many lines can be highlighted at a time. name: see Sunken. The GTK list itself is .list, for its signals and its rows."""
++        self.list = Gtk.ListBox(selection_mode=mode)
++        super().__init__(self.list, name)
++
++    def line(self, inside, opens=False):
++        """See add_line()."""
++        return add_line(self.list, inside, opens)
++
++
++def beside(framed, *buttons):
++    """A list and the buttons for what is chosen in it. They stand below each other at its right, in every list of the program, so that they are
++    always in the same place and close to the lines, however long the list is."""
++    acts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.START)
++    for b in buttons:
++        acts.pack_start(b, False, False, 0)
++    both = Gtk.Box(spacing=8)
++    both.pack_start(framed, True, True, 0)
++    both.pack_start(acts, False, False, 0)
++    return both
++
++
++class Facts(Lines):
++    """A list of (what, value, function or None, needs attention). A click on a line runs its function."""
+ 
+     def __init__(self, rows=()):
+         """A list of facts, one per line. Those with an action react to a click."""
+-        super().__init__(selection_mode=Gtk.SelectionMode.NONE)
+-        self.get_style_context().add_class("facts")
+-        self.connect("row-activated", lambda _l, w: GLib.idle_add(lambda: w.act() and False))
+-        self.set_header_func(lambda w, before: w.set_header(Gtk.Separator() if before else None))
++        super().__init__()
++        self.list.connect("row-activated", lambda _l, w: GLib.idle_add(lambda: w.act() and False))
+         self.fill(rows)
+ 
+     def fill(self, rows):
+         """Show these rows: (what, value, action or None, True when something is wrong with it)."""
+-        clear(self)
++        clear(self.list)
+         for what, value, act, wrong in rows:
+-            line = Gtk.Box(spacing=24, margin=9)
+-            line.pack_start(label(what, "dim-label"), False, False, 0)
++            line = Gtk.Box(spacing=24)
++            line.pack_start(label(what), False, False, 0)
+             text = label(value, *(["caution"] if wrong else []))
+             text.set_xalign(1)
+             line.pack_end(text, True, True, 0)
+-            w = Gtk.ListBoxRow(activatable=act is not None)
++            w = self.line(line, opens=act is not None)
+             w.what, w.act = what, act
+-            w.add(line)
+-            self.add(w)
+         self.show_all()
+ 
+ 
+@@ -293,29 +378,30 @@ class Options(Gtk.Box):
+         self._show()
+ 
+ 
+-class Table(Gtk.ScrolledWindow):
++class Table(Sunken):
+     """A list with columns. Each row carries a payload."""
+ 
+     def __init__(self, columns, rows, on_select=None, on_open=None, height=220, on_menu=None, ticks=None):
+         """ticks: {column: function(payload, on)} for columns of tick boxes. Their cells are "1", "0", or "" for no box."""
+-        super().__init__(min_content_height=height, shadow_type=Gtk.ShadowType.IN)
++        scroll = Gtk.ScrolledWindow(min_content_height=height)
++        super().__init__(scroll)
+         ticks, boxes = ticks or {}, []
+         self.store = Gtk.ListStore(*([str] * len(columns)), object)
+         self.n = len(columns)
+         self.view = Gtk.TreeView(model=self.store)
+         for i, c in enumerate(columns):
+             if i in ticks:
+-                cell = Gtk.CellRendererToggle(activatable=True, xalign=0, xpad=8)
++                cell = Gtk.CellRendererToggle(activatable=True, xalign=0, xpad=SIDE, ypad=ABOVE)
+                 col = Gtk.TreeViewColumn(c, cell)
+                 col.set_cell_data_func(cell, lambda _c, cell, model, it, i: (cell.set_property("visible", model[it][i] != ""), cell.set_active(model[it][i] == "1")), i)
+                 cell.connect("toggled", lambda _c, path, i=i: self.store[path][i] and ticks[i](self.store[path][self.n], self.store[path][i] != "1"))
+                 boxes.append(col)
+             else:
+-                col = Gtk.TreeViewColumn(c, Gtk.CellRendererText(), text=i)
++                col = Gtk.TreeViewColumn(c, Gtk.CellRendererText(xpad=SIDE, ypad=ABOVE), text=i)
+             col.set_resizable(True)
+             col.set_sort_column_id(i)
+             self.view.append_column(col)
+-        self.add(self.view)
++        scroll.add(self.view)
+         self.fill(rows)
+         if on_select:
+             self.view.get_selection().connect("changed", lambda *_: on_select(self.selected))
+diff --git a/virtmenu/usb_panel.py b/virtmenu/usb_panel.py
+index d02cb4e..7f93cf6 100644
+--- a/virtmenu/usb_panel.py
++++ b/virtmenu/usb_panel.py
+@@ -6,7 +6,7 @@ its own: what is special about a device while it is chosen, a question before Ub
+ from gi.repository import GLib, Gtk, Pango
+ 
+ from . import usb
+-from .ui import button, label
++from .ui import Sunken, add_line, beside, button, label
+ 
+ HINT = "Click a device to choose it. Hold Ctrl to choose several."
+ ROWS = 5.5                                      # so many lines show at once. The half one tells that the list goes on. It scrolls, so that the
+@@ -47,17 +47,11 @@ class UsbPanel(Gtk.Box):
+         self.empty.show()                       # show_all() does not reach the placeholder of a list
+         self.list.set_placeholder(self.empty)
+         self.list.connect("selected-rows-changed", self.picked)
+-        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, shadow_type=Gtk.ShadowType.IN)
++        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
+         self.scroll.add(self.list)
+         self.add_it = button("Add", self.add_chosen, tip="Give the chosen devices to this VM")
+         self.remove_it = button("Remove", self.remove_chosen, tip="Take the chosen devices out of this VM and give them back to Ubuntu")
+-        acts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.START, homogeneous=True)
+-        for b in (self.add_it, self.remove_it):
+-            acts.pack_start(b, False, False, 0)
+-        beside = Gtk.Box(spacing=8)
+-        beside.pack_start(self.scroll, True, True, 0)
+-        beside.pack_start(acts, False, False, 0)
+-        self.body.pack_start(beside, False, False, 0)
++        self.body.pack_start(beside(Sunken(self.scroll), self.add_it, self.remove_it), False, False, 0)
+         self.words = label("")
+         self.body.pack_start(self.words, False, False, 0)
+         self.yes, self.no = button("", self.agreed, "suggested-action"), button("Cancel", self.never_mind)
+@@ -122,7 +116,7 @@ class UsbPanel(Gtk.Box):
+             for c in self.list.get_children():
+                 c.destroy()
+             for r in rows:
+-                self.list.add(self.line(r))
++                self.line(r)
+             self.list.show_all()
+             self.list.unselect_all()            # nothing is chosen at first, so that no press of a button hits a device by accident
+             for c in self.list.get_children():
+@@ -139,16 +133,16 @@ class UsbPanel(Gtk.Box):
+         self.dress()
+ 
+     def line(self, r):
+-        """One device: its name, what it is, and who has it. The name gives way when the window is narrow, because the other two are short."""
+-        box = Gtk.Box(spacing=12, margin_start=8, margin_end=8, margin_top=4, margin_bottom=4)
++        """Add one device to the list: its name, what it is, and who has it. The name gives way when the window is narrow, because the other two are short."""
++        box = Gtk.Box(spacing=12)
+         name = Gtk.Label(label=r["name"], xalign=0, ellipsize=Pango.EllipsizeMode.END)
+         what = Gtk.Label(label=", ".join(r["kinds"]), xalign=0)
+         what.get_style_context().add_class("dim-label")
+         box.pack_start(name, False, True, 0)
+         box.pack_start(what, False, False, 0)
+         box.pack_end(Gtk.Label(label=usb.state(r), xalign=1), False, False, 0)
+-        row = Gtk.ListBoxRow(tooltip_text=f"{r['name']}\n{r['vendor']}:{r['product']}" + (f", port {r['port']}" if r["port"] else ""))
+-        row.add(box)
++        row = add_line(self.list, box, opens=True)
++        row.set_tooltip_text(f"{r['name']}\n{r['vendor']}:{r['product']}" + (f", port {r['port']}" if r["port"] else ""))
+         row.device = usb.key(r)
+         return row
+ 
+diff --git a/virtmenu/virtual_screen.py b/virtmenu/virtual_screen.py
+index b23bad0..e767353 100644
+--- a/virtmenu/virtual_screen.py
++++ b/virtmenu/virtual_screen.py
+@@ -16,7 +16,7 @@ from .debug import log
+ from .details import system_of
+ from .picture_memory import VIRTUAL
+ from .screens import SERVERS
+-from .ui import Options, Page, button, label, pretty, row
++from .ui import Lines, Options, Page, button, label, pretty, row
+ 
+ NS = "https://virtmenu.invalid/screen"
+ KEPT = f"{{{NS}}}screen"
+@@ -363,12 +363,10 @@ class VirtualScreenPages:
+         at = f"{uri}|{uuid}"
+         there = {g.get("type") for g in root.findall("devices/graphics")} if then != OFF else set()
+         plan, saved, port = (self.gpu_plans().get(uuid) or {}) if uri == gpu.URI else {}, self.cfg.get("rdp", {}).get(uuid) or {}, vnc_port(root)
+-        box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+-        box.get_style_context().add_class("facts")
+-        box.set_header_func(lambda w, before: w.set_header(Gtk.Separator() if before else None))
++        box = Lines()
+ 
+         def line(name, text, *acts):
+-            b = Gtk.Box(spacing=12, margin=9)
++            b = Gtk.Box(spacing=12)
+             words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+             words.pack_start(label(name), False, False, 0)
+             words.pack_start(label(text, "dim-label"), False, False, 0)
+@@ -376,7 +374,7 @@ class VirtualScreenPages:
+             for w in reversed(acts):
+                 w.set_valign(Gtk.Align.CENTER)
+                 b.pack_end(w, False, False, 0)
+-            box.add(Gtk.ListBoxRow(activatable=False, child=b))
++            box.line(b)
+         look = lambda k: button("Open", lambda: self.go(f"view|{at}|{k}"))
+         ready = bool(plan.get("window"))
+         # every VM shows the same four lines, also one that can't use all of them yet
+diff --git a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+index 4f8bc1f..f3f5668 100644
+--- a/virtmenu/vm_pages.py
++++ b/virtmenu/vm_pages.py
+@@ -17,7 +17,7 @@ from .draft import OVERVIEW, Draft, driver_tick
+ from .gpu_pages import UsbPicker
+ from .graphs import VM_GRAPHS, Graphs, vm_sampler
+ from .host_pages import MACS, isos
+-from .ui import Facts, Form, Options, Page, Table, XmlEditor, XmlPage, button, clear, label, menu_button, row
++from .ui import Facts, Form, Lines, Options, Page, Sunken, Table, XmlEditor, XmlPage, add_line, beside, button, clear, label, menu_button, row
+ 
+ 
+ # The XML that belongs to a part of a new VM: elements of the definition, and kinds of devices.
+@@ -167,11 +167,10 @@ class VmPages:
+         p = Page("Virtual machines")
+         d = self.data[uri]
+         rows = [((v["name"], core.shown(v["state"]), "1" if v.get("boot") else "0"), v) for v in d["vms"]] + [((s["name"], self.kept_state(s), ""), dict(kept=s["uuid"])) for s in self.drafts_kept(uri)]
+-        p.add_row(Table(["Name", "State", "Starts at boot"], rows, ticks={2: lambda v, on: self.boot_with(uri, [v], on)}, on_open=lambda v: self.go(f"later|{v['kept']}" if "kept" in v else f"own|{uri}|{v['uuid']}"), height=320,
+-                        on_menu=lambda v, ev, w: self.kept_menu(v["kept"], ev, w) if "kept" in v else self.vm_menu(uri, self.vm(uri, v["uuid"]) or v, ev, w)), True)
++        table = Table(["Name", "State", "Starts at boot"], rows, ticks={2: lambda v, on: self.boot_with(uri, [v], on)}, on_open=lambda v: self.go(f"later|{v['kept']}" if "kept" in v else f"own|{uri}|{v['uuid']}"), height=320,
++                        on_menu=lambda v, ev, w: self.kept_menu(v["kept"], ev, w) if "kept" in v else self.vm_menu(uri, self.vm(uri, v["uuid"]) or v, ev, w))
++        p.add_row(beside(table, *([button("Start all at boot", lambda: self.boot_with(uri, d["vms"], True)), button("Start none at boot", lambda: self.boot_with(uri, d["vms"], False))] if d["vms"] else [])), True)
+         p.add_row(label("Double-click a VM, here or in the menu, for its display and its hardware. Right-click it to run, suspend, clone, move, delete or edit it.", "dim-label"))
+-        if d["vms"]:
+-            p.add_row(row(button("Start all at boot", lambda: self.boot_with(uri, d["vms"], True)), button("Start none at boot", lambda: self.boot_with(uri, d["vms"], False))))
+         clash = p.add_row(label("", "caution"))
+         clash.set_no_show_all(True)
+ 
+@@ -882,22 +881,18 @@ class VmPages:
+         p = Page("Boot options", "The VM starts from the ticked devices, and tries them from top to bottom. Tick as many as you like. Click a line to highlight it, then move it up or down.")
+         self.next_start_note(p, uri, uuid)
+         items = boot_items(x)
+-        box = p.add_row(Gtk.ListBox(selection_mode=Gtk.SelectionMode.BROWSE))
+-        box.get_style_context().add_class("facts")
++        lines = Lines(Gtk.SelectionMode.BROWSE, "Devices to start from")
++        box = lines.list
+         for i, on in items:
+-            line = Gtk.ListBoxRow()
+-            line.index, line.tick, line.turn = i, Gtk.CheckButton(active=on), label("")
+-            line.turn.set_size_request(28, -1)
++            tick, turn = Gtk.CheckButton(active=on), label("")
++            turn.set_size_request(28, -1)
+             name = core.device_label(devs[i])
+-            line.tick.get_accessible().set_name(f"Start from {name}")
++            tick.get_accessible().set_name(f"Start from {name}")
+             text = label(name)
+             text.set_selectable(False)
+-            line.turn.set_selectable(False)
+-            inside = row(line.tick, line.turn, text, spacing=10)     # only the box ticks, the rest of the line highlights it
+-            inside.set_property("margin", 8)
+-            line.add(inside)
+-            line.tick.connect("toggled", lambda _w, line=line: (box.select_row(line), show_turns()))
+-            box.add(line)
++            line = add_line(box, row(tick, turn, text, spacing=10), opens=True)      # only the box ticks, the rest of the line highlights it
++            line.index, line.tick, line.turn = i, tick, turn
++            tick.connect("toggled", lambda _w, line=line: (box.select_row(line), show_turns()))
+ 
+         def show_turns():
+             n, at, lines = 0, box.get_selected_row(), box.get_children()
+@@ -916,7 +911,7 @@ class VmPages:
+             box.select_row(line)
+             show_turns()
+         up, down = button("Move up", lambda: move(-1)), button("Move down", lambda: move(1))
+-        p.add_row(row(up, down))
++        p.add_row(beside(lines, up, down))
+         box.connect("row-selected", lambda *_: show_turns())
+         box.select_row(box.get_row_at_index(0))
+         show_turns()
+@@ -947,8 +942,7 @@ class VmPages:
+         rows = [((core.device_label(d),), i) for i, d in enumerate(devs) if d.tag not in hidden]
+         slot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+         table = Table(["Device"], rows, on_select=lambda i: i is not None and show(i), height=250)
+-        p.add_row(table)
+-        p.add_row(row(button("Add hardware", lambda: self.go(f"add|{uri}|{uuid}"), "suggested-action")))
++        p.add_row(beside(table, button("Add hardware", lambda: self.go(f"add|{uri}|{uuid}"), "suggested-action")))
+         p.add_row(slot)
+ 
+         def show(i):
+@@ -1235,7 +1229,7 @@ class VmPages:
+             rows.append(((x.findtext("name") + ("  (current)" if x.findtext("name") == cur else ""),
+                           t.strftime("%Y-%m-%d %H:%M"), x.findtext("state") or "", x.findtext("description") or ""), s))
+         rows.sort(key=lambda r: r[0][1])
+-        table = p.add_row(Table(["Name", "Taken", "VM was", "Description"], rows))
++        table = Table(["Name", "Taken", "VM was", "Description"], rows)
+ 
+         def need(fn):
+             return lambda: fn(table.selected) if table.selected else self.message("Select a snapshot first.")
+@@ -1261,8 +1255,8 @@ class VmPages:
+                 if s.getName() == cur:
+                     flags |= core.libvirt.VIR_DOMAIN_SNAPSHOT_CREATE_CURRENT
+                 self.do("Saving", lambda: d.snapshotCreateXML(ET.tostring(x, encoding="unicode"), flags), "reload")
+-        p.add_row(row(button("Go back to it", need(revert)), button("Edit description", need(describe)),
+-                      button("Delete", need(delete), "destructive-action")))
++        p.add_row(beside(table, button("Go back to it", need(revert)), button("Edit description", need(describe)),
++                         button("Delete", need(delete), "destructive-action")))
+         p.heading("Take a snapshot")
+         f = p.add_row(Form())
+         f.entry("name", "Name", free_name([s.getName() for _cells, s in rows]))
+@@ -1320,7 +1314,7 @@ class VmPages:
+         add(label("The virtual disks stay as files. A copy of the definition is kept in " + self.short(core.DELETED) + ".", "dim-label"), 28)
+         both = add(Gtk.RadioButton.new_with_label_from_widget(only, "The definition and the virtual storage"))
+         ticks = []
+-        listing = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
++        listing = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+         for d in disks:
+             facts = [os.path.dirname(d["path"]), ", ".join(filter(None, (
+                 {"qcow2": "qcow2, grows as it is used", "raw": "raw image"}.get(d["kind"], d["kind"]),
+@@ -1334,17 +1328,25 @@ class VmPages:
+             words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+             words.pack_start(label(os.path.basename(d["path"])), False, False, 0)
+             words.pack_start(label("\n".join(facts), "dim-label"), False, False, 0)
+-            line = Gtk.Box(spacing=12, margin=8)
++            line = Gtk.Box(spacing=12)
+             for w in (c, Gtk.Image.new_from_icon_name("drive-harddisk-symbolic", Gtk.IconSize.LARGE_TOOLBAR), words):
+                 line.pack_start(w, w is words, w is words, 0)
+-            listing.add(line)
++            add_line(listing, line)
+         free = [c for c in ticks if c.free]
+         every = Gtk.CheckButton(label="All of them")
+         if disks:
+-            sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, shadow_type=Gtk.ShadowType.IN, propagate_natural_height=True,
++            sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+                                     max_content_height=360)
+             sw.add(listing)
+-            add(sw, 28)
++
++            def fit(_w, area):
++                """Show each disk whole, up to the largest height. GTK asks for the height before it knows how the text wraps, and then the last
++                lines of a disk, which say whether another VM needs it, would be cut off."""
++                want = min(listing.get_preferred_height_for_width(area.width)[1], 360)
++                if want != sw.get_min_content_height():
++                    GLib.idle_add(lambda: sw.set_min_content_height(want) and False)       # not during the layout, which this starts again
++            listing.connect("size-allocate", fit)
++            add(Sunken(sw), 28)
+             if len(free) > 1:
+                 add(every, 38)
+         if not free:

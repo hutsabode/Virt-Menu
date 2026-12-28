@@ -1,0 +1,730 @@
+--- a/README.md
++++ b/README.md
+@@ -539,11 +539,13 @@
+ several, and press **Add** or **Remove** beside the list. A running VM gets them at once. Nothing has to be edited by hand: Virt Menu also writes them into the VM's
+ XML, so the VM gets them at every start, and it starts as well when one is not plugged in.
+ 
+-- What is free is at the top. Below it is what is in use: by this VM, by Ubuntu itself, or by another VM. The end of each line says which. One that another VM
+-  has must be removed there first.
++- What is free is at the top. Below it is what is in use: by this VM, by Ubuntu itself, or by another VM. The end of each line says which.
++- **Add** takes a device from whoever uses it. Only when a running VM has it does Virt Menu say so and ask first. That VM keeps it in its settings, but only one of
++  the two can run with it at a time.
+ - The list reaches down as far as the window has room, and scrolls when there are more.
+-- Below the list you read what matters about the chosen devices and what came of a click. Virt Menu asks there first when Ubuntu would lose its keyboard, mouse or network.
+-- A stick or drive that is open in Ubuntu is ejected first. A drive that Ubuntu itself runs from can't be added.
++- Below the list you read what matters about the chosen devices and what came of a click, for example that Ubuntu loses its keyboard, mouse or network.
++- A stick or drive that is open in Ubuntu is ejected first, also when a VM gets it at its start. If files on it are open, Virt Menu names the program, and you can take the drive anyway, or start the VM without it.
++  Only a drive that Ubuntu itself runs from can't be added.
+ - A device that you unplug and plug in again goes back to Ubuntu. Press **Add** once more.
+ - Of two devices of exactly the same model, a VM's settings can't say which one is meant. Those can only be added while the VM runs, and only until it shuts down.
+ - A click on **USB devices** folds the list away, for all VMs.
+--- a/tests/test_usb.py
++++ b/tests/test_usb.py
+@@ -85,36 +85,95 @@
+     assert usb.counted(rows) == "5 plugged in, 2 free, 2 for this VM" and usb.can_add(rows[3])
+ 
+ 
+-def test_a_device_of_another_vm_is_not_taken():
++def test_a_device_of_a_running_vm_is_asked_about():
+     all_ = vms()
+     all_["other"]["now"] = [LIVE]
+-    assert usb.state(one(all_)) == "win11 has it" and not usb.can_add(one(all_))
++    r = one(all_)
++    assert usb.state(r) == "win11 has it" and usb.can_add(r) and not usb.stays(r) and "currently in use by win11" in usb.question([r])[0]
++    all_["me"]["on"] = False                    # nothing is taken now, so there is nothing to ask
++    assert usb.question([one(all_)]) is None
++    all_["me"]["on"] = True
+     all_["other"].update(now=[], disks={"sdb"})
+     stick = one(all_, kinds=["storage"], drives=dict(names=["sdb"], mounted=[], deep=False))
+-    assert usb.state(stick) == "win11 has it" and not usb.can_add(stick)
++    assert usb.state(stick) == "win11 has it" and "crashes" in usb.question([stick])[0]
++    all_["me"]["disks"], all_["other"]["disks"] = {"sdb"}, set()
++    assert usb.stays(one(all_, drives=stick["drives"])) and usb.question([one(all_, drives=stick["drives"])]) is None
++
++
++def test_a_vm_that_is_off_does_not_hold_a_device():
++    all_ = vms()
++    all_["other"].update(on=False, then=[SAVED])
++    assert usb.state(one(all_)) == "free" and usb.question([one(all_)]) is None
+ 
+ 
+ def test_a_saved_device_that_is_not_plugged_in_can_be_removed():
+     r = usb.table([], "me", vms(then=[SAVED]))[0]
+-    assert usb.state(r) == "not plugged in" and usb.can_remove(r) and not usb.can_add(r)
++    assert usb.state(r) == "not plugged in" and usb.can_remove(r) and usb.stays(r)
+ 
+ 
+ def test_two_of_a_model_are_told_apart():
+     a, b = usb.table([D, dict(D, port="1-2", dev=6)], "me", vms(now=[LIVE]))
+     assert (a["has"], b["has"]) == (True, False) and a["twin"] and b["twin"]
+-    assert not usb.can_add(usb.table([D, dict(D, port="1-2", dev=6)], "me", vms(on=False))[0])
++    assert usb.stays(usb.table([D, dict(D, port="1-2", dev=6)], "me", vms(on=False))[0])
+ 
+ 
+-@pytest.mark.parametrize("folder, may", [("/media/me/STICK", True), ("/run/media/me/x", True), ("/", False), ("/boot/efi", False), ("/home", False)])
++@pytest.mark.parametrize("folder, may", [("/media/me/STICK", True), ("/run/media/me/x", True), ("/srv/data", True), ("/home", True), ("/", False), ("/var", False)])
+ def test_a_drive_that_ubuntu_needs_stays(folder, may):
+     r = one(vms(), kinds=["storage"], drives=dict(names=["sdb1"], mounted=[("sdb1", folder)], deep=False))
+-    assert usb.can_add(r) == may and folder in (usb.risk(r)[1] if may else usb.stays(r))
++    assert bool(usb.stays(r)) != may and folder in usb.note(r) and usb.question([r]) is None
+ 
+ 
+-def test_only_what_ubuntu_would_miss_is_asked_about():
+-    assert usb.question([one(vms())]) is None
++def test_a_use_by_ubuntu_is_said_but_not_asked_about():
+     mouse = one(vms(), kinds=["mouse"], name="Mouse")
+-    assert "Mouse" in usb.question([one(vms()), mouse])[0] and usb.question([one(vms()), mouse])[1] == "Add all"
++    assert usb.question([one(vms()), mouse]) is None and "Ubuntu can't use this mouse" in usb.note(mouse)
++
++
++def test_a_drive_with_open_files_can_be_taken_anyway():
++    def fn(_host, _uuid, _r, force=False):
++        if not force:
++            raise usb.Held("vlc still uses it.")
++    went, failed, held, _said = got = usb.each(fn, None, "me", [dict(name="Stick")])
++    assert not went and not failed and usb.outcome("added", *got) == ""
++    text, yes = usb.held_question(held)
++    assert "vlc still uses it" in text and yes == "Take it anyway"
++    assert usb.each(fn, None, "me", [held[0][0]], force=True)[0] == ["Stick"]
++
++
++STICK = dict(D, name="Stick", kinds=["storage"])
++
++
++@pytest.mark.parametrize("folder, whole", [("/media/me/x", "Start with it anyway"), ("/", "")])
++def test_a_vm_can_start_with_or_without_a_drive_that_is_in_use(monkeypatch, folder, whole):
++    """Both ways are offered, except for the drive that Ubuntu runs from, which no VM can have."""
++    class Host:
++        local = True
++
++        def open(self):
++            return type("Conn", (), dict(listAllDomains=lambda _s, _f: []))()
++
++        def dom(self, _uuid):
++            return type("Dom", (), dict(XMLDesc=lambda _s, _f: VM % PEDAL))()
++    tried = []
++    monkeypatch.setattr(usb, "plugged", lambda: [dict(STICK, drives=dict(names=["sdb1"], mounted=[("sdb1", folder)], deep=False))])
++    monkeypatch.setattr(usb, "eject", lambda _d, force=False: tried.append(force))
++    held = usb.before_start(Host(), "me")
++    _question, why, bare, other = usb.start_question("win11", held)
++    assert held[0]["ids"] == ("84ef", "0011") and folder in why and (bare, other) == ("Start without it", whole)
++    assert bool(usb.before_start(Host(), "me", True)) != bool(whole) and tried == ([False, True] if whole else [])
++
++
++def test_a_vm_with_its_disk_file_on_the_drive_is_named(tmp_path):
++    disk = f"<domain><devices><disk><source file='{tmp_path}/a.qcow2'/></disk></devices></domain>"
++    vm = type("Dom", (), dict(XMLDesc=lambda _s, _f: disk, name=lambda _s: "win11"))()
++    host = type("Host", (), dict(open=lambda s: s, listAllDomains=lambda _s, _f: [vm]))()
++    assert usb.vms_on(host, [str(tmp_path)]) == ["win11"] and usb.vms_on(host, [str(tmp_path)[:-1]]) == []
++
++
++def test_the_program_that_holds_a_file_is_named(tmp_path):
++    f = tmp_path / "x"
++    with open(f, "w"):
++        assert usb.programs([str(f)]) == [open("/proc/self/comm").read().strip()]
++    assert usb.programs([str(f)]) == []
+ 
+ 
+ def test_one_that_fails_does_not_stop_the_others():
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -558,11 +558,19 @@
+                 emptying = threading.Thread(target=self.engine.make_room, daemon=True)
+                 emptying.start()
+                 emptying.join(8)                # an answer that is on its way can take longer
+-            return h.port_conflict(uuid), room.look(h, uuid), uuid not in self.cfg.get("no_boot_text", []) and h.lacks_boot(h.dom(uuid))
++            return h.port_conflict(uuid), room.look(h, uuid), uuid not in self.cfg.get("no_boot_text", []) and h.lacks_boot(h.dom(uuid)), usb.before_start(h, uuid)
+ 
+         def free(got):
+-            found, short, silent = got
+-            less = 0
++            found, short, silent, held = got
++            less, no_usb, grab = 0, [], False
++            if held:                            # a USB drive that the VM gets has open files in Ubuntu. The person decides, and the VM can start either way
++                question, why, bare, whole = usb.start_question(name, held)
++                said = self.ask(question, why, bare, other=whole)
++                if not said:
++                    cancelled()
++                    return
++                grab, no_usb = said == "other", [] if said == "other" else [d["ids"] for d in held]
++                debug.log.info("USB drives in use at the start of %s: %s", name, "taken anyway" if grab else "left out")
+             if found and not self.ask(f"Give {name} another VNC port?", f"Port {found[0]} is used by something else right now, so {name} could not start. "
+                                       f"Port {found[1]} is free.", f"Use {found[1]} and start"):
+                 cancelled()
+@@ -584,7 +592,7 @@
+             if keep == "other":
+                 self.cfg.setdefault("no_boot_text", []).append(uuid)        # asked once
+                 self.save()
+-            self.bg(lambda: (found and h.define(core.set_vnc(h.xml(uuid), found[1])), keep is True and h.keep_boot(h.dom(uuid)), h.start_once(uuid, less, without) if less or without else h.power(uuid, "start")), started, f"Starting {name}", failed)
++            self.bg(lambda: (grab and usb.before_start(h, uuid, True), found and h.define(core.set_vnc(h.xml(uuid), found[1])), keep is True and h.keep_boot(h.dom(uuid)), h.start_once(uuid, less, without, no_usb) if less or without or no_usb else h.power(uuid, "start")), started, f"Starting {name}", failed)
+         self.launched = {**self.launched, uuid: float("inf")}
+         self.take(uri, copy.deepcopy(self.data[uri]))
+ 
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -497,10 +497,14 @@
+         """Start a VM with less memory."""
+         self.start_once(uuid, mib)
+ 
+-    def start_once(self, uuid, mib=0, without=()):
++    def start_once(self, uuid, mib=0, without=(), no_usb=()):
+         """Start a VM differently for this one time. libvirt keeps the saved definition beside the one that runs, and goes back to it when the VM is off.
+-        mib: this much memory. without: leave out the cards that have these PCI addresses, whole, because the sound part is of no use alone."""
++        mib: this much memory. without: leave out the cards that have these PCI addresses, whole, because the sound part is of no use alone.
++        no_usb: leave out the USB devices of these models, (vendor, product)."""
+         root = self.xml(uuid)
++        for h in root.findall("devices/hostdev[@type='usb']"):
++            if gpu.usb_model(h) in no_usb:
++                root.find("devices").remove(h)
+         if without:
+             devs, slots = root.find("devices"), {a.rpartition(".")[0] for a in without}
+             for h in devs.findall("hostdev"):
+--- a/virtmenu/usb.py
++++ b/virtmenu/usb.py
+@@ -20,14 +20,19 @@
+ # What the parts of a device are for, by the class in its descriptors. Those that say nothing to people are left out.
+ CLASSES = {"01": "sound", "06": "camera", "07": "printer", "08": "storage", "0b": "card reader", "0e": "camera", "e0": "wireless"}
+ POINTING = {"01": "keyboard", "02": "mouse"}    # the protocols of an input device, class 03
+-# Only what a desktop mounted for the person may be ejected from here. Everything else belongs to the system.
+-EJECTABLE = ("/media/", "/run/media/", "/mnt/")
++# Ubuntu runs from these folders, and with it libvirt and QEMU, so a VM that got a drive with one of them would stop together with Ubuntu. This is not
++# a protection that the person could do without: it cannot work. Every other drive can go to a VM, also one with /home or /boot.
++SYSTEM = ("/", "/usr", "/var")
+ 
+ 
+ class UsbError(gpu.GpuError):
+     """Something that the person can do something about. The text is for them."""
+ 
+ 
++class Held(UsbError):
++    """Ubuntu cannot let go of a drive because something on it is still open. The text says what. The person may take the drive anyway: see add()."""
++
++
+ # -- what is plugged in ------------------------------------------------------
+ 
+ def plugged(root=ROOT, blocks="/sys/class/block", mounts="/proc/self/mounts", swaps="/proc/swaps"):
+@@ -134,23 +139,26 @@
+     """The rows of the list for one VM: the devices that are plugged in, and those that the VM's settings name but that are not here.
+ 
+     there: from plugged(). vms: from all_vms(). Each row is the device with these on top:
+-    has: the running VM has it now. later: its settings name it, so it gets it at every start. other: the VM that has it now.
++    has: the running VM has it now. later: its settings name it, so it gets it at every start. other: the VM that has it now. other_id: its uuid.
++    disk, disk_id: the VM that uses the drive in it as a disk, which can also be this one.
+     also: other VMs whose settings name it. here: it is plugged in. twin: there are two or more of this model."""
+-    me, rest = vms[uuid], [v for k, v in vms.items() if k != uuid]
++    me, rest = vms[uuid], {k: v for k, v in vms.items() if k != uuid}
++    nobody = "", dict(name="")
+     out = []
+     for d in there:
+         ids = d["vendor"], d["product"]
+         names = set((d["drives"] or {}).get("names", ()))
++        other = next(((k, v) for k, v in rest.items() if any(fits(e, d) for e in v["now"])), nobody)
++        # The drive in it can be a disk of a VM, without the USB device as a whole
++        disk = next(((k, v) for k, v in vms.items() if names & v["disks"]), nobody)
+         out.append(dict(d, here=True, on=me["on"], has=any(fits(e, d) for e in me["now"]), later=any(fits(e, d) for e in me["then"]),
+-                        other=next((v["name"] for v in rest if any(fits(e, d) for e in v["now"])), ""),
+-                        # The drive in it can be a disk of a VM, without the USB device as a whole
+-                        disk=next((v["name"] for v in vms.values() if names & v["disks"]), ""),
+-                        also=[v["name"] for v in rest if any(fits(e, d) for e in v["then"])], twin=sum((x["vendor"], x["product"]) == ids for x in there) > 1))
++                        other=other[1]["name"], other_id=other[0], disk=disk[1]["name"], disk_id=disk[0], mine=disk[0] == uuid,
++                        also=[v["name"] for v in rest.values() if any(fits(e, d) for e in v["then"])], twin=sum((x["vendor"], x["product"]) == ids for x in there) > 1))
+     # From the settings alone. What the running VM still lists of a device that was pulled out is an empty shell, which add() and remove() clear.
+     for e in me["then"]:
+         if not any(fits(e, d) for d in there):
+             out.append(dict(vendor=e[0], product=e[1], name="", port="", bus=e[2], dev=e[3], kinds=[], online=False, drives=None, here=False, on=me["on"], has=False,
+-                            later=True, other="", disk="", also=[], twin=False))
++                            later=True, other="", other_id="", disk="", disk_id="", mine=False, also=[], twin=False))
+     return out
+ 
+ 
+@@ -213,50 +221,50 @@
+ 
+ 
+ def stays(r):
+-    """Why this device cannot go to the VM, or "". The Add button is grey then, and this is the reason."""
+-    folders = [f for _d, f in (r["drives"] or {}).get("mounted", ())]
++    """Why this device cannot go to the VM at all, or "". Being in use is no reason: add() takes it from Ubuntu or from the VM that has it."""
++    ours = [f for _d, f in (r["drives"] or {}).get("mounted", ()) if f in SYSTEM]
+     if r["has"]:
+         return ""
+-    if r["other"]:
+-        return f"{r['other']} has it now. Remove it there first, or shut that VM down."
+-    if r["disk"]:
+-        return f"{r['disk']} uses the drive in it as a disk."
+     if not r["here"]:
+         return "It is not plugged in. This VM gets it at the next start after it is back." if not r["on"] else "It is not plugged in. Plug it in, then press Add."
+-    if any(not f.startswith(EJECTABLE) for f in folders):
+-        return f"Ubuntu needs this drive itself. It uses it as {next(f for f in folders if not f.startswith(EJECTABLE))}."
+-    if (r["drives"] or {}).get("deep"):
+-        return "Ubuntu has an encrypted or combined drive open on it. Close that in Ubuntu first."
++    if r["mine"]:
++        return "This VM already uses the drive in it as a disk."
++    if ours:
++        return f"Ubuntu runs from this drive, as {listed(ours)}. Without it, Ubuntu and the VM itself would stop at once."
+     if r["twin"] and not r["on"]:
+         return "Two devices of this model are plugged in, and a VM's settings cannot tell them apart. Start the VM, then add it."
+     return ""
+ 
+ 
+ def can_add(r):
+-    return not r["has"] and not stays(r) and (r["on"] or not r["later"])
++    """Whether there is anything to add. The button also works for a device that cannot go to the VM: then add() says why."""
++    return not r["has"] and (r["on"] or not r["later"])
+ 
+ 
+ def can_remove(r):
+     return r["has"] or r["later"]
+ 
+ 
+-def risk(r):
+-    """What the person loses in Ubuntu when the VM gets this device, as (question, explanation, the button that agrees). None when nothing is
+-    lost that they would miss at once."""
+-    name, folders = r["name"], [f for _d, f in (r["drives"] or {}).get("mounted", ())]
++def user(r):
++    """The running VM that has it now, or whose disk the drive in it is, or "". Only then is there a question before it is taken."""
++    return "" if r["mine"] else r["other"] or r["disk"]
++
++
++def loses(r):
++    """What Ubuntu loses when the VM gets this device, or "". It is said while the device is chosen, and holds nothing up."""
++    folders = [f for _d, f in (r["drives"] or {}).get("mounted", ())]
+     if folders:
+-        return (f"Eject {name} from Ubuntu and add it to the VM?", f"Ubuntu has it open as {', '.join(folders)}. A drive that two systems write to at the same time loses files, "
+-                "so Virt Menu ejects it first. Close the files that are open on it.", "Eject and add")
++        return f"Ubuntu has it open as {listed(folders)}. Virt Menu ejects it first, so that no files are damaged."
+     if own := [k for k in ("keyboard", "mouse") if k in r["kinds"]]:
+-        return (f"Give {name} to the VM?", f"Ubuntu can't use this {' and '.join(own)} while the VM has it. If you have no other one, you get it back by shutting the VM down "
+-                "from inside it.", "Give it to the VM")
++        return (f"Ubuntu can't use this {' and '.join(own)} while the VM has it. If you have no other one, you get it back by shutting the VM down "
++                "from inside it.")
+     if r["online"]:
+-        return f"Give {name} to the VM?", "Ubuntu is connected to the network through it, and loses that connection while the VM has it.", "Give it to the VM"
++        return "Ubuntu is connected to the network through it, and loses that connection while the VM has it."
+     if "Bluetooth" in r["kinds"]:
+-        return f"Give {name} to the VM?", "Everything that is connected to Ubuntu by Bluetooth loses the connection while the VM has it.", "Give it to the VM"
++        return "Everything that is connected to Ubuntu by Bluetooth loses the connection while the VM has it."
+     if r["drives"] is None and "storage" in r["kinds"]:
+-        return f"Add {name} to the VM?", "Virt Menu cannot see whether the other computer uses this drive. Eject it there first, or files on it can be damaged.", "Add it"
+-    return None
++        return "Virt Menu cannot see whether the other computer uses this drive. Eject it there first, or files on it can be damaged."
++    return ""
+ 
+ 
+ def note(r):
+@@ -268,10 +276,11 @@
+                                                           " or when the VM shuts down. Two of this model are plugged in, so the VM does not get it by itself next time.")
+     if r["later"] and r["twin"] and not r["on"]:
+         return "Two devices of this model are plugged in, and the VM's settings cannot tell them apart. The VM starts only after you unplug one or remove this."
+-    if r["later"]:
++    if r["later"] and not user(r):
+         return "It was plugged in again, or it was missing when the VM started. Press Add to put it into the VM." if r["on"] else ""
+-    said = risk(r)
+-    out = [said[1]] if said else []
++    if name := user(r):
++        return f"It is in use by {name} now. " + ("Add takes it from there." if r["on"] else f"This VM gets it at its next start, once {name} no longer has it.")
++    out = [loses(r)] if loses(r) else []
+     if r["also"]:                               # libvirt refuses to start a VM when another one has its device
+         out.append(f"{' and '.join(r['also'])} {'has' if len(r['also']) == 1 else 'have'} it in the settings, too. Only one VM with this device can run at a time.")
+     return " ".join(out) or ("The VM gets it at once and at every start." if r["on"] and not r["twin"] else
+@@ -293,28 +302,38 @@
+     """The words below the list for all devices that are chosen. With several, it says which of them each button is for."""
+     if len(rows) < 2:
+         return note(rows[0]) if rows else ""
+-    into, out = [r["name"] for r in rows if can_add(r)], [r["name"] for r in rows if can_remove(r)]
++    into, out = [r["name"] for r in rows if can_add(r) and not stays(r)], [r["name"] for r in rows if can_remove(r)]
+     said = [f"Add gives the VM {listed(into)}."] if into else []
+     said += [f"Remove takes {listed(out)} out of the VM."] if out else []
+     # Only what stands in the way or needs attention is said for each device, or the text would become longer than the list
+-    said += [f"{r['name']}: {stays(r)}" for r in rows if stays(r)]
++    said += [f"{r['name']}: {why}" for r in rows if (why := stays(r) or (f"In use by {user(r)} now." if user(r) else ""))]
+     return "\n".join(said)
+ 
+ 
+ def question(rows):
+-    """What to ask before these devices go to the VM, as (text, the button that agrees), or None."""
+-    asked = [(r, x) for r in rows if (x := risk(r))]
++    """What to ask before these devices go to the VM, as (text, the button that agrees), or None.
++
++    Only a device that a running VM uses at this moment is asked about. A VM that is off does not count, nor does a use by Ubuntu. A VM that is off
++    itself takes nothing from anybody now."""
++    asked = [r for r in rows if user(r) and r["on"] and not stays(r)]
+     if not asked:
+         return None
+-    if len(asked) == 1:
+-        title, why, yes = asked[0][1]
+-        return f"{title} {why}", yes if len(rows) == 1 else "Add all"
+-    return "\n".join(f"{r['name']}: {x[1]}" for r, x in asked), "Add all"
+-
+-
+-def outcome(done, went, failed):
+-    """What came of it. done: "added" or "removed". went: names. failed: [(name, reason)]. Those that did not work come first."""
+-    return "\n".join([f"{name} was not {done}. {why}" for name, why in failed] + ([f"{listed(went)} {'was' if len(went) == 1 else 'were'} {done}."] if went else []))
++    # Pulling a disk out from under a system is worse than taking a device, so that is said as well
++    said = [f"{r['name']} is currently in use by {user(r)}." + ("" if r["other"] else f" It is a disk there. If {r['disk']} runs from it, that VM crashes.") for r in asked]
++    return "\n".join(said) + f"\nTake {'it' if len(asked) == 1 else 'them'} from there?", "Take it" if len(rows) == 1 else "Add all"
++
++
++def held_question(held):
++    """The same for drives that Ubuntu could not let go of. held: [(row, what holds it)]."""
++    it = "it" if len(held) == 1 else "them"
++    return ("\n".join(f"{r['name']} was not added. {why}" for r, why in held) + f"\nClose that and press Add again, or take {it} anyway. That is like pulling {it} out: "
++            "what is not saved yet is lost, and programs that use it can crash.", f"Take {it} anyway")
++
++
++def outcome(done, went, failed, _held=(), said=()):
++    """What came of it. done: "added" or "removed". The others: from each(), where the held ones become a question of their own. Those that
++    did not work come first."""
++    return "\n".join([f"{name} was not {done}. {why}" for name, why in failed] + ([f"{listed(went)} {'was' if len(went) == 1 else 'were'} {done}."] if went else []) + list(said))
+ 
+ 
+ # -- giving and taking -------------------------------------------------------
+@@ -331,12 +350,140 @@
+     return ET.tostring(h, encoding="unicode")
+ 
+ 
+-def eject(drives):
+-    """Unmount everything on a drive, as the desktop does it, which needs no password for the person's own sticks."""
+-    for part, folder in drives["mounted"]:
+-        p = subprocess.run(["udisksctl", "unmount", "--no-user-interaction", "-b", f"/dev/{part}"], capture_output=True, text=True, timeout=120)
++def eject(drives, force=False):
++    """Unmount everything on a drive and close encrypted drives on it, as the desktop does it. What was still to be written is written then.
++
++    That needs no password for the person's own sticks. For others, the desktop asks for one. Whether it worked is for the caller to see.
++    force: also when files are open. They stay open for their programs, but nothing more gets onto the drive."""
++    def run(*args):
++        p = subprocess.run(["udisksctl", args[0], "--no-user-interaction", *args[1:]], capture_output=True, text=True, timeout=120)
++        if p.returncode and "NotAuthorized" in p.stderr:
++            p = subprocess.run(["udisksctl", *args], capture_output=True, text=True, timeout=120)
+         if p.returncode:
+-            raise UsbError(f"Ubuntu could not eject {folder}, so the VM did not get it. Close the files and windows that use it, then try again.\n{p.stderr.strip()}")
++            debug.log.info("udisksctl %s: %s", " ".join(args), p.stderr.strip())
++    for part, _folder in reversed(drives["mounted"]):       # the last one can be mounted inside an earlier one
++        run("unmount", *(["--force"] if force else []), "-b", f"/dev/{part}")
++    for name in drives["names"]:
++        holders = f"/sys/class/block/{name}/holders"
++        if os.path.isdir(holders) and os.listdir(holders):
++            run("lock", "-b", f"/dev/{name}")
++
++
++def programs(paths=(), folders=(), proc="/proc"):
++    """The programs that have one of these files open, or anything on the file systems in these folders: their names. Only the person's own programs can
++    be looked into, so an empty answer does not mean that there are none. QEMU is left out, because it is how the VMs themselves use a device."""
++    systems, out = set(), set()
++    for f in folders:
++        try:
++            systems.add(os.stat(f).st_dev)
++        except OSError:
++            pass
++    for pid in filter(str.isdigit, os.listdir(proc)):
++        base = f"{proc}/{pid}"
++        try:
++            for link in [f"{base}/cwd", f"{base}/exe", *(f"{base}/fd/{n}" for n in os.listdir(f"{base}/fd"))]:
++                try:
++                    if os.readlink(link) in paths or systems and os.stat(link).st_dev in systems:
++                        out.add(gpu.read(f"{base}/comm").strip())
++                        break
++                except OSError:                 # closed this moment
++                    pass
++        except OSError:                         # it ended, or it is somebody else's
++            pass
++    return sorted(n for n in out if n and not n.startswith("qemu"))
++
++
++def vms_on(host, folders):
++    """The running VMs that have a disk file in one of these folders, by name. Only libvirt can tell: QEMU runs as another user, so programs() cannot see it."""
++    out = []
++    for d in host.open().listAllDomains(libvirt.VIR_CONNECT_LIST_DOMAINS_ACTIVE):
++        try:
++            files = [os.path.realpath(s.get("file")) for s in ET.fromstring(d.XMLDesc(0)).iterfind("devices/disk//source[@file]")]
++        except libvirt.libvirtError:            # it stopped this moment
++            continue
++        if any(f.startswith(os.path.realpath(folder) + "/") for f in files for folder in folders):
++            out.append(d.name())
++    return sorted(out)
++
++
++def holds(host, drives):
++    """What keeps Ubuntu from letting go of a drive, in a sentence for the person."""
++    folders = [f for _p, f in drives["mounted"]]
++    if not folders:
++        return "An encrypted or combined drive, or swap space, is still open on it in Ubuntu."
++    vms, who = vms_on(host, folders), programs(folders=folders)
++    said = [f"it is currently in use by the VM {listed(vms)}, which {'has its' if len(vms) == 1 else 'have their'} disk files there and would lose them"] if vms else []
++    said += [f"{listed(who) or 'a program'} still {'use' if len(who) > 1 else 'uses'} it"] if who or not vms else []
++    return f"Ubuntu can't eject {listed(folders)}, because {listed(said)}."
++
++
++def let_go(host, r, force=False):
++    """Have Ubuntu eject the drives in a device. Raises Held when something on them stays open, unless force is set."""
++    if not r["drives"] or not (r["drives"]["mounted"] or r["drives"]["deep"]):
++        return
++    eject(r["drives"], force)
++    left = next((d["drives"] for d in plugged() if key(d) == key(r)), None)
++    if left and (left["mounted"] or left["deep"]) and not force:
++        raise Held(holds(host, left))
++
++
++def before_start(host, uuid, force=False):
++    """Eject the drives that a VM gets as it starts. libvirt would take them from Ubuntu while files on them are open, which damages them.
++
++    Returns those that Ubuntu cannot let go of: [dict(ids=(vendor, product), name, why, never)]. never: Ubuntu runs from it, so that the VM can only
++    start without it. force: take the others also when files are open."""
++    out = []
++    if not host.local:
++        return out
++    then = [e for e in entries(ET.fromstring(host.dom(uuid).XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))) if e[0]]
++    for d in plugged() if then else ():
++        if not any(fits(e, d) for e in then):
++            continue
++        found = dict(ids=(d["vendor"], d["product"]), name=d["name"], never=False)
++        if ours := [f for _p, f in (d["drives"] or {}).get("mounted", ()) if f in SYSTEM]:
++            out.append(dict(found, never=True, why=f"Ubuntu runs from it, as {listed(ours)}."))
++            continue
++        try:
++            let_go(host, d, force)
++        except Held as e:
++            out.append(dict(found, why=str(e)))
++    return out
++
++
++def start_question(name, held):
++    """What to ask when before_start() found something: (question, explanation, the button for without, the one for with it or "")."""
++    it = "it" if len(held) == 1 else "them"
++    why = "\n".join(f"{h['name']}: {h['why']}" for h in held)
++    if any(h["never"] for h in held):
++        return f"Start {name} without its USB drive?", f"{why}\n\n{name} can't have it while Ubuntu runs from it. It stays in the VM's settings.", f"Start without {it}", ""
++    return (f"Start {name} without its USB drive?", f"{why}\n\nWithout {it}, the VM starts as usual, and you can add {it} later below its screen. Starting with {it} anyway is like pulling {it} "
++            "out of Ubuntu: what is not saved yet is lost, and programs that use it can crash.", f"Start without {it}", f"Start with {it} anyway")
++
++
++def take_from_vm(host, r):
++    """Take a device from the running VM that has it, or the disk that is the drive in it. That VM's settings stay as they are, so it can have it
++    again later. Returns what undoes it: [(the VM, XML)]."""
++    uuid = r["other_id"] or r["disk_id"]
++    if not uuid:
++        return []
++    dom, names = host.dom(uuid), set((r["drives"] or {}).get("names", ()))
++
++    def there():
++        root = ET.fromstring(dom.XMLDesc(0)) if dom.isActive() else ET.Element("domain")
++        if r["other_id"]:
++            return [e[4] for e in entries(root) if e[3] and fits(e, r)]
++        return [d for d in root.findall("devices/disk") if (s := d.find("source")) is not None and s.get("dev") and os.path.basename(os.path.realpath(s.get("dev"))) in names]
++    back = [(dom, ET.tostring(x, encoding="unicode")) for x in there()]
++    try:
++        for _d, xml in back:
++            dom.detachDeviceFlags(xml, libvirt.VIR_DOMAIN_AFFECT_LIVE)
++    except libvirt.libvirtError as e:
++        raise UsbError(f"{user(r)} did not let go of it: {e}") from e
++    for _ in range(100):                        # a system inside the VM is asked first for a disk, and may take its time
++        if not there():
++            return back
++        time.sleep(0.1)
++    raise UsbError(f"{user(r)} has not let go of it yet. Eject it inside that VM, or shut that VM down, then try again.")
+ 
+ 
+ def fresh(host, uuid, wanted):
+@@ -344,32 +491,36 @@
+     return next((r for r in look(host, uuid) if key(r) == key(wanted)), None)
+ 
+ 
+-def add(host, uuid, wanted):
+-    """Give the VM a device: at once when it runs, and at every start from now on.
++def add(host, uuid, wanted, force=False):
++    """Give the VM a device: at once when it runs, and at every start from now on. Whoever uses it now, Ubuntu or another VM, loses it.
+ 
+-    wanted: the row that the person agreed to. If the device has meanwhile come into use in a way that they were not told about, nothing happens."""
++    wanted: the row that the person saw. If a VM has begun to use the device since then, nothing happens, because they were not told.
++    force: take a drive also when Ubuntu cannot eject it. Without it, Held is raised then.
++    Returns what else the person should know, or ""."""
+     r = fresh(host, uuid, wanted)
+     if r is None or not r["here"]:
+         raise UsbError("It is not plugged in any more.")
+     if r["has"]:
+-        return
++        return ""
+     if why := stays(r):
+         raise UsbError(why)
+-    if risk(r) != risk(wanted):
+-        raise UsbError("Ubuntu began or stopped using it in the meantime. Look at the line below the list, then press Add again.")
+-    dom = host.dom(uuid)
+-    if r["drives"] and r["drives"]["mounted"]:
+-        eject(r["drives"])
+-        left = fresh(host, uuid, wanted)
+-        if left is None or (left["drives"] or {}).get("mounted"):
+-            raise UsbError("Ubuntu still uses the drive, so the VM did not get it.")
+-    if r["on"]:
++    if r["on"] and user(r) and user(r) != user(wanted):
++        raise UsbError(f"{user(r)} began to use it in the meantime. Press Add again to take it from there.")
++    if r["on"]:                                 # a VM that is off gets it later: see before_start()
++        let_go(host, r, force)
+         clear_shells(host, uuid, r)
++        back = take_from_vm(host, r)
+         try:
+-            dom.attachDeviceFlags(element(r, True), libvirt.VIR_DOMAIN_AFFECT_LIVE)
++            host.dom(uuid).attachDeviceFlags(element(r, True), libvirt.VIR_DOMAIN_AFFECT_LIVE)
+         except libvirt.libvirtError as e:
++            for dom, xml in back:               # it did not come here, so the other VM should not lose it either
++                try:
++                    dom.attachDeviceFlags(xml, libvirt.VIR_DOMAIN_AFFECT_LIVE)
++                except libvirt.libvirtError as again:
++                    debug.log.warning("USB device not given back to %s: %s", dom.name(), again)
+             if not no_ports(e) or r["twin"]:
+-                raise UsbError(refused(e)) from e
++                who = programs([node(r)]) if host.local else []
++                raise UsbError(refused(e) + (f"\n{listed(who)} in Ubuntu has it open." if who else "")) from e
+             if not r["later"]:
+                 save(host, uuid, r)             # raises its own words when that does not work either
+             raise UsbError("All USB ports of the VM are taken, and it cannot get more while it runs. Its settings have more now, with this device in one of them. "
+@@ -380,6 +531,14 @@
+             save(host, uuid, r)
+         except (UsbError, libvirt.libvirtError) as e:
+             raise UsbError(f"The VM has it now, but does not get it by itself at the next start. {e}" if r["on"] else refused(e)) from e
++    # QEMU takes a device from the drivers of Ubuntu, but a program that speaks to the device itself keeps it, and QEMU does not say so
++    who = programs([node(r)]) if r["on"] and host.local else []
++    return f"{listed(who)} in Ubuntu still has {r['name']} open. If it does not work in the VM, close that program, then remove the device and add it again." if who else ""
++
++
++def node(r):
++    """The file through which programs speak to a USB device directly."""
++    return f"/dev/bus/usb/{r['bus']:03d}/{r['dev']:03d}"
+ 
+ 
+ def no_ports(e):
+@@ -444,18 +603,21 @@
+             dom.detachDeviceFlags(ET.tostring(e[4], encoding="unicode"), libvirt.VIR_DOMAIN_AFFECT_CONFIG)
+ 
+ 
+-def each(fn, host, uuid, rows):
+-    """Do add() or remove() for each device in turn. One that does not work does not keep the others from it.
+-    Returns (names that worked, [(name, reason)])."""
+-    went, failed = [], []
++def each(fn, host, uuid, rows, **more):
++    """Do add() or remove() for each device in turn. One that does not work does not keep the others from it. more: for the function, such as force.
++    Returns (names that worked, [(name, reason)], [(row, what holds it)] for drives that can be taken by force, [what else to say])."""
++    went, failed, held, said = [], [], [], []
+     for r in rows:
+         try:
+-            fn(host, uuid, r)
++            if words := fn(host, uuid, r, **more):
++                said.append(words)
+             went.append(r["name"])
++        except Held as e:
++            held.append((r, str(e)))
+         except (gpu.GpuError, libvirt.libvirtError, OSError, subprocess.SubprocessError) as e:
+             debug.log.warning("USB %s: %s", fn.__name__, e)
+             failed.append((r["name"], str(e)))
+-    return went, failed
++    return went, failed, held, said
+ 
+ 
+ def why_not_started(text):
+--- a/virtmenu/usb_panel.py
++++ b/virtmenu/usb_panel.py
+@@ -1,7 +1,7 @@
+ """The list of USB devices below a VM's screen, with one button to add and one to remove what is chosen in it.
+ 
+ It is the same for every VM and in the same place. Everything that is to be said comes below the list and its buttons, never in a window of
+-its own: what is special about a device while it is chosen, a question before Ubuntu loses something, and what came of it.
++its own: what is special about a device while it is chosen, a question before a running VM loses it, and what came of it.
+ """
+ from gi.repository import GLib, Gtk, Pango
+ 
+@@ -22,7 +22,7 @@
+         self.rows, self.drawn = [], None        # the devices as usb.look() gave them, and what the list was drawn from
+         self.looking = self.working = False     # a look at the devices is under way; devices are on their way in or out
+         self.filling = False                    # the list is drawn anew, which is no choice of the person
+-        self.result, self.asked = "", None      # what came of the last press of a button; the devices that a question below the list is about
++        self.result, self.asked = "", None      # what came of the last press of a button; the question below the list, see ask()
+         # The heading looks and works like that of the advice right below: a line, an arrow that folds the part away, and the most important
+         # in a few words. So the devices are counted there also while the list is folded.
+         self.pack_start(Gtk.Separator(), False, False, 0)
+@@ -130,7 +130,7 @@
+             # list follows, because the buttons still act on that line. Only after the layout is it known where the lines are.
+             moved = places != [c.get_index() for c in self.list.get_selected_rows()]
+             GLib.idle_add(self.go_to, at, moved, priority=GLib.PRIORITY_LOW)
+-            if self.asked and not {usb.key(r) for r in self.asked} <= {usb.key(r) for r in rows}:
++            if self.asked and not {usb.key(r) for r in self.asked["rows"]} <= {usb.key(r) for r in rows}:
+                 self.asked = None               # one of the devices that the question is about was pulled out
+             self.empty.set_text("No USB devices are plugged in.")
+             line = self.list.get_row_at_index(0)
+@@ -175,41 +175,46 @@
+     def dress(self):
+         """Bring the heading, the buttons and the words below the list in line with the devices and with what is chosen."""
+         self.head.set_markup("<b>USB devices</b>" + (f":  {GLib.markup_escape_text(usb.counted(self.rows))}" if self.drawn is not None else ""))
+-        rows, asks = self.chosen(), usb.question(self.asked) if self.asked else None
++        rows, asks = self.chosen(), self.asked
+         free = not self.working and not asks
+         self.add_it.set_sensitive(free and any(map(usb.can_add, rows)))
+         self.remove_it.set_sensitive(free and any(map(usb.can_remove, rows)))
+-        self.words.set_text(asks[0] if asks else self.result or usb.advice(rows) or HINT)
++        self.words.set_text("\n".join(filter(None, (self.result, asks["text"]))) if asks else self.result or usb.advice(rows) or HINT)
+         if asks:
+-            self.yes.set_label(asks[1])
++            self.yes.set_label(asks["yes"])
+         self.answers.set_visible(bool(asks))
+ 
+     # -- the buttons ------------------------------------------------------
+ 
+     def add_chosen(self):
+-        """Add was pressed. When Ubuntu would lose something with a device, that is said first, and nothing happens without a yes."""
++        """Add was pressed. When a running VM uses a device, that is said first, and nothing happens without a yes. Everything else is taken at once."""
+         rows = [r for r in self.chosen() if usb.can_add(r)]
+-        self.result, self.asked = "", rows if usb.question(rows) else None
+-        if self.asked:
+-            self.dress()
++        self.result, self.asked = "", None
++        if asks := usb.question(rows):
++            self.ask(rows, *asks)
+         elif rows:
+             self.give(rows)
+ 
++    def ask(self, rows, text, yes, **more):
++        """Put a question below the list. rows: what goes to the VM after a yes. more: for usb.add() then."""
++        self.asked = dict(rows=rows, text=text, yes=yes, more=more)
++        self.dress()
++
+     def agreed(self):
+         """The button under the question. What was asked about goes to the VM, exactly as it was then: see usb.add()."""
+-        rows, self.asked = self.asked, None
+-        if rows:
+-            self.give(rows)
++        asks, self.asked = self.asked, None
++        if asks:
++            self.give(asks["rows"], **asks["more"])
+ 
+     def never_mind(self):
+         self.asked = None
+         self.dress()
+ 
+-    def give(self, rows):
++    def give(self, rows, **more):
+         """Add these devices, and remember their names for the times when they are not plugged in."""
+         self.app.cfg.setdefault("usb_names", {}).update({f"{r['vendor']}:{r['product']}": r["name"] for r in rows})
+         self.app.save()
+-        self.work("Adding", "added", usb.add, rows)
++        self.work("Adding", "added", usb.add, rows, **more)
+ 
+     def remove_chosen(self):
+         """Remove was pressed. No question: the devices go back to Ubuntu, and Add undoes it."""
+@@ -217,15 +222,17 @@
+         if rows:
+             self.work("Removing", "removed", usb.remove, rows)
+ 
+-    def work(self, doing, done, fn, rows):
++    def work(self, doing, done, fn, rows, **more):
+         """Do it in the background, one device after the other. The buttons wait meanwhile, and the list is read again whatever came of it."""
+         host, self.working = self.app.hosts[self.uri], True
+         self.result = f"{doing} {usb.listed([r['name'] for r in rows])}…"
+         self.dress()
+ 
+-        def over(result):
++        def over(result, held=()):
+             self.working, self.result = False, result
+             self.dress()
++            if held:                            # drives with open files: the person decides whether they are taken all the same
++                self.ask([r for r, _why in held], *usb.held_question(held), force=True)
+             self.look()
+             self.app.poll()                     # the VM's hardware is listed beside the screen, too
+-        self.app.bg(lambda: usb.each(fn, host, self.uuid, rows), lambda got: over(usb.outcome(done, *got)), failed=lambda e: over(str(e)))
++        self.app.bg(lambda: usb.each(fn, host, self.uuid, rows, **more), lambda got: over(usb.outcome(done, *got), got[2]), failed=lambda e: over(str(e)))

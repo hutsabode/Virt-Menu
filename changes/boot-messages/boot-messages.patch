@@ -1,0 +1,1359 @@
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/README.md virtmenu/README.md
+--- orig/README.md	2026-12-23 23:26:49.358321653 +0000
++++ virtmenu/README.md	2026-12-23 23:51:53.350841236 +0000
+@@ -280,6 +280,25 @@
+ **All four screens together:** Direct GPU Access, RDP, SPICE and VNC can all be set up on one VM, and the buttons above the screen change between them at any time. The one you choose stays chosen,
+ also when the VM or Virt Menu starts again. For a VM that lacks them, **Display**, *Turn on or off, set up* has **Turn on SPICE and VNC together**. RDP comes from the system in the VM (Windows Pro, not Home), so it is not in the VM's definition. QEMU allows one SPICE and one VNC screen per VM.
+ 
++## Boot messages
++
++What a VM writes from the moment it is switched on: its BIOS first, then its system. **Boot messages** is under **Display** of every VM. Virt Menu names known problems
++there with what to do, and says so at the bottom of the window when a VM meets one. The last start stays readable, also when the VM is off.
++
++- New VMs have it. For a VM that you had before, press **Keep them…** once and approve the change. It counts from the next start.
++- While **Direct GPU Access** waits for the card's picture, it shows the VM's BIOS and what follows. With a virtual screen that is its picture, without one it is the text
++  that the BIOS and the system send over the serial port. It fills the window until the card shows something, so when a start fails, its errors stay. You can type
++  there, and **Send key** works, too. That works with UEFI. The old BIOS shows itself only on a virtual screen.
++- **Start into BIOS setup** is on that page and in the menu that a right-click on a VM opens. It starts the VM, or resets one that runs after asking, and presses F2 for you until
++  the setup is open. It shows in the window, also when the VM has a graphics card of its own, and the arrow keys, Enter and Esc work there. VMs with the old BIOS have no setup.
++- **Type here** opens the same as a text console, for example for the BIOS setup or an emergency prompt.
++- **Linux:** the helper (2.2.0) now starts early, before the desktop and the network. It writes down what fails and says at the end how the start went. **Set up in the VM…**
++  also lets the kernel report errors from its first moment, for a start that ends before the helper. It adds one line to the VM's GRUB settings, and the VM then shows
++  text instead of a logo while it starts. In the VM: `sudo virtmenu-helper bootlog on` or `off`.
++- **Windows** writes nothing there while it starts, and no program of ours can run that early. You see the BIOS. **Ask the system** reads afterwards what Windows noted about its last
++  starts, blue screens included. It needs the guest agent.
++- The files are `/var/log/libvirt/virtmenu-boot-….log`. The group libvirt can read them. What you type in the VM's terminal is in them too, until the next start.
++
+ ## Mouse and keyboard
+ 
+ Use this computer's mouse and keyboard on the VM's own monitor, as if it stood next to Ubuntu's. This replaces Deskflow for VMs on this computer.
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/helper/link.c virtmenu/helper/link.c
+--- orig/helper/link.c	2026-12-23 23:26:49.363450274 +0000
++++ virtmenu/helper/link.c	2026-12-23 23:26:49.434760550 +0000
+@@ -118,7 +118,11 @@
+                 if ((ip & 0xffffff00u) == net) found = ip;
+             }
+         if (!found && !*since) *since = now_ms();
+-        if (!found && now_ms() - *since > 8000) {
++        /* While the VM starts there is no network manager yet. Wait only until udev has given the card its name. */
++        char named[64];
++        snprintf(named, sizeof named, "/run/udev/data/n%d", l->sll_ifindex);
++        int early = now_ms() < 60000 && !access(named, F_OK);
++        if (!found && now_ms() - *since > (early ? 500 : 8000)) {
+             give_address(a->ifa_name, net | l->sll_addr[5]);
+             *since = 0;
+         }
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/helper/linux.c virtmenu/helper/linux.c
+--- orig/helper/linux.c	2026-12-23 23:26:49.363846859 +0000
++++ virtmenu/helper/linux.c	2026-12-23 23:41:08.593746113 +0000
+@@ -19,6 +19,7 @@
+ #include <sys/prctl.h>
+ #include <sys/stat.h>
+ #include <sys/wait.h>
++#include <termios.h>
+ #include <time.h>
+ #include <unistd.h>
+ #include <drm/drm.h>
+@@ -35,6 +36,8 @@
+ 
+ #define EXE "/usr/local/sbin/virtmenu-helper"
+ #define UNIT "/etc/systemd/system/virtmenu-helper.service"
++#define GRUB "/etc/default/grub.d/90-virtmenu-boot.cfg"     /* the kernel's own messages on the serial port, see bootlog() */
++#define PORT "/dev/ttyS0"
+ #define OLD_EXE "/usr/local/sbin/allshot-helper"    /* All Shot's own helper, which this one replaces */
+ #define OLD_UNIT "/etc/systemd/system/allshot-helper.service"
+ #define LOAD(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
+@@ -628,7 +631,7 @@
+     uint8_t *now = NULL, *last = NULL;
+     uint32_t w = 0, h = 0, crtc = 0;
+     int fails = 0, fresh = 1, unread = 0;
+-    long long look = ms() + 3000;
++    long long look = ms() + 1000;
+     use_gl = start_gl(s->node, 0);
+     while (atomic_load(&active) && fails < 50) {
+         struct plane m, c;
+@@ -640,7 +643,7 @@
+             int better = find_screen(&t) && t.real;
+             if (t.fd >= 0) close(t.fd);
+             if (better) break;
+-            look = ms() + 3000;
++            look = ms() + 1000;
+         }
+         if (!read_planes(s->fd, &m, &c) || !get_buffer(s->fd, m.fb, &b)) {
+             fails++;
+@@ -1131,7 +1134,7 @@
+             frames = (uint8_t *)pic + PIC_FRAMES_AT;
+             break;
+         }
+-        nap(3000);
++        nap(ms() < 60000 ? 300 : 3000);             /* while the VM starts, every moment counts */
+     }
+     if (pic_size < PIC_FRAMES_AT + 4096) return 1;
+     if (system("modprobe uinput 2>/dev/null")) { /* built into the kernel, or the open below says why */ }
+@@ -1161,10 +1164,54 @@
+     }
+ }
+ 
+-/* The live picture, the still ones and the shared mouse run apart from each other, and each is started again when it ends. */
++/* While the VM starts, what goes wrong is written to its serial port, which Virt Menu keeps and shows. The kernel puts its
++ * messages there itself when bootlog() has set that up. Ends with one line that says how the start went. */
++static const char boot_script[] =
++    "exec >" PORT " 2>/dev/null </dev/null\n"
++    "say() { printf '\\n[Virt Menu helper] %s\\n' \"$*\"; }\n"
++    "say \"Watching the start of $(. /etc/os-release; echo \"$PRETTY_NAME\"), kernel $(uname -r).\"\n"
++    "case \" $(cat /proc/cmdline)\" in\n"
++    "    *\" console=ttyS0\"*) set -- _TRANSPORT=syslog + _TRANSPORT=journal + _TRANSPORT=stdout;;\n"
++    "    *) set --;;\n"
++    "esac\n"
++    "journalctl -b -f -n all -p err -o short-monotonic --no-hostname \"$@\" | while IFS= read -r line; do printf '%s\\n' \"$line\"; done &\n"
++    "while :; do\n"
++    "    now=$(systemctl is-system-running)\n"
++    "    case $now in\n"
++    "        running|degraded) sleep 1; case $(systemctl is-system-running) in running|degraded) break;; esac;;\n"
++    "        stopping) kill 0;;\n"          /* it is shut down before it was up */
++    "        maintenance) [ \"$was\" = \"$now\" ] || say 'The system stopped in emergency mode and waits for somebody at its screen.';;\n"
++    "    esac\n"
++    "    was=$now\n"
++    "    sleep 1\n"
++    "done\n"
++    "failed=$(systemctl list-units --failed --plain --no-legend | cut -d' ' -f1 | tr '\\n' ' ')\n"
++    "say \"The system is up after $(cut -d. -f1 /proc/uptime) seconds. ${failed:+Failed: }${failed:-Nothing failed.}\"\n"
++    "kill 0\n";
++
++static int run_boot(void)
++{
++    int once = open("/run/virtmenu-helper.boot", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
++    struct termios t;
++    int port = once < 0 ? -1 : open(PORT, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
++    if (once >= 0) close(once);
++    if (port >= 0 && !tcgetattr(port, &t)) {        /* the kernel lists ports that are not there, and those give an error */
++        pid_t child = fork();
++        if (!child) {
++            setpgid(0, 0);                          /* the script ends itself with all that it started */
++            execl("/bin/sh", "sh", "-c", boot_script, (char *)NULL);
++            _exit(1);
++        }
++        if (child > 0) waitpid(child, NULL, 0);
++    }
++    if (port >= 0) close(port);
++    for (;;) pause();                               /* once for each start of the VM */
++}
++
++/* The live picture, the still ones the shared mouse and the watch over the start run apart from each other, and each is started again when it ends. */
+ static int serve(void)
+ {
+-    enum { PARTS = 3 };
++    enum { PARTS = 4 };
+     pid_t part[PARTS] = {0}, self = getpid();
+     setenv("EGL_LOG_LEVEL", "fatal", 0);            /* Mesa would fill the journal about cards that are not its own */
+     drop_old_helper();
+@@ -1175,7 +1222,7 @@
+             if (part[i]) continue;
+             prctl(PR_SET_PDEATHSIG, SIGKILL);
+             if (getppid() != self) _exit(1);
+-            _exit(i == 2 ? run_share() : i ? run_stills() : run(NULL));
++            _exit(i == 3 ? run_boot() : i == 2 ? run_share() : i ? run_stills() : run(NULL));
+         }
+         pid_t gone = wait(NULL);
+         for (int i = 0; i < PARTS; i++)
+@@ -1209,19 +1256,53 @@
+     }
+     FILE *f = fopen(UNIT, "w");
+     if (!f) { perror(UNIT); return 1; }
+-    fprintf(f, "[Unit]\nDescription=Shows this VM in Virt Menu and takes pictures of it for All Shot\n\n[Service]\nExecStart=" EXE " run\n"
+-               "Restart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n");
++    /* As soon as the disk can be read, long before the desktop, and also when the start ends in emergency mode. */
++    fprintf(f, "[Unit]\nDescription=Shows this VM in Virt Menu and takes pictures of it for All Shot\n"
++               "DefaultDependencies=no\nIgnoreOnIsolate=yes\nRequiresMountsFor=/usr/local/sbin\n"
++               "After=systemd-journald.socket systemd-udevd.service\nConflicts=shutdown.target\nBefore=shutdown.target\n\n"
++               "[Service]\nExecStart=" EXE " run\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=sysinit.target\n");
+     fclose(f);
+     if (!access("/sys/fs/selinux/enforce", F_OK) && system("restorecon " EXE " " UNIT)) { /* harmless without SELinux tools */ }
+     drop_old_helper();
+-    if (system("systemctl daemon-reload && systemctl enable virtmenu-helper.service && systemctl restart virtmenu-helper.service"))
++    if (system("systemctl daemon-reload && systemctl reenable virtmenu-helper.service && systemctl restart virtmenu-helper.service"))
+         return 1;
+     printf("Done. Virt Menu can now show this VM, and All Shot can take pictures of it.\n");
+     return 0;
+ }
+ 
++/* Lets the kernel write its errors to the serial port as well, from its first moment. That also covers a start that ends before
++ * the disk with this helper can be read. The screen stays the main one. */
++static int bootlog(int on)
++{
++    char line[4096] = "";
++    if (!access("/etc/default/grub.d", F_OK) && !system("command -v update-grub >/dev/null")) {
++        slurp("/proc/cmdline", line, sizeof line);
++        if (on && access(GRUB, F_OK) && strstr(line, "console=ttyS0")) {
++            printf("The kernel writes to the serial port already.\n");
++            return 0;
++        }
++        if (on) {
++            FILE *f = fopen(GRUB, "w");
++            if (!f) { perror(GRUB); return 1; }
++            fprintf(f, "# Virt Menu: the kernel's errors also go to the VM's serial port, where Virt Menu shows them.\n"
++                       "GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT console=ttyS0,115200 console=tty0\"\n");
++            fclose(f);
++        } else if (unlink(GRUB) && errno != ENOENT) { perror(GRUB); return 1; }
++        if (system("update-grub")) return 1;
++    } else if (!system("command -v grubby >/dev/null")) {
++        if (system(on ? "grubby --update-kernel=ALL --args='console=ttyS0,115200 console=tty0'"
++                      : "grubby --update-kernel=ALL --remove-args='console=ttyS0,115200 console=tty0'")) return 1;
++    } else {
++        printf("This system does not start with GRUB in a way that is known here. Add console=ttyS0,115200 console=tty0 to its kernel options.\n");
++        return 1;
++    }
++    printf("Done. It counts from the next start.\n");
++    return 0;
++}
++
+ static int uninstall(void)
+ {
++    if (!access(GRUB, F_OK)) bootlog(0);
+     if (system("systemctl disable --now virtmenu-helper.service")) { /* it may never have been started */ }
+     unlink(UNIT);
+     unlink(EXE);
+@@ -1237,6 +1318,7 @@
+     if (!strcmp(what, "share")) return run_share();
+     if (!strcmp(what, "install")) return install();
+     if (!strcmp(what, "uninstall")) return uninstall();
+-    fprintf(stderr, "Use: virtmenu-helper [install | uninstall]\n");
++    if (!strcmp(what, "bootlog") && argc > 2) return bootlog(!strcmp(argv[2], "on"));
++    fprintf(stderr, "Use: virtmenu-helper [install | uninstall | bootlog on | bootlog off]\n");
+     return 2;
+ }
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/helper/version.h virtmenu/helper/version.h
+--- orig/helper/version.h	2026-12-23 23:26:49.362936830 +0000
++++ virtmenu/helper/version.h	2026-12-23 23:26:49.431924282 +0000
+@@ -1,6 +1,8 @@
+ /* The version of the helper itself. Virt Menu and All Shot ship the same file, so raise this with every change. */
+ #ifdef _WIN32
+ #define HELPER_NUMBERS 2,1,0,0
+-#endif
+ #define HELPER_VERSION "2.1.0"
++#else
++#define HELPER_VERSION "2.2.0"
++#endif
+ #define HELPER_MARK "VM-PICTURE-HELPER "        /* in the file before the version, so that a copy can be recognized */
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/tests/test_bootlog.py virtmenu/tests/test_bootlog.py
+--- orig/tests/test_bootlog.py	1970-01-01 00:00:00.000000000 +0000
++++ virtmenu/tests/test_bootlog.py	2026-12-23 23:51:53.350841236 +0000
+@@ -0,0 +1,169 @@
++"""What a VM writes while it starts: where it is kept, and what is made of it."""
++import os
++import shutil
++import types
++import xml.etree.ElementTree as ET
++
++import pytest
++
++from virtmenu import bootlog, gpu, guest
++
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++U = "11111111-2222-3333-4444-555555555555"
++PORT = "<serial type='pty'><target type='isa-serial' port='0'><model name='isa-serial'/></target></serial>"
++CONSOLE = "<console type='pty'><target type='serial' port='0'/></console>"
++
++
++def vm(devices, uuid=U):
++    return ET.fromstring(f"<domain><name>v</name><uuid>{uuid}</uuid><devices>{devices}</devices></domain>")
++
++
++@pytest.mark.parametrize("devices", [PORT + CONSOLE, PORT, "", "<serial type='tcp'><source mode='bind' host='127.0.0.1' service='1'/><target port='0'/></serial>",
++                                     "<console type='pty'><target type='virtio' port='0'/></console>"])
++def test_every_vm_can_keep_its_messages(devices):
++    root = vm(devices)
++    assert not bootlog.is_kept(root)
++    bootlog.keep(root)
++    bootlog.keep(root)
++    assert bootlog.is_kept(root) and len(root.findall(".//log")) == 1
++    assert len(root.findall("devices/serial")) == 1
++    assert ("virtio" in devices) == (root.find("devices/console") is not None)     # a console of another kind stays
++
++
++def test_the_first_port_counts():
++    root = vm("<serial type='pty'><target port='1'/></serial>" + PORT)
++    bootlog.keep(root)
++    assert [s.find("log") is not None for s in root.findall("devices/serial")] == [False, True]
++
++
++def test_a_copy_gets_a_file_of_its_own():
++    root = vm(PORT)
++    assert not bootlog.moved(root)
++    bootlog.keep(root)
++    assert not bootlog.moved(root)
++    root.find("uuid").text = U.replace("1", "9")
++    assert bootlog.moved(root) and bootlog.is_kept(root)
++    root = vm(PORT.replace("<target", "<log file='/home/me/own.log'/><target"))
++    assert not bootlog.moved(root) and root.find(".//log").get("file") == "/home/me/own.log"
++
++
++@pytest.fixture
++def here(tmp_path, monkeypatch):
++    for folder in ("var/log/libvirt", "etc/libvirt/qemu", "run/libvirt/qemu"):
++        (tmp_path / folder).mkdir(parents=True)
++    monkeypatch.setattr(bootlog, "P", lambda p: str(tmp_path) + p)
++    return tmp_path
++
++
++def test_each_start_begins_a_new_file(here):
++    root, other, gone = vm(PORT), U.replace("1", "8"), U.replace("1", "9")
++    path = here / bootlog.path_for(U)[1:]
++    bootlog.ready(root)
++    assert not path.exists()                    # this VM does not keep them
++    bootlog.keep(root)
++    for x in (other, gone):
++        (here / bootlog.path_for(x)[1:]).write_text("old")
++    (here / "etc/libvirt/qemu/o.xml").write_text(f"<uuid>{other}</uuid>")
++    (here / "var/log/libvirt/libvirtd.log").write_text("not ours")
++    bootlog.ready(root)
++    assert path.stat().st_mode & 0o777 == 0o640 and bootlog.read(U) == (b"", 0)
++    assert sorted(p.name[-8:-4] for p in path.parent.glob("virtmenu*")) == ["5555", "5555"] and not (here / bootlog.path_for(gone)[1:]).exists()
++    assert (here / "var/log/libvirt/libvirtd.log").exists()
++    path.write_bytes(b"one")
++    first = bootlog.which(U)
++    assert bootlog.read(U, 1) == (b"ne", 3) and bootlog.read(U, 9) == (b"one", 3)
++    keep = path.open()                          # libvirt has it open, so its number cannot be used again
++    bootlog.ready(root)
++    keep.close()
++    assert bootlog.which(U)[0] != first[0]
++
++
++def test_a_link_in_the_way_is_not_followed(here):
++    root = vm(PORT)
++    bootlog.keep(root)
++    (here / "secret").write_text("keep me")
++    (here / bootlog.path_for(U)[1:]).symlink_to(here / "secret")
++    bootlog.ready(root)
++    assert (here / "secret").read_text() == "keep me"
++
++
++FIRMWARE = (b'\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J\x1b[01;01HBdsDxe: failed to load Boot0001 "UEFI QEMU DVD-ROM QM00001 " from PciRoot(0x0): Not Found\r\n'
++            b'BdsDxe: starting Boot0002 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x3,0x0)\r\n')
++
++
++def test_text_without_its_colours():
++    assert bootlog.plain(FIRMWARE)[0].startswith("BdsDxe: failed to load Boot0001")
++    assert bootlog.plain(b"[\x1b[0;1;31mFAILED\x1b[0m] Failed to start \x1b[0;1;39mx.service\x1b[0m - X.\r\n") == ["[FAILED] Failed to start x.service - X."]
++    assert bootlog.plain(b"\x1bP+q6E616D65\x1b\\a\x1b]0;title\x07b") == ["ab"]
++
++
++def titles(text):
++    return [x["title"] for x in bootlog.found(bootlog.plain(text))[0]]
++
++
++def test_a_good_start_has_no_problem():
++    text = FIRMWARE + b"[    0.000000] Linux version 7.0\r\n[    1.0] EXT4-fs (vda1): mounted. Opts: errors=remount-ro\r\n[Virt Menu helper] The system is up after 9 seconds. Nothing failed.\r\n"
++    assert bootlog.found(bootlog.plain(text)) == ([], [])
++    assert bootlog.how_it_went(bootlog.plain(text)) == "The system is up after 9 seconds. Nothing failed."
++
++
++@pytest.mark.parametrize("line, part", [
++    ('BdsDxe: starting Boot0001 "EFI Internal Shell" from Fv(7CB8BDC9)', "nothing to start"), ("BdsDxe: No bootable option or device was found.", "nothing to start"),
++    ('BdsDxe: failed to load Boot0001 "x" from PciRoot(0x0): Access Denied', "Secure Boot"),
++    ("error: no such device: 1234.", "GRUB"), ("grub rescue> ", "GRUB"),
++    ("[    3.1] Kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(0,0)", "own disk"),
++    ("ALERT!  UUID=1 does not exist.  Dropping to a shell!", "own disk"),
++    ("[    3.1] Kernel panic - not syncing: Attempted to kill init!", "kernel stopped"),
++    ("[ TIME ] Timed out waiting for device dev-x.device - /dev/disk/by-uuid/x.", "disk that the start needs"),
++    ("You are in emergency mode. After logging in, type", "waits for somebody"),
++    ("[    9.1] I/O error, dev vda, sector 1 op 0x0", "disk of the VM"),
++    ("[    9.1] amdgpu 0000:04:00.0: [drm] *ERROR* ring gfx timeout", "graphics card"),
++    ("[   20.1] systemd[1]: Failed to start foo.service - Foo.", "did not start")])
++def test_known_problems(line, part):
++    assert len(t := titles(line)) == 1 and part in t[0]
++
++
++def test_the_same_problem_is_said_once_and_only_for_the_last_start():
++    twice = "[FAILED] Failed to start foo.service - Foo.\n[   20.1] systemd[1]: Failed to start foo.service - Foo.\n"
++    assert len(titles(twice)) == 1
++    assert len(titles(twice + "[FAILED] Failed to start bar.service - Bar.\n")) == 2
++    assert titles("[    0.0] Linux version 7\n" + twice + "[    0.0] Linux version 7\nall good\n") == []
++    again = FIRMWARE.decode()                   # a restart, with a kernel that says nothing
++    assert titles(again + twice + again) == [] and bootlog.how_it_went(bootlog.plain(again + "[Virt Menu helper] up\n" + again)) == ""
++    assert bootlog.found(["[    1.1] foo: probe failed", "[    2.1] foo: probe failed"])[1] == ["[    1.1] foo: probe failed"]
++
++
++def test_both_ways_of_installing_write_the_same_unit():
++    with open(f"{HERE}/helper/linux.c") as f:
++        text = f.read()
++    code = text[text.index('fprintf(f, "[Unit]'):]
++    code = code[:code.index(");\n")].replace('" EXE "', guest.LINUX_EXE)
++    unit = "".join(code.split('"')[1::2]).replace("\\n", "\n")
++    assert unit == guest.UNIT_TEXT
++
++
++def test_asking_the_system():
++    calls = []
++
++    def agent(kind):
++        return types.SimpleNamespace(system=lambda: kind, run=lambda *a, **k: calls.append(a) or (0, "x"), helper_version=lambda _s: (2, 2, 0))
++    assert bootlog.ask_system(agent(("windows", "Windows 11"))) == "Windows 11\nx" and calls[-1][0] == bootlog.POWERSHELL
++    assert bootlog.ask_system(agent(("linux", "Ubuntu"))) == "Ubuntu\nx" and calls[-1][0] == "/bin/sh"
++    with pytest.raises(gpu.GpuError, match="does not answer"):
++        bootlog.ask_system(agent(None))
++    count = len(calls)
++    assert "nothing to set up" in bootlog.set_up_inside(agent(("windows", "Windows 11"))) and len(calls) == count
++    assert "Done" in bootlog.set_up_inside(agent(("linux", "Ubuntu"))) and calls[-1] == (guest.LINUX_EXE, "bootlog", "on")
++
++
++@pytest.mark.skipif(not shutil.which("sh"), reason="needs a shell")
++def test_the_scripts_can_be_read_by_their_shells():
++    import subprocess
++    assert subprocess.run(["sh", "-n", "-c", bootlog.LINUX]).returncode == 0
++
++
++def test_the_bios_setup():
++    assert bootlog.has_setup(ET.fromstring("<domain><os firmware='efi'/></domain>"))
++    assert bootlog.has_setup(ET.fromstring("<domain><os><loader type='pflash'>x</loader></os></domain>"))
++    assert not bootlog.has_setup(ET.fromstring("<domain><os><type>hvm</type></os></domain>"))
++    assert bootlog.in_setup(b"\x1b[1;1H\x1b[7mDevice Manager\x1b[0m\x1b[2;1Hx") and not bootlog.in_setup(FIRMWARE)
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/tests/test_helper.py virtmenu/tests/test_helper.py
+--- orig/tests/test_helper.py	2026-12-23 23:26:49.361520035 +0000
++++ virtmenu/tests/test_helper.py	2026-12-23 23:30:17.766749394 +0000
+@@ -17,8 +17,8 @@
+ def test_packaged_helpers_have_the_version_of_the_source():
+     with open(f"{HERE}/helper/version.h") as f:
+         versions = [tuple(map(int, m)) for m in re.findall(r'HELPER_VERSION "(\d+)\.(\d+)\.(\d+)"', f.read())]
+-    assert len(versions) == 1                   # the same for Windows and Linux since 2.1.0
+-    for path, version in [(p, versions[0]) for p in FILES]:
++    assert len(versions) == 2                   # Windows, then Linux
++    for path, version in zip(FILES, versions):
+         with open(path, "rb") as f:
+             assert guest.version_in(f.read()) == version
+ 
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/virtmenu/app.py virtmenu/virtmenu/app.py
+--- orig/virtmenu/app.py	2026-12-23 23:26:49.370896524 +0000
++++ virtmenu/virtmenu/app.py	2026-12-23 23:43:05.089631206 +0000
+@@ -16,6 +16,7 @@
+ from . import __version__, core, debug, gpu, patient, room, share, watch  # noqa: E402
+ from .advice import AdvicePages, AdvicePanel  # noqa: E402
+ from .ai_pages import AiPages  # noqa: E402
++from .bootlog_pages import BootPages  # noqa: E402
+ from .build_pages import BuildPages  # noqa: E402
+ from .details import DetailPages  # noqa: E402
+ from .draft import DraftPages  # noqa: E402
+@@ -43,6 +44,7 @@
+ .section { font-weight: bold; margin-top: 10px; }
+ .vm-screen, .vm-screen viewport { background: #000; }
+ .picture-note label { color: #ddd; }
++.picture-note button label { color: @theme_text_color; }
+ .menu-tree { padding: 6px 0; }
+ .full-tab { border-radius: 0 0 10px 10px; border: 1px solid alpha(currentColor, 0.3); }
+ .statusbar { padding: 4px 12px; }
+@@ -56,7 +58,7 @@
+ 
+ 
+ 
+-class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, LaterPages, InsidePages, SharePages, ShareOthersPages, Look, Screens):
++class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, LaterPages, InsidePages, SharePages, ShareOthersPages, Look, Screens):
+     def __init__(self):
+         patient.for_window.on = True
+         super().__init__(title=f"Virt Menu {__version__}")
+@@ -85,6 +87,7 @@
+         self.first_bridge()
+         self.go_on_with_builds()
+         self.watch_logs()
++        self.watch_boots()
+ 
+     # -- window ----------------------------------------------------------
+ 
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/virtmenu/bootlog.py virtmenu/virtmenu/bootlog.py
+--- orig/virtmenu/bootlog.py	1970-01-01 00:00:00.000000000 +0000
++++ virtmenu/virtmenu/bootlog.py	2026-12-23 23:51:53.348482709 +0000
+@@ -0,0 +1,252 @@
++"""What a VM writes to its serial port while it starts: its BIOS from the first moment, then the system. No GTK here.
++
++libvirt keeps it in a file for each VM, from switching on until the next start. (It has to append: otherwise it makes a file
++of its own that only root can read.) So it is there without a window, a screen or a
++helper in the VM. The file belongs to root, so the hook makes it before each start in a way that the group libvirt may read.
++"""
++import glob
++import grp
++import os
++import re
++import xml.etree.ElementTree as ET
++
++from .gpu import P, GpuError
++
++FOLDER = "/var/log/libvirt"                     # libvirt's own: a VM must also start when Virt Menu is gone
++NEEDS = (2, 2, 0)                               # the Linux helper that reports how the start went
++PART = 4 << 20
++SAID = "[Virt Menu helper] "
++
++
++def path_for(uuid):
++    return f"{FOLDER}/virtmenu-boot-{uuid}.log"
++
++
++def options(uuid):
++    """virt-install's options for a new VM."""
++    return ["--serial", f"pty,log.file={path_for(uuid)},log.append=on"]
++
++
++def first_port(root):
++    """The serial port that systems call ttyS0 and COM1."""
++    ports = [s for s in root.findall("devices/serial") if s.find("target") is None or s.find("target").get("type") != "usb-serial"]
++    return min(ports, key=lambda s: int((s.find("target").get("port") if s.find("target") is not None else "") or 0), default=None)
++
++
++def is_kept(root):
++    """Does this definition keep the messages where we look for them?"""
++    port = first_port(root)
++    log = port.find("log") if port is not None else None
++    return log is not None and log.get("append") == "on" and log.get("file") == path_for(root.findtext("uuid", ""))
++
++
++def keep(root):
++    """Let libvirt keep what the VM writes to its first serial port. A VM without a port gets one."""
++    devs, uuid = root.find("devices"), root.findtext("uuid")
++    port = first_port(root)
++    if port is None:
++        port = ET.SubElement(devs, "serial", type="pty")
++        ET.SubElement(port, "target", port="0")
++    for console in devs.findall("console"):     # libvirt shows the first port a second time, as the console, and the two must agree
++        t = console.find("target")
++        if t is None or t.get("type", "serial") == "serial":
++            devs.remove(console)
++    for old in port.findall("log"):
++        port.remove(old)
++    log = ET.Element("log", file=path_for(uuid), append="on")
++    port.insert(1 if port.find("source") is not None else 0, log)
++
++
++def moved(root):
++    """A copy of a VM must not write to the file of the first one. Says whether something was changed."""
++    port = first_port(root)
++    log = port.find("log") if port is not None else None
++    if log is None or not log.get("file", "").startswith(f"{FOLDER}/virtmenu-boot-") or is_kept(root):
++        return False
++    keep(root)
++    return True
++
++
++def ready(root):
++    """As root, before a VM starts: an empty file that the group libvirt may read, and no files of VMs that are gone."""
++    if not is_kept(root):
++        return
++    path = P(path_for(root.findtext("uuid")))
++    if os.path.lexists(path):
++        os.unlink(path)
++    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
++    try:
++        try:
++            os.fchown(fd, 0, grp.getgrnam("libvirt").gr_gid)
++            os.fchmod(fd, 0o640)
++        except (KeyError, PermissionError):
++            pass                                # then only root can read it, and the page says so
++    finally:
++        os.close(fd)
++    known = ""
++    for f in glob.glob(P("/etc/libvirt/qemu/*.xml")) + glob.glob(P("/run/libvirt/qemu/*.xml")):
++        with open(f, encoding="utf-8", errors="replace") as text:
++            known += text.read()
++    for f in glob.glob(P(path_for("*"))):
++        if f != path and os.path.basename(f)[len("virtmenu-boot-"):-len(".log")] not in known:
++            os.unlink(f)
++
++
++def read(uuid, start=0):
++    """(what is new since start, where it ends now). A new start of the VM begins a new file, and start is then beyond its end."""
++    with open(P(path_for(uuid)), "rb") as f:
++        size = f.seek(0, os.SEEK_END)
++        if size < start:
++            start = 0
++        f.seek(max(start, size - PART))
++        data = f.read()
++        return data, f.tell()
++
++
++def end(uuid):
++    try:
++        return os.stat(P(path_for(uuid))).st_size
++    except OSError:
++        return 0
++
++
++def has_setup(root):
++    """UEFI has a setup. The old BIOS has none."""
++    osel, loader = root.find("os"), root.find("os/loader")
++    return osel is not None and osel.get("firmware") == "efi" or loader is not None and loader.get("type") == "pflash"
++
++
++def in_setup(data):
++    return any("Device Manager" in x for x in plain(data))
++
++
++def which(uuid):
++    """Tells one start from the next: the hook makes a new file each time."""
++    try:
++        s = os.stat(P(path_for(uuid)))
++        return s.st_ino, s.st_ctime_ns if not s.st_size else 0
++    except OSError:
++        return None
++
++
++def plain(data):
++    """The lines of it, without colours and without the places on the screen."""
++    text = data.decode("utf-8", "replace") if isinstance(data, bytes) else data
++    text = re.sub(r"\x1b[P\]X^_].*?(?:\x1b\\|\x07)", "", text, flags=re.S)
++    text = re.sub(r"\x1b\[[0-9;]*[HfJd]", "\n", text)      # written somewhere else on the screen: another line
++    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[()*+#%][0-9A-Za-z]|\x1b[ -~]", "", text)
++    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text.replace("\r\n", "\n").replace("\r", "\n"))
++    return [x.rstrip() for x in text.split("\n") if x.strip()]
++
++
++# (pattern, title, why, what to do). The first that fits a line counts.
++KNOWN = [(re.compile(p, re.I), *rest) for p, *rest in (
++    (r"BdsDxe: starting \w+ \"EFI Internal Shell\"|BdsDxe: No bootable option or device was found|Boot Failed\. EFI (?:DVD/CDROM|Hard Drive)|No bootable device|Boot failed: not a bootable disk",
++     "The BIOS found nothing to start from", "No disk or disc of this VM holds a system that this kind of BIOS can start.",
++     "Look at Details, Basics, Boot options, and at whether the disk is still there. A system that was installed with the old BIOS does not start with UEFI, and the other way round."),
++    (r"BdsDxe: failed to (?:load|start) .*(?:Access Denied|Security Violation)",
++     "Secure Boot refused the system", "The VM has Secure Boot, and what it should start is not signed for it.", "Choose UEFI without Secure Boot under Details, Overview, or start a signed system."),
++    (r"grub rescue>|error: .*(?:no such (?:device|partition)|unknown filesystem|file .* not found)|you need to load the kernel first",
++     "GRUB cannot find its files", "The disk was changed, or a partition that GRUB needs is gone.", "Start the VM from the disc of its system and repair GRUB there."),
++    (r"VFS: Unable to mount root fs|Cannot open root device|ALERT!.*does not exist|dracut.*(?:does not exist|Could not boot)|Gave up waiting for root|Timed out waiting for device .*root|initramfs\)",
++     "Linux cannot find its own disk", "The kernel started, but not the disk with the system. Often the disk was moved to another kind of connection, or the startup image lacks a driver.",
++     "Under Details, Disks, go back to the type that the disk had before. Or choose an older kernel in GRUB's menu."),
++    (r"Kernel panic - not syncing", "Linux's kernel stopped", "The kernel met something that it cannot go on from. The lines before it say what.", "Choose an older kernel in GRUB's menu. If a card was passed through just before, try a start without it."),
++    (r"Timed out waiting for device (.*)", "A disk that the start needs is missing", "The system waited for this disk, and it did not come.",
++     "If the disk was taken out of the VM on purpose, remove its line from /etc/fstab in the VM. Otherwise add it again under Details, Disks."),
++    (r"emergency mode|Emergency Shell|rescue mode", "Linux stopped and waits for somebody", "Something that the start needs did not work, often a disk in /etc/fstab that is gone.",
++     "The lines before it name what failed. On the VM's screen, or with “Type here”, sign in and look at: journalctl -xb"),
++    (r"UNEXPECTED INCONSISTENCY|fsck.*(?:failed|exit)|EXT4-fs error|XFS .*(?:corrupt|error)|BTRFS.*(?:error|corrupt)|I/O error, dev (?!sr|fd|loop)",
++     "The disk of the VM has errors", "Its file system was found damaged, or the disk did not answer.", "Make a copy of the disk before anything else. Then check it from the disc of the VM's system."),
++    (r"Out of memory|oom-kill|Initramfs unpacking failed", "The VM has too little memory", "It ran out of memory while it started.", "Give it more under Details, Basics, Memory."),
++    (r"NVRM:.*(?:fail|error|RmInit)|nvidia.*probe.*fail|amdgpu.*(?:\*ERROR\*|Fatal error|probe.*fail)|nouveau.*(?:fail|error)|(?:i915|xe) .*(?:\*ERROR\*|probe.*fail)",
++     "The driver of the graphics card reports an error", "The system in the VM started, but its driver has trouble with the card.", "Shut the VM down and start it again. If it stays, see Passthrough and the debug report."),
++    (r"Failed to start (.*)|Dependency failed for (.*)", "Something did not start", "The system goes on without it, but a part of it is missing.",
++     "Open the VM's terminal and type: systemctl --failed"),
++)]
++BAD = re.compile(r"\b(?:fail(?:ed|ure)?|error|panic|unable to|cannot|fatal|corrupt\w*|segfault)\b|\*ERROR\*|\[FAILED\]|BUG:|Oops", re.I)
++HARMLESS = re.compile(r"BdsDxe: failed to load|error[- ]correct|errors=remount-ro|errors: 0\b|Correctable Errors|RAS:|ERST:|Command line:|no error|Nothing failed", re.I)
++
++
++def last_start(lines):
++    """Without what came before the last restart. Each start begins with the BIOS, or at least with the kernel's first line."""
++    begins = [i for i, x in enumerate(lines) if x.startswith("BdsDxe:") and not (i and lines[i - 1].startswith("BdsDxe:"))] or \
++             [i for i, x in enumerate(lines) if re.search(r"\] Linux version ", x)]
++    return lines[begins[-1]:] if len(begins) > 1 else lines
++
++
++def found(lines):
++    """(known problems as [dict(title, why, fix, line)], other lines that look bad) of the last start."""
++    lines = last_start(lines)
++    known, seen, other = [], set(), []
++    for x in lines:
++        if SAID in x and "emergency mode" not in x or HARMLESS.search(x) and not re.search("Access Denied|Security Violation", x):
++            continue
++        bare = re.sub(r"^\[\s*[\d.]+\]\s*", "", x).strip()
++        for pattern, title, why, fix in KNOWN:
++            m = pattern.search(x)
++            if m:
++                what = next((g for g in m.groups() if g), "") if m.groups() else ""
++                key = (title, re.sub(r"\W+", "", what.rsplit(" - ", 1)[-1]).lower())
++                if key not in seen:
++                    seen.add(key)
++                    known.append(dict(title=title, why=why, fix=fix, line=x[:400]))
++                break
++        else:
++            if BAD.search(x) and bare not in seen:
++                seen.add(bare)
++                other.append(x[:400])
++    return known, other[-15:]
++
++
++def how_it_went(lines):
++    """The helper's last word about the start, or ''."""
++    return next((x.split(SAID, 1)[1] for x in reversed(last_start(lines)) if SAID in x), "")
++
++
++# ------------------------------------------------ asking the system in the VM
++
++LINUX = """for b in -1 0; do
++    out=$(journalctl -b $b -p err -n 40 --no-pager -o short-monotonic --no-hostname 2>/dev/null) || continue
++    [ $b = 0 ] && echo "== This start" || echo "== The start before"
++    printf '%s\\n' "$out"
++done
++echo "== What failed"
++systemctl list-units --failed --plain --no-legend --no-pager
++"""
++WINDOWS = r"""$ErrorActionPreference = 'SilentlyContinue'
++[Console]::OutputEncoding = [Text.Encoding]::UTF8
++function Show($e) { $e | Sort-Object TimeCreated | ForEach-Object { '{0:yyyy-MM-dd HH:mm:ss}  {1} {2}: {3}' -f $_.TimeCreated, $_.ProviderName, $_.Id, (($_.Message -split "`n")[0]).Trim() } }
++$up = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
++'== This start, ' + $up.ToString('yyyy-MM-dd HH:mm:ss')
++Show (Get-WinEvent -FilterHashtable @{LogName='System'; Level=1,2; StartTime=$up.AddMinutes(-1)} -MaxEvents 40)
++'== Blue screens and sudden ends'
++Show (Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WER-SystemErrorReporting'} -MaxEvents 5)
++Show (Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=41} -MaxEvents 5)
++"""
++POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
++
++
++def ask_system(agent):
++    """What the system in the VM noted about its last starts. Works for Windows, which writes nothing to the serial port."""
++    kind = agent.system()
++    if not kind:
++        raise GpuError("The guest agent does not answer in this VM, so its system cannot be asked. The page Terminal says how to get it.")
++    code, out = agent.run("/bin/sh", "-c", LINUX) if kind[0] == "linux" else agent.run(POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", WINDOWS)
++    return f"{kind[1]}\n{out or f'It gave no answer ({code}).'}"
++
++
++def set_up_inside(agent):
++    """The part in the VM. Returns what to tell the person."""
++    from . import guest
++    kind = agent.system()
++    if not kind:
++        raise GpuError("The guest agent does not answer in this VM, so nothing can be set up in it from here. The VM has to be on. The page Terminal says how to get the agent.")
++    if kind[0] == "windows":
++        return "Windows has no messages of its own to send while it starts, so there is nothing to set up. You see the VM's BIOS here, and “Ask the system” reads what Windows noted about its starts."
++    if (agent.helper_version("linux") or (0, 0, 0)) < NEEDS:
++        guest.agent_put(agent, "linux", {})
++    code, out = agent.run(guest.LINUX_EXE, "bootlog", "on", wait=300)
++    if code:
++        raise GpuError("The VM's start could not be changed. " + out[-600:])
++    return "Done. From its next start, the VM's kernel reports errors from its first moment, and the helper says how the start went. The VM shows lines of text instead of a logo while it starts."
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/virtmenu/bootlog_pages.py virtmenu/virtmenu/bootlog_pages.py
+--- orig/virtmenu/bootlog_pages.py	1970-01-01 00:00:00.000000000 +0000
++++ virtmenu/virtmenu/bootlog_pages.py	2026-12-23 23:53:26.539992579 +0000
+@@ -0,0 +1,363 @@
++"""Shows a VM while it starts, from its BIOS on: beside the wait for the card's picture, and on a page of its own."""
++import queue
++import re
++import threading
++import time
++
++from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Vte
++
++from . import bootlog, core, debug, gpu, guest
++from .displays import terminal_keys
++from .ui import Page, button, clear, label, row
++
++DARK = bytes(range(41))
++MODIFIERS = {29, 97, 42, 54, 56, 100, 125, 126}         # Ctrl, Shift, Alt and Super, by their Linux numbers
++F2 = 60                                         # opens the setup of the BIOS, by its Linux number
++CLEARED = re.compile(rb"(?:\x1b(?:\[[0-9;=?]*[A-Za-z]?)?|\s)+\Z")
++NOT_KEPT = "Virt Menu does not keep the messages of this VM yet. “Keep them” changes that from its next start."
++
++
++def colour(text):
++    c = Gdk.RGBA()
++    c.parse(text)
++    return c
++
++
++class Messages(Vte.Terminal):
++    """Follows what a VM writes to its serial port. As a list, every line stays and errors are red. Otherwise it looks as the BIOS
++    and the system drew it."""
++
++    def __init__(self, uuid, on_new=None, as_list=False):
++        super().__init__(hexpand=True, vexpand=True, input_enabled=False)
++        self.as_list, self.held = as_list, b""
++        self.uuid, self.on_new, self.at, self.start, self.problem = uuid, on_new, 0, None, ""
++        self.set_scrollback_lines(20000)
++        self.set_colors(colour("#e6e6e6"), colour("#000000"), None)
++        terminal_keys(self)
++        self.look()
++        self.timer = GLib.timeout_add(500, self.look)
++        self.connect("destroy", lambda *_: GLib.source_remove(self.timer))
++
++    def look(self):
++        try:
++            data, end = bootlog.read(self.uuid, self.at)
++        except FileNotFoundError:
++            data, end, problem = b"", 0, "The VM has not been started since its messages are kept."
++        except OSError as e:
++            data, end, problem = b"", 0, f"The messages cannot be read: {e.strerror}. Your account must be in the group libvirt. Sign in again after adding it."
++        else:
++            problem = ""
++        start = bootlog.which(self.uuid)
++        if end < self.at or start and self.start and start[0] != self.start[0]:     # the VM was started again
++            self.reset(True, True)
++            self.held = b""
++            data = b""
++            end = 0                             # all of it, at the next look
++        changed = bool(data) or problem != self.problem or end < self.at
++        self.at, self.start, self.problem = end, start, problem
++        if data:
++            self.show_more(self.held + data)
++        if changed and self.on_new:
++            self.on_new()
++        return True
++
++
++    def show_more(self, data):
++        if self.as_list:
++            data, mark, self.held = data.rpartition(b"\n")       # whole lines
++            for x in bootlog.plain(data + mark):
++                known, other = bootlog.found([x])
++                self.feed((f"\x1b[1;91m{x}\x1b[0m\r\n" if known or other else f"{x}\r\n").encode())
++            return
++        end = CLEARED.search(data)              # what was on the screen stays until there is something new to show
++        self.held = data[end.start():] if end else b""
++        self.feed(data[:len(data) - len(self.held)])
++
++
++class BootScreen(Gtk.Stack):
++    """The VM's screen before its system can show the card's picture: what the BIOS draws on the virtual screen, or its text when
++    there is no virtual screen."""
++
++    def __init__(self, host, uuid):
++        super().__init__()
++        self.host, self.uuid, self.asking, self.pixbuf = host, uuid, False, None
++        self.set_size_request(640, 360)
++        self.image = Gtk.DrawingArea()
++        self.image.connect("draw", self._draw)
++        self.text = Messages(uuid) if host.local else Gtk.Label()
++        self.text.set_can_focus(False)          # keys go to the VM
++        self.keys = queue.SimpleQueue()
++        threading.Thread(target=self._send_keys, daemon=True).start()
++        self.add_named(self.text, "text")
++        self.add_named(self.image, "image")
++        self.show_all()
++        self.set_visible_child_name("text")
++        self.timer = GLib.timeout_add(1000, self.look)
++        self.connect("destroy", lambda *_: (GLib.source_remove(self.timer), self.keys.put(None)))
++        self.look()
++
++    def take_keys(self):
++        """On a page of its own, nothing else hands the keys over."""
++        self.held = set()
++
++        def pressed(_w, e):
++            code, down = e.hardware_keycode - 8, e.type == Gdk.EventType.KEY_PRESS
++            if e.keyval == Gdk.KEY_F11 or not 0 < code < 248:
++                return False                    # full screen, handled by the window
++            (self.held.add if down else self.held.discard)(code)
++            if down:
++                self.key(code, self.held)
++            return True
++        for w in (self.text, self.image):
++            w.set_can_focus(True)
++            w.add_events(Gdk.EventMask.KEY_PRESS_MASK | Gdk.EventMask.KEY_RELEASE_MASK | Gdk.EventMask.BUTTON_PRESS_MASK)
++            w.connect("key-press-event", pressed)
++            w.connect("key-release-event", pressed)
++            w.connect("focus-out-event", lambda *_: self.held.clear())
++            w.connect("button-press-event", lambda w, _e: w.grab_focus())
++            w.connect("map", lambda w: GLib.idle_add(lambda: w.get_mapped() and w.grab_focus() and False))
++        return self
++
++    def key(self, code, held):
++        """A key was pressed. It goes to the keyboard that every VM has, which also works in the BIOS and on a text console."""
++        if code not in MODIFIERS:
++            self.keys.put([*sorted(MODIFIERS & set(held)), code])
++
++    def _send_keys(self):
++        while codes := self.keys.get():         # one after the other, and never in the window's way
++            try:
++                self.host.dom(self.uuid).sendKey(core.libvirt.VIR_KEYCODE_SET_LINUX, 40, codes, len(codes), 0)
++            except core.libvirt.libvirtError as e:
++                debug.log.info("The VM did not take a key: %s", e)
++
++    def look(self):
++        if self.asking or not self.get_mapped() and self.pixbuf is not None:
++            return True
++        self.asking = True
++
++        def work():
++            try:
++                data = self.host.picture(self.uuid)
++            except core.libvirt.libvirtError:
++                data = b""                      # no virtual screen, or the VM is off
++            GLib.idle_add(got, data)
++
++        def got(data):
++            self.asking = False
++            if self.in_destruction():
++                return False
++            self.pixbuf = None
++            if data:
++                load = GdkPixbuf.PixbufLoader()
++                try:
++                    load.write(data)
++                    load.close()
++                    self.pixbuf = load.get_pixbuf()
++                except GLib.Error as e:
++                    debug.log.info("The VM's screen could not be read: %s", e)
++            drawn = self.pixbuf is not None and len(self.pixbuf.get_pixels().translate(None, DARK)) > 1500       # more than a cursor
++            self.set_visible_child_name("image" if drawn else "text")
++            self.image.queue_draw()
++            return False
++        threading.Thread(target=work, daemon=True).start()
++        return True
++
++    def _draw(self, w, cr):
++        cr.set_source_rgb(0, 0, 0)
++        cr.paint()
++        if self.pixbuf:
++            a, p = w.get_allocation(), self.pixbuf
++            k = min(a.width / p.get_width(), a.height / p.get_height())
++            cr.translate((a.width - p.get_width() * k) / 2, (a.height - p.get_height() * k) / 2)
++            cr.scale(k, k)
++            Gdk.cairo_set_source_pixbuf(cr, p, 0, 0)
++            cr.paint()
++        return True
++
++
++def press_for_setup(host, uuid, at):
++    """Press F2 until the BIOS setup is open. True or False, or None if the VM's messages are not kept and nobody can tell."""
++    began, there = time.monotonic(), None
++    while time.monotonic() - began < (15 if there is None else 40):
++        host.dom(uuid).sendKey(core.libvirt.VIR_KEYCODE_SET_LINUX, 40, [F2], 1, 0)
++        time.sleep(0.25)
++        if host.local:
++            try:
++                data, end = bootlog.read(uuid, at)
++            except OSError:
++                continue
++            there = bootlog.in_setup(data) if end > at or there is not None else None
++            if there:
++                break
++    return there
++
++
++class BootPages:
++    boots = None                                # {uuid: (which start, titles that were told)}
++
++    def boot_screen(self, uri, uuid):
++        return BootScreen(self.hosts[uri], uuid)
++
++    def page_bootlog(self, uri, uuid):
++        h, v = self.hosts[uri], self.vm(uri, uuid)
++        p = Page("Boot messages", "What this VM writes from the moment it is switched on: its BIOS first, then its system. Its last start stays here, also when the VM is off.")
++        state = p.add_row(label(""))
++        bad = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
++        told = [None]
++
++        def judge():
++            if not h.local:
++                state.set_text("The messages are kept on the computer that runs the VM, and can be read only there.")
++                return
++            try:
++                data = bootlog.read(uuid)[0]
++            except OSError:
++                data = b""
++            lines = bootlog.plain(data)
++            known, other = bootlog.found(lines)
++            now = (screen.problem, bootlog.how_it_went(lines), [x["line"] for x in known], other)
++            if now == told[0]:
++                return
++            told[0] = now
++            state.set_text(NOT_KEPT if screen.problem and not self.boot_kept(uri, uuid) else screen.problem or bootlog.how_it_went(lines) or
++                           ("" if known or other else "No problem so far."))
++            state.set_visible(bool(state.get_text()))
++            clear(bad)
++            for title in dict.fromkeys(x["title"] for x in known):
++                same = [x for x in known if x["title"] == title]
++                bad.pack_start(label(title, "section"), False, False, 0)
++                for text in (same[0]["why"], "•  " + same[0]["fix"]):
++                    bad.pack_start(label(text), False, False, 0)
++                line = label("\n".join(x["line"] for x in same[-6:]), "dim-label")
++                line.set_selectable(True)
++                bad.pack_start(line, False, False, 0)
++            if other:
++                more = Gtk.Expander(label=f"{len(other)} other line{'s' if len(other) > 1 else ''} with an error, often harmless")
++                text = label("\n".join(other), "dim-label")
++                text.set_selectable(True)
++                more.add(text)
++                bad.pack_start(more, False, False, 0)
++            bad.show_all()
++        screen = Messages(uuid, lambda: GLib.idle_add(lambda: not p.in_destruction() and judge() and False), as_list=True)
++        frame = Gtk.ScrolledWindow(height_request=380)
++        frame.add(screen)
++        p.add_row(row(button("Keep them…", lambda: self.keep_boot(uri, uuid), tip="Lets libvirt keep what the VM writes to its serial port"),
++                      button("Set up in the VM…", lambda: self.boot_inside(uri, uuid), tip="Lets the VM's system report errors from its first moment"),
++                      button("Ask the system", lambda: self.ask_boot(uri, uuid, answer), tip="Reads what the VM's system noted about its last starts"),
++                      button("Start into BIOS setup", lambda: self.start_into_bios(uri, uuid), tip="Starts the VM and opens its BIOS setup"),
++                      button("Type here", lambda: self.type_at_boot(uri, uuid), tip="Opens the serial port as a text console, for the BIOS setup or an emergency prompt")))
++        answer = p.add_row(label("", "monospace"))
++        answer.set_selectable(True)
++        answer.set_no_show_all(True)
++        p.add_row(frame, True)
++        p.add_row(label("If the VM has a virtual screen, SPICE and VNC show its BIOS as a picture from the first moment, too.", "dim-label"))
++        p.after_show = [judge]
++        if v["state"] not in ("running", "paused"):
++            p.add_row(self.power_row(uri, v))
++        return p
++
++    def boot_kept(self, uri, uuid):
++        try:
++            return bootlog.is_kept(self.hosts[uri].xml(uuid))
++        except core.libvirt.libvirtError:
++            return False
++
++    def keep_boot(self, uri, uuid):
++        if not self.hosts[uri].local:
++            self.message("This works for VMs on this computer.")
++        elif self.boot_kept(uri, uuid):
++            self.message("The messages of this VM are kept already", "They begin anew with each start of the VM.", Gtk.MessageType.INFO)
++        else:
++            self.approve_settings(uri, uuid, "Boot messages", bootlog.keep)
++
++    def boot_inside(self, uri, uuid):
++        name = self.vm(uri, uuid)["name"]
++        if not self.ask(f"Let the system in {name} report its start?", "In a Linux VM, Virt Menu brings its helper up to date and adds one line to the VM's GRUB settings, so that the kernel's errors "
++                        "also go to the serial port. The VM then shows text instead of a logo while it starts. Removing the helper undoes it.", "Set it up"):
++            return
++        dom = self.hosts[uri].dom(uuid)
++        self.bg(lambda: bootlog.set_up_inside(guest.Agent(dom)), lambda text: self.message(name, text, Gtk.MessageType.INFO), f"Setting up {name}")
++
++    def ask_boot(self, uri, uuid, answer):
++        answer.set_text("Asking…")
++        answer.show()
++        dom = self.hosts[uri].dom(uuid)
++
++        def failed(e):
++            if not answer.in_destruction():
++                answer.set_text(f"It did not answer: {e}")
++        self.bg(lambda: bootlog.ask_system(guest.Agent(dom)), lambda text: answer.in_destruction() or answer.set_text(text), "Asking the VM's system", failed)
++
++    def type_at_boot(self, uri, uuid):
++        v = self.vm(uri, uuid)
++        if v["state"] not in ("running", "paused"):
++            self.message("Start the VM first.")
++            return
++        desk, node = self.desk_of(uri, uuid), f"terminalview|{uri}|{uuid}"
++        if node in self.panes:
++            self.panes[node].shut()
++        desk.asking = True                      # the page would look for the best terminal by itself
++        self.go(f"terminal|{uri}|{uuid}")
++        desk.asking = False
++        self.open_terminal(uri, uuid, desk, v["name"], "serial")
++
++    def start_into_bios(self, uri, uuid):
++        """Start the VM, or start it again, and press the key for its BIOS setup until that is open."""
++        h, v = self.hosts[uri], self.vm(uri, uuid)
++        name, on = v["name"], v["state"] == "running"
++        if not on and v["state"] not in ("shut off", "crashed", "no state"):
++            self.message(f"{name} is {core.shown(v['state'])}.", "Resume it or turn it off first.")
++            return
++        if not bootlog.has_setup(h.xml(uuid)):
++            self.message(f"{name} has the old BIOS, which has no setup.", "Its order of starting is in the VM's settings, under Boot. Only VMs with UEFI have a setup of their own.", Gtk.MessageType.INFO)
++            return
++        if not on and h.dom(uuid).hasManagedSaveImage(0):
++            self.message(f"{name} has a saved state.", "It would go on from there and not pass its BIOS. Run it and shut it down, or discard the saved state, then try again.")
++            return
++        if on and self.cfg["confirm"] and not self.ask(f"Reset {name} and open its BIOS setup?", "The VM restarts at once, as if you pressed the reset button. Unsaved work in it is lost.",
++                                                       "Reset", danger=True):
++            return
++        if not on and not self.confirm_hand_over(uri, v):
++            return
++        at = bootlog.end(uuid) if on and h.local else 0         # what it wrote before does not count
++
++        def started(_result=None):
++            if self.desk_of(uri, uuid).picked in ("rdp", "terminal"):       # these show nothing before the system is up
++                self.type_at_boot(uri, uuid)
++            else:
++                self.go(f"screen|{uri}|{uuid}")
++            self.bg(lambda: press_for_setup(h, uuid, at), told, f"Opening the BIOS setup of {name}")
++
++        def told(there):
++            self.say({True: f"{name} is in its BIOS setup.", False: f"The BIOS setup of {name} did not open. “Boot messages” shows how far it came.",
++                      None: f"The key for the BIOS setup was pressed while {name} started."}[there])
++        if on:
++            self.bg(lambda: h.power(uuid, "reset"), started, f"Resetting {name}")
++        else:
++            self.launch(uri, uuid, started)
++
++    def watch_boots(self):
++        """Say it when a VM meets a known problem while it starts, on whichever page the person is."""
++        self.boots = {}
++
++        def look():
++            d = self.data.get(gpu.URI)
++            for v in d["vms"] if isinstance(d, dict) else ():
++                if v["state"] != "running":
++                    continue
++                try:
++                    start = (bootlog.which(v["uuid"]) or (0,))[0]
++                    before, at, said = self.boots.get(v["uuid"], (start, 0, ()))
++                    if before != start:
++                        at, said = 0, ()
++                    data, end = bootlog.read(v["uuid"], at)
++                except OSError:
++                    continue
++                if end == at:
++                    continue
++                new = [x for x in bootlog.found(bootlog.plain(bootlog.read(v["uuid"])[0]))[0] if x["title"] not in said]
++                self.boots[v["uuid"]] = start, end, (*said, *(x["title"] for x in new))
++                if new:
++                    self.say(f"{v['name']}: {new[0]['title']}. See “Boot messages” under its Display.")
++            return True
++        GLib.timeout_add_seconds(3, look)
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/virtmenu/core.py virtmenu/virtmenu/core.py
+--- orig/virtmenu/core.py	2026-12-23 23:26:49.368234938 +0000
++++ virtmenu/virtmenu/core.py	2026-12-23 23:30:17.762344669 +0000
+@@ -11,11 +11,12 @@
+ import subprocess
+ import time
+ import urllib.parse
++import uuid as uuids
+ import xml.etree.ElementTree as ET
+ 
+ import libvirt
+ 
+-from . import discs, drivers, patient, sound
++from . import bootlog, discs, drivers, patient, sound
+ from .gpu import _hostdev_addr  # importing gpu also registers the qemu XML namespace
+ 
+ libvirt.registerErrorHandler(lambda ctx, err: None, None)   # errors are raised; do not also print
+@@ -515,7 +516,7 @@
+         """The definition of a VM that does not exist yet: a new disk, then the given discs. Nothing is made."""
+         pool = ET.fromstring(self.pool_for_new_disks(a.get("pool")).XMLDesc(0)).findtext("target/path")
+         name = a["name"].strip()
+-        xml = self.virt("virt-install", *self._settings(a), "--uuid", uuid, "--import", "--disk",
++        xml = self.virt("virt-install", *self._settings(a), "--uuid", uuid, *(bootlog.options(uuid) if self.local else []), "--import", "--disk",
+                         opts(dict(path=f"{pool}/{name}.{a['format']}", size=a["size"], format=a["format"], **disk_type(a))), "--check", "disk_size=off", "--dry-run", "--print-xml")
+         root = _first_stage(xml)
+         devs, osel = root.find("devices"), root.find("os")
+@@ -576,7 +577,7 @@
+     def preview(self, a):
+         """The definition that create_vm(a) would make, as an element. Nothing is made."""
+         name, src, method = a["name"].strip(), a["source"].strip(), a["method"]
+-        args = [*self._settings(a), "--uuid", a["uuid"]]
++        args = [*self._settings(a), "--uuid", a["uuid"], *(bootlog.options(a["uuid"]) if self.local else [])]
+         args += self._medium(a)
+         for extra in a.get("extra_iso", []):
+             args += ["--disk", opts(dict(device="cdrom", path=extra))]
+@@ -618,6 +619,9 @@
+     def create_vm(self, a, xml=None):
+         """Create a VM from the form's answers, or from xml, an edited preview() of them. Returns the new VM's UUID."""
+         name, args, c = a["name"].strip(), self._settings(a), self.open()
++        if self.local:                          # each VM's boot messages go to a file of its own
++            uuid = str(uuids.uuid4())
++            args += ["--uuid", uuid, *bootlog.options(uuid)]
+         method, src = a["method"], a["source"].strip()
+         if method != "manual" and not src:
+             raise HostError("Choose what to install from first.")
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/virtmenu/details.py virtmenu/virtmenu/details.py
+--- orig/virtmenu/details.py	2026-12-23 23:26:49.371332741 +0000
++++ virtmenu/virtmenu/details.py	2026-12-23 23:51:53.350018872 +0000
+@@ -317,7 +317,8 @@
+         def act(a):
+             return lambda: self.power(uri, v, a)
+         return [("Run", act("start"), off), ("Suspend", act("pause"), on), ("Resume", act("resume"), s == "paused"), None,
+-                ("Shut down", act("shutdown"), on), ("Restart", act("reboot"), on), ("Save and stop", act("save"), on),
++                ("Shut down", act("shutdown"), on), ("Restart", act("reboot"), on),
++                ("Start into BIOS setup", lambda: self.start_into_bios(uri, uuid), on or off), ("Save and stop", act("save"), on),
+                 ("Reset now", act("reset"), on), ("Force off", act("off"), not off), None,
+                 ("Clone…", lambda: self.go(f"clone|{uri}|{uuid}"), off), ("Move…", lambda: self.go(f"move|{uri}|{uuid}"), True),
+                 ("Delete…", lambda: self.ask_delete(uri, v), True), None,
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/virtmenu/gpu.py virtmenu/virtmenu/gpu.py
+--- orig/virtmenu/gpu.py	2026-12-23 23:26:49.367958441 +0000
++++ virtmenu/virtmenu/gpu.py	2026-12-23 23:30:17.764845224 +0000
+@@ -1921,8 +1921,12 @@
+     uuid = root.findtext("uuid", "")
+     owned = [a for a in map(_hostdev_addr, root.findall("devices/hostdev")) if a]
+     if op == ("prepare", "begin"):
+-        from . import sound
++        from . import bootlog, sound
+         sound.ready(xml)
++        try:
++            bootlog.ready(root)
++        except OSError as e:                    # no reason to keep a VM from starting
++            log(f"The file for the boot messages could not be made: {e}")
+     if op == ("release", "end"):
+         try:
+             attach(uuid)
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/virtmenu/guest.py virtmenu/virtmenu/guest.py
+--- orig/virtmenu/guest.py	2026-12-23 23:26:49.368056322 +0000
++++ virtmenu/virtmenu/guest.py	2026-12-23 23:30:17.766207869 +0000
+@@ -17,12 +17,19 @@
+ HELPERS = "/usr/lib/virtmenu/helper"
+ LINUX_EXE = "/usr/local/sbin/virtmenu-helper"
+ UNIT = "/etc/systemd/system/virtmenu-helper.service"
+-WANTED = "/etc/systemd/system/multi-user.target.wants/virtmenu-helper.service"
++WANTED = "/etc/systemd/system/sysinit.target.wants/virtmenu-helper.service"        # early, so that it sees most of the start
++OLD_WANTED = "/etc/systemd/system/multi-user.target.wants/virtmenu-helper.service"  # before 2.2.0
+ WIN_DIR = "Virt Menu Helper"
+ WIN_EXE = "virtmenu-helper.exe"
+ SERVICE = "VirtMenuHelper"
+ UNIT_TEXT = f"""[Unit]
+ Description=Shows this VM in Virt Menu and takes pictures of it for All Shot
++DefaultDependencies=no
++IgnoreOnIsolate=yes
++RequiresMountsFor=/usr/local/sbin
++After=systemd-journald.socket systemd-udevd.service
++Conflicts=shutdown.target
++Before=shutdown.target
+ 
+ [Service]
+ ExecStart={LINUX_EXE} run
+@@ -30,7 +37,7 @@
+ RestartSec=2
+ 
+ [Install]
+-WantedBy=multi-user.target
++WantedBy=sysinit.target
+ """
+ BY_HAND = "Use the helper disc instead: Virt Menu puts it in the VM's CD drive from the Direct GPU Access page."
+ 
+@@ -379,11 +386,12 @@
+         g.chmod(0o644, UNIT)
+         g.mkdir_p(os.path.dirname(WANTED))
+         g.ln_sf(UNIT, WANTED)
++        g.rm_f(OLD_WANTED)
+         if g.is_file("/etc/selinux/config") and re.search(rb"^SELINUX=enforcing", g.read_file("/etc/selinux/config"), re.M):
+             g.touch("/.autorelabel")
+ 
+     def remove_linux(self, _extra=None):
+-        for path in (WANTED, UNIT, LINUX_EXE):
++        for path in (WANTED, OLD_WANTED, UNIT, LINUX_EXE):
+             self.g.rm_f(path)
+ 
+ 
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/virtmenu/menu.py virtmenu/virtmenu/menu.py
+--- orig/virtmenu/menu.py	2026-12-23 23:26:49.366713095 +0000
++++ virtmenu/virtmenu/menu.py	2026-12-23 23:30:05.767584650 +0000
+@@ -20,7 +20,7 @@
+ # Pages that are part of a VM's hardware list, and what they are called there.
+ IN_LIST = {"overview": "overview", "cpu": "cpu", "memory": "memory", "boot": "boot", "hardware": "overview", "xml": "overview"}
+ LIST_NODES = ("vm", "screen", "view", "clone", "move", "made", "manage")        # these open beside the list of VMs, too
+-SHOW_NODES = (*LIST_NODES, "virtual", "picture", "share", "terminal", "power", "performance", "vmrdp")
++SHOW_NODES = (*LIST_NODES, "virtual", "picture", "share", "terminal", "bootlog", "power", "performance", "vmrdp")
+ SET_NODES = ("facts", "hw", "group", "more", "add", "devxml", "gpu", "inside", "vmdrivers", "media", "snapshots", "vmdebug", *IN_LIST)
+ VM_NODES = (*SHOW_NODES, *SET_NODES, "own")
+ PC_NODES = ("home", "host", "drivers", "pools", "pool", "newpool", "poolxml", "problems", "connections", "prefs", "debug", "sources", "program", "awake", "images", "reserve")
+@@ -215,6 +215,7 @@
+         if uri == gpu.URI:
+             yield f"share|{at}", None, "Mouse and keyboard", "input-mouse-symbolic"
+         yield f"terminal|{at}", None, "Terminal", "utilities-terminal-symbolic"
++        yield f"bootlog|{at}", None, "Boot messages", "text-x-generic-symbolic"
+         yield f"power|{at}", None, "Power", "system-shutdown-symbolic"
+         yield f"performance|{at}", None, "Performance", "utilities-system-monitor-symbolic"
+ 
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/virtmenu/picture.py virtmenu/virtmenu/picture.py
+--- orig/virtmenu/picture.py	2026-12-23 23:26:49.368116079 +0000
++++ virtmenu/virtmenu/picture.py	2026-12-23 23:49:00.987036786 +0000
+@@ -35,7 +35,7 @@
+ class PicturePane(Beside):
+     modes = (FIT,)
+ 
+-    def __init__(self, on_end, path, size=0, sound=None, helper=None, link=None, monitor=0, talk=True):
++    def __init__(self, on_end, path, size=0, sound=None, helper=None, link=None, monitor=0, talk=True, boot=None):
+         super().__init__(on_end)
+         self.memory = Memory(path, size)
+         self.link = LinkMemory(*link) if link else None      # for a VM that cannot use the shared memory
+@@ -44,6 +44,7 @@
+         log.info("Direct GPU Access: opened %s, %d MiB", path, self.memory.size >> 20)
+         self.helper, self.get_sound = helper, sound
+         self.moving = False
++        self.lit, self.lit_at, self.dark_since = False, 0.0, None
+         self.seen_beat, self.seen_at, self.drawn, self.shape, self.error = None, 0, None, None, ""
+         self.size, self.locked, self.wheel, self.warped = (0, 0), False, 0.0, None
+         self.textures = self.program = None
+@@ -80,6 +81,14 @@
+         self.how.connect("clicked", lambda *_: helper and helper())
+         for w in (self.text, self.how):
+             box.pack_start(w, False, False, 0)
++        self.boot = boot() if boot else None    # meanwhile, the VM's BIOS and what its system says
++        if self.boot:
++            box.pack_start(self.boot, True, True, 0)       # it has the place of the picture until that comes
++            for w in (box, self.boot):
++                w.set_halign(Gtk.Align.FILL)
++                w.set_valign(Gtk.Align.FILL)
++            box.set_property("margin", 6)
++            self.text.set_max_width_chars(120)
+         over.add_overlay(box)
+         self.talk(talk)
+ 
+@@ -90,7 +99,19 @@
+ 
+     def shows_picture(self):
+         s = self.memory.state()
+-        return bool(self.moving and s and s[3] and s[4] and time.monotonic() - self.seen_at < 3)
++        return bool(self.moving and self.lit and s and s[3] and s[4] and time.monotonic() - self.seen_at < 3)
++
++    def _look_for_light(self, s, now):
++        """While the VM starts, its card shows nothing for a while. Until it does, the boot messages stay, and so do its errors."""
++        if self.lit or now - self.lit_at < 0.5:
++            return
++        self.lit_at, self.dark_since = now, self.dark_since or now
++        w, h, at = s[1], s[2], self.memory.frame(s[1], s[2], s[5])
++        rows = 0
++        for y in range(0, h, max(1, h // 200)):
++            row = self.memory.map[at + y * w * 4:at + (y + 1) * w * 4]
++            rows += max(max(row[c::4], default=0) for c in range(3)) > 40
++        self.lit = rows > 5 or now - self.dark_since > 120              # more than a cursor. A desktop may also really be black
+ 
+     def follow(self):
+         """One look at what the VM sent. The window's clock calls this while the picture is visible."""
+@@ -108,7 +129,11 @@
+             self.moving = self.seen_beat is not None    # the first look can find what a stopped helper left behind
+             self.seen_beat, self.seen_at = s[0], now
+         alive = s and now - self.seen_at < 3
+-        self._say("" if alive and s[3] and s[4] else self._why(s, alive), helper=not s)
++        if alive and s[3] and s[4]:
++            self._look_for_light(s, now)
++        elif not alive:
++            self.lit, self.dark_since = False, None
++        self._say("" if alive and s[3] and s[4] and self.lit else self._why(s, alive), helper=not s)
+         if alive:
+             self._follow_monitors(now)
+         if alive and s[3] and (s[1:5] != self.drawn or self.locked):
+@@ -147,7 +172,7 @@
+         if not s:
+             return "Waiting for the Virt Menu helper inside the VM. If the VM is running and you have not installed it there yet, set it up once."
+         if not alive:
+-            return "The helper in the VM is not answering. The VM may be starting, busy or asleep."
++            return "The helper in the VM is not answering yet. The VM may be starting, busy or asleep." + (" This is its own console meanwhile." if self.boot else "")
+         if s[6] in FAULTS:
+             return FAULTS[s[6]].format(w=s[1], h=s[2])
+         return "Waiting for the first picture…"
+@@ -378,6 +403,10 @@
+         if not 0 < code < 248:
+             return
+         (self.held.add if down else self.held.discard)(code)
++        if self.boot and self.waiting.get_visible():        # no helper takes keys yet, but the VM's own keyboard does
++            if down:
++                self.boot.key(code, self.held)
++            return
+         self.memory.send(KEY | code << 16, scan, int(down), extended)
+ 
+     def send(self, names):
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/virtmenu/screens.py virtmenu/virtmenu/screens.py
+--- orig/virtmenu/screens.py	2026-12-23 23:26:49.371705063 +0000
++++ virtmenu/virtmenu/screens.py	2026-12-23 23:53:26.540839651 +0000
+@@ -471,6 +471,7 @@
+             p = Page("No screen available", f"{v['name']} runs, but it has no graphics card picture, no VNC and no SPICE to show here.")
+             p.add_row(row(button("Turn on its virtual screen", lambda: self.go(f"virtual|{uri}|{uuid}"), "suggested-action"),
+                           button("Open a terminal", lambda: self.pick_view(desk, "terminal"))))
++            p.add_row(self.boot_screen(uri, uuid).take_keys(), True)
+             desk.put_page("console", p)
+         else:
+             self.show_view(node, v["name"], lambda on_end, mode: self.open_console(uri, uuid, kind, on_end, mode), desk=desk)
+@@ -613,7 +614,8 @@
+             return PicturePane(on_end, path, window["mib"] << 20,
+                                sound=None if spice is None else lambda: dom.openGraphicsFD(spice, 1),
+                                helper=lambda: self.go(f"picture|{uri}|{uuid}"), link=gpu.link_end(window),
+-                               monitor=self.cfg.get("monitors", {}).get(uuid, 0), talk=self.desks[f"{uri}|{uuid}"].kind == "gpu")
++                               monitor=self.cfg.get("monitors", {}).get(uuid, 0), talk=self.desks[f"{uri}|{uuid}"].kind == "gpu",
++                               boot=lambda: self.boot_screen(uri, uuid))
+         except (OSError, ValueError) as e:
+             raise RuntimeError("The picture memory cannot be opened. Shut the VM down fully and start it again. If that does "
+                                f"not help, log out and back in once.\n{e}") from e
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x '*.pyc' orig/virtmenu/vm_pages.py virtmenu/virtmenu/vm_pages.py
+--- orig/virtmenu/vm_pages.py	2026-12-23 23:26:49.370519182 +0000
++++ virtmenu/virtmenu/vm_pages.py	2026-12-23 23:30:17.763809417 +0000
+@@ -10,7 +10,7 @@
+ from gi.repository import GLib, Gtk
+ 
+ from . import assistant as ai
+-from . import bridge, builder, core, debug, devices, discs, drivers, gpu, made, networks, possible, room, sound, virtual_screen
++from . import bootlog, bridge, builder, core, debug, devices, discs, drivers, gpu, made, networks, possible, room, sound, virtual_screen
+ from .advice import better, from_records, tip
+ from .details import device_keys, mib, put_part, system_of, take_part, thread_count
+ from .draft import OVERVIEW, Draft, driver_tick
+@@ -1423,8 +1423,11 @@
+                 h.virt("virt-clone", *args)
+                 copy_ = h.open().lookupByName(a["name"]).UUIDString()
+                 root = h.xml(copy_)
++                own_log = bootlog.moved(root)
+                 if any(g.get("type") == "vnc" for g in root.findall("devices/graphics")):    # two VMs can't share a port
+                     h.define(core.set_vnc(root, h.free_port(copy_)))
++                elif own_log:
++                    h.define(root)
+             self.do(f"Cloning {v['name']}", work)
+         if v["state"] == "shut off":
+             p.add_row(row(button("Clone", clone, "suggested-action")))

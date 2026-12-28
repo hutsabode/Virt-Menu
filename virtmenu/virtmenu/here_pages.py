@@ -1,0 +1,92 @@
+"""This computer among the VMs: its line in both lists, its page with the way to its screen, hardware and settings, and its power buttons.
+
+It gets the same things as a VM as far as they make sense. Its hardware and settings have had pages of their own for long, under Computer, so its page
+leads there and nothing is there twice. What a VM has and a real computer cannot have, such as clone and delete, is left out.
+
+Its power buttons reach the real computer. Everything on it stops with it, the VMs and Virt Menu included, so each says so and asks first."""
+from . import core, desk_pane, gpu, in_vm
+from .here import HERE, computer
+from .ui import Page, button, label, make_menu, open_menu, row
+
+# What systemctl is asked for: (the words on the button, what the question says besides the VMs). Suspend stops nothing for good, but VMs with a
+# graphics card of their own often don't get over it, because the card loses its power and its driver in the VM is not told.
+POWER = {"suspend": ("Suspend", "It sleeps until somebody wakes it up, and so does everything on it. A VM that has a real graphics card may not work after that until it is "
+                     "shut down and started again."),
+         "reboot": ("Restart", "Everything that is open on it closes, and Virt Menu, too. What is not saved is lost."),
+         "poweroff": ("Shut down", "Everything that is open on it closes, and Virt Menu, too. What is not saved is lost. Somebody has to turn it on again by hand.")}
+
+
+def names(vms):
+    """The VMs of a warning in words: "A", "A and B" or "A, B and C"."""
+    return " and ".join(x for x in (", ".join(vms[:-1]), *vms[-1:]) if x)
+
+
+class HerePages:
+    """This computer's part of the main window beside its turn in Next VM, which here.Here has."""
+
+    def here_host(self):
+        """The connection in whose list this computer stands. Two connections can lead to it, the system's and the person's own, and it is there only once."""
+        return gpu.URI if gpu.URI in self.hosts else next((uri for uri, h in self.hosts.items() if h.local), None)
+
+    def here_row(self, uri):
+        """Its line for the tree of all VMs, below them, as it also comes after them in Next VM: [(id, text, state)]. It is always on, or nobody would see it."""
+        return [(HERE, f"{computer()}  (this computer)", "running")] if uri == self.here_host() else []
+
+    def running_here(self):
+        """The names of the VMs that would stop with this computer, on all connections to it."""
+        return [v["name"] for uri, h in self.hosts.items() if h.local and isinstance(self.data.get(uri), dict) for v in self.data[uri]["vms"] if v["state"] in ("running", "paused")]
+
+    def here_buttons(self):
+        return [button(text + "…", lambda w=what: self.here_power(w)) for what, (text, _why) in POWER.items()]
+
+    def here_links(self):
+        """[(text, page)] of what a VM has on its own pages, too. The names are those of the pages."""
+        uri = self.here_host()
+        return [("Notes", "herenotes"), ("Arrange", "wall"), ("Hardware", f"host|{uri}"), ("Storage", f"pools|{uri}"), *([("Mouse and keyboard", "others"), ("Graphics cards and passthrough", "gpu-status")] if uri == gpu.URI else []),
+                ("Networking", f"nets|{uri}"), ("Settings of Next VM", "next")]
+
+    def page_here(self):
+        """Like the page of a VM: its screen first, then its power, then its hardware and settings."""
+        p = Page(computer(), "This is the computer that the VMs run on.")
+        p.add_row(row(button("Show its screen", lambda: self.go("desk"), "suggested-action"), button("Go to the desktop", self.to_desktop, tip="Virt Menu gets out of the way"), *self.here_buttons()))
+        p.add_row(label("Its screen shows here like that of a VM. With several monitors it is one that Virt Menu is not on, or the picture would contain itself again and again.", "dim-label"))
+        p.heading("Hardware and settings")
+        for text, page in self.here_links():
+            p.add_row(row(button(text, lambda at=page: self.go(at))))
+        return p
+
+    def page_desk(self):
+        """This computer's own screen, as a picture in the window."""
+        if in_vm.SHOWN_IN:                      # the desktop's permission is one for the person who sits there
+            self.say("This computer's own desktop shows only on its own monitors.")
+            return self.page_here()
+
+        def keep(word):
+            self.cfg["desk_word"] = word
+            self.save()
+
+        def again():
+            """Without the word, the desktop asks anew."""
+            keep("")
+            view.start()
+        view = self.show_view("desk", computer(), lambda on_end, mode: desk_pane.DeskPane(on_end, mode, self.cfg["desk_word"], keep), [("Go to the desktop", self.to_desktop)])
+        view.pane_items = [None, ("Choose again which monitors Virt Menu may show…", again)]
+        view.dress()
+        return None
+
+    def here_menu(self, event=None, widget=None, rect=None):
+        """Its right-click menu. rect: where it opens without a mouse."""
+        entries = [("Show its screen", lambda: self.go("desk")), ("Go to the desktop", self.to_desktop), *((text, lambda at=page: self.go(at)) for text, page in self.here_links()),
+                   *((text + "…", lambda w=what: self.here_power(w)) for what, (text, _why) in POWER.items())]
+        m = make_menu(entries, widget)
+        open_menu(m, None if rect else event, widget, rect)
+        self.open_menu = m
+        return m
+
+    def here_power(self, what):
+        """Shut the real computer down, restart it or let it sleep. Always asks, also when questions are turned off for VMs: this one closes everything."""
+        text, why = POWER[what]
+        vms = self.running_here()
+        with_it = f"\n\nThese VMs run on it now and {'sleep' if what == 'suspend' else 'stop'} with it: {names(vms)}." if vms else ""
+        if self.ask(f"{text} the real computer {computer()}, not a VM?", why + with_it, f"{text} this computer", danger=True):
+            self.bg(lambda: core.tool(["systemctl", what]), None, f"Asking this computer: {text.lower()}")

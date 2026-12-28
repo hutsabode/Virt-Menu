@@ -1,0 +1,363 @@
+diff --git a/README.md b/README.md
+index 08b9fbb..b6b4da7 100644
+--- a/README.md
++++ b/README.md
+@@ -446,6 +446,8 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   drag even while its VM is off. A monitor with cables to both this computer and a VM's card is there once. If you have two of the same kind, click it and press *There are two of this kind*.
+ - Each screen is there once: a screen that you put on a monitor leaves the list below. Drag it from monitor to monitor to move it. To clear one monitor, right-click it, press *Delete* or *Clear
+   this monitor*, or drag the screen off the grid. The screen is in the list again then, also when you put another one in its place.
++- Several VMs can take turns with a graphics card. Its monitors then go with the VM that runs with the card. When nothing can show there, the page names the card, the VM and what is missing.
++- The mouse wheel only scrolls. It never changes a list, a number or a slider that comes under the pointer, on no page.
+ - *Make it the main screen* on a VM's own monitor moves its taskbar there. If the mouse doesn't go to a monitor, a click on that monitor says why.
+ - Small pictures: each screen in the rows shows what is on it now, a new picture about every two seconds, and so does the monitor where you drop it. A MeshCentral computer has one only while its
+   screen is open in Virt Menu, because a connection just for that could show a message to the person there. This computer's own desktop has none, and neither does a VM that is off.
+diff --git a/tests/test_wall.py b/tests/test_wall.py
+index d76c783..1093f0c 100644
+--- a/tests/test_wall.py
++++ b/tests/test_wall.py
+@@ -301,3 +301,19 @@ def test_the_cards_stay_known_while_libvirt_is_busy(monkeypatch):
+     page.hosts, page.gpu_plans, page.vm_gpus = {pages.gpu.URI: object()}, dict, busy
+     monkeypatch.setattr(pages.gpu, "scan", dict)
+     assert page.cards_of_vms() == before
++
++
++def test_a_monitor_goes_with_the_card_to_the_vm_that_runs():
++    """Two VMs take turns with the NVIDIA card. The one whose helper told of the monitor is off, and the other one runs."""
++    kept = {"seen": {"x@NVIDIA": {"name": "HP", "size": [1920, 1080], "owner": "old", "card": "NVIDIA GeForce RTX 3050"}}, "places": {"x@NVIDIA": [-1920, 1080]}, "now": {"x@NVIDIA": "vm|q|u|"}}
++    cards = {"01:00.0": ("NVIDIA Corporation GA106 [Geforce RTX 3050]", "new"), "04:00.0": ("Navi 21 [Radeon RX 6800]", "amd")}
++    got = wall.follow(kept, cards, {"new", "amd"}, {"amd"})
++    assert got["seen"]["x@NVIDIA"]["owner"] == "new" and got["places"] == kept["places"] and got["now"] == kept["now"]
++    assert kept["seen"]["x@NVIDIA"]["owner"] == "old"
++    assert wall.plan(wall.pieces({}, {}, {}, got), got["now"]) == ([], [("new", None, "vm|q|u|")])
++    assert wall.follow(got, cards, {"new", "amd"}, {"amd"}) is None                 # nothing new, so nothing is saved twice a second
++    assert wall.follow(kept, cards, {"amd"}, {"amd"}) is None                       # the other one is off, too
++    assert wall.follow(kept, cards, {"new"}, {"new"}) is None                       # its helper answers, and doesn't tell of this monitor
++    assert wall.follow(kept, cards, {"new", "old"}, {"old"}) is None                # the monitor's own VM answers
++    two = {**cards, "05:00.0": ("NVIDIA Corporation GA102 [GeForce RTX 3080]", "amd")}
++    assert wall.follow(kept, two, {"new", "amd"}, set()) is None                    # which of the two cards it is, nobody knows
+diff --git a/virtmenu/glass.py b/virtmenu/glass.py
+index b49a9e1..414e1ec 100644
+--- a/virtmenu/glass.py
++++ b/virtmenu/glass.py
+@@ -510,11 +510,19 @@ class Glass(Gtk.GLArea):
+             return
+         self.clicks += 1
+         head, there_x, there_y = found
++        before = head.memory.state()
+ 
+         def look():
+             _seq, visible, now_x, now_y, *_rest = head.memory.cursor()
+             log.info("Click on monitor %d at %d, %d. The VM shows its pointer %s", head.index + 1, there_x, there_y,
+                      f"at {now_x}, {now_y}" if visible else "elsewhere, or draws it into the picture")
++            GLib.timeout_add(850, answered)
++            return False
++
++        def answered():
++            """A click that changed nothing on the screen has perhaps not reached the program there, although the pointer is right."""
++            now = head.memory.state()
++            log.info("One second after that click, the VM had sent %s", "no new picture" if not before or not now or now[4] == before[4] else "new pictures")
+             return False
+         GLib.timeout_add(150, look)             # the VM needs a moment to move it
+ 
+diff --git a/virtmenu/lend.py b/virtmenu/lend.py
+index 01c51d0..eac94d3 100644
+--- a/virtmenu/lend.py
++++ b/virtmenu/lend.py
+@@ -70,6 +70,7 @@ class Times:
+ 
+     def __init__(self, title):
+         self.title, self.began, self.steps, self.size = title, time.strftime("%F %T"), {k: [0, collections.deque(maxlen=600)] for k in self.STEPS}, None
++        self.newest = [0, ""]                   # how many different pictures the shown screen had, and when the last one came. A still screen and one that hangs look the same without it
+         self.bytes = [0, 0]                     # of all pictures, and what went to the VM for them
+         self.recent.append(self)
+ 
+@@ -81,6 +82,8 @@ class Times:
+     def text(self):
+         """Middle, slow and slowest of each step, in milliseconds."""
+         out = [f"{self.title}, since {self.began}, " + ("{} x {}".format(*self.size) if self.size else "no picture yet")]
++        if self.newest[0]:
++            out.append("  New pictures of the shown screen: {}, the last at {}".format(*self.newest))
+         for key, name in self.STEPS.items():
+             count, times = self.steps[key][0], sorted(1000 * t for t in list(self.steps[key][1]))
+             if times:
+@@ -466,6 +469,7 @@ class Loan:
+                 self.guest.say(GIVE, self.monitor)
+             if state and state[0] != seen and self.flying < 2:
+                 seen, idle = state[0], False
++                self.times.newest = [self.times.newest[0] + 1, time.strftime("%T")]
+                 rows = self._rows(state, copy, pointer is None)
+                 if rows:
+                     done = time.monotonic()
+diff --git a/virtmenu/ui.py b/virtmenu/ui.py
+index 96726d7..ebc8a18 100644
+--- a/virtmenu/ui.py
++++ b/virtmenu/ui.py
+@@ -7,13 +7,35 @@ import gi
+ 
+ gi.require_version("Gtk", "3.0")
+ gi.require_version("GtkSource", "4")
+-from gi.repository import Gdk, GLib, Gtk, GtkSource, Pango  # noqa: E402
++from gi.repository import Gdk, GLib, GObject, Gtk, GtkSource, Pango  # noqa: E402
+ 
+ # One look for all lists. The frame around them is in look.frames().
+ SIDE, ABOVE = 10, 5         # the space in a line: left and right of its contents, above and below them
+ FREE = 6                    # above the first line and below the last one, so that the shadow of the edge falls there and not on the words
+ 
+ 
++def only_scrolls(w):
++    """The wheel passes this widget by and scrolls the page. GTK lets it change every list, number and slider that comes under the pointer while a page scrolls, without a click. Nobody
++    notices: that is how a screen that nobody had picked came to a monitor, and in a VM's settings it could change its memory or its disk."""
++    def scrolled(w, _e):
++        w.stop_emission_by_name("scroll-event")             # before GTK's own answer to it. False then hands the event on to what is around it, up to the page
++        return False
++    w.connect("scroll-event", scrolled)
++
++
++def _appears(w, *_):
++    if isinstance(w, (Gtk.ComboBox, Gtk.SpinButton, Gtk.Scale)) and not getattr(w, "only_scrolls", False):
++        w.only_scrolls = True
++        only_scrolls(w)
++    return True                                 # stay for the next one
++
++
++# For all of them in the whole program, those of later pages and dialogs, too. Each one would have to remember it otherwise, and one that forgets is found only by the damage
++if Gdk.Display.get_default():                   # without a display, as in the tests, GTK has no signals yet to hook on to, and no wheel either
++    GObject.signal_list_names(Gtk.Widget)       # it names them only when the class is used for the first time
++    GObject.add_emission_hook(Gtk.Widget, "map", _appears)
++
++
+ def label(text, *classes, **kw):
+     """A text that wraps. classes: names from the style sheet, such as "caution"; empty ones are skipped. Lines stay under 90 letters, because
+     longer ones are hard to read."""
+diff --git a/virtmenu/wall.py b/virtmenu/wall.py
+index b5c3b51..6339c82 100644
+--- a/virtmenu/wall.py
++++ b/virtmenu/wall.py
+@@ -196,6 +196,21 @@ def brand(card):
+     return next((b for b, words in (("NVIDIA", ("nvidia", "geforce", "quadro")), ("AMD", ("amd", "radeon", "ati ", "advanced micro")), ("Intel", ("intel", "arc "))) if any(w in text for w in words)), "")
+ 
+ 
++def follow(kept, cards, running, answering):
++    """The settings with each monitor at the VM that has its card now, or None when nothing is new. Several VMs can take turns with a card. A monitor stayed with the VM whose helper told
++    of it last, also when that one was off and another one ran with the card, and then nothing could show on it.
++    cards: {address: (name of the card, uuid of the VM that has it, or "")}. running, answering: uuids of VMs that run, and of those whose helper answers. What a helper tells itself is
++    better than this guess, so a VM that answers is neither taken from nor given to."""
++    seen, moved = _dict(kept, "seen"), {}
++    for key, was in seen.items():
++        if not isinstance(was, dict) or was.get("owner") in answering:
++            continue
++        at = [uuid for name, uuid in cards.values() if brand(name) and brand(name) == brand(str(was.get("card") or ""))]
++        if len(at) == 1 and at[0] in running and at[0] not in answering and at[0] != was.get("owner"):          # with two cards of one maker nobody knows which one it is
++            moved[key] = {**was, "owner": at[0]}
++    return {**kept, "seen": {**seen, **moved}} if moved else None
++
++
+ def matched(kept, found, of_vms):
+     """The settings after the real monitors took the places of those put there by hand, or None when nothing is to do. of_vms: {uuid: addresses of its cards}. Several at one card
+     are taken in their order, which can be wrong. Then the numbers on the monitors show it, and the person swaps them."""
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index c31fdce..d7d8140 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -13,6 +13,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk
+ 
+ from . import __version__, gpu, in_vm, like_here, mesh_list, miniatures, own_monitors, patient, share, share_desk, spread, wall
+ from .debug import log
++from .lend_pages import HELPER
+ from .names import ADD_HELPER
+ from .ui import Page, button, label, menu_button, row
+ from .wall_board import COLOURS, Desk, Folder, Rows
+@@ -81,6 +82,11 @@ class WallPages:
+             if matched:
+                 self.wall_keep(matched)
+                 found = wall.pieces(own, self.wall_marks[1], guests, matched)
++        if any(p.number is None and p.owner and p.card for p in found):         # its VM is off or silent, and perhaps another one has the card now
++            followed = wall.follow(self.cfg["wall"], self.cards_of_vms(), {v["uuid"] for v in (self.data.get(gpu.URI) or {}).get("vms") or () if v["state"] == "running"}, guests)
++            if followed:
++                self.wall_keep(followed)
++                found = wall.pieces(own, self.wall_marks[1], guests, followed)
+         self.wall_both = wall.doubles(own, self.wall_marks[1], guests, self.cfg["wall"])
+         offered = wall.offered(found, guests, self.wall_both, self.cfg["wall"])
+         if offered != self.wall_offered:        # the Debug report then shows what the person saw, and why something was missing
+@@ -680,7 +686,7 @@ class WallPages:
+             if self.wall.on and not quiet:
+                 start(again=True)
+ 
+-        def put(source, key):
++        def put(source, key, how="a drag"):
+             """A screen goes on a monitor. key: None when it was let go beside all of them."""
+             if key is None:
+                 log.info("Arranging: %s was let go beside all monitors", source)
+@@ -689,7 +695,7 @@ class WallPages:
+             desk.chosen = key
+             m = of(key)
+             # In the log, too, because "I put it there" and "nothing was chosen for it" look the same in a Debug report otherwise
+-            log.info("Arranging: %s goes on %s", source, f"{m.name} ({m.mine or m.card or 'a card of a VM'}, {key})" if m else key)
++            log.info("Arranging: %s (%s) goes on %s, by %s", self.wall.title_of(source), source, f"{m.name} ({m.mine or m.card or 'a card of a VM'}, {key})" if m else key, how)
+             # A screen is on one monitor at a time, so it leaves the one that it was on. That one may be away now, and would bring a second one when it is back
+             now = {k: s for k, s in all_kept().items() if k != key and s != source}
+             if one and m and m.owner and not isinstance(self.cfg["spread"].get(one[1]), dict):
+@@ -724,7 +730,7 @@ class WallPages:
+                 draw()
+                 tell(f"Nothing was put on {m.name}, so there is nothing to drag away. To move the monitor itself, press 1. Layout.")
+             elif to:
+-                put(source, to)
++                put(source, to, "a drag from another monitor")
+             elif out:
+                 clear_one(key)
+ 
+@@ -735,7 +741,7 @@ class WallPages:
+                 return
+             draw()                              # the line below the drawing is about this monitor now, too
+             items = [("Display settings", self.wall_settings) if m.mine else ("Take it off the desk", lambda: clear_one(key))] if state["placing"] else \
+-                [(f"Clear {m.name}", lambda: clear_one(key)), ("Clear the screens", lambda: keep({}))]
++                [("Clear this monitor", lambda: clear_one(key)), ("Clear the screens", lambda: keep({}))]
+             if not m.mine and m.number is not None and m.where is not None and not self.is_main(m):
+                 items.append(("Make it the main screen", lambda: main(m)))
+             menu = Gtk.Menu()
+@@ -760,7 +766,7 @@ class WallPages:
+             if rows.taken:                      # the second click of two: this screen, on that monitor
+                 source, rows.taken = rows.taken, None
+                 rows.queue_draw()
+-                put(source, key)
++                put(source, key, "a click on the screen and one on the monitor")
+                 return
+             draw()
+             tell(special(key))
+@@ -871,6 +877,7 @@ class WallPages:
+         def load(name):
+             got = saved().get(name)
+             keep(dict(got) if isinstance(got, dict) else {})
++            log.info("Arranging: the saved arrangement %s was chosen", name)
+             self.say(f"{name} is chosen now")
+ 
+         def drop(name):
+@@ -878,8 +885,9 @@ class WallPages:
+             draw()
+ 
+         def start(again=False):
++            rows.taken = None                   # a screen that still waited for its monitor would go to the first one that is clicked after the showing
+             if self.wall.on and not again:
+-                self.wall.end()
++                self.wall.end(why="the button End")
+                 draw()
+                 return
+             if not again and not owners_on(wall.shown(self.cfg["wall"], state["found"])):
+@@ -889,7 +897,7 @@ class WallPages:
+                                                 for m in state["found"]))
+             windows, loans = wall.plan(state["found"], chosen_now)
+             if not windows and not loans:
+-                self.wall.end(quiet=True)
++                self.wall.end(quiet=True, why="nothing is left to show")
+                 if not again:
+                     tell("Nothing is chosen yet, so every monitor stays as it is. Drag a screen onto a monitor first.")
+                 return
+@@ -899,7 +907,7 @@ class WallPages:
+ 
+         def chosen(c):
+             if not state["filling"] and c.get_active_id() and desk.chosen:
+-                put(c.get_active_id(), desk.chosen)
++                put(c.get_active_id(), desk.chosen, "the list below the drawing")
+         pick.connect("changed", chosen)
+         entry.connect("activate", lambda *_: store())
+         about_kinds = None
+@@ -1015,13 +1023,26 @@ class WallPages:
+             elif self.lender and self.lender.trouble:
+                 text = f"in {v['name']}. Virt Menu can't listen for its helper: {self.lender.trouble}. A second Virt Menu that is open can be the reason."
+             else:
+-                text = f"in {v['name']}, whose helper hasn't told its monitors. It does so when somebody is signed in there. If that is so, set the helper up again under Direct Access."
++                have = self.helpers_now.get(uuid)
++                old = f" It is {'.'.join(map(str, have)) if have else '2.6.3 or older'}, and this needs {HELPER}." if have is not None and tuple(have) < tuple(map(int, HELPER.split("."))) else ""
++                text = f"in {v['name']}, whose helper hasn't told its monitors.{old} It does so when somebody is signed in there. If that is so, set the helper up again under Direct Access."
+             lines.append(f"{name} ({a}): {text}")
+         if lines != self.wall_said:
+             self.wall_said = lines
+             log.info("Cards for VMs: %s", " | ".join(lines) or "none")
+         return lines
+ 
++    def card_why(self, owner):
++        """Why nothing can show on a monitor of this VM now, with what the person can do about it. The names of the card and of the VM that has it are in there."""
++        found, cards = self.wall_pieces(), self.cards_of_vms()
++        said = dict(zip(cards, self.cards_said(cards, found)))
++        for p in found:
++            if p.owner == owner and p.number is None and p.card:
++                lines = [said[a] for a, (name, _u) in cards.items() if wall.brand(name) == wall.brand(p.card)]
++                if len(lines) == 1:
++                    return f"{p.name} stays as it is. {lines[0]}"
++        return ""
++
+     def wall_settings(self):
+         if not settings_page():
+             self.say("Open the display settings of your desktop to move this computer's own monitors")
+diff --git a/virtmenu/wall_windows.py b/virtmenu/wall_windows.py
+index 39f7dab..8435c37 100644
+--- a/virtmenu/wall_windows.py
++++ b/virtmenu/wall_windows.py
+@@ -42,7 +42,7 @@ class WallWindow(Gtk.Window):
+         self.get_style_context().add_class("wall-window")           # and black while there is only a text, because a white monitor would glare beside the others
+         self.set_default_size(area[2], area[3])
+         self.connect("key-press-event", self._key)
+-        self.connect("delete-event", lambda *_: owner.end() or True)
++        self.connect("delete-event", lambda *_: owner.end(why="its window was closed") or True)
+         full_screen.watch(self, True)           # the shared mouse goes only to monitors on the desk. F11 is a way out there too, see share_agent.py
+ 
+     def come(self):
+@@ -54,7 +54,7 @@ class WallWindow(Gtk.Window):
+     def _key(self, _w, e):
+         """F11 is the way out from everywhere. Escape is one only while there is no display, since a VM needs that key itself."""
+         if e.keyval == Gdk.KEY_F11 or e.keyval == Gdk.KEY_Escape and not self.pane():
+-            GLib.idle_add(lambda: self.owner.end() and False)       # after GTK is done with the event, because this window goes away
++            GLib.idle_add(lambda: self.owner.end(why="F11" if e.keyval == Gdk.KEY_F11 else "Escape") and False)       # after GTK is done with the event, because this window goes away
+             return True
+         return False
+ 
+@@ -157,7 +157,7 @@ class Bar(Gtk.Window):
+         self.get_style_context().add_class("full-tab")
+         self.name = Gtk.Label(max_width_chars=40, ellipsize=Pango.EllipsizeMode.MIDDLE)
+         box = Gtk.Box(spacing=10, margin=8)
+-        for w in (self.name, button("End (F11)", owner.end, "suggested-action"), button("Back to the arrangement", owner.back), button("Layout", owner.move)):
++        for w in (self.name, button("End (F11)", lambda: owner.end(why="End in the bar"), "suggested-action"), button("Back to the arrangement", owner.back), button("Layout", owner.move)):
+             box.pack_start(w, False, False, 4)
+         self.add(box)
+         box.show_all()
+@@ -309,7 +309,7 @@ class Wall:
+         name = v["name"] if v else "a VM"
+         guest = self.app.lender and v and v["state"] == "running" and self.app.lender.guests.get(self.app.in_vm_address(owner))
+         if not guest or number is None or number >= len(guest.monitors):
+-            return None, f"{name} doesn't answer, so its monitor stays as it is."
++            return None, self.app.card_why(owner) or f"{name} doesn't answer, so its monitor stays as it is."
+         if kind == "mesh":
+             if not self.available(source):
+                 return None, f"{self.title_of(source)} is not on, so the monitor of {name} stays as it is."
+@@ -320,8 +320,8 @@ class Wall:
+             return None, f"{self.title_of(source)} is not running here, so the monitor of {name} stays as it is."
+         return self.app.lend_now(owner, name, number, guest.monitors[number], uuid, screen, again, told=True), ""
+ 
+-    def end(self, quiet=False):
+-        """Close all of it. What was on the monitors is there again."""
++    def end(self, quiet=False, why="Virt Menu closes"):
++        """Close all of it. What was on the monitors is there again. why: for the log, because a showing that ended by itself would look the same there."""
+         was = self.on
+         for t in self.timers:
+             GLib.source_remove(t)
+@@ -336,17 +336,17 @@ class Wall:
+             loan.stop()
+         self.loans, self.lent, self.hopes, self.given, self.trouble = [], {}, False, set(), []
+         if was and not quiet:
+-            log.info("Arranged screens: over")
++            log.info("Arranged screens: over, by %s", why)
+             if not self.app.closed:
+                 self.app.present_with_time(now_of(self.app))
+ 
+     def back(self):
+-        self.end()
++        self.end(why="Back to the arrangement in the bar")
+         self.app.go("wall")
+ 
+     def move(self):
+         """The same, but to its first step."""
+-        self.end()
++        self.end(why="Layout in the bar")
+         self.app.place_monitors()
+ 
+     # -- while it shows

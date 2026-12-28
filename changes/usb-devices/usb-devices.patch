@@ -1,0 +1,1094 @@
+diff --git a/README.md b/README.md
+index 0e92572..e3ae1dd 100644
+--- a/README.md
++++ b/README.md
+@@ -373,6 +373,19 @@ Input Leap, on VMs and on other computers. Type the address that the page shows
+ - Mouse, keys and copied text work. Files do not.
+ - Deskflow 1.26 on X11 scrolls two steps for each one. That is a mistake in Deskflow, which newer versions have corrected.
+ 
++## USB devices
++
++Below a VM's screen is the list of all **USB devices** that are plugged into this computer, in the same place for every VM. Click one to choose it, hold Ctrl for
++several, and press **Add** or **Remove** beside the list. A running VM gets them at once. Nothing has to be edited by hand: Virt Menu also writes them into the VM's
++XML, so the VM gets them at every start, and it starts as well when one is not plugged in.
++
++- The end of each line says who has the device: free, in this VM, or the name of another VM. One that another VM has must be removed there first.
++- Below the list you read what matters about the chosen devices and what came of a click. Virt Menu asks there first when Ubuntu would lose its keyboard, mouse or network.
++- A stick or drive that is open in Ubuntu is ejected first. A drive that Ubuntu itself runs from can't be added.
++- A device that you unplug and plug in again goes back to Ubuntu. Press **Add** once more.
++- Of two devices of exactly the same model, a VM's settings can't say which one is meant. Those can only be added while the VM runs, and only until it shuts down.
++- A click on **USB devices** folds the list away, for all VMs.
++
+ ## Windows drivers
+ 
+ **Windows drivers** in the menu is for Fedora's virtio drivers, which make the fast types of
+diff --git a/debian/control b/debian/control
+index 0112229..1f8ac26 100644
+--- a/debian/control
++++ b/debian/control
+@@ -4,7 +4,7 @@ Architecture: amd64
+ Maintainer: Virt Menu <noreply@localhost>
+ Section: admin
+ Priority: optional
+-Depends: python3 (>= 3.12), python3-gi, python3-gi-cairo, python3-xlib, python3-libvirt, gir1.2-gtk-3.0, gir1.2-gtk-vnc-2.0, gir1.2-spiceclientgtk-3.0, gir1.2-vte-2.91, gir1.2-gtksource-4, gir1.2-nm-1.0, gir1.2-secret-1, qemu-system-gui, freerdp3-x11, libvirt-daemon-system, libvirt-clients, virtinst, qemu-system-x86, qemu-system-modules-spice, qemu-utils, ovmf, swtpm-tools, virtiofsd, pkexec, polkitd, pciutils, openssh-client, libosinfo-bin, python3-opengl, libarchive-tools, openssl, acl, mtools, dosfstools, libguestfs0t64, python3-guestfs, ntfs-3g, 7zip, xorriso, gpgv, ubuntu-keyring, libei1, libxkbcommon0, python3-openssl, iproute2, xdg-desktop-portal
++Depends: python3 (>= 3.12), python3-gi, python3-gi-cairo, python3-xlib, python3-libvirt, gir1.2-gtk-3.0, gir1.2-gtk-vnc-2.0, gir1.2-spiceclientgtk-3.0, gir1.2-vte-2.91, gir1.2-gtksource-4, gir1.2-nm-1.0, gir1.2-secret-1, qemu-system-gui, freerdp3-x11, libvirt-daemon-system, libvirt-clients, virtinst, qemu-system-x86, qemu-system-modules-spice, qemu-utils, ovmf, swtpm-tools, virtiofsd, pkexec, polkitd, pciutils, openssh-client, libosinfo-bin, python3-opengl, libarchive-tools, openssl, acl, mtools, dosfstools, libguestfs0t64, python3-guestfs, ntfs-3g, 7zip, xorriso, gpgv, ubuntu-keyring, libei1, libxkbcommon0, python3-openssl, iproute2, xdg-desktop-portal, udisks2
+ Conflicts: virtmenu-looking-glass
+ Replaces: virtmenu-looking-glass
+ Recommends: virtmenu-drivers, llama.cpp-tools, network-manager, iputils-ping, gstreamer1.0-plugins-good, spice-client-glib-usb-acl-helper, dnsmasq-base
+diff --git a/tests/test_usb.py b/tests/test_usb.py
+new file mode 100644
+index 0000000..40fc681
+--- /dev/null
++++ b/tests/test_usb.py
+@@ -0,0 +1,153 @@
++"""The USB devices below a VM's screen: reading them, who has them, and what is said before Ubuntu loses one."""
++import os
++import xml.etree.ElementTree as ET
++
++import pytest
++
++pytest.importorskip("libvirt")
++from virtmenu import gpu, usb  # noqa: E402
++
++
++@pytest.fixture
++def computer(tmp_path):
++    """A made-up /sys with a hub, a receiver for keyboard and mouse, and a stick whose partition is mounted."""
++    root, blocks = tmp_path / "devices", tmp_path / "block"
++    blocks.mkdir()
++
++    def device(port, parts=(), **files):
++        base = root / port
++        base.mkdir(parents=True)
++        for k, v in files.items():
++            (base / k).write_text(v + "\n")
++        for i, (cls, protocol) in enumerate(parts):
++            part = base / f"{port}:1.{i}"
++            part.mkdir()
++            (part / "bInterfaceClass").write_text(cls)
++            (part / "bInterfaceProtocol").write_text(protocol)
++        return base
++    device("usb1", idVendor="1d6b", idProduct="0002")
++    device("1-1", idVendor="05e3", idProduct="0610", bDeviceClass="09")
++    device("1-2", [("03", "01"), ("03", "02")], idVendor="046d", idProduct="c52b", manufacturer="Logitech", product="USB Receiver", busnum="1", devnum="7")
++    stick = device("1-3", [("08", "50")], idVendor="0781", idProduct="5583", manufacturer="SanDisk", product="SanDisk Ultra", busnum="2", devnum="3")
++    for name in ("sdb/sdb1",):
++        (stick / "block" / name).mkdir(parents=True)
++    (blocks / "sdb").symlink_to(stick / "block/sdb")
++    (blocks / "sdb1").symlink_to(stick / "block/sdb/sdb1")
++    (tmp_path / "mounts").write_text("/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /media/me/MY\\040PHOTOS vfat rw 0 0\n")
++    (tmp_path / "swaps").write_text("Filename Type\n")
++    return lambda: usb.plugged(str(root), str(blocks), str(tmp_path / "mounts"), str(tmp_path / "swaps")), stick
++
++
++def test_what_is_plugged_in(computer):
++    (receiver, stick) = computer[0]()
++    assert (receiver["name"], receiver["kinds"], receiver["bus"], receiver["dev"]) == ("Logitech USB Receiver", ["keyboard", "mouse"], 1, 7)
++    assert stick["name"] == "SanDisk Ultra" and stick["drives"] == dict(names=["sdb", "sdb1"], mounted=[("sdb1", "/media/me/MY PHOTOS")], deep=False)
++
++
++def test_an_open_encrypted_drive_is_not_ejected(computer):
++    read, stick = computer
++    os.makedirs(stick / "block/sdb/sdb1/holders/dm-0")
++    assert read()[1]["drives"]["deep"]
++
++
++D = dict(vendor="84ef", product="0011", name="Pedal", port="1-1", bus=1, dev=5, kinds=["sound"], online=False, drives=None)
++SAVED, LIVE = ("84ef", "0011", 0, 0, None), ("84ef", "0011", 1, 5, None)
++
++
++def vms(**me):
++    return dict(me=dict(dict(name="me", on=True, now=[], then=[], disks=set()), **me), other=dict(name="win11", on=True, now=[], then=[], disks=set()))
++
++
++def one(all_, **d):
++    return usb.table([dict(D, **d)], "me", all_)[0]
++
++
++@pytest.mark.parametrize("me, words, add, remove", [
++    (dict(), "free", True, False),
++    (dict(now=[LIVE], then=[SAVED]), "in this VM", False, True),
++    (dict(now=[LIVE]), "in this VM until it is off", False, True),
++    (dict(then=[SAVED]), "not in this VM right now", True, True),
++    (dict(now=[(*LIVE[:3], 4, None)], then=[SAVED]), "not in this VM right now", True, True),          # pulled out and put back in: a new address
++    (dict(on=False, then=[SAVED]), "goes in when this VM starts", False, True)])
++def test_who_has_it(me, words, add, remove):
++    r = one(vms(**me))
++    assert (usb.state(r), usb.can_add(r), usb.can_remove(r)) == (words, add, remove)
++
++
++def test_a_device_of_another_vm_is_not_taken():
++    all_ = vms()
++    all_["other"]["now"] = [LIVE]
++    assert usb.state(one(all_)) == "win11 has it" and not usb.can_add(one(all_))
++    all_["other"].update(now=[], disks={"sdb"})
++    stick = one(all_, kinds=["storage"], drives=dict(names=["sdb"], mounted=[], deep=False))
++    assert usb.state(stick) == "win11 has it" and not usb.can_add(stick)
++
++
++def test_a_saved_device_that_is_not_plugged_in_can_be_removed():
++    r = usb.table([], "me", vms(then=[SAVED]))[0]
++    assert usb.state(r) == "not plugged in" and usb.can_remove(r) and not usb.can_add(r)
++
++
++def test_two_of_a_model_are_told_apart():
++    a, b = usb.table([D, dict(D, port="1-2", dev=6)], "me", vms(now=[LIVE]))
++    assert (a["has"], b["has"]) == (True, False) and a["twin"] and b["twin"]
++    assert not usb.can_add(usb.table([D, dict(D, port="1-2", dev=6)], "me", vms(on=False))[0])
++
++
++@pytest.mark.parametrize("folder, may", [("/media/me/STICK", True), ("/run/media/me/x", True), ("/", False), ("/boot/efi", False), ("/home", False)])
++def test_a_drive_that_ubuntu_needs_stays(folder, may):
++    r = one(vms(), kinds=["storage"], drives=dict(names=["sdb1"], mounted=[("sdb1", folder)], deep=False))
++    assert usb.can_add(r) == may and folder in (usb.risk(r)[1] if may else usb.stays(r))
++
++
++def test_only_what_ubuntu_would_miss_is_asked_about():
++    assert usb.question([one(vms())]) is None
++    mouse = one(vms(), kinds=["mouse"], name="Mouse")
++    assert "Mouse" in usb.question([one(vms()), mouse])[0] and usb.question([one(vms()), mouse])[1] == "Add all"
++
++
++def test_one_that_fails_does_not_stop_the_others():
++    def fn(_host, _uuid, r):
++        if r["name"] == "b":
++            raise usb.UsbError("Because.")
++    got = usb.each(fn, None, "me", [dict(name=n) for n in "abc"])
++    assert usb.outcome("added", *got) == "b was not added. Because.\na and c were added."
++
++
++def test_the_settings_let_the_vm_start_without_the_device():
++    h = ET.fromstring(usb.element(D, False))
++    assert h.find("source").get("startupPolicy") == "optional" and h.find("source/address") is None
++    assert ET.fromstring(usb.element(D, True)).find("source/address").attrib == dict(bus="1", device="5")
++
++
++def test_more_ports_take_a_free_number():
++    root = ET.fromstring("<domain><devices><controller type='usb' model='none'/><controller type='usb' index='0'/></devices></domain>")
++    usb.more_ports(root)
++    assert [(c.get("index"), c.get("ports")) for c in root.iter("controller")] == [("0", None), ("1", "15")]
++
++
++VM = "<domain><devices>%s</devices></domain>"
++PEDAL = "<hostdev mode='subsystem' type='usb'><source><vendor id='0x84ef'/><product id='0x0011'/></source></hostdev>"
++PLAN = dict(devices=[], usb=[dict(vendor="84ef", product="0011")])
++
++
++def models(xml):
++    return [gpu.usb_model(h) for h in ET.fromstring(xml).iter("hostdev")]
++
++
++def test_a_passthrough_setup_does_not_double_a_device_and_undo_leaves_it():
++    xml, saved = gpu.change_domain(VM % PEDAL, PLAN)
++    assert models(xml) == [("84ef", "0011")]
++    assert models(gpu.strip_domain(xml, dict(PLAN, saved=saved))) == [("84ef", "0011")]
++
++
++def test_a_device_that_was_removed_stays_out_of_a_later_setup():
++    _xml, saved = gpu.change_domain(VM % PEDAL, PLAN)
++    assert models(gpu.strip_domain(VM % "", dict(PLAN, saved=saved))) == []
++    assert gpu.without_removed(PLAN, VM % "")["usb"] == [] and gpu.without_removed(PLAN, VM % PEDAL)["usb"] == PLAN["usb"]
++
++
++@pytest.mark.parametrize("text, has", [("USB device 001:003 is in use by driver QEMU, domain win11", "win11 has one"),
++                                       ("operation failed: Multiple USB devices for 627:1, use <address> to specify one", "same model"), ("no memory", "")])
++def test_why_a_vm_did_not_start(text, has):
++    assert has in usb.why_not_started(text) and bool(has) == bool(usb.why_not_started(text))
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index b742b91..0c358bd 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -13,7 +13,7 @@ gi.require_version("Gtk", "3.0")
+ gi.require_version("Gdk", "3.0")
+ from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+ 
+-from . import __version__, copying, core, debug, gpu, patient, room, share, watch  # noqa: E402
++from . import __version__, copying, core, debug, gpu, patient, room, share, usb, watch  # noqa: E402
+ from .advice import AdvicePages, AdvicePanel  # noqa: E402
+ from .ai_pages import AiPages  # noqa: E402
+ from .bootlog_pages import BootPages  # noqa: E402
+@@ -471,7 +471,7 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+             if gpu.RESTART_FIRST in str(e):     # nothing else helps, so the restart is offered right here
+                 self.offer_restart(f"{name} did not start. {e}")
+                 return
+-            self.message(f"{name} did not start.", str(e))
++            self.message(f"{name} did not start.", "\n\n".join(filter(None, (usb.why_not_started(str(e)), str(e)))))
+         self.bg(look, free, failed=failed)
+ 
+     def take(self, uri, result):
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index 04eee66..72fce43 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -639,21 +639,39 @@ def _child(parent, tag):
+     return ET.SubElement(parent, tag) if el is None else el
+ 
+ 
++def usb_model(h):
++    """(vendor, product) of a USB device in a VM's XML, or None for anything else."""
++    v, p = h.find("source/vendor"), h.find("source/product")
++    return (v.get("id")[2:], p.get("id")[2:]) if h.get("type") == "usb" and v is not None and p is not None else None
++
++
++def usb_models(devices):
++    """All of them in the devices of a VM."""
++    return {m for m in map(usb_model, devices.findall("hostdev")) if m}
++
++
++def without_removed(plan, xml):
++    """The plan as it fits the VM now, for when a setup is made again without asking: USB devices that the person took out since then stay out."""
++    there = usb_models(ET.fromstring(xml).find("devices"))
++    return dict(plan, usb=[u for u in plan.get("usb", []) if (u["vendor"], u["product"]) in there])
++
++
+ def strip_domain(xml, plan):
+     """Take a plan's changes back out of a VM definition."""
+     root = ET.fromstring(xml)
+     devices = root.find("devices")
+-    usb = {(u["vendor"], u["product"]) for u in plan.get("usb", [])}
++    usb, there = {(u["vendor"], u["product"]) for u in plan.get("usb", [])}, usb_models(devices)
+     for h in list(devices.findall("hostdev")):
+-        v, p = h.find("source/vendor"), h.find("source/product")
+-        ids = (v.get("id")[2:], p.get("id")[2:]) if v is not None and p is not None else None
+-        if _hostdev_addr(h) in plan["devices"] or (h.get("type") == "usb" and ids in usb):
++        if _hostdev_addr(h) in plan["devices"] or usb_model(h) in usb:
+             devices.remove(h)
+     saved = plan.get("saved", {})
+     if plan.get("window"):
+         remove_window(root, devices, plan, saved)
+     for text in saved.get("hostdev", []):       # the VM had these before we came
+-        devices.append(ET.fromstring(text))
++        h = ET.fromstring(text)
++        # A USB device that is not in the VM any more was taken out by the person since then, below the VM's screen. It must not come back.
++        if usb_model(h) is None or usb_model(h) in there:
++            devices.append(h)
+     if "video" in saved:
+         for v in devices.findall("video"):
+             devices.remove(v)
+@@ -681,8 +699,10 @@ def change_domain(xml, plan):
+     """Put a plan into a VM definition. Returns (xml, what undo must restore)."""
+     root = ET.fromstring(xml)
+     devices, saved = root.find("devices"), {}
++    usb = {(u["vendor"], u["product"]) for u in plan.get("usb", [])}
+     for h in list(devices.findall("hostdev")):
+-        if _hostdev_addr(h) in plan["devices"]:
++        # The person may have added the same USB device below the VM's screen. A VM that has one twice does not start.
++        if _hostdev_addr(h) in plan["devices"] or usb_model(h) in usb:
+             saved.setdefault("hostdev", []).append(ET.tostring(h, encoding="unicode"))
+             devices.remove(h)
+     for addr in plan["devices"]:
+@@ -1469,7 +1489,8 @@ def migrate(conn):
+             dom = conn.lookupByUUIDString(uid)
+         except Exception:                       # the VM was deleted
+             continue
+-        base = strip_domain(dom.XMLDesc(3), plan)
++        base, plan = strip_domain(dom.XMLDesc(3), plan), without_removed(plan, dom.XMLDesc(3))
++        plans[uid] = plan
+         w["link"] = load_shares().get(plan["uuid"]) or link_number(plans, plan)
+         xml, plan["saved"] = change_domain(base, plan)
+         link_network(conn, plans)
+@@ -1506,7 +1527,7 @@ def show_picture(uuid, size, conn, private=True):
+                   mib=mib or frame_mib(*map(int, size.split("x"))))
+     plan = dict(uuid=uuid, vm=dom.name(), mode="keep", devices=[], window=window, helper=helper)
+     if previous and previous.get("mode", "keep") != "keep":     # Virt Menu gave it the card: that setup stays, the picture is added
+-        plan = dict(previous, window=window)
++        plan = dict(without_removed(previous, now), window=window)
+     elif previous and previous.get("drivers"):
+         plan["drivers"] = previous["drivers"]
+     if private:
+diff --git a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+index a4ce9b3..895bbc3 100644
+--- a/virtmenu/gpu_pages.py
++++ b/virtmenu/gpu_pages.py
+@@ -7,7 +7,7 @@ import time
+ 
+ from gi.repository import GLib, Gtk
+ 
+-from . import boards, compendium, compare, compat, core, debug, explain, gpu, guest, intent
++from . import boards, compendium, compare, compat, core, debug, explain, gpu, guest, intent, usb
+ from .ui import Form, Page, Table, button, clear, label, row
+ 
+ URI = gpu.URI
+@@ -176,7 +176,11 @@ class GpuPages:
+ 
+         p.heading("Keyboard, mouse and other USB devices")
+         ubox = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
+-        had = {(u["vendor"], u["product"]) for u in (plan or {}).get("usb", [])}
++        # What the VM has now, not what this page gave it once: devices also come and go in the list below the VM's screen.
++        try:
++            had = {e[:2] for e in usb.entries(self.hosts[URI].xml(uuid))} if uuid else set()
++        except core.libvirt.libvirtError:       # the VM was deleted meanwhile
++            had = set()
+         for u in usb_devices():
+             c = Gtk.CheckButton(label=f"{u['name']} ({u['vendor']}:{u['product']})" +
+                                 (f", {u['what']}" if u["what"] else ""))
+@@ -878,32 +882,15 @@ def as_root():
+     return [] if os.geteuid() == 0 else ["pkexec"]
+ 
+ 
+-def usb_devices(root="/sys/bus/usb/devices"):
+-    """USB devices plugged in now, with keyboards and mice marked."""
+-    out, seen = [], set()
+-    for n in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+-        base = f"{root}/{n}"
+-        ids = gpu.read(base + "/idVendor"), gpu.read(base + "/idProduct")
+-        if ":" in n or not ids[0] or ids[0] == "1d6b" or gpu.read(base + "/bDeviceClass") == "09" or ids in seen:
+-            continue
+-        seen.add(ids)
+-        kinds = set()
+-        for i in os.listdir(base):
+-            if i.startswith(n + ":") and gpu.read(f"{base}/{i}/bInterfaceClass") == "03":
+-                kinds.add({"01": "keyboard", "02": "mouse"}.get(gpu.read(f"{base}/{i}/bInterfaceProtocol"), ""))
+-        name = " ".join(filter(None, (gpu.read(base + "/manufacturer"), gpu.read(base + "/product")))) or "USB device"
+-        out.append(dict(vendor=ids[0], product=ids[1], name=name, what=" and ".join(sorted(kinds - {""})), used=mounted_on(base)))
+-    return out
+-
+-
+-def mounted_on(base, mounts="/proc/self/mounts"):
+-    """Where Ubuntu uses the drive in a USB device, or ''."""
+-    home = os.path.realpath(base) + "/"
+-    for line in gpu.read(mounts).split("\n"):
+-        dev, _, rest = line.partition(" ")
+-        if dev.startswith("/dev/") and (os.path.realpath("/sys/class/block/" + os.path.basename(os.path.realpath(dev))) + "/").startswith(home):
+-            return rest.split(" ")[0].replace("\\040", " ")
+-    return ""
++def usb_devices():
++    """The models of USB devices that are plugged in now, with keyboards and mice marked. Two of the same model count once, because a VM's
++    settings know only the model. used: where Ubuntu uses the drive in it, or ""."""
++    out = {}
++    for d in usb.plugged():
++        out.setdefault((d["vendor"], d["product"]), dict(vendor=d["vendor"], product=d["product"], name=d["name"],
++                       what=" and ".join(k for k in ("keyboard", "mouse") if k in d["kinds"]),
++                       used=next((folder for _part, folder in (d["drives"] or {}).get("mounted", ())), "")))
++    return list(out.values())
+ 
+ 
+ class UsbPicker(Gtk.Box):
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index aa65cb7..66f647c 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -8,6 +8,7 @@ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+ 
+ from . import card_vnc, core, debug, displays, gpu, keep_secret, rdp_inside
+ from .displays import Pane
++from .usb_panel import UsbPanel
+ from .ui import Form, Page, button, label, menu_button, row
+ 
+ SERVERS = ("spice", "vnc")                     # the virtual screens, the one to open first
+@@ -345,14 +346,18 @@ class VmDesk(Gtk.Box):
+         self.pack_start(self.stack, True, True, 0)
+         # What is to be said about the display is below it, together with the advice, so that a picture neither moves nor gets smaller when
+         # a text comes. See PageBox. First come the buttons, which so keep their place, too: what to do about the text, the helper, and More.
+-        self.note = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin=6, spacing=4, no_show_all=True)
++        self.note = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=6, spacing=4, no_show_all=True)
+         self.text, self.acts, self.more = label(""), Gtk.Box(spacing=8), Gtk.MenuButton(label="More")
+         self.helper = button("Install helper…", lambda: app.go(f"picture|{uri}|{uuid}"), tip="Puts Virt Menu's helper into the VM, or a newer one. Direct Access needs it.")
+         low = Gtk.Box(spacing=8)
+         low.pack_start(self.helper, False, False, 0)
+         low.pack_start(self.acts, False, False, 0)
+         low.pack_end(self.more, False, False, 0)
+-        for w in (low, self.text):
++        self.usb = UsbPanel(app, uri, uuid)     # between that and the advice, with a heading and a line above it like the advice
++        for w in (low, self.text):              # those lines go from edge to edge, so everything else keeps the distance by itself
++            w.set_margin_start(6)
++            w.set_margin_end(6)
++        for w in (low, self.text, self.usb):
+             self.note.pack_start(w, False, False, 0)
+             w.show_all()
+         self.has_helper = uri == gpu.URI        # it is put in through this computer's libvirt, not on another computer
+@@ -915,6 +920,8 @@ class Screens:
+         # The advice stays as wide as the picture. A timer looks after that, because the picture changes for many reasons that nothing
+         # announces: the VM's resolution, the size of the window, or which of its screens is shown. It ends when another page opens.
+         self.timers.append(GLib.timeout_add(300, self.fit_around))
++        GLib.idle_add(lambda: desk.usb.look() and False)        # once the page is there. Then again and again, because devices come and go
++        self.every(3, desk.usb.look)
+         if kind != "terminal":
+             self._mark_quietly(f"view|{uri}|{uuid}|{kind}")
+ 
+diff --git a/virtmenu/usb.py b/virtmenu/usb.py
+new file mode 100644
+index 0000000..4284d67
+--- /dev/null
++++ b/virtmenu/usb.py
+@@ -0,0 +1,452 @@
++"""The USB devices of a computer: which ones are plugged in, who has each of them, and how one goes to a VM and comes back.
++
++Nothing here draws anything, so that it can be tested without a window. The list below a VM's screen is in usb_panel.py.
++
++A VM knows a USB device in two places. Its settings name the model (vendor and product), so that the VM gets the device again at every
++start, in whatever port it is. The running VM holds the one device at an address on the bus. That address is a new one each time the device
++is plugged in, so a device that was pulled out and put back in is no longer in the VM, although both places still name it.
++"""
++import os
++import re
++import subprocess
++import time
++import xml.etree.ElementTree as ET
++
++import libvirt
++
++from . import debug, gpu
++
++ROOT = "/sys/bus/usb/devices"
++# What the parts of a device are for, by the class in its descriptors. Those that say nothing to people are left out.
++CLASSES = {"01": "sound", "06": "camera", "07": "printer", "08": "storage", "0b": "card reader", "0e": "camera", "e0": "wireless"}
++POINTING = {"01": "keyboard", "02": "mouse"}    # the protocols of an input device, class 03
++# Only what a desktop mounted for the person may be ejected from here. Everything else belongs to the system.
++EJECTABLE = ("/media/", "/run/media/", "/mnt/")
++
++
++class UsbError(gpu.GpuError):
++    """Something that the person can do something about. The text is for them."""
++
++
++# -- what is plugged in ------------------------------------------------------
++
++def plugged(root=ROOT, blocks="/sys/class/block", mounts="/proc/self/mounts", swaps="/proc/swaps"):
++    """Every USB device of this computer, without the hubs: [dict].
++
++    vendor, product: four hexadecimal digits each. bus, dev: its address now. port: where it is plugged in, which stays the same as long as
++    nobody moves it. kinds: what it is for, in words. online: Ubuntu has a network connection through it. drives: see drives_in()."""
++    out = []
++    for n in sorted(os.listdir(root)) if os.path.isdir(root) else []:
++        base = f"{root}/{n}"
++        read = lambda name, base=base: gpu.read(f"{base}/{name}")
++        vendor, product = read("idVendor"), read("idProduct")
++        # Names with a colon are the parts of a device. 1d6b is the computer's own socket, and class 09 is a hub.
++        if ":" in n or not vendor or vendor == "1d6b" or read("bDeviceClass") == "09":
++            continue
++        kinds, online = [], False
++        for part in sorted(os.listdir(base)):
++            if not part.startswith(n + ":"):
++                continue
++            cls = read(part + "/bInterfaceClass")
++            kinds.append(POINTING.get(read(part + "/bInterfaceProtocol"), "") if cls == "03" else CLASSES.get(cls, ""))
++            if cls == "e0" and read(part + "/bInterfaceSubClass") == "01" and read(part + "/bInterfaceProtocol") == "01":
++                kinds[-1] = "Bluetooth"
++            nets = f"{base}/{part}/net"
++            for card in os.listdir(nets) if os.path.isdir(nets) else ():
++                kinds.append("network")
++                online = online or gpu.read(f"{nets}/{card}/operstate") == "up"
++        out.append(dict(vendor=vendor, product=product, name=full_name(read("manufacturer"), read("product")), port=n,
++                        bus=int(read("busnum") or 0), dev=int(read("devnum") or 0), kinds=list(dict.fromkeys(filter(None, kinds))), online=online,
++                        drives=drives_in(base, blocks, mounts, swaps) if "storage" in kinds else None))
++    return out
++
++
++def full_name(maker, model):
++    """The name to show. Many devices repeat the maker in the name of the model."""
++    maker, model = maker.strip(), model.strip()
++    return (model if maker and model.lower().startswith(maker.lower()) else f"{maker} {model}".strip()) or "USB device"
++
++
++def drives_in(base, blocks="/sys/class/block", mounts="/proc/self/mounts", swaps="/proc/swaps"):
++    """How this computer uses the drives in a USB device: dict(names, mounted=[(partition, folder)], deep).
++
++    names: its drives and partitions, such as sdb and sdb1. deep: there is something on it that cannot simply be ejected, such as an encrypted
++    or combined drive that is open, or swap space. Those are drives of their own to the kernel, which only "holders" ties to this one."""
++    home = os.path.realpath(base) + "/"
++    names = {b for b in (os.listdir(blocks) if os.path.isdir(blocks) else ()) if (os.path.realpath(f"{blocks}/{b}") + "/").startswith(home)}
++    on_top, todo = set(), list(names)
++    while todo:
++        holders = f"{blocks}/{todo.pop()}/holders"
++        for h in os.listdir(holders) if os.path.isdir(holders) else ():
++            if h not in on_top:
++                on_top.add(h)
++                todo.append(h)
++    # A path such as /dev/mapper/x is a link to the real name
++    real = lambda path: os.path.basename(os.path.realpath(path))
++    mounted = []
++    for line in gpu.read(mounts).split("\n"):
++        dev, _, rest = line.partition(" ")
++        if dev.startswith("/dev/") and real(dev) in names | on_top:
++            mounted.append((real(dev), re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), rest.split(" ")[0])))
++    swap = any(line.startswith("/dev/") and real(line.split()[0]) in names | on_top for line in gpu.read(swaps).split("\n"))
++    return dict(names=sorted(names), mounted=mounted, deep=bool(on_top) or swap)
++
++
++def plugged_there(host):
++    """The same for another computer, as far as libvirt there can tell. Whether it uses a drive or a network card is not known: drives is then None."""
++    found, parts = {}, {}
++    for nd in host.open().listAllDevices(libvirt.VIR_CONNECT_LIST_NODE_DEVICES_CAP_USB_DEV | libvirt.VIR_CONNECT_LIST_NODE_DEVICES_CAP_USB_INTERFACE):
++        root = ET.fromstring(nd.XMLDesc(0))
++        cap = root.find("capability")
++        if cap.get("type") == "usb":            # one part of a device, whose number is in decimal here
++            cls, protocol = (f"{int(cap.findtext(t) or 0):02x}" for t in ("class", "protocol"))
++            parts.setdefault(root.findtext("parent"), []).append(POINTING.get(protocol, "") if cls == "03" else CLASSES.get(cls, ""))
++            continue
++        v, p = cap.find("vendor"), cap.find("product")
++        if v is None or p is None or v.get("id") == "0x1d6b":
++            continue
++        found[root.findtext("name")] = dict(vendor=v.get("id")[2:], product=p.get("id")[2:], name=full_name(v.text or "", p.text or ""), port=root.findtext("name"),
++                                            bus=int(cap.findtext("bus") or 0), dev=int(cap.findtext("device") or 0), online=False, drives=None)
++    # libvirt lists a hub as a device, too. Its only part has the class 9.
++    hubs = {name for name, d in found.items() if re.search(r"\bhub\b", d["name"], re.I)}
++    return [dict(d, kinds=list(dict.fromkeys(filter(None, parts.get(name, ()))))) for name, d in sorted(found.items()) if name not in hubs]
++
++
++# -- who has it --------------------------------------------------------------
++
++def entries(root):
++    """The USB devices in a VM's XML: [(vendor, product, bus, dev, the element)]. What the XML does not say is ""  or 0."""
++    out = []
++    for h in root.findall("devices/hostdev[@type='usb']"):
++        v, p, a = h.find("source/vendor"), h.find("source/product"), h.find("source/address")
++        at = (int(a.get("bus") or 0), int(a.get("device") or 0)) if a is not None else (0, 0)
++        out.append((v.get("id", "")[2:].lower() if v is not None else "", p.get("id", "")[2:].lower() if p is not None else "", *at, h))
++    return out
++
++
++def fits(entry, d):
++    """Whether an entry of a VM's XML means this device. An address decides, because two devices can be the same model."""
++    vendor, product, bus, dev, _h = entry
++    return (not vendor or (vendor, product) == (d["vendor"], d["product"])) and (not dev or (bus, dev) == (d["bus"], d["dev"])) and bool(vendor or dev)
++
++
++def table(there, uuid, vms):
++    """The rows of the list for one VM: the devices that are plugged in, and those that the VM's settings name but that are not here.
++
++    there: from plugged(). vms: from all_vms(). Each row is the device with these on top:
++    has: the running VM has it now. later: its settings name it, so it gets it at every start. other: the VM that has it now.
++    also: other VMs whose settings name it. here: it is plugged in. twin: there are two or more of this model."""
++    me, rest = vms[uuid], [v for k, v in vms.items() if k != uuid]
++    out = []
++    for d in there:
++        ids = d["vendor"], d["product"]
++        names = set((d["drives"] or {}).get("names", ()))
++        out.append(dict(d, here=True, on=me["on"], has=any(fits(e, d) for e in me["now"]), later=any(fits(e, d) for e in me["then"]),
++                        other=next((v["name"] for v in rest if any(fits(e, d) for e in v["now"])), ""),
++                        # The drive in it can be a disk of a VM, without the USB device as a whole
++                        disk=next((v["name"] for v in vms.values() if names & v["disks"]), ""),
++                        also=[v["name"] for v in rest if any(fits(e, d) for e in v["then"])], twin=sum((x["vendor"], x["product"]) == ids for x in there) > 1))
++    # From the settings alone. What the running VM still lists of a device that was pulled out is an empty shell, which add() and remove() clear.
++    for e in me["then"]:
++        if not any(fits(e, d) for d in there):
++            out.append(dict(vendor=e[0], product=e[1], name="", port="", bus=e[2], dev=e[3], kinds=[], online=False, drives=None, here=False, on=me["on"], has=False,
++                            later=True, other="", disk="", also=[], twin=False))
++    return out
++
++
++def all_vms(host):
++    """{uuid: dict(name, on, now, then, disks)}. now and then: the entries of the running VM and of its settings. disks: the drives of this
++    computer that the running VM uses as disks."""
++    out = {}
++    for d in host.open().listAllDomains():
++        try:
++            on, then = bool(d.isActive()), ET.fromstring(d.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))
++            now = ET.fromstring(d.XMLDesc(0)) if on else None
++        except libvirt.libvirtError:            # it was deleted or stopped this moment
++            continue
++        # A device that was missing when the VM started is in the running VM's XML as well, but without an address: there is nothing behind it
++        have = [e for e in entries(now) if e[3]] if on else []
++        disks = {os.path.basename(os.path.realpath(s.get("dev"))) for s in now.findall("devices/disk/source[@dev]")} if on else set()
++        out[d.UUIDString()] = dict(name=d.name(), on=on, now=have, then=entries(then), disks=disks)
++    return out
++
++
++def look(host, uuid):
++    """The rows for this VM now, see table(). Empty when the VM was deleted."""
++    vms = all_vms(host)
++    return table(plugged() if host.local else plugged_there(host), uuid, vms) if uuid in vms else []
++
++
++def key(r):
++    """What tells one row from the others, also after the list was read again."""
++    return r["vendor"], r["product"], r["port"]
++
++
++# -- what to say about it ----------------------------------------------------
++
++def state(r):
++    """Who has it, in a few words for the end of the line."""
++    if r["has"]:
++        return "in this VM" if r["later"] else "in this VM until it is off"
++    if r["other"] or r["disk"]:
++        return f"{r['other'] or r['disk']} has it"
++    if not r["here"]:
++        return "not plugged in"
++    if r["later"]:
++        return "not in this VM right now" if r["on"] else "goes in when this VM starts"
++    return "free"
++
++
++def stays(r):
++    """Why this device cannot go to the VM, or "". The Add button is grey then, and this is the reason."""
++    folders = [f for _d, f in (r["drives"] or {}).get("mounted", ())]
++    if r["has"]:
++        return ""
++    if r["other"]:
++        return f"{r['other']} has it now. Remove it there first, or shut that VM down."
++    if r["disk"]:
++        return f"{r['disk']} uses the drive in it as a disk."
++    if not r["here"]:
++        return "It is not plugged in. This VM gets it at the next start after it is back." if not r["on"] else "It is not plugged in. Plug it in, then press Add."
++    if any(not f.startswith(EJECTABLE) for f in folders):
++        return f"Ubuntu needs this drive itself. It uses it as {next(f for f in folders if not f.startswith(EJECTABLE))}."
++    if (r["drives"] or {}).get("deep"):
++        return "Ubuntu has an encrypted or combined drive open on it. Close that in Ubuntu first."
++    if r["twin"] and not r["on"]:
++        return "Two devices of this model are plugged in, and a VM's settings cannot tell them apart. Start the VM, then add it."
++    return ""
++
++
++def can_add(r):
++    return not r["has"] and not stays(r) and (r["on"] or not r["later"])
++
++
++def can_remove(r):
++    return r["has"] or r["later"]
++
++
++def risk(r):
++    """What the person loses in Ubuntu when the VM gets this device, as (question, explanation, the button that agrees). None when nothing is
++    lost that they would miss at once."""
++    name, folders = r["name"], [f for _d, f in (r["drives"] or {}).get("mounted", ())]
++    if folders:
++        return (f"Eject {name} from Ubuntu and add it to the VM?", f"Ubuntu has it open as {', '.join(folders)}. A drive that two systems write to at the same time loses files, "
++                "so Virt Menu ejects it first. Close the files that are open on it.", "Eject and add")
++    if own := [k for k in ("keyboard", "mouse") if k in r["kinds"]]:
++        return (f"Give {name} to the VM?", f"Ubuntu can't use this {' and '.join(own)} while the VM has it. If you have no other one, you get it back by shutting the VM down "
++                "from inside it.", "Give it to the VM")
++    if r["online"]:
++        return f"Give {name} to the VM?", "Ubuntu is connected to the network through it, and loses that connection while the VM has it.", "Give it to the VM"
++    if "Bluetooth" in r["kinds"]:
++        return f"Give {name} to the VM?", "Everything that is connected to Ubuntu by Bluetooth loses the connection while the VM has it.", "Give it to the VM"
++    if r["drives"] is None and "storage" in r["kinds"]:
++        return f"Add {name} to the VM?", "Virt Menu cannot see whether the other computer uses this drive. Eject it there first, or files on it can be damaged.", "Add it"
++    return None
++
++
++def note(r):
++    """The line below the list, for the device that is chosen."""
++    if why := stays(r):
++        return why
++    if r["has"]:
++        return "Ubuntu gets it back when you remove it" + (", or when the VM shuts down. The VM gets it again at every start." if r["later"] else
++                                                          " or when the VM shuts down. Two of this model are plugged in, so the VM does not get it by itself next time.")
++    if r["later"] and r["twin"] and not r["on"]:
++        return "Two devices of this model are plugged in, and the VM's settings cannot tell them apart. The VM starts only after you unplug one or remove this."
++    if r["later"]:
++        return "It was plugged in again, or it was missing when the VM started. Press Add to put it into the VM." if r["on"] else ""
++    said = risk(r)
++    out = [said[1]] if said else []
++    if r["also"]:                               # libvirt refuses to start a VM when another one has its device
++        out.append(f"{' and '.join(r['also'])} {'has' if len(r['also']) == 1 else 'have'} it in the settings, too. Only one VM with this device can run at a time.")
++    return " ".join(out) or ("The VM gets it at once and at every start." if r["on"] and not r["twin"] else
++                             "The VM gets it at once, until it shuts down." if r["on"] else "The VM gets it at every start.")
++
++
++def counted(rows):
++    """The list in a few words, for its heading."""
++    here, mine = sum(r["here"] for r in rows), sum(r["has"] or r["later"] for r in rows)
++    return (f"{here} plugged in" if here else "none plugged in") + (f", {mine} for this VM" if mine else "")
++
++
++def listed(names):
++    """A, B and C."""
++    return " and ".join(filter(None, [", ".join(names[:-1]), names[-1]])) if names else ""
++
++
++def advice(rows):
++    """The words below the list for all devices that are chosen. With several, it says which of them each button is for."""
++    if len(rows) < 2:
++        return note(rows[0]) if rows else ""
++    into, out = [r["name"] for r in rows if can_add(r)], [r["name"] for r in rows if can_remove(r)]
++    said = [f"Add gives the VM {listed(into)}."] if into else []
++    said += [f"Remove takes {listed(out)} out of the VM."] if out else []
++    # Only what stands in the way or needs attention is said for each device, or the text would become longer than the list
++    said += [f"{r['name']}: {stays(r)}" for r in rows if stays(r)]
++    return "\n".join(said)
++
++
++def question(rows):
++    """What to ask before these devices go to the VM, as (text, the button that agrees), or None."""
++    asked = [(r, x) for r in rows if (x := risk(r))]
++    if not asked:
++        return None
++    if len(asked) == 1:
++        title, why, yes = asked[0][1]
++        return f"{title} {why}", yes if len(rows) == 1 else "Add all"
++    return "\n".join(f"{r['name']}: {x[1]}" for r, x in asked), "Add all"
++
++
++def outcome(done, went, failed):
++    """What came of it. done: "added" or "removed". went: names. failed: [(name, reason)]. Those that did not work come first."""
++    return "\n".join([f"{name} was not {done}. {why}" for name, why in failed] + ([f"{listed(went)} {'was' if len(went) == 1 else 'were'} {done}."] if went else []))
++
++
++# -- giving and taking -------------------------------------------------------
++
++def element(d, live):
++    """The XML for a device. For the running VM it names the address, so that the right one of two equal devices is taken. For the settings it
++    names only the model, and says that the VM also starts when the device is not plugged in."""
++    h = ET.Element("hostdev", mode="subsystem", type="usb", managed="yes")
++    src = ET.SubElement(h, "source", **({} if live else {"startupPolicy": "optional"}))
++    ET.SubElement(src, "vendor", id="0x" + d["vendor"])
++    ET.SubElement(src, "product", id="0x" + d["product"])
++    if live:
++        ET.SubElement(src, "address", bus=str(d["bus"]), device=str(d["dev"]))
++    return ET.tostring(h, encoding="unicode")
++
++
++def eject(drives):
++    """Unmount everything on a drive, as the desktop does it, which needs no password for the person's own sticks."""
++    for part, folder in drives["mounted"]:
++        p = subprocess.run(["udisksctl", "unmount", "--no-user-interaction", "-b", f"/dev/{part}"], capture_output=True, text=True, timeout=120)
++        if p.returncode:
++            raise UsbError(f"Ubuntu could not eject {folder}, so the VM did not get it. Close the files and windows that use it, then try again.\n{p.stderr.strip()}")
++
++
++def fresh(host, uuid, wanted):
++    """The row as it is at this moment. Between the look at the list and the click, somebody may have pulled the device out."""
++    return next((r for r in look(host, uuid) if key(r) == key(wanted)), None)
++
++
++def add(host, uuid, wanted):
++    """Give the VM a device: at once when it runs, and at every start from now on.
++
++    wanted: the row that the person agreed to. If the device has meanwhile come into use in a way that they were not told about, nothing happens."""
++    r = fresh(host, uuid, wanted)
++    if r is None or not r["here"]:
++        raise UsbError("It is not plugged in any more.")
++    if r["has"]:
++        return
++    if why := stays(r):
++        raise UsbError(why)
++    if risk(r) != risk(wanted):
++        raise UsbError("Ubuntu began or stopped using it in the meantime. Look at the line below the list, then press Add again.")
++    dom = host.dom(uuid)
++    if r["drives"] and r["drives"]["mounted"]:
++        eject(r["drives"])
++        left = fresh(host, uuid, wanted)
++        if left is None or (left["drives"] or {}).get("mounted"):
++            raise UsbError("Ubuntu still uses the drive, so the VM did not get it.")
++    if r["on"]:
++        clear_shells(host, uuid, r)
++        try:
++            dom.attachDeviceFlags(element(r, True), libvirt.VIR_DOMAIN_AFFECT_LIVE)
++        except libvirt.libvirtError as e:
++            if not no_ports(e) or r["twin"]:
++                raise UsbError(refused(e)) from e
++            if not r["later"]:
++                save(host, uuid, r)             # raises its own words when that does not work either
++            raise UsbError("All USB ports of the VM are taken, and it cannot get more while it runs. Its settings have more now, with this device in one of them. "
++                           "Shut the VM down fully and start it again.") from e
++    # With two of a model, the settings could not say which one is meant, and libvirt would then refuse to start the VM.
++    if not r["later"] and not r["twin"]:
++        try:
++            save(host, uuid, r)
++        except (UsbError, libvirt.libvirtError) as e:
++            raise UsbError(f"The VM has it now, but does not get it by itself at the next start. {e}" if r["on"] else refused(e)) from e
++
++
++def no_ports(e):
++    """Whether libvirt refused because the VM has no free USB port, or no USB at all."""
++    return any(x in str(e) for x in ("No free USB ports", "no USB bus", "No 'usb-bus' bus"))
++
++
++def refused(e):
++    """libvirt's reason in words that say what to do, or its own when there is nothing to add."""
++    return f"The VM has no free USB port. Remove another device from it first.\n{e}" if no_ports(e) else str(e)
++
++
++def save(host, uuid, r):
++    """Write the device into the VM's settings, so that the VM gets it at every start. When all USB ports there are taken, it gets more."""
++    dom = host.dom(uuid)
++    try:
++        dom.attachDeviceFlags(element(r, False), libvirt.VIR_DOMAIN_AFFECT_CONFIG)
++    except libvirt.libvirtError as e:
++        root = host.xml(uuid)
++        # Old machine types belong to old systems, which often have no driver for this controller
++        if not no_ports(e) or "q35" not in (root.find("os/type").get("machine") or ""):
++            raise UsbError(refused(e)) from e
++        more_ports(root)
++        host.define(root)
++        host.dom(uuid).attachDeviceFlags(element(r, False), libvirt.VIR_DOMAIN_AFFECT_CONFIG)
++
++
++def more_ports(root):
++    """Give the VM in this XML one more USB controller. 15 ports are the most that it can have. Without the number it would have four."""
++    devices = root.find("devices")
++    for c in devices.findall("controller[@type='usb'][@model='none']"):     # this says that the VM is to have no USB
++        devices.remove(c)
++    taken = {int(c.get("index") or 0) for c in devices.findall("controller[@type='usb']")}
++    ET.SubElement(devices, "controller", type="usb", index=str(next(i for i in range(len(taken) + 1) if i not in taken)), model="qemu-xhci", ports="15")
++
++
++def clear_shells(host, uuid, r):
++    """Take entries of this model out of the running VM whose device is gone. QEMU has nothing behind them, but libvirt counts them."""
++    here = plugged() if host.local else plugged_there(host)
++    dom = host.dom(uuid)
++    for e in entries(ET.fromstring(dom.XMLDesc(0))):
++        if e[:2] == (r["vendor"], r["product"]) and (not e[3] or not any(fits(e, d) for d in here)):
++            dom.detachDeviceFlags(ET.tostring(e[4], encoding="unicode"), libvirt.VIR_DOMAIN_AFFECT_LIVE)
++
++
++def remove(host, uuid, wanted):
++    """Take a device out of the VM and out of its settings. Ubuntu has it again when this returns."""
++    dom = host.dom(uuid)
++    r = fresh(host, uuid, wanted) or wanted
++    if dom.isActive():
++        mine = lambda e: fits(e, r) if r["here"] else e[:2] == (r["vendor"], r["product"])
++        for e in [e for e in entries(ET.fromstring(dom.XMLDesc(0))) if mine(e)]:
++            dom.detachDeviceFlags(ET.tostring(e[4], encoding="unicode"), libvirt.VIR_DOMAIN_AFFECT_LIVE)
++        for _ in range(50):                     # the VM lets go a moment later
++            if not dom.isActive() or not any(mine(e) for e in entries(ET.fromstring(dom.XMLDesc(0)))):
++                break
++            time.sleep(0.1)
++        else:
++            raise UsbError("The VM has not let go of it yet. Eject it inside the VM, then try again.")
++    for e in entries(ET.fromstring(dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))):
++        if fits(e, r):
++            dom.detachDeviceFlags(ET.tostring(e[4], encoding="unicode"), libvirt.VIR_DOMAIN_AFFECT_CONFIG)
++
++
++def each(fn, host, uuid, rows):
++    """Do add() or remove() for each device in turn. One that does not work does not keep the others from it.
++    Returns (names that worked, [(name, reason)])."""
++    went, failed = [], []
++    for r in rows:
++        try:
++            fn(host, uuid, r)
++            went.append(r["name"])
++        except (gpu.GpuError, libvirt.libvirtError, OSError, subprocess.SubprocessError) as e:
++            debug.log.warning("USB %s: %s", fn.__name__, e)
++            failed.append((r["name"], str(e)))
++    return went, failed
++
++
++def why_not_started(text):
++    """What to do when libvirt did not start a VM because of a USB device, or "" when that was not the reason. text: libvirt's own words."""
++    if m := re.search(r"USB device \S+ is in use by driver \S+, domain (.+)", text):
++        return f"{m[1].strip()} has one of its USB devices now. Open the screen of one of the two VMs, choose the device under USB devices and press Remove."
++    if re.search(r"Multiple USB devices for ", text):
++        return "Two USB devices of the same model are plugged in, and the VM's settings cannot tell them apart. Unplug one, or remove it under USB devices below the VM's screen."
++    return ""
+diff --git a/virtmenu/usb_panel.py b/virtmenu/usb_panel.py
+new file mode 100644
+index 0000000..d02cb4e
+--- /dev/null
++++ b/virtmenu/usb_panel.py
+@@ -0,0 +1,222 @@
++"""The list of USB devices below a VM's screen, with one button to add and one to remove what is chosen in it.
++
++It is the same for every VM and in the same place. Everything that is to be said comes below the list and its buttons, never in a window of
++its own: what is special about a device while it is chosen, a question before Ubuntu loses something, and what came of it.
++"""
++from gi.repository import GLib, Gtk, Pango
++
++from . import usb
++from .ui import button, label
++
++HINT = "Click a device to choose it. Hold Ctrl to choose several."
++ROWS = 5.5                                      # so many lines show at once. The half one tells that the list goes on. It scrolls, so that the
++                                                # advice below stays in reach
++
++
++class UsbPanel(Gtk.Box):
++    """The list for one VM. It reads the devices again every few seconds while it can be seen."""
++
++    def __init__(self, app, uri, uuid):
++        """app: the main window. uri, uuid: the connection and the VM that Add and Remove work for."""
++        super().__init__(orientation=Gtk.Orientation.VERTICAL)
++        self.app, self.uri, self.uuid = app, uri, uuid
++        self.rows, self.drawn = [], None        # the devices as usb.look() gave them, and what the list was drawn from
++        self.looking = self.working = False     # a look at the devices is under way; devices are on their way in or out
++        self.filling = False                    # the list is drawn anew, which is no choice of the person
++        self.result, self.asked = "", None      # what came of the last press of a button; the devices that a question below the list is about
++        # The heading looks and works like that of the advice right below: a line, an arrow that folds the part away, and the most important
++        # in a few words. So the devices are counted there also while the list is folded.
++        self.pack_start(Gtk.Separator(), False, False, 0)
++        self.title = Gtk.ToggleButton(relief=Gtk.ReliefStyle.NONE, tooltip_text="Show or hide the USB devices")
++        self.arrow, self.head = Gtk.Image(), label("")
++        self.head.set_line_wrap(False)
++        self.head.set_ellipsize(Pango.EllipsizeMode.END)
++        inner = Gtk.Box(spacing=8)
++        inner.pack_start(self.arrow, False, False, 0)
++        inner.pack_start(self.head, True, True, 0)
++        self.title.add(inner)
++        self.pack_start(self.title, False, False, 0)
++        # Its left edge is that of the buttons above, its right edge that of "More"
++        self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=6, margin_end=6, margin_top=6, margin_bottom=8)
++        self.pack_start(self.body, False, False, 0)
++        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.MULTIPLE)
++        # Otherwise GTK takes a click for the use of the line, and Ctrl and Shift do not choose several as they do everywhere else
++        self.list.set_activate_on_single_click(False)
++        self.list.get_accessible().set_name("USB devices")
++        self.empty = label("Looking for USB devices…", "dim-label", margin=8)
++        self.empty.show()                       # show_all() does not reach the placeholder of a list
++        self.list.set_placeholder(self.empty)
++        self.list.connect("selected-rows-changed", self.picked)
++        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, shadow_type=Gtk.ShadowType.IN)
++        self.scroll.add(self.list)
++        self.add_it = button("Add", self.add_chosen, tip="Give the chosen devices to this VM")
++        self.remove_it = button("Remove", self.remove_chosen, tip="Take the chosen devices out of this VM and give them back to Ubuntu")
++        acts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.START, homogeneous=True)
++        for b in (self.add_it, self.remove_it):
++            acts.pack_start(b, False, False, 0)
++        beside = Gtk.Box(spacing=8)
++        beside.pack_start(self.scroll, True, True, 0)
++        beside.pack_start(acts, False, False, 0)
++        self.body.pack_start(beside, False, False, 0)
++        self.words = label("")
++        self.body.pack_start(self.words, False, False, 0)
++        self.yes, self.no = button("", self.agreed, "suggested-action"), button("Cancel", self.never_mind)
++        self.answers = Gtk.Box(spacing=8, no_show_all=True)
++        for b in (self.yes, self.no):
++            self.answers.pack_start(b, False, False, 0)
++            b.show()
++        self.body.pack_start(self.answers, False, False, 0)
++        self.title.connect("toggled", self.fold)
++        self.unfold()
++        self.dress()
++
++    # -- the heading ------------------------------------------------------
++
++    def fold(self, title):
++        """The person opened or closed the part. That counts for every VM, so that all of them look the same."""
++        self.app.cfg["usb_on_screen"] = title.get_active()
++        self.app.save()
++        self.unfold()
++
++    def unfold(self):
++        """Show the list, or only its heading, as it was chosen last. Called again when this VM's screen opens, because it can have been chosen
++        for another one."""
++        on = self.app.cfg.get("usb_on_screen", True)
++        if self.title.get_active() != on:
++            self.title.set_active(on)           # comes back here through fold()
++            return
++        self.body.set_no_show_all(not on)
++        self.body.set_visible(on)
++        self.arrow.set_from_icon_name("pan-down-symbolic" if on else "pan-end-symbolic", Gtk.IconSize.BUTTON)
++
++    # -- what the list shows ----------------------------------------------
++
++    def look(self):
++        """Read the devices in the background. Returns True, so that it can run as a timer.
++
++        Not while nobody can see the list, and never twice at a time, because libvirt can take long to answer."""
++        self.unfold()
++        if not self.looking and self.get_mapped():
++            self.looking = True
++
++            def got(rows):
++                self.looking = False
++                self.fill(rows)
++
++            def failed(_e):                     # libvirt is away for the moment. The next look comes by itself
++                self.looking = False
++            host = self.app.hosts[self.uri]
++            self.app.bg(lambda: usb.look(host, self.uuid), got, failed=failed)
++        return True
++
++    def fill(self, rows):
++        """Draw the devices, if anything about them changed. The chosen ones stay chosen, also when others come and go."""
++        names = self.app.cfg.setdefault("usb_names", {})        # for those that a VM should get but that are not plugged in now
++        for r in rows:
++            r["name"] = r["name"] or names.get(f"{r['vendor']}:{r['product']}") or f"USB device {r['vendor']}:{r['product']}"
++        drawn = [(usb.key(r), r["name"], r["kinds"], usb.state(r)) for r in rows]
++        if drawn != self.drawn:
++            before = {usb.key(r) for r in self.chosen()}
++            self.drawn, self.rows, self.filling = drawn, rows, True
++            at = self.scroll.get_vadjustment().get_value()
++            for c in self.list.get_children():
++                c.destroy()
++            for r in rows:
++                self.list.add(self.line(r))
++            self.list.show_all()
++            self.list.unselect_all()            # nothing is chosen at first, so that no press of a button hits a device by accident
++            for c in self.list.get_children():
++                if c.device in before:
++                    self.list.select_row(c)
++            self.filling = False
++            GLib.idle_add(lambda: self.scroll.get_vadjustment().set_value(at) and False)    # the person may have scrolled to the end of the list
++            if self.asked and not {usb.key(r) for r in self.asked} <= {usb.key(r) for r in rows}:
++                self.asked = None               # one of the devices that the question is about was pulled out
++            self.empty.set_text("No USB devices are plugged in.")
++            line = self.list.get_row_at_index(0)
++            self.scroll.set_max_content_height(int(line.get_preferred_height()[1] * ROWS) if line else -1)
++        self.rows = rows
++        self.dress()
++
++    def line(self, r):
++        """One device: its name, what it is, and who has it. The name gives way when the window is narrow, because the other two are short."""
++        box = Gtk.Box(spacing=12, margin_start=8, margin_end=8, margin_top=4, margin_bottom=4)
++        name = Gtk.Label(label=r["name"], xalign=0, ellipsize=Pango.EllipsizeMode.END)
++        what = Gtk.Label(label=", ".join(r["kinds"]), xalign=0)
++        what.get_style_context().add_class("dim-label")
++        box.pack_start(name, False, True, 0)
++        box.pack_start(what, False, False, 0)
++        box.pack_end(Gtk.Label(label=usb.state(r), xalign=1), False, False, 0)
++        row = Gtk.ListBoxRow(tooltip_text=f"{r['name']}\n{r['vendor']}:{r['product']}" + (f", port {r['port']}" if r["port"] else ""))
++        row.add(box)
++        row.device = usb.key(r)
++        return row
++
++    def chosen(self):
++        """The devices whose lines are highlighted, as they were at the last look."""
++        marked = {c.device for c in self.list.get_selected_rows()}
++        return [r for r in self.rows if usb.key(r) in marked]
++
++    def picked(self, _list):
++        """The person chose something else. An open question and the last result were about what was chosen before."""
++        if not self.filling:
++            self.result, self.asked = "", None
++            self.dress()
++
++    def dress(self):
++        """Bring the heading, the buttons and the words below the list in line with the devices and with what is chosen."""
++        self.head.set_markup("<b>USB devices</b>" + (f":  {GLib.markup_escape_text(usb.counted(self.rows))}" if self.drawn is not None else ""))
++        rows, asks = self.chosen(), usb.question(self.asked) if self.asked else None
++        free = not self.working and not asks
++        self.add_it.set_sensitive(free and any(map(usb.can_add, rows)))
++        self.remove_it.set_sensitive(free and any(map(usb.can_remove, rows)))
++        self.words.set_text(asks[0] if asks else self.result or usb.advice(rows) or HINT)
++        if asks:
++            self.yes.set_label(asks[1])
++        self.answers.set_visible(bool(asks))
++
++    # -- the buttons ------------------------------------------------------
++
++    def add_chosen(self):
++        """Add was pressed. When Ubuntu would lose something with a device, that is said first, and nothing happens without a yes."""
++        rows = [r for r in self.chosen() if usb.can_add(r)]
++        self.result, self.asked = "", rows if usb.question(rows) else None
++        if self.asked:
++            self.dress()
++        elif rows:
++            self.give(rows)
++
++    def agreed(self):
++        """The button under the question. What was asked about goes to the VM, exactly as it was then: see usb.add()."""
++        rows, self.asked = self.asked, None
++        if rows:
++            self.give(rows)
++
++    def never_mind(self):
++        self.asked = None
++        self.dress()
++
++    def give(self, rows):
++        """Add these devices, and remember their names for the times when they are not plugged in."""
++        self.app.cfg.setdefault("usb_names", {}).update({f"{r['vendor']}:{r['product']}": r["name"] for r in rows})
++        self.app.save()
++        self.work("Adding", "added", usb.add, rows)
++
++    def remove_chosen(self):
++        """Remove was pressed. No question: the devices go back to Ubuntu, and Add undoes it."""
++        rows = [r for r in self.chosen() if usb.can_remove(r)]
++        if rows:
++            self.work("Removing", "removed", usb.remove, rows)
++
++    def work(self, doing, done, fn, rows):
++        """Do it in the background, one device after the other. The buttons wait meanwhile, and the list is read again whatever came of it."""
++        host, self.working = self.app.hosts[self.uri], True
++        self.result = f"{doing} {usb.listed([r['name'] for r in rows])}…"
++        self.dress()
++
++        def over(result):
++            self.working, self.result = False, result
++            self.dress()
++            self.look()
++            self.app.poll()                     # the VM's hardware is listed beside the screen, too
++        self.app.bg(lambda: usb.each(fn, host, self.uuid, rows), lambda got: over(usb.outcome(done, *got)), failed=lambda e: over(str(e)))

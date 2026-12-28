@@ -1,0 +1,38 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    # libvirt only notices a new hook folder when it starts. Running VMs are not affected.
+    if [ -d /run/systemd/system ]; then
+        systemctl try-restart libvirtd.service || true
+    fi
+    # QEMU may only read discs in its own folder.
+    # With the package virtmenu-drivers, this disc also gets the Windows drivers and agents, so that one program installs everything.
+    install -D -m 644 /usr/lib/virtmenu/helper/virtmenu-helper.iso /var/lib/libvirt/images/virtmenu-helper.iso
+    /usr/sbin/virtmenu-gpu tools-disc || echo "virtmenu: the Deskflow CD has only Virt Menu's helper this time."
+    # VMs that 1.1.0 set up with the Looking Glass driver.
+    if [ -n "${2:-}" ] && [ -f /etc/virtmenu/plans.json ]; then
+        /usr/sbin/virtmenu-gpu migrate || echo "virtmenu: open Direct Access for your VM once to finish the update."
+    fi
+    # The service for the wheel runs on with the old program otherwise. Where nobody turned it on, there is none and nothing happens.
+    if [ -d /run/systemd/system ]; then
+        systemctl try-restart virtmenu-wheel.service 2>/dev/null || true
+    fi
+    # Picture memory that VMs of earlier versions left behind.
+    /usr/sbin/virtmenu-gpu free || true
+    # The person installing this wants to manage VMs without a password each time.
+    user=${SUDO_USER:-}
+    if [ -z "$user" ] && [ -n "${PKEXEC_UID:-}" ]; then
+        user=$(getent passwd "$PKEXEC_UID" | cut -d: -f1)
+    fi
+    if [ -n "$user" ] && [ "$user" != root ] && getent group libvirt >/dev/null; then
+        if ! id -nG "$user" | tr ' ' '\n' | grep -qx libvirt; then
+            adduser --quiet "$user" libvirt || true
+            echo "virtmenu: log out and back in once, so that $user may manage virtual machines."
+        fi
+    fi
+fi
+# virtmenu-drivers was installed, updated or removed after this package, see debian/triggers
+if [ "$1" = triggered ]; then
+    /usr/sbin/virtmenu-gpu tools-disc || echo "virtmenu: the Deskflow CD has only Virt Menu's helper this time."
+fi
+exit 0

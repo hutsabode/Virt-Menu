@@ -1,0 +1,206 @@
+diff -ruN -x __pycache__ -x .pytest_cache orig/README.md virtmenu/README.md
+--- orig/README.md	2026-12-26 01:32:18.000000000 +0000
++++ virtmenu/README.md	2026-12-26 02:23:04.088441889 +0000
+@@ -495,7 +495,8 @@
+ - **Settings of** the server: picture quality, speed, whether letters go as keys (some games need it), and which computers the key for the next VM stops at.
+ - **MeshCentral > Set up a server on this computer** installs one behind the nginx that runs here already, under a web address of its own. It adds one site and leaves the others alone. It goes into `/var/www/meshcentral`, which only its own user can look into; an install in `/opt/meshcentral` moves there. A certificate that certbot has for the address is used as it is. If nginx has a site for the address already, a tick lets MeshCentral's take its place, and taking the server off brings yours back. Two-step sign-in is required unless you take that tick away, also later (in a terminal: `--two-step off`). nginx has to approve the
+   new site before it is used, or the old state comes back. The same page takes it off again. In a terminal: `sudo virtmenu-gpu mesh-setup install mesh.example.com`.
+-- MeshCentral's agent for Linux can't show a Wayland desktop, which Ubuntu 26.04 has, in the version that server 1.3.3 hands out. Windows, Mac and Linux with X11 work.
++- **Wayland**, which Ubuntu 26.04 has: the agent for Linux that server 1.3.3 hands out by itself can't show it, so the setup makes the server hand out the MeshCentral project's newer test version. Computers with the
++  older agent get it by themselves when they connect. The tick **Show Wayland desktops of Linux computers**, or `--wayland on|off` in the command, changes it later. A server that somebody else runs needs the same change there.
+ 
+ ## Text and screens
+ 
+diff -ruN -x __pycache__ -x .pytest_cache orig/tests/test_mesh_setup.py virtmenu/tests/test_mesh_setup.py
+--- orig/tests/test_mesh_setup.py	2026-12-26 01:32:18.000000000 +0000
++++ virtmenu/tests/test_mesh_setup.py	2026-12-26 02:23:04.088790667 +0000
+@@ -116,3 +116,25 @@
+     assert rule(first) is True and rule(off) is False
+     assert rule(mesh_setup.settings("mesh.example.com", 4430, off)) is False    # running it again leaves the choice alone
+     assert rule(mesh_setup.settings("mesh.example.com", 4430, off, True)) is True
++
++
++def test_linux_computers_get_the_agent_with_wayland_until_the_person_decides_otherwise():
++    def listed(s):
++        return s["settings"]["agentDownloads"]["manifest"]
++    first = mesh_setup.settings("mesh.example.com", 4430)
++    off = mesh_setup.settings("mesh.example.com", 4430, first, wayland=False)
++    assert listed(first) == mesh_setup.WAYLAND and listed(off) == ""
++    assert listed(mesh_setup.settings("mesh.example.com", 4430, off)) == ""     # running it again leaves the choice alone
++    assert listed(mesh_setup.settings("mesh.example.com", 4430, off, wayland=True)) == mesh_setup.WAYLAND
++    mine = {"settings": {"agentDownloads": {"manifest": "mine.json", "keepReleases": 1}}}
++    assert mesh_setup.settings("mesh.example.com", 4430, mine)["settings"]["agentDownloads"] == mine["settings"]["agentDownloads"]
++
++
++def test_our_agents_never_hold_back_newer_ones(tmp_path, monkeypatch):
++    monkeypatch.setattr(mesh_setup, "HOME", str(tmp_path))
++    agents = tmp_path / "node_modules/meshcentral/agents"
++    agents.mkdir(parents=True)
++    assert not mesh_setup.old_agents()          # no list: nothing that ours could be laid over
++    for tag, old in ((mesh_setup.OLD_AGENT, True), ("1.4.0", False)):
++        (agents / "agent-defaults.json").write_text(json.dumps({"releases": [{"tag": tag, "files": [{"filename": "meshagent_x86-64"}]}]}))
++        assert mesh_setup.old_agents() is old
+diff -ruN -x __pycache__ -x .pytest_cache orig/virtmenu/mesh_pages.py virtmenu/virtmenu/mesh_pages.py
+--- orig/virtmenu/mesh_pages.py	2026-12-26 01:32:18.000000000 +0000
++++ virtmenu/virtmenu/mesh_pages.py	2026-12-26 02:23:04.087717857 +0000
+@@ -387,6 +387,9 @@
+         f.check("two_step", "Require two-step sign-in", True, "A code from an authenticator app besides the password. The app takes the secret as text, too, without a camera. You can "
+                 "change this later: fill in this page again with the same address.")
+         note(f, "two_step", mesh_setup.RISK, lambda on: not on)
++        f.check("wayland", "Show Wayland desktops of Linux computers", True, "Ubuntu 26.04 has one. The server hands out MeshCentral's newer agent for that, and computers that have the older one "
++                "get it by themselves. You can change this later, too.")
++        note(f, "wayland", mesh_setup.TRIAL, lambda on: on)
+         p.add_row(label("The server can then be reached from the internet, and whoever gets into your account controls all of its computers. So choose a password that you use "
+                         "nowhere else.", "caution"))
+ 
+@@ -401,7 +404,7 @@
+                 self.message("The password needs at least 10 characters.")
+             else:
+                 who = json.dumps({"user": a["user"].strip(), "password": a["password"]}).encode()      # over standard input, where no other program can read it
+-                self.root_steps("Setting up MeshCentral", [(["mesh-setup", "install", name, "--stdin", "--two-step", "on" if a["two_step"] else "off", *(["--replace"] if a["replace"] else [])], who)], lambda _out: done(name, a["two_step"]))
++                self.root_steps("Setting up MeshCentral", [(["mesh-setup", "install", name, "--stdin", "--two-step", "on" if a["two_step"] else "off", "--wayland", "on" if a["wayland"] else "off", *(["--replace"] if a["replace"] else [])], who)], lambda _out: done(name, a["two_step"]))
+ 
+         def done(name, second):
+             Gtk.show_uri_on_window(self, f"https://{name}/", Gdk.CURRENT_TIME)
+diff -ruN -x __pycache__ -x .pytest_cache orig/virtmenu/mesh_setup.py virtmenu/virtmenu/mesh_setup.py
+--- orig/virtmenu/mesh_setup.py	2026-12-26 01:32:18.000000000 +0000
++++ virtmenu/virtmenu/mesh_setup.py	2026-12-26 02:23:04.087015804 +0000
+@@ -21,6 +21,8 @@
+ - certbot is used as it is here, from Ubuntu or as a snap. A certificate that exists is used, and how it is renewed is not changed.
+ - Every step looks first whether it is done already, so running it again is safe, for example after the DNS entry was made.
+ - MeshCentral runs as a user of its own without rights, not as root.
++- Linux computers get the MeshCentral project's own newer agent, because the one that this server hands out by itself can't show a Wayland desktop. The
++  server checks each file against the fingerprint below. --wayland off goes back to the older one.
+ - Nobody can make an account by themselves. Each account has to set up two-step sign-in, unless the person chooses otherwise: --two-step off.
+ """
+ import argparse
+@@ -60,6 +62,21 @@
+ RISK = "Without it, the password alone opens the server from anywhere on the internet, and with it every computer that has an agent."
+ 
+ 
++# The agent for Linux that MeshCentral 1.3.3 hands out ("legacy-1.2.6") only knows X11. The project's test release of September 2026 can show Wayland, too.
++# MeshCentral can be given a list of other agent files (agentDownloads.manifest): it fetches them from this release, compares size and SHA384, and updates the
++# computers that have the older agent by itself. Files that are not in the list stay as they are, so Windows and Mac keep theirs.
++OLD_AGENT = "legacy-1.2.6"
++WAYLAND = "wayland-agents.json"                 # our list, in the data folder
++WAYLAND_AGENTS = {"schemaVersion": 1, "releases": [{"repository": "Ylianst/MeshAgent", "tag": "testing-sep2026", "files": [
++    {"filename": name, "asset": name, "size": size, "sha384": mark} for name, size, mark in (
++        ("meshagent_x86-64", 4101496, "2ec618fb3dc599fdf35f4f9ca2cc7d2b8eac6f253e95227c4292c0bcd79dbbf7f5cbaf153fa05192f17842fa3c5972af"),
++        ("meshagent_aarch64", 3691176, "2a1f4238f70f905fc24b3a4c1e18c9bdf7b5018f1ff538602299142eae1bb79301cf85952675480dd1b6474220b14a62"),
++        ("meshagent_armhf", 3442360, "da7ca8499ebd0583f479fa4f0f784161bc443f75f0cfa6e7254cff222c25cb4646d0adbff5723beb9f82c8b67c444b8c"))]}]}
++# What the person has to know about it, here and in Virt Menu
++TRIAL = ("It is a test version by the MeshCentral project. All Linux computers of this server get it, and an agent runs with full rights. If one of them makes trouble, "
++         "go back to the older agent here.")
++
++
+ class Stop(Exception):
+     """It cannot go on. The text says why, and what to do."""
+ 
+@@ -248,9 +265,10 @@
+ """
+ 
+ 
+-def settings(name, port, old=None, two_step=None):
++def settings(name, port, old=None, two_step=None, wayland=None):
+     """MeshCentral's config.json. old: the one that is there. What the person added to it stays, and so do their choices about accounts.
+-    two_step: whether every account must have a second step, None to leave it as it is, and on at the first time."""
++    two_step: whether every account must have a second step, None to leave it as it is, and on at the first time.
++    wayland: whether Linux computers get the newer agent, None to leave it as it is, and on when nobody decided yet."""
+     out = json.loads(json.dumps(old)) if old else {}
+     s, d = out.setdefault("settings", {}), out.setdefault("domains", {}).setdefault("", {})
+     s.update({
+@@ -271,9 +289,24 @@
+     rules.setdefault("force2factor", True)
+     if two_step is not None:
+         rules["force2factor"] = two_step
++    # An empty name means that the person said no, which is not the same as nobody having been asked. A list of their own stays, unless they decide here.
++    agents = s.setdefault("agentDownloads", {})
++    agents.setdefault("manifest", WAYLAND)
++    if wayland is not None:
++        agents["manifest"] = WAYLAND if wayland else ""
+     return out
+ 
+ 
++def old_agents():
++    """Whether the installed MeshCentral still hands out the agent without Wayland by itself. A later version may bring a newer one than ours, and then our
++    list must not hold it back."""
++    try:
++        releases = json.loads(read(f"{HOME}/node_modules/meshcentral/agents/agent-defaults.json"))["releases"]
++        return any(r["tag"] == OLD_AGENT and any(f["filename"] == "meshagent_x86-64" for f in r["files"]) for r in releases)
++    except (ValueError, KeyError, TypeError):
++        return False
++
++
+ SERVICE = f"""{MARK}
+ [Unit]
+ Description=MeshCentral server
+@@ -448,7 +481,7 @@
+         say(f"{OLD} is gone. Everything is in {HOME} now.")
+ 
+ 
+-def server(name, port, two_step=None):
++def server(name, port, two_step=None, wayland=None):
+     """The program itself, its user, its settings and its service."""
+     try:
+         pwd.getpwnam(USER)
+@@ -472,10 +505,19 @@
+         as_user("npm", "install", "--no-audit", "--no-fund", "--loglevel=error", f"meshcentral@{VERSION}")
+     old = read(f"{DATA}/config.json")
+     try:
+-        new = settings(name, port, json.loads(old) if old else None, two_step)
++        new = settings(name, port, json.loads(old) if old else None, two_step, wayland)
+     except ValueError as e:
+         raise Stop(f"{DATA}/config.json has a mistake in it: {e}") from e
+-    changed = write(f"{DATA}/config.json", json.dumps(new, indent=2) + "\n", 0o600, USER)
++    changed = False
++    agents = new["settings"]["agentDownloads"]
++    if agents["manifest"] == WAYLAND:
++        if old_agents():
++            changed = write(f"{DATA}/{WAYLAND}", json.dumps(WAYLAND_AGENTS, indent=2) + "\n", 0o600, USER)
++            say("Linux computers get the newer agent, which can show Wayland desktops.")
++        else:
++            del agents["manifest"]              # this MeshCentral has agents of its own that are newer
++            say("This MeshCentral brings newer agents itself, so it hands out its own.")
++    changed |= write(f"{DATA}/config.json", json.dumps(new, indent=2) + "\n", 0o600, USER)
+     if write(UNIT, SERVICE):
+         run("systemctl", "daemon-reload")
+         changed = True
+@@ -588,7 +630,7 @@
+     return False
+ 
+ 
+-def install(name, user="", password="", hosts=False, replace=False, two_step=None):
++def install(name, user="", password="", hosts=False, replace=False, two_step=None, wayland=None):
+     """All steps, one after the other. Without a DNS entry it stops after the server, and goes on from there the next time."""
+     now = look(name)
+     if now["taken"] and not replace:
+@@ -598,7 +640,7 @@
+     programs()
+     move()
+     port = free_port()
+-    changed = server(name, port, two_step)
++    changed = server(name, port, two_step, wayland)
+     if user:
+         account(user, password)
+     pair, proof = now["pair"], PROOF
+@@ -706,8 +748,10 @@
+     p.add_argument("--stdin", action="store_true", help="read the account from standard input as JSON, as Virt Menu does")
+     p.add_argument("--two-step", choices=("on", "off"), help="whether every account must have two-step sign-in. Works on a server that is there, too")
+     p.add_argument("--replace", action="store_true", help="take the place of a site that nginx has for this name already. It is kept, and remove puts it back")
++    p.add_argument("--wayland", choices=("on", "off"), help="whether Linux computers get the newer agent, which can show Wayland desktops. On unless you turn it off")
+     a = p.parse_args(argv)
+-    name, two_step = a.name.strip().lower(), {"on": True, "off": False}.get(a.two_step)
++    choice = {"on": True, "off": False}
++    name, two_step, wayland = a.name.strip().lower(), choice.get(a.two_step), choice.get(a.wayland)
+     if os.geteuid():
+         say("Run this with sudo.")
+         return 1
+@@ -739,7 +783,7 @@
+                 user, password = ask_account()
+                 if user and two_step is None:
+                     two_step = ask_two_step()
+-            install(name, user, password, a.hosts, a.replace, two_step)
++            install(name, user, password, a.hosts, a.replace, two_step, wayland)
+     except Stop as e:
+         say(f"\n{e}")
+         return 1

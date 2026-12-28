@@ -1,0 +1,189 @@
+diff --git a/README.md b/README.md
+index 297767a..7aed5df 100644
+--- a/README.md
++++ b/README.md
+@@ -41,7 +41,7 @@ screen, open the arrow beside *Full screen* and pick *The VM's desktop uses the
+ The VM's screen keeps its size in every display. While you look at SPICE, which can only show the virtual screen, that one repeats the picture of the card in the same size. RDP asks the VM for the size that Direct Access showed last.
+ If the VM's system shows the same picture on several monitors, the arrow beside *Full screen* says so at that screen.
+ 
+-- Five buttons stay at the bottom of the menu: **All VMs**, **This VM**, **Networking**, **Computer** and **MeshCentral**, which has a list of its own, see [MeshCentral](#meshcentral). Virt Menu starts with **All VMs** and the first VM chosen: the left window shows the screen of the VM that has the cursor in the list, without starting it, and the keyboard stays in the list until you click the picture. **This VM** is a switch. While it is pressed, the left window has the information about that VM in place of its screen. Another click on it, **All VMs** or **Launch** brings the screen back. The AI, Networking, Computer and a new VM stay open when the cursor moves. **Computer** has a menu of its own inside the left window. Opening a branch there closes the others.
++- Five buttons stay at the bottom of the menu: **All VMs**, **This VM**, **Networking**, **Computer** and **MeshCentral**, which has a list of its own, see [MeshCentral](#meshcentral). Virt Menu starts with **All VMs** and the first VM chosen: the left window shows the screen of the VM that has the cursor in the list, without starting it, and the keyboard stays in the list until you click the picture. **This VM** is a switch. While it is pressed, the left window has the information about that VM in place of its screen. Another click on it, **All VMs** or **Launch** brings the screen back. A click on a VM that runs always brings up its screen, whatever the left window has. With the arrow keys, or a click on a VM that is off, the AI, Networking, Computer and a new VM stay open. **Computer** has a menu of its own inside the left window. Opening a branch there closes the others.
+ - **Everything opens in the left window**, the one with the border: pages, screens of VMs, questions, warnings, forms and the choice of files. It has the same size and place whatever it shows, and longer pages scroll. The list of VMs and the column beside it stay as they are. Under the pages of Networking and Computer is the information about the VM that has the cursor.
+ - **Below the left window** is the advice, on every page except that of the AI. A click on **Advice** folds it away, which makes the left window higher. Where a VM's screen shows, it starts folded to that one line, and a click opens it there. Virt Menu remembers both.
+ - **Ways out:** the arrow at the top left goes back one step and names where it leads, and **Close** beside it goes straight back to the chosen VM. Esc is the arrow, except while a VM's screen has the keyboard. In a field, the first Esc only leaves the field. On a question, Esc is **Cancel**. When something that you typed or edited would be lost, Virt Menu asks first.
+@@ -199,7 +199,7 @@ and does the hand-over alone. One script for all VMs is never touched.
+ ## The AI
+ 
+ The button **AI** below the list of VMs opens its page. It takes questions and changes, such as "give it more memory" or "which BIOS settings
+-does passthrough need?". They are about the VM that has the cursor in the list. Each VM has a conversation of its own, and a click on another VM shows that one.
++does passthrough need?". They are about the VM that has the cursor in the list. Each VM has a conversation of its own. The arrow keys in the list go from one to the next. A click on a VM that runs shows its screen, and **AI** then its conversation.
+ The conversations are kept until you close Virt Menu. Everything else works without the AI.
+ 
+ - On a VM's pages it does what you ask: it opens the right page ("the monitor stays dark", "how do I turn on RDP?"), or shows a change of memory or processors side by
+diff --git a/tests/test_menu.py b/tests/test_menu.py
+index 1e9f583..9339e67 100644
+--- a/tests/test_menu.py
++++ b/tests/test_menu.py
+@@ -1,9 +1,9 @@
+-from types import SimpleNamespace
++from types import MethodType, SimpleNamespace
+ import xml.etree.ElementTree as ET
+ 
+ import pytest
+ 
+-from virtmenu import core, details, menu, mesh
++from virtmenu import core, details, menu, mesh, overview
+ 
+ AT = "qemu:///system|u"
+ 
+@@ -312,3 +312,48 @@ def test_each_list_keeps_its_cursor():
+     assert m.listing == "vms" and m.lit_area() == "run" and m.chosen() == f"vm|{AT}"
+     m.open_area("mesh")
+     assert m.chosen() == "mesh|s|b"
++
++
++def test_a_click_on_a_running_vm_shows_its_screen(monkeypatch):
++    """Whatever is open, also when that VM is chosen already. The arrow keys and a VM that is off leave the page open."""
++    m, was, timers = Parts(), [], []
++    monkeypatch.setattr(overview.GLib, "timeout_add", lambda _ms, fn: timers.append(fn) or 1)
++    monkeypatch.setattr(overview.GLib, "source_remove", lambda _i: None)
++    for name in ("follow_cursor", "clicked_vm"):
++        setattr(m, name, MethodType(getattr(overview.OverviewPages, name), m))
++    m.wanted, m.soon, m.naming, m.moving, m.last = "", 0, None, 0, {}
++    m.show_tab, m.on_overview, m.advised, m.advice_subject = lambda: None, lambda: False, None, lambda: None
++    m.nodes = {f"vm|{AT}": 1, "vm|qemu:///system|w": 1}
++    states = {"u": "running", "w": "shut off"}
++    m.vm = lambda _uri, uuid: dict(uuid=uuid, name=uuid, state=states[uuid])
++
++    def go(node):
++        was.append((node, m.moving))
++        m.current = node
++        m.came_to(node)
++    m.go = go
++
++    def click(uuid):
++        m.pointed = f"vm|qemu:///system|{uuid}"
++        m.clicked_vm(m.pointed)
++        if timers:
++            timers.pop()()
++        timers.clear()
++    for page in ("ask", "nets|qemu:///system", "create|qemu:///system", "remote|0", f"hw|{AT}|memory"):
++        go(page)
++        click("w")
++        assert m.current == page, "off"
++        click("u")
++        assert was[-1] == (f"screen|{AT}", 0), "it is a step for the back arrow"
++    m.live = False
++    go("vms|qemu:///system")
++    click("u")
++    assert m.live and was[-1] == (f"screen|{AT}", 0), "This VM is let go"
++    n = len(was)
++    click("u")
++    assert len(was) == n, "it shows already"
++    go("ask")
++    m.clicked_vm(f"vm|{AT}")
++    m.pointed = "vm|qemu:///system|w"               # an arrow key right after the click
++    timers.pop()()
++    assert m.current == "ask" and not m.wanted
+diff --git a/virtmenu/details.py b/virtmenu/details.py
+index 93b72a8..a381eeb 100644
+--- a/virtmenu/details.py
++++ b/virtmenu/details.py
+@@ -470,11 +470,16 @@ class DetailPages:
+         return (args[0], v) if v else None
+ 
+     def tree_clicked(self, tree, ev):
+-        """A click in the menu. The right button opens the VM's own menu, and the row lights up so that it is clear which VM is meant."""
+-        if ev.button != 3 or ev.type.value_nick != "button-press":
++        """A click in the menu. The left button brings up the screen of a VM that runs. The right button opens the VM's own menu, and the row lights
++        up so that it is clear which VM is meant."""
++        if ev.button not in (1, 3) or ev.type.value_nick != "button-press":
+             return False
+-        at = tree.get_path_at_pos(int(ev.x), int(ev.y))
++        at = tree.get_path_at_pos(int(ev.x), int(ev.y)) if ev.window == tree.get_bin_window() else None     # else it is a heading of the list
+         node = self.store[at[0]][0] if at else ""
++        if ev.button == 1:
++            # The list only reports a line that was not chosen before, but a click counts on the chosen one, too. So every click is noted here.
++            self.clicked_vm(node)
++            return False
+         if node.split("|")[0] in COMPUTERS:
+             self.point(node)                    # the cursor goes there, as with the other button, and the column beside the list with it
+             self._mark_quietly()
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index a80299d..026512f 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -477,14 +477,15 @@ class Menu:
+         main = self.main_page()
+         return self.current == main or main.startswith("vms|") and (self.current or "").startswith("vms|")
+ 
+-    def show_main(self):
++    def show_main(self, node=None):
+         """Open the main page because the cursor or the list has changed. The keyboard stays in the list, so that the arrow keys go on there and
+-        nothing that is typed gets into a VM by accident. From one VM to the next is no step for the back arrow, but leaving another page is."""
+-        step = (self.current or "").split("|")[0] not in ("vms", "screen")
++        nothing that is typed gets into a VM by accident. From one VM to the next is no step for the back arrow, but leaving another page is, and
++        so is letting This VM go. node: the page, when it is a VM's screen that has to show even though This VM is pressed."""
++        step = (self.current or "").split("|")[0] not in ("vms", "screen") or node is not None and not self.live
+         self.moving += not step
+         self.following = True                           # go() takes this over
+         try:
+-            self.go(self.main_page())
++            self.go(node or self.main_page())
+         finally:
+             self.moving -= not step
+             self.following = False
+@@ -492,7 +493,8 @@ class Menu:
+ 
+     def follows(self):
+         """Whether the left side has to go along with the cursor now: screens show, and what is open is about another computer of the list than the one
+-        that has the cursor. The pages that are about none of them stay, such as the AI, Networking, Computer and a new VM."""
++        that has the cursor. The pages that are about none of them stay, such as the AI, Networking, Computer and a new VM. Only a click on a VM that
++        runs closes them, see clicked_vm()."""
+         here = self.current or "home"
+         about = self.computer_of(here)
+         return self.live and not self.on_main() and (here.startswith("vms|") or about is not None and about != self.chosen())
+diff --git a/virtmenu/overview.py b/virtmenu/overview.py
+index 822eebd..da666ef 100644
+--- a/virtmenu/overview.py
++++ b/virtmenu/overview.py
+@@ -30,6 +30,7 @@ class OverviewPages:
+     overview = None                             # the places that change, while the information shows
+     looking = 0                                 # counts, so that a slow answer about a VM is dropped when the cursor has moved on
+     soon = 0                                    # the timer of follow_cursor()
++    wanted = ""                                 # the line of a running VM that was just clicked, see clicked_vm()
+ 
+     def page_vms(self, uri):
+         """The page itself. Its first part is about the computer that has the cursor, and changes in place. The VMs with their state and the boxes for the start with the computer are only in the list, see Menu.rows_run()."""
+@@ -102,6 +103,12 @@ class OverviewPages:
+             if self.naming is not None:         # a double click: the title is being typed in the list, which must not change now
+                 return True
+             self.soon = 0
++            wanted, self.wanted = self.wanted, ""
++            if wanted and wanted == self.chosen():          # else the arrow keys have moved on since the click
++                screen = f"screen|{'|'.join(self.vm_of(wanted))}"
++                if self.current != screen:
++                    self.show_main(screen)
++                    return False
+             if self.follows():
+                 self.show_main()                # with the information, the advice and the AI that belong to it
+                 return False
+@@ -110,7 +117,17 @@ class OverviewPages:
+             if self.advice_subject() != self.advised:       # the advice and the AI are about the same computer
+                 self.show_advice()
+             return False
+-        self.soon = GLib.timeout_add(300 if self.follows() else 120, now)
++        self.soon = GLib.timeout_add(300 if self.wanted or self.follows() else 120, now)
++
++    def clicked_vm(self, node):
++        """A line of the list was clicked with the left button. When it is a VM that runs, its screen comes up in place of whatever is open: the AI,
++        Networking, a new VM, the information or another page of the same VM. A page with something unsaved asks first. The arrow keys, and a click
++        on a VM that is off, leave such pages open. node: the line's id, or "" beside the lines."""
++        at = self.vm_of(node) if node.startswith("vm|") else None
++        v = self.vm(*at) if at else None
++        self.wanted = node if v and v["state"] in ("running", "paused") else ""
++        if self.wanted:
++            self.follow_cursor()                # opens it after the moment in which a second click would make this a double click
+ 
+     def fill_overview(self):
+         """Bring the page in line with the cursor and with the news from libvirt."""

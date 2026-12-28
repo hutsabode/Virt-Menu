@@ -1,0 +1,425 @@
+{
+ "problems": [
+  {
+   "id": "group-not-viable",
+   "log": [
+    "qemu",
+    "libvirt"
+   ],
+   "pattern": "(vfio (?P<addr>[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]): )?group \\d+ is not viable",
+   "sample": "qemu-system-x86_64: -device vfio-pci,host=0000:03:00.0: vfio 0000:03:00.0: group 12 is not viable",
+   "title": "Something else in the card's group is still used by Ubuntu",
+   "why": "QEMU refuses the VM unless every device in the group is handed over or unused.",
+   "fixes": [
+    {
+     "text": "Give the whole group to the VM, if Ubuntu can do without it.",
+     "go": "gpu"
+    },
+    {
+     "text": "Move the card to the slot closest to the processor.",
+     "go": "gpu-board"
+    },
+    {
+     "text": "Update the BIOS, and look for ACS Enable and AER in it.",
+     "go": "gpu-board"
+    }
+   ],
+   "sure": "maker",
+   "sources": [
+    {
+     "title": "QEMU source: container-legacy.c",
+     "url": "https://github.com/qemu/qemu/blob/master/hw/vfio/container-legacy.c"
+    }
+   ]
+  },
+  {
+   "id": "one-to-one",
+   "log": [
+    "kernel"
+   ],
+   "pattern": "(?P<addr>[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]): Firmware has requested this device have a 1:1 IOMMU mapping",
+   "sample": "vfio-pci 0000:03:00.0: Firmware has requested this device have a 1:1 IOMMU mapping, rejecting configuring the device without a 1:1 mapping. Contact your platform vendor.",
+   "title": "The BIOS blocks this device",
+   "why": "The board's firmware ties the device to fixed memory, so Linux refuses to hand it to any VM.",
+   "fixes": [
+    {
+     "text": "Look for a newer BIOS and report it to the board's maker. Only the maker can fix it.",
+     "go": "gpu-board"
+    },
+    {
+     "text": "If it worked with the BIOS before, and the board allows it, go back to that version."
+    }
+   ],
+   "sure": "maker",
+   "sources": [
+    {
+     "title": "Linux source: iommu.c",
+     "url": "https://github.com/torvalds/linux/blob/master/drivers/iommu/iommu.c"
+    }
+   ]
+  },
+  {
+   "id": "rmrr",
+   "log": [
+    "kernel"
+   ],
+   "pattern": "(?P<addr>[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]): .*ineligible for IOMMU domain attach due to platform RMRR",
+   "sample": "vfio-pci 0000:03:00.0: Device is ineligible for IOMMU domain attach due to platform RMRR requirement.  Contact your platform vendor.",
+   "title": "The BIOS keeps memory for this device",
+   "why": "The firmware reserved memory for the device, so Linux refuses to hand it over. It is mostly seen on servers.",
+   "fixes": [
+    {
+     "text": "Look for a BIOS option or maker's tool that frees the slot.",
+     "go": "gpu-board"
+    },
+    {
+     "text": "Try another slot."
+    }
+   ],
+   "sure": "confirmed",
+   "sources": [
+    {
+     "title": "HPE forum: device is ineligible for IOMMU domain attach",
+     "url": "https://community.hpe.com/t5/proliant-servers-ml-dl-sl/device-is-ineligible-for-iommu-domain-attach-due-to-platform/td-p/6751904"
+    }
+   ]
+  },
+  {
+   "id": "no-remap",
+   "log": [
+    "kernel"
+   ],
+   "pattern": "No interrupt remapping support\\.\\s+Use the module param|MSI interrupts are not secure, they cannot be isolated",
+   "sample": "vfio_iommu_type1_attach_group: No interrupt remapping support.  Use the module param \"allow_unsafe_interrupts\" to enable VFIO IOMMU support on this platform",
+   "title": "Interrupts cannot be kept apart",
+   "why": "The computer has no working interrupt remapping, so Linux refuses passthrough to protect itself.",
+   "fixes": [
+    {
+     "text": "Turn on VT-d or IOMMU fully in the BIOS, not Auto.",
+     "go": "gpu-board"
+    },
+    {
+     "text": "Update the BIOS.",
+     "go": "gpu-board"
+    },
+    {
+     "text": "The option allow_unsafe_interrupts lets it run anyway. Use it only for VMs you trust."
+    }
+   ],
+   "sure": "maker",
+   "sources": [
+    {
+     "title": "Linux source: iommufd/device.c",
+     "url": "https://github.com/torvalds/linux/blob/master/drivers/iommu/iommufd/device.c"
+    }
+   ]
+  },
+  {
+   "id": "bar-reserve",
+   "log": [
+    "kernel"
+   ],
+   "pattern": "vfio-pci (?P<addr>[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]): BAR \\d+: can't reserve",
+   "sample": "vfio-pci 0000:03:00.0: BAR 1: can't reserve [mem 0x4020000000-0x402fffffff 64bit pref]",
+   "title": "Ubuntu's start screen still holds the card",
+   "why": "The card showed the computer's start screen, and the screen driver did not let go of its memory.",
+   "fixes": [
+    {
+     "text": "Let the other graphics show the start screen, with the BIOS setting for the first graphics.",
+     "go": "gpu-board"
+    },
+    {
+     "text": "Add initcall_blacklist=sysfb_init to the kernel options. This worked for one person where video=efifb:off did not, and failed for another."
+    },
+    {
+     "text": "Reserve the card for VMs from power-on.",
+     "go": "gpu-home"
+    }
+   ],
+   "sure": "confirmed",
+   "sources": [
+    {
+     "title": "Proxmox forum: BAR 1 can't reserve",
+     "url": "https://forum.proxmox.com/threads/dual-gpu-one-passes-through-other-fails-with-bar-1-cant-reserve.113404/"
+    },
+    {
+     "title": "Proxmox wiki: PCI passthrough",
+     "url": "https://pve.proxmox.com/wiki/PCI_Passthrough"
+    }
+   ]
+  },
+  {
+   "id": "bad-rom",
+   "log": [
+    "kernel",
+    "qemu"
+   ],
+   "pattern": "vfio-pci (?P<addr>[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]): Invalid PCI ROM (header|data) signature|vfio-pci: Device ROM size is zero",
+   "sample": "vfio-pci 0000:03:00.0: Invalid PCI ROM header signature: expecting 0xaa55, got 0xffff",
+   "title": "The card's video BIOS cannot be read",
+   "why": "The copy the VM sees is damaged or missing, usually because the card was used at power-on. The card can still work without it.",
+   "fixes": [
+    {
+     "text": "If the VM shows a picture, ignore it."
+    },
+    {
+     "text": "Let the other graphics show the start screen.",
+     "go": "gpu-board"
+    },
+    {
+     "text": "Give the VM a copy of the card's own video BIOS, or turn its ROM BAR off.",
+     "go": "gpu"
+    }
+   ],
+   "sure": "confirmed",
+   "sources": [
+    {
+     "title": "Linux source: rom.c",
+     "url": "https://github.com/torvalds/linux/blob/master/drivers/pci/rom.c"
+    },
+    {
+     "title": "QEMU source: pci-rom.c",
+     "url": "https://github.com/qemu/qemu/blob/master/hw/vfio/pci-rom.c"
+    },
+    {
+     "title": "Proxmox wiki: PCI passthrough",
+     "url": "https://pve.proxmox.com/wiki/PCI_Passthrough"
+    }
+   ]
+  },
+  {
+   "id": "asleep",
+   "log": [
+    "kernel",
+    "qemu"
+   ],
+   "pattern": "vfio-pci (?P<addr>[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]): not ready \\d+ms after resume",
+   "sample": "vfio-pci 0000:04:00.0: not ready 65535ms after resume; giving up",
+   "title": "A card for VMs did not wake up from deep sleep",
+   "why": "Linux puts a card to sleep while no VM uses it. Something looked at the card, and it did not come back. Every program that looks at it then waits, up to a minute each time.",
+   "fixes": [
+    {
+     "text": "Keep the cards for VMs awake from the next start on.",
+     "go": "awake"
+    },
+    {
+     "text": "To get the card back now: shut this computer down, turn off its power supply for half a minute, and start it again. A restart alone is often not enough."
+    }
+   ],
+   "sure": "maker",
+   "sources": [
+    {
+     "title": "Linux source: vfio_pci.c",
+     "url": "https://github.com/torvalds/linux/blob/master/drivers/vfio/pci/vfio_pci.c"
+    }
+   ]
+  },
+  {
+   "id": "stuck-d3",
+   "log": [
+    "kernel",
+    "qemu"
+   ],
+   "pattern": "Unable to power on device, stuck in D3|vfio-pci (?P<addr>[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]): (Unable to change power state from \\S+ to D0, device inaccessible|not ready \\d+ms after .*giving up)",
+   "sample": "vfio-pci 0000:03:00.0: Unable to change power state from D3cold to D0, device inaccessible",
+   "title": "The card does not wake up",
+   "why": "The card stopped answering. It usually did not reset after the last VM.",
+   "fixes": [
+    {
+     "text": "Switch the computer fully off, wait a moment and start it again."
+    },
+    {
+     "text": "Shut the VM down from inside its own system next time."
+    },
+    {
+     "text": "Update the BIOS. Some versions from 2019 cause this on AMD boards.",
+     "go": "gpu-board"
+    },
+    {
+     "text": "Look at the card's own entry for a reset fix.",
+     "go": "gpu-home"
+    }
+   ],
+   "sure": "maker",
+   "sources": [
+    {
+     "title": "QEMU source: vfio/pci.c",
+     "url": "https://github.com/qemu/qemu/blob/master/hw/vfio/pci.c"
+    },
+    {
+     "title": "Linux source: pci.c",
+     "url": "https://github.com/torvalds/linux/blob/master/drivers/pci/pci.c"
+    }
+   ]
+  },
+  {
+   "id": "no-reset",
+   "log": [
+    "libvirt"
+   ],
+   "pattern": "Unable to reset PCI device (?P<addr>[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]): (no FLR, PM reset or bus reset available|.*not doing bus reset)",
+   "sample": "internal error: Unable to reset PCI device 0000:03:00.0: no FLR, PM reset or bus reset available",
+   "title": "libvirt cannot reset the device",
+   "why": "The device has no way to reset by itself, and it shares its bus with a device that is in use.",
+   "fixes": [
+    {
+     "text": "Hand over all parts of the card together.",
+     "go": "gpu"
+    },
+    {
+     "text": "Restart the computer."
+    },
+    {
+     "text": "Move the card to another slot.",
+     "go": "gpu-board"
+    }
+   ],
+   "sure": "maker",
+   "sources": [
+    {
+     "title": "libvirt source: virpci.c",
+     "url": "https://github.com/libvirt/libvirt/blob/master/src/util/virpci.c"
+    }
+   ]
+  },
+  {
+   "id": "header-127",
+   "log": [
+    "libvirt"
+   ],
+   "pattern": "Unknown PCI header type '?127'? for device '(?P<addr>[^']+)'",
+   "sample": "internal error: Unknown PCI header type '127' for device '0000:03:00.0'",
+   "title": "A 2019 BIOS update broke passthrough",
+   "why": "BIOS versions with AGESA 0.0.7.2 to 1.0.0.4 B, made for Ryzen 3000, broke passthrough on many boards. The VM reports unknown PCI header type 127, or that the card is stuck in D3.",
+   "fixes": [
+    {
+     "text": "Check the BIOS date. If it is from the second half of 2019, install the newest BIOS from the maker and try again.",
+     "go": "gpu-board"
+    },
+    {
+     "text": "An older BIOS fixed it for some people, but not every maker allows going back.",
+     "go": "gpu-board"
+    },
+    {
+     "text": "Setting the slot to PCIe Gen2 helped on a Biostar X570GT8.",
+     "go": "gpu-board"
+    },
+    {
+     "text": "If the slot is split (x4/x4/x4/x4), set it to x16. That fixed it for one person.",
+     "go": "gpu-board"
+    }
+   ],
+   "sure": "confirmed",
+   "sources": [
+    {
+     "title": "Linux kernel bug 203957",
+     "url": "https://bugzilla.kernel.org/show_bug.cgi?id=203957"
+    },
+    {
+     "title": "Linux kernel bug 204975",
+     "url": "https://bugzilla.kernel.org/show_bug.cgi?id=204975"
+    },
+    {
+     "title": "ASUS ROG forum: passthrough broken on PRIME X470-PRO",
+     "url": "https://rog-forum.asus.com/t5/other-motherboards/amd-vi-iommu-vfio-pci-passthrough-broken-on-prime-x470-pro/td-p/823094"
+    },
+    {
+     "title": "Level1Techs: ASRock X470 Taichi BIOS 3.60",
+     "url": "https://forum.level1techs.com/t/pci-quirk-on-agesa-1-0-0-3-abb/146118"
+    },
+    {
+     "title": "Unraid forum: device stuck in D3",
+     "url": "https://forums.unraid.net/topic/61190-vfio-unable-to-power-on-device-stuck-in-d3-gpu-passthrough-issue/"
+    }
+   ]
+  },
+  {
+   "id": "tpm-died",
+   "log": [
+    "libvirt"
+   ],
+   "pattern": "swtpm died|swtpm didn't show up",
+   "sample": "internal error: swtpm died and reported: Could not open lockfile",
+   "title": "The VM's security chip did not start",
+   "why": "libvirt starts a program named swtpm for the VM's TPM, and it stopped.",
+   "fixes": [
+    {
+     "text": "Read the rest of the message. It names the cause.",
+     "go": "debug"
+    },
+    {
+     "text": "Check that the packages swtpm and swtpm-tools are installed."
+    },
+    {
+     "text": "Check that the disk with /var/lib/libvirt is not full."
+    }
+   ],
+   "sure": "maker",
+   "sources": [
+    {
+     "title": "libvirt source: qemu_tpm.c",
+     "url": "https://github.com/libvirt/libvirt/blob/master/src/qemu/qemu_tpm.c"
+    }
+   ]
+  },
+  {
+   "id": "iommu-on",
+   "log": [
+    "kernel"
+   ],
+   "pattern": "AMD-Vi: Unknown option - 'on'",
+   "sample": "AMD-Vi: Unknown option - 'on'",
+   "title": "iommu option has no effect on AMD",
+   "why": "The log says Unknown option - 'on'. amd_iommu=on does not exist. The IOMMU is on by default when the BIOS allows it.",
+   "fixes": [
+    {
+     "text": "Remove amd_iommu=on. It does no harm."
+    },
+    {
+     "text": "If there are no groups, turn IOMMU to Enabled in the BIOS.",
+     "go": "gpu-board"
+    }
+   ],
+   "sure": "measured",
+   "sources": [
+    {
+     "title": "Linux Hardware Project: start-up logs of real computers",
+     "url": "https://github.com/linuxhw/Dmesg"
+    }
+   ]
+  },
+  {
+   "id": "ivrs-ioapic",
+   "log": [
+    "kernel"
+   ],
+   "pattern": "AMD-Vi: \\[Firmware Bug\\]: :? ?(IOAPIC\\[\\d+\\] not in IVRS table|No southbridge IOAPIC found)",
+   "sample": "AMD-Vi: [Firmware Bug]: : IOAPIC[9] not in IVRS table",
+   "title": "The BIOS describes the IOMMU wrongly",
+   "why": "Several AMD 800 and 900 series boards have mistakes in the table that describes the IOMMU. Linux then turns interrupt remapping off, or USB 3 stops working.",
+   "fixes": [
+    {
+     "text": "Try another BIOS version. On the MSI 890FXA-GD70, 1.8 worked, and 1.9 and later did not.",
+     "go": "gpu-board"
+    },
+    {
+     "text": "If only the USB 3 ports fail with the IOMMU on, iommu=pt fixed it on the GA-990FXA-UD3 rev 4.0."
+    },
+    {
+     "text": "The ivrs_ioapic kernel options need numbers from your own board. Do not copy someone else's."
+    }
+   ],
+   "sure": "confirmed",
+   "sources": [
+    {
+     "title": "Arch Linux forum: MSI 890FXA-GD70",
+     "url": "https://bbs.archlinux.org/viewtopic.php?pid=1270950"
+    },
+    {
+     "title": "GitHub gist: GA-990FXA-UD3 rev 4.0",
+     "url": "https://gist.github.com/oakwhiz/1dcec793e5f728556459"
+    }
+   ]
+  }
+ ]
+}

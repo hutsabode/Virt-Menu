@@ -1,0 +1,640 @@
+diff --git a/README.md b/README.md
+index 2240657..7884cfd 100644
+--- a/README.md
++++ b/README.md
+@@ -379,6 +379,8 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   row or column. It passes over gaps and over whatever is off. There is always a free row and column around what is there, and more come while you hold a screen at
+   the edge. The squares shrink so that all of them stay in the window, as far as the names stay readable. Beyond that, the grid scrolls. Point at a square to see its
+   whole name. The same grid is under **Mouse and keyboard** in the main menu.
++- To add a VM or computer, drag the empty computer below the grid into a free square. Its setup opens: choose a VM, or allow a computer with Deskflow or Barrier.
++  The square stays in the grid until that is done. Click it to go on with the setup or to remove it.
+ - Copied text goes along with Windows and KDE, not with GNOME inside the VM.
+ - The VM's part can only send copied text right after the mouse was in it, and nothing else. It needs the helper 2.1.0 or newer.
+ 
+diff --git a/tests/test_menu.py b/tests/test_menu.py
+index 88b95c5..af08d90 100644
+--- a/tests/test_menu.py
++++ b/tests/test_menu.py
+@@ -10,7 +10,7 @@ AT = "qemu:///system|u"
+ 
+ def test_every_page_has_one_place():
+     where = {f"screen|{AT}": "show", f"terminal|{AT}": "show", f"hw|{AT}|memory": "set", f"gpu|{AT}": "set", "gpu-auto": "pc", "awake": "pc", "nets|qemu:///system": "net",
+-             "vms|qemu:///system": "run", "others": "run", "part|ai|disk": "set"}
++             "vms|qemu:///system": "run", "others": "run", "square|empty:1": "run", "part|ai|disk": "set"}
+     assert {n: menu.area_of(n) for n in where} == where
+ 
+ 
+diff --git a/tests/test_share.py b/tests/test_share.py
+index cbfbabf..01efa90 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -21,7 +21,7 @@ def home(tmp_path, monkeypatch):
+ 
+ 
+ def test_nothing_is_chosen_at_first_and_a_damaged_file_does_no_harm(home):
+-    empty = {"text": True, "asked": 0, "others": False, "port": 24800, "unasked": False, "vms": {}}
++    empty = {"text": True, "asked": 0, "others": False, "port": 24800, "unasked": False, "vms": {}, "empty": {}}
+     assert share.load() == empty
+     for text in ("", "[]", '{"vms": 3}', '{"vms": {"a": {"side": "up", "address": "10.213.77.2"}, "b": {"side": "left", "address": "1.2.3.4"}}}'):
+         share._write(share.config_path(), text)
+@@ -380,3 +380,27 @@ def test_far_apart():
+     for i in range(60):
+         many[str(i)] = {"spot": share.free_spot(many)}
+     assert len({tuple(v["spot"]) for v in many.values()}) == 60 and share.out_of_reach(many) == []
++
++
++def test_an_empty_square_waits_for_its_vm(home):
++    config = share.load()
++    share.place(config, "a", "One", "10.213.77.2", [1, 0])
++    square = share.add_empty(config, (2, 1))
++    taken = share.add_empty(config, (1, 0))     # not on top of another one
++    assert config["empty"][square]["spot"] == [2, 1] and config["empty"][taken]["spot"] != [1, 0]
++    share.save(config)
++    config = share.load()
++    assert set(config["empty"]) == {square, taken} and set(config["vms"]) == {"a"}, "it is no VM for the program in the background"
++    config["empty"][square]["for"] = "b"
++    share.place(config, "b", "Two", "10.213.77.3")
++    assert config["vms"]["b"]["spot"] == [2, 1] and set(config["empty"]) == {taken}
++    share.save(share.load() | {"vms": {}, "empty": {square: {"spot": [0, 0]}, "other": {"spot": [1, 1]}, "empty:x": 3}})
++    assert share.load()["empty"] == {}, "a damaged file"
++
++
++def test_which_square_an_allowed_computer_gets():
++    pytest.importorskip("gi")
++    from virtmenu.share_others_pages import square_for
++    free, chosen = {"for": ""}, {"for": "b"}
++    assert square_for({"e1": free, "e2": free}, "e2") == "e2" and square_for({"e1": free, "e2": free}) == ""
++    assert square_for({"e1": free, "e2": chosen}) == "e1" and square_for({"e2": chosen}) == "" and square_for({"e1": free}, "gone") == ""
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 170e64c..f3cc999 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -537,7 +537,7 @@ class Menu:
+         kind, *args = (node or "home").split("|")
+         at = "|".join(args[:2])
+         near = [node, {"picture": f"virtual|{at}", "devxml": f"facts|{at}", "netxml": f"net|{at}", "poolxml": f"pool|{at}", "reserve": "gpu-status", "awake": "gpu-status",
+-                       "images": "gpu-status"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
++                       "images": "gpu-status", "square": "others"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
+         return next((self.nodes[n] for n in near if n in self.nodes), None)
+ 
+     def up_from(self, node):
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index 3ffae6e..36c041a 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -7,6 +7,7 @@ alone keeps track of where the pointer is, so a VM that hangs or cheats can neve
+ import json
+ import os
+ import re
++import secrets
+ import socket
+ import struct
+ import subprocess
+@@ -25,7 +26,9 @@ MOST_TEXT = 1 << 20
+ SIDES = {"left": (-1, 0), "right": (1, 0), "top": (0, -1), "bottom": (0, 1)}      # and where in the grid that is: right, down
+ HERE, ACROSS, UP_DOWN = (0, 0), 3, 2             # this computer, and how far the grid goes from it each way at first. It grows with what is in it
+ OTHERS_PORT, PLAIN = 24800, "other:plain:"      # Deskflow's usual port, and what those without encryption are known by
++EMPTY = "empty:"                                # in front of a square that waits for its VM or computer. The rest of its id is random
+ FARTHEST = 50                                   # so that a damaged file cannot make it endless
++NEW = "New computer"                            # what an empty square is called
+ OPPOSITE = {"left": "right", "right": "left", "top": "bottom", "bottom": "top"}
+ NEEDED = {"linux": (2, 1, 0), "windows": (2, 1, 0)}
+ AGENT = "/usr/lib/virtmenu/virtmenu-share"
+@@ -69,9 +72,12 @@ def _write(path, text):
+ 
+ def load():
+     """{"text": share copied text, "asked": counts up when the person wants to be asked again, "vms": {uuid: {"name", "spot", "address"}},
+-    "others": let Deskflow and Barrier in, "port": where they call, "unasked": the person does not want Ubuntu's question}. Those are among the VMs, with "other:" in front of what they are known by,
+-    and no address. "other:plain:" is one that the person let in without encryption.
+-    A spot is where it is in the grid, seen from this computer: [right, down]. Up to 1.10.0 there was a "side" instead."""
++    "others": let Deskflow and Barrier in, "port": where they call, "unasked": the person does not want Ubuntu's question,
++    "empty": {"empty:...": {"name", "spot", "for"}}}.
++    Computers with Deskflow or Barrier are among the VMs, with "other:" in front of what they are known by, and no address. "other:plain:" is one that the person let in without encryption.
++    A spot is where it is in the grid, seen from this computer: [right, down]. Up to 1.10.0 there was a "side" instead.
++    The empty ones are squares that the person put into the grid and did not set up yet. "for" is the VM that was chosen for one, or "". They are kept
++    apart from the VMs, so that the program in the background never takes one for a screen."""
+     data = _read(config_path())
+     vms, good = data.get("vms"), {}
+     for u, v in vms.items() if isinstance(vms, dict) else ():
+@@ -80,8 +86,12 @@ def load():
+         spot = v.get("spot") if "spot" in v else SIDES.get(v.get("side"))
+         if in_grid(spot):
+             good[u] = {"name": str(v.get("name") or "?"), "address": v["address"], "spot": free_spot(good, spot)}
++    kept, empty = data.get("empty"), {}
++    for i, v in kept.items() if isinstance(kept, dict) else ():
++        if i.startswith(EMPTY) and isinstance(v, dict) and in_grid(v.get("spot")):
++            empty[i] = {"name": str(v.get("name") or NEW), "spot": free_spot(good | empty, v["spot"]), "for": str(v.get("for") or "")}
+     return {"text": data.get("text") is not False, "asked": int(data.get("asked") or 0), "others": data.get("others") is True, "unasked": data.get("unasked") is True,
+-            "port": port if type(port := data.get("port")) is int and 1024 <= port <= 65535 else OTHERS_PORT, "vms": good}
++            "port": port if type(port := data.get("port")) is int and 1024 <= port <= 65535 else OTHERS_PORT, "vms": good, "empty": empty}
+ 
+ 
+ def wanted(config):
+@@ -94,9 +104,20 @@ def save(config):
+ 
+ 
+ def place(config, uuid, name, address, spot=None):
+-    """Add a VM or computer, or say more about it. It keeps its spot in the grid, or gets the first free one next to what is there."""
+-    before = config["vms"].get(uuid)
+-    config["vms"][uuid] = {"name": name, "address": address, "spot": spot or (before["spot"] if before else free_spot(config["vms"]))}
++    """Add a VM or computer, or say more about it. It keeps its spot in the grid. A new one gets the empty square that was chosen for it, or the
++    first free spot next to what is there."""
++    before, empty = config["vms"].get(uuid), config.get("empty", {})
++    for i in [i for i, v in empty.items() if v["for"] == uuid]:
++        taken = empty.pop(i)["spot"]            # also when it has a spot already, or the square would stay behind for ever
++        spot = spot or (None if before else taken)
++    config["vms"][uuid] = {"name": name, "address": address, "spot": spot or (before["spot"] if before else free_spot(config["vms"] | empty))}
++
++
++def add_empty(config, spot):
++    """Put a square into the grid that waits for a VM or computer. Returns its id."""
++    i = EMPTY + secrets.token_hex(4)
++    config["empty"][i] = {"name": NEW, "spot": free_spot(config["vms"] | config["empty"], spot), "for": ""}
++    return i
+ 
+ 
+ def renamed(uuid, name):
+diff --git a/virtmenu/share_grid.py b/virtmenu/share_grid.py
+index c77ab56..72b0f00 100644
+--- a/virtmenu/share_grid.py
++++ b/virtmenu/share_grid.py
+@@ -12,22 +12,29 @@ from .look import highlight  # noqa: E402
+ 
+ WIDE, HIGH = 150, 84                            # a spot at its largest, unless the text needs more
+ ARROWS = {Gdk.KEY_Left: "left", Gdk.KEY_Right: "right", Gdk.KEY_Up: "top", Gdk.KEY_Down: "bottom"}
++ENTER = (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space)
+ 
+ 
+ class Grid(Gtk.DrawingArea):
+     """Drag a screen to another spot. On a spot that is taken, the two change places. The arrow keys move the chosen one.
+     on_move(uuid, spot) hears about it. There is always a free row and column around what is there, and more come while a screen is held
+     at the edge. The spots shrink so that all of it stays in the window, as far as the names stay readable. Then it scrolls.
+-    "frame" is what goes on the page."""
++    "frame" is what goes on the page, and "spare" goes below it: the empty computer, which is dragged from there into a free spot.
+ 
+-    def __init__(self, vms, on_move, chosen=None):
++    An empty square in the grid is a VM or computer that is still to be set up. A click on it opens that."""
++
++    def __init__(self, vms, on_move, chosen=None, on_new=None, on_open=None):
+         """vms: {id: dict with name and spot}, for the screens around this computer. on_move: called with (id, spot) after the person moved one.
+-        chosen: the one that is marked at first.
++        chosen: the one that is marked at first. on_new: called with the spot where the person dropped the empty computer. on_open: called with
++        the id of an empty square that was clicked.
+ 
+         The area draws everything itself and is in a scrolled window, .frame, because the grid can become larger than the page."""
+         super().__init__(can_focus=True, halign=Gtk.Align.START, valign=Gtk.Align.START)
+         self.vms, self.on_move, self.chosen, self.drag, self.over = vms, on_move, chosen, None, None
++        self.on_new, self.on_open = on_new, on_open
++        self.held = None                        # the empty computer is in the hand: where the pointer holds it, seen from its corner
+         self.sizes, self.inside = {}, None
++        self.spare = Spare(self)
+         self.room = {"left": share.ACROSS, "right": share.ACROSS, "top": share.UP_DOWN, "bottom": share.UP_DOWN}
+         self.wide, self.timer, self.waited, self.placed = WIDE, 0, 0, False
+         self.set_property("has-tooltip", True)
+@@ -89,6 +96,7 @@ class Grid(Gtk.DrawingArea):
+         seen = min(need[1], int(tall)) + 2 + (self.frame.get_hscrollbar().get_preferred_height()[1] if need[0] > width else 0)
+         if (*self.get_size_request(), self.frame.get_size_request()[1]) != (*need, seen):
+             GLib.idle_add(self._ask, need, seen)
++            self.spare.fit()
+         elif width > 1 and not self.placed:     # this computer in the middle of what can be seen
+             self.placed = True
+             GLib.idle_add(self._to_middle)
+@@ -144,6 +152,11 @@ class Grid(Gtk.DrawingArea):
+ 
+     def grow(self, side):
+         """One more row or column there, during a drag."""
++        if self.held:                           # it has no place in the grid yet, so only the grid changes
++            self.room[side] += 1
++            self._sized()
++            self.over = self.spot_at(*self.drag[2:])
++            return
+         old, spot = self.wide, self.vms[self.chosen]["spot"]
+         corner = self._corner(spot)
+         self.room[side] += 1
+@@ -159,8 +172,10 @@ class Grid(Gtk.DrawingArea):
+             self.timer = 0
+ 
+     def _state(self, uuid):
++        if uuid.startswith(share.EMPTY):
++            return "click to set up"
+         size = self.sizes.get(uuid)
+-        return "has the mouse" if uuid == self.inside else "not in line" if uuid in share.out_of_reach(self.vms) else f"{size[0]}×{size[1]}" if size else "offline"
++        return "has the mouse" if uuid == self.inside else "not in line" if uuid in share.out_of_reach(self.real()) else f"{size[0]}×{size[1]}" if size else "offline"
+ 
+     def _tell(self, _w, x, y, _keyboard, tip):
+         """The whole name, for which a square can be too small."""
+@@ -188,6 +203,33 @@ class Grid(Gtk.DrawingArea):
+     def _has(self, spot):
+         return -self.room["left"] <= spot[0] <= self.room["right"] and -self.room["top"] <= spot[1] <= self.room["bottom"]
+ 
++    def real(self):
++        """Everything but the empty squares, which the pointer passes over."""
++        return {u: v for u, v in self.vms.items() if not u.startswith(share.EMPTY)}
++
++    def carry(self, x, y, held):
++        """The empty computer is dragged over the grid, or next to it. x, y: the pointer, seen from the grid's corner. held: where it holds the
++        square. Next to what can be seen of the grid nothing lights up, and nothing scrolls or grows."""
++        self.held, self.drag = held, (x, y, x, y)
++        seen = all(bar.get_value() <= at < bar.get_value() + bar.get_page_size() for bar, at in zip(self.bars(), (x, y)))
++        self.over = self.spot_at(x, y) if seen else None
++        if not seen:
++            self._stop()
++        elif not self.timer:
++            self.timer, self.waited = GLib.timeout_add(100, self._at_edge), 0
++        self.queue_draw()
++
++    def drop(self):
++        """The empty computer is let go. It stays only in a free square."""
++        spot, self.held, self.drag, self.over = self.over, None, None, None
++        self._stop()
++        self.queue_draw()
++        if self._free(spot):
++            self.on_new(spot)
++
++    def _free(self, spot):
++        return spot is not None and spot != share.HERE and not self.at(spot)
++
+     def at(self, spot):
+         return next((u for u, v in self.vms.items() if tuple(v["spot"]) == spot), None)
+ 
+@@ -236,14 +278,21 @@ class Grid(Gtk.DrawingArea):
+     def _release(self, _w, e):
+         """Let the screen go in the square below the mouse."""
+         if self.drag and e.button == 1:
++            still = max(abs(e.x - self.drag[0]), abs(e.y - self.drag[1])) < 6       # a click, with a hand that shakes a little
+             self.drag, self.over = None, None
+             self._stop()
+             self.queue_draw()
++            if still and self.chosen.startswith(share.EMPTY) and self.on_open:
++                self.on_open(self.chosen)
++                return True
+             self.move(self.chosen, self.spot_at(e.x, e.y))
+         return True
+ 
+     def _key(self, _w, e):
+-        """The arrows move the chosen one. Without one, they go on to the next widget as everywhere."""
++        """The arrows move the chosen one. Without one, they go on to the next widget as everywhere. Enter opens the setup of an empty square."""
++        if e.keyval in ENTER and (self.chosen or "").startswith(share.EMPTY) and self.on_open:
++            self.on_open(self.chosen)
++            return True
+         side = ARROWS.get(e.keyval)
+         if not side or self.chosen not in self.vms:
+             return False
+@@ -257,9 +306,9 @@ class Grid(Gtk.DrawingArea):
+ 
+     # -- the picture
+ 
+-    def _draw(self, _w, cr):
+-        """First the empty squares, then this computer, then the others with the chosen one on top. The colours come from the theme, and those of
+-        the text are worked out for enough contrast on whatever is below them."""
++    def _colours(self):
++        """(the text's colour, the colour of what is chosen, a function for the colours of one square). They come from the theme, and those of the
++        text are worked out for enough contrast on whatever is below them."""
+         look = self.get_style_context()
+         ink = look.get_color(Gtk.StateFlags.NORMAL)
+         found, blue = look.lookup_color("theme_selected_bg_color")
+@@ -271,21 +320,33 @@ class Grid(Gtk.DrawingArea):
+ 
+         def shade(colour, strength):            # on the page, and as readable as all other text
+             return highlight(tuple(c * strength + p * (1 - strength) for c, p in zip((colour.red, colour.green, colour.blue), (page.red, page.green, page.blue))))
++        return ink, blue, shade
++
++    def _draw(self, _w, cr):
++        """First the free squares, then this computer, then the others with the chosen one on top, and last the empty computer in the hand."""
++        ink, blue, shade = self._colours()
+         for x in range(-self.room["left"], self.room["right"] + 1):
+             for y in range(-self.room["top"], self.room["bottom"] + 1):
+                 self._box(cr, *self._corner((x, y)))
+-                strong = self.drag and (x, y) == self.over and (x, y) != share.HERE
++                strong = self.drag and (x, y) == self.over and (self._free(self.over) if self.held else (x, y) != share.HERE)
+                 cr.set_source_rgba(*((blue.red, blue.green, blue.blue, 0.25) if strong else (ink.red, ink.green, ink.blue, 0.05)))
+                 cr.fill()
+         self._screen(cr, *self._corner(share.HERE), "This computer", "Ubuntu", *shade(blue, 0.9))
+         for uuid, v in sorted(self.vms.items(), key=lambda i: i[0] == self.chosen):     # the chosen one on top
+             left, top = self._corner(v["spot"])
+-            if self.drag and uuid == self.chosen:
++            if self.drag and not self.held and uuid == self.chosen:
+                 left, top = left + self.drag[2] - self.drag[0], top + self.drag[3] - self.drag[1]
+             self._screen(cr, left, top, v["name"], self._state(uuid), *(shade(blue, 0.3) if uuid == self.inside else shade(ink, 0.18 if uuid in self.sizes else 0.09)),
+-                         blue if uuid == self.chosen and (self.has_focus() or self.drag) else None)
++                         blue if uuid == self.chosen and (self.has_focus() or self.drag) else None, uuid.startswith(share.EMPTY))
++        if self.held:
++            self.empty_one(cr, self.drag[2] - self.held[0], self.drag[3] - self.held[1], True)
+         return False
+ 
++    def empty_one(self, cr, left, top, ring=False):
++        """The empty computer, also in the strip below the grid. ring: it is in the hand or has the keyboard."""
++        ink, blue, shade = self._colours()
++        self._screen(cr, left, top, share.NEW, "drag me", *shade(ink, 0.09), blue if ring else None, True)
++
+     def _corner(self, spot):
+         return (spot[0] + self.room["left"]) * self.wide, (spot[1] + self.room["top"]) * self.high
+ 
+@@ -298,14 +359,15 @@ class Grid(Gtk.DrawingArea):
+             cr.arc(cx, cy, r, turn * math.pi / 2, (turn + 1) * math.pi / 2)
+         cr.close_path()
+ 
+-    def _screen(self, cr, left, top, name, below, fill, ink, ring=None):
++    def _screen(self, cr, left, top, name, below, fill, ink, ring=None, empty=False):
+         """One screen with its name and its state. fill, ink: the colours of the area and the text. ring: the colour of a frame around the chosen
+-        one."""
++        one. empty: with a broken line around it, because nothing is behind it yet."""
+         self._box(cr, left, top)
+         cr.set_source_rgb(*fill)
+         cr.fill_preserve()
+         cr.set_source_rgba(*((ring.red, ring.green, ring.blue, 1) if ring else (*ink, 0.45)))
+-        cr.set_line_width(2.5 if ring else 1)
++        cr.set_line_width(2.5 if ring else 1.5 if empty else 1)
++        cr.set_dash([6, 4] if empty else [])
+         cr.stroke()
+         lines = [self.create_pango_layout(text) for text in (name, below)]      # in the size that the person chose for all text
+         for words in lines:
+@@ -324,3 +386,81 @@ class Grid(Gtk.DrawingArea):
+             cr.move_to(left + 6, y)
+             PangoCairo.show_layout(cr, words)
+             y += words.get_pixel_size()[1]
++
++
++class Spare(Gtk.DrawingArea):
++    """The empty computer below the grid, with a text that says what it is for. The person drags it into a free square, and it is set up there.
++
++    While the button is held, the mouse stays with this strip, also over the grid. So the strip tells the grid where the pointer is. Both draw the
++    square in the hand, each as much as lies within it, and together that looks like one square on its way."""
++
++    PURPOSE = "Add a VM or another computer: drag this square into a free place in the grid. Its setup opens when you let go."
++
++    def __init__(self, grid):
++        super().__init__(can_focus=True, halign=Gtk.Align.FILL)
++        self.grid, self.held, self.at = grid, None, (0, 0)
++        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.KEY_PRESS_MASK)
++        for signal, fn in (("draw", self._draw), ("button-press-event", self._press), ("motion-notify-event", self._motion),
++                           ("button-release-event", self._release), ("key-press-event", self._key), ("grab-broken-event", self._lost)):
++            self.connect(signal, fn)
++        self.get_accessible().set_name("New computer")
++        self.get_accessible().set_description("Drag it into a free square of the grid, or press Enter to put it into the first free one.")
++
++    def fit(self):
++        """As high as the squares of the grid, which change with the window."""
++        GLib.idle_add(lambda: self.set_size_request(math.ceil(self.grid.wide), math.ceil(self.grid.high)) and False)
++
++    def _on_it(self, e):
++        return 0 <= e.x < self.grid.wide and 0 <= e.y < self.grid.high
++
++    def _press(self, _w, e):
++        if e.button == 1 and e.type == Gdk.EventType.BUTTON_PRESS and self._on_it(e):
++            self.grab_focus()
++            self.held = self.at = e.x, e.y
++            self.queue_draw()
++        return True
++
++    def _motion(self, _w, e):
++        if self.held:
++            self.at = e.x, e.y
++            if there := self.translate_coordinates(self.grid, int(e.x), int(e.y)):
++                self.grid.carry(*there, self.held)
++            self.queue_draw()
++        if window := self.get_window():
++            window.set_cursor(Gdk.Cursor.new_from_name(self.get_display(), "grabbing" if self.held else "grab" if self._on_it(e) else "default"))
++        return True
++
++    def _release(self, _w, e):
++        if self.held and e.button == 1:
++            self.held = None
++            self.queue_draw()
++            self.grid.drop()
++        return True
++
++    def _lost(self, *_):
++        """Something else took the mouse in the middle of it, such as the desktop. Then nothing is dropped anywhere."""
++        if self.held:
++            self.held, self.grid.over = None, None
++            self.queue_draw()
++            self.grid.drop()
++        return False
++
++    def _key(self, _w, e):
++        """Without a mouse: Enter puts it into the first free square, and the arrows can move it from there."""
++        if e.keyval not in ENTER:
++            return False
++        self.grid.on_new(tuple(share.free_spot(self.grid.vms)))
++        return True
++
++    def _draw(self, _w, cr):
++        """The text stands beside the square, and the square in the hand goes over it."""
++        words, left = self.create_pango_layout(self.PURPOSE), self.grid.wide + 14
++        words.set_width(int(max(self.get_allocated_width() - left, 80)) * Pango.SCALE)
++        words.set_wrap(Pango.WrapMode.WORD_CHAR)
++        ink = self.get_style_context().get_color(Gtk.StateFlags.NORMAL)
++        cr.set_source_rgba(ink.red, ink.green, ink.blue, 1)
++        cr.move_to(left, max((self.get_allocated_height() - words.get_pixel_size()[1]) / 2, 0))
++        PangoCairo.show_layout(cr, words)
++        x, y = (self.at[0] - self.held[0], self.at[1] - self.held[1]) if self.held else (0, 0)
++        self.grid.empty_one(cr, x, y, self.held or self.has_focus())
++        return False
+diff --git a/virtmenu/share_others_pages.py b/virtmenu/share_others_pages.py
+index 03516b4..7f3a082 100644
+--- a/virtmenu/share_others_pages.py
++++ b/virtmenu/share_others_pages.py
+@@ -1,4 +1,7 @@
+-"""The page for all screens that share the mouse, also of computers and VMs that run Deskflow, Barrier or Input Leap instead of our helper."""
++"""The page for all screens that share the mouse, also of computers and VMs that run Deskflow, Barrier or Input Leap instead of our helper, and
++the page that sets up an empty square of the grid."""
++from gi.repository import GLib
++
+ from . import __version__, gpu, share, share_foreign
+ from .share_grid import Grid
+ from .ui import Form, Page, button, label, row
+@@ -6,7 +9,7 @@ from .ui import Form, Page, button, label, row
+ HOW = ("1.  On the other computer or VM, open Deskflow, Barrier or Input Leap and choose Client (\"use another computer's mouse and keyboard\").\n"
+        "2.  Type the address from below as the server and start it. Leave TLS (SSL) on if you can. Without TLS it can join too, but what you type there is not encrypted.\n"
+        "3.  With TLS, it shows a fingerprint. If it is the one below, trust it.\n"
+-       "4.  It appears on this page. Click Allow, then drag it into place.")
++       "4.  It appears on this page. Click Allow.")
+ 
+ ASK_HINT = ("Ubuntu 26.04 cannot remember your answer to its question, so it asks after every sign-in and every update of Virt Menu. With this, Virt Menu takes the mouse from GNOME "
+             "directly. It works only in GNOME. Super+Shift+Escape still brings the mouse back.")
+@@ -30,6 +33,13 @@ def replaced(vms, key, name, here=()):
+     return [u for u in vms if u != key and u not in here and u.startswith(share.PLAIN) and vms[u]["name"] == name]
+ 
+ 
++def square_for(empty, square=""):
++    """Which empty square a new computer gets: the one whose page is open, or else the only one that waits for no VM. With several of those nobody can
++    know which one is meant, so it is "" then, and the computer gets a free place."""
++    open_ones = [i for i, v in empty.items() if not v["for"]]
++    return square if square in empty else open_ones[0] if len(open_ones) == 1 and not square else ""
++
++
+ def summary(status, config):
+     """What decides how the page looks. When it changes, the page is made again."""
+     others = status.get("others") or {}
+@@ -54,19 +64,30 @@ class ShareOthersPages:
+             return True
+ 
+         def tell():
+-            names = [grid.vms[u]["name"] for u in share.out_of_reach(grid.vms)]
++            names = [grid.vms[u]["name"] for u in share.out_of_reach(grid.real())]
+             lost.set_text(f"!  The pointer cannot reach {', '.join(names)}. Put it in a row or column with another screen." if names else "")
+             lost.set_visible(bool(names))
+ 
+         def moved(_uuid, _spot):
+             now = share.load()
+             for u, v in grid.vms.items():
+-                if u in now["vms"]:
+-                    now["vms"][u]["spot"] = v["spot"]
++                for kind in ("vms", "empty"):
++                    if u in now[kind]:
++                        now[kind][u]["spot"] = v["spot"]
+             share.save(now)
+             tell()
+-        grid = Grid(config["vms"], moved, chosen)
++
++        def later(square):                      # not at once, because the grid still handles the mouse, and the new page removes it
++            GLib.idle_add(lambda: self.go(f"square|{square}") and False)
++
++        def new(spot):
++            now = share.load()
++            square = share.add_empty(now, spot)
++            share.save(now)
++            later(square)
++        grid = Grid(config["vms"] | config["empty"], moved, chosen, new, later)
+         p.add_row(grid.frame)
++        p.add_row(grid.spare)
+         p.add_row(lost)
+         lost.set_no_show_all(True)
+         tell()
+@@ -98,10 +119,7 @@ class ShareOthersPages:
+             self.state_rows(p, status)
+         if config["others"]:                    # whoever asks to join comes first, or nobody would see it below the grid
+             self.waiting_rows(p, others)
+-        if config["vms"]:
+-            self.grid_rows(p)
+-        else:
+-            p.add_row(label("Nothing is set up yet. For a VM on this computer, open the VM and its page Mouse and keyboard."))
++        self.grid_rows(p)
+         self.text_row(p, config)
+         p.heading("Deskflow and Barrier")
+         p.add_row(label("Computers and VMs without Virt Menu's helper can join with Deskflow, Barrier or Input Leap on them. Virt Menu takes the place of the server."))
+@@ -117,6 +135,15 @@ class ShareOthersPages:
+             p.add_row(row(label(f"{'✓' if on else '•'}  {v['name']}: " + ("connected" if on else "not connected now") + (", not encrypted" if key.startswith(share.PLAIN) else ""),
+                                 "good" if on else ""),
+                           button("Remove", lambda key=key: self.forget_other(key))))
++        self.how_rows(p)
++        p.heading("Settings")
++        f = p.add_row(Form())
++        f.spin("port", "Port", config["port"], 1024, 65535, hint=f"{share.OTHERS_PORT} is what Deskflow and Barrier use. With another one, type the same port on the other computers.")
++        p.add_row(row(button("Change the port", lambda: self.others_port(f["port"])), button("Turn off Deskflow and Barrier", self.others_off)))
++        return p
++
++    def how_rows(self, p):
++        """What to do on the other computer, with the address and the fingerprint of this one."""
+         p.heading("How to connect one")
+         p.add_row(label(HOW))
+         p.add_row(label("The address to type:\n" + ("\n".join(addresses(share_foreign.networks())) or "This computer has no network address now."), selectable=True))
+@@ -124,12 +151,59 @@ class ShareOthersPages:
+             p.add_row(label("Fingerprint of this computer (SHA-256):\n" + share_foreign.in_pairs(share_foreign.own_mark()), selectable=True))
+         except (OSError, ValueError, KeyError, TypeError):
+             pass                                # the background program makes the certificate, a moment from now
+-        p.heading("Settings")
+-        f = p.add_row(Form())
+-        f.spin("port", "Port", config["port"], 1024, 65535, hint=f"{share.OTHERS_PORT} is what Deskflow and Barrier use. With another one, type the same port on the other computers.")
+-        p.add_row(row(button("Change the port", lambda: self.others_port(f["port"])), button("Turn off Deskflow and Barrier", self.others_off)))
++
++    def page_square(self, square):
++        """The setup of an empty square: which VM or computer stands there. The square waits in the grid until that is done, also when this page is
++        left, and the VM or computer then takes its place.
++
++        Like the page with the grid, this one opens again when something on it changed, such as a computer that asks to join."""
++        config, status = share.load(), share.running()
++        others, mine = status.get("others") or {}, config["empty"].get(square)
++        p = Page("New computer", "Choose what stands in this square. It keeps its place in the grid.")
++        p.add_row(row(button("Back to the grid", lambda: self.go("others")), button("Remove this square", lambda: self.forget_square(square))))
++        if not mine:                            # set up or removed in the meantime, for example through the back arrow
++            p.add_row(label("This square is not empty any more."))
++            return p
++        shown = summary(status, config)
++        self.every(1, lambda: summary(share.running(), share.load()) == shown or bool(self.go(f"square|{square}")))
++        p.heading("A VM on this computer")
++        free = [(uuid, name) for uuid, name, *_ in self.vm_list(gpu.URI) or () if uuid not in config["vms"]]
++        p.add_row(label("Virt Menu puts its own helper into the VM. Choose the VM, and its page Mouse and keyboard opens." if free else "All VMs on this computer are in the grid already."))
++        for uuid, name in free:
++            p.add_row(row(button(name, lambda uuid=uuid, name=name: self.square_vm(square, uuid, name)), *([label("chosen for this square, not set up yet", "caution")] if uuid == mine["for"] else [])))
++        p.heading("A computer or VM with Deskflow or Barrier")
++        if not config["others"]:
++            p.add_row(label("Another computer joins with the program Deskflow, Barrier or Input Leap on it. Virt Menu takes the place of the server. This is off now."))
++            p.add_row(row(button("Turn on", self.others_on)))
++            return p
++        if others.get("trouble"):
++            p.add_row(label("✗  " + others["trouble"], "bad"))
++        if others.get("waiting"):
++            p.add_row(label("The one that you allow here takes this square."))
++        else:
++            p.add_row(label("No new computer asks to join yet. As soon as one does, it appears here."))
++        self.waiting_rows(p, others, square)
++        self.how_rows(p)
+         return p
+ 
++    def square_vm(self, square, uuid, name):
++        """A VM was chosen for an empty square. The square waits under the VM's name until the VM is set up on its own page, which can need a restart
++        of the VM. share.place then gives it the spot. A VM can wait in one square only."""
++        config = share.load()
++        for i, v in config["empty"].items():
++            if i == square:
++                v.update({"name": name, "for": uuid})
++            elif v["for"] == uuid:
++                v.update({"name": share.NEW, "for": ""})
++        share.save(config)
++        self.go(f"share|{gpu.URI}|{uuid}")
++
++    def forget_square(self, square):
++        config = share.load()
++        config["empty"].pop(square, None)
++        share.save(config)
++        self.go("others")
++
+     def state_rows(self, p, status):
+         """What stands in the way, if anything: Ubuntu asks for permission before a program may take the mouse, and that can be open, refused or
+         broken. Nothing is said when all is well."""
+@@ -143,9 +217,9 @@ class ShareOthersPages:
+         elif state == "asking":
+             p.add_row(label("!  Ubuntu asks for your permission now. Turn on the switch in its window, then click Share. To never see it again, tick Start without Ubuntu's question below.", "caution"))
+ 
+-    def waiting_rows(self, p, others):
++    def waiting_rows(self, p, others, square=""):
+         """Computers that knocked and were not let in yet. The person decides, and the fingerprint shows whether it is really the one that they
+-        mean."""
++        mean. square: the empty square that the allowed one gets."""
+         for w in others.get("waiting", ()):
+             if w.get("plain"):
+                 known = any(u.startswith("other:") and not u.startswith(share.PLAIN) and v["name"] == w["name"] for u, v in share.load()["vms"].items())
+@@ -153,18 +227,21 @@ class ShareOthersPages:
+                                 "If you allow it, others in your network could read what you type and copy there, passwords too. "
+                                 "It is safer to turn on TLS in its Deskflow or Barrier." +
+                                 ("\nA computer with this name encrypted before. Allow it only if you turned TLS off there yourself." if known else ""), "caution"))
+-                p.add_row(row(button("Allow without encryption", lambda w=w: self.allow_other(w["key"], w["name"]))))
++                p.add_row(row(button("Allow without encryption", lambda w=w: self.allow_other(w["key"], w["name"], square))))
+                 continue
+             p.add_row(label(f"{w['name']} at {w['address']} would like to join." + (f"\nIts fingerprint: {share_foreign.in_pairs(w['mark'])}" if w["mark"] else "\nNot encrypted, but it is a VM on this computer.")))
+-            p.add_row(row(button("Allow", lambda w=w: self.allow_other(w["key"], w["name"]), "suggested-action")))
++            p.add_row(row(button("Allow", lambda w=w: self.allow_other(w["key"], w["name"], square), "suggested-action")))
+         if others.get("away"):
+             p.add_row(label("Could not join:\n" + "\n".join(f"{address}: {why}" for address, why in others["away"].items()), "caution"))
+ 
+-    def allow_other(self, key, name):
+-        """Let this computer in from now on. It gets a free place in the grid, which the person can change."""
++    def allow_other(self, key, name, square=""):
++        """Let this computer in from now on. It gets the empty square that waits for it, or the place that it had before under another
++        key, or a free one. The person can change that."""
+         config, spot = share.load(), None
+         for old in replaced(config["vms"], key, name, share.running().get("vms") or {}):
+             spot = config["vms"].pop(old)["spot"]
++        if (square or not spot) and (square := square_for(config["empty"], square)):
++            spot = config["empty"].pop(square)["spot"]
+         share.place(config, key, name, "", spot)
+         share.save(config)
+         share.keep_running(__version__)
+@@ -218,4 +295,4 @@ class ShareOthersPages:
+         config["others"] = on
+         share.save(config)
+         share.keep_running(__version__)
+-        self.go("others")
++        self.go(self.current if self.current.startswith("square|") else "others")       # turned on from an empty square: go on there

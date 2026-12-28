@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- An ordinary Windows installer: one program, one Start menu entry, started at sign-in as the user. No services, no scripts. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="All Shot Helper" Language="1033" Version="$(var.Version)" Manufacturer="All Shot" UpgradeCode="9C0B7D0E-5E0C-4B43-9B0B-6C1B8B7B2D51">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Description="Takes pictures of this VM's monitors for All Shot"/>
+    <MajorUpgrade DowngradeErrorMessage="A newer All Shot Helper is already installed."/>
+    <Media Id="1" Cabinet="helper.cab" EmbedCab="yes"/>
+    <Icon Id="allshot.ico" SourceFile="allshot.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="allshot.ico"/>
+    <Property Id="ARPNOMODIFY" Value="1"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="All Shot">
+          <Component Id="Program" Guid="0B7A3E35-3B7E-4E5C-8B51-2C6C9F1D7A11" Win64="yes">
+            <File Id="Exe" Name="allshot-helper.exe" Source="$(var.Exe)" KeyPath="yes"/>
+            <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="All Shot Helper" Type="string" Value="&quot;[INSTALLDIR]allshot-helper.exe&quot; /signin"/>
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="StartMenu" Guid="6F2E4B0C-7C0E-4B4C-9A5E-9E9C2B7D3F22" Win64="yes">
+          <Shortcut Id="Start" Name="All Shot Helper" Description="Takes pictures of this VM's monitors for All Shot" Target="[INSTALLDIR]allshot-helper.exe" WorkingDirectory="INSTALLDIR"/>
+          <RegistryValue Root="HKLM" Key="Software\All Shot\Helper" Name="StartMenu" Type="integer" Value="1" KeyPath="yes"/>
+        </Component>
+      </Directory>
+    </Directory>
+    <Feature Id="All" Title="All Shot Helper" Level="1"><ComponentRef Id="Program"/><ComponentRef Id="StartMenu"/></Feature>
+  </Product>
+</Wix>

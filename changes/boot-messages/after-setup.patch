@@ -1,0 +1,42 @@
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache m/virtmenu/tests/test_bootlog.py n/tests/test_bootlog.py
+--- m/virtmenu/tests/test_bootlog.py	2026-12-24 01:54:56.000000000 +0000
++++ n/tests/test_bootlog.py	2026-12-24 02:08:40.232196159 +0000
+@@ -195,3 +195,16 @@
+     dom.isActive, h.xml = (lambda: True), lambda _u: vm("")
+     h.keep_boot(dom)                            # it runs
+     assert len(defined) == 1
++
++
++def test_windows_shows_on_its_screen_after_the_bios_also_after_a_visit_to_the_setup(monkeypatch):
++    pages = pytest.importorskip("virtmenu.bootlog_pages")
++    setup = b'BdsDxe: starting Boot0000 "UiApp" from Fv(1)\r\n\x1b[1;1HDevice Manager\x1b[2;1HContinue'
++    windows = b'\x1b[2JBdsDxe: loading Boot0004 "Windows Boot Manager"\r\nBdsDxe: starting Boot0004 "Windows Boot Manager"\r\n'
++
++    def shows_text(tail, quiet):
++        monkeypatch.setattr(bootlog, "silent_for", lambda _u: quiet)
++        return pages.Messages.is_console(types.SimpleNamespace(speaks=bootlog.speaks(tail), tail=tail, uuid=U))
++    assert shows_text(windows, 1) and not shows_text(windows, 5)
++    assert shows_text(setup, 5) and not shows_text(setup + windows, 5)
++    assert not shows_text(b"", 1)               # its start is not kept: the picture at once
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache m/virtmenu/virtmenu/bootlog_pages.py n/virtmenu/bootlog_pages.py
+--- m/virtmenu/virtmenu/bootlog_pages.py	2026-12-24 01:54:56.000000000 +0000
++++ n/virtmenu/bootlog_pages.py	2026-12-24 02:08:40.232196159 +0000
+@@ -21,6 +21,7 @@
+ F2 = 60                                         # opens the setup of the BIOS, by its Linux number
+ CLEARED = re.compile(rb"(?:\x1b(?:\[[0-9;=?]*[A-Za-z]?)?|\s)+\Z")
+ ANSWERS = re.compile(r"\x1b\[\??[\d;]*[Rcn]|\x1b\[\?[\d;]*\$y|\x1b[P\]].*?(?:\x1b\\|\x07)", re.S)
++IN_SETUP = 60                                   # the same, while the BIOS setup is open. The virtual screen shows it, too
+ SILENT = 4                                      # seconds without a word on the serial port, after which the screen is worth a look
+ NOT_KEPT = "The messages of this VM are not kept yet. “Keep them” changes that from its next start."
+ 
+@@ -73,7 +74,9 @@
+ 
+     def is_console(self):
+         """Is this where the VM shows itself now? Not if it says nothing here and could be busy on its screen."""
+-        return self.speaks or bootlog.in_setup(self.tail) or bool(self.tail) and bootlog.silent_for(self.uuid) < SILENT
++        quiet = bootlog.silent_for(self.uuid)
++        # The setup waits for a key without a word. What it wrote is still there after it started a system, so only the last thing started counts.
++        return self.speaks or bool(self.tail) and quiet < (IN_SETUP if bootlog.in_setup(self.tail.rpartition(b"BdsDxe: starting")[2]) else SILENT)
+ 
+     def show_more(self, data):
+         if self.as_list:

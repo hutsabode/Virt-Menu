@@ -1,0 +1,467 @@
+diff -ruN -x bin a/README.md b/README.md
+--- a/README.md	2026-12-26 19:13:09.156182190 +0000
++++ b/README.md	2026-12-26 19:13:09.166672060 +0000
+@@ -521,6 +521,8 @@
+ 
+ - It is a second Virt Menu of its own, not a copy of the first window. It runs on this computer, and the VM's web browser shows it. **Put the icon into** the VM makes an icon there, and it can open by itself at each sign-in.
+   The VM's guest agent puts it there, or Virt Menu's own helper from version 2.8.0 on, so a VM without an agent can have it, too.
++- Pictures for a taken monitor go to the VM packed from helper 2.10.0 on, which makes changes appear sooner. Photos and videos can't be packed much, so they stay as slow as the VM's card on the private network.
++- If you start another VM from there that needs the same graphics card, the VM that shows the window has to shut down, and the window goes away with it. The Virt Menu on the computer itself then starts the other VM.
+ - **Whoever uses that VM can then do in Virt Menu whatever you can**, and so can a harmful program in it. What needs your password still asks on this computer's own screen.
+ - Only a VM with this turned on gets in, over the private network that ends inside this computer, and with a code. Turning it off ends it at once.
+ - Virt Menu has to be open on this computer. VMs show there over VNC, without sound. Direct Access stays with the first window, and SPICE goes to whoever opened it last.
+diff -ruN -x bin a/debian/control b/debian/control
+--- a/debian/control	2026-12-26 19:13:09.155784615 +0000
++++ b/debian/control	2026-12-26 19:13:09.166276593 +0000
+@@ -4,7 +4,7 @@
+ Maintainer: Virt Menu <noreply@localhost>
+ Section: admin
+ Priority: optional
+-Depends: python3 (>= 3.12), python3-gi, python3-gi-cairo, python3-xlib, python3-libvirt, python3-websocket, gir1.2-gtk-3.0, gir1.2-gtk-vnc-2.0, gir1.2-spiceclientgtk-3.0, gir1.2-vte-2.91, gir1.2-gtksource-4, gir1.2-nm-1.0, gir1.2-secret-1, qemu-system-gui, freerdp3-x11, libvirt-daemon-system, libvirt-clients, virtinst, qemu-system-x86, qemu-system-modules-spice, qemu-utils, ovmf, swtpm-tools, virtiofsd, pkexec, polkitd, pciutils, openssh-client, libosinfo-bin, python3-opengl, libarchive-tools, openssl, acl, mtools, dosfstools, libguestfs0t64, python3-guestfs, ntfs-3g, 7zip, xorriso, gpgv, ubuntu-keyring, libei1, libxkbcommon0, python3-openssl, iproute2, xdg-desktop-portal, udisks2, pipewire-bin
++Depends: python3 (>= 3.12), python3-gi, python3-gi-cairo, liblz4-1, python3-xlib, python3-libvirt, python3-websocket, gir1.2-gtk-3.0, gir1.2-gtk-vnc-2.0, gir1.2-spiceclientgtk-3.0, gir1.2-vte-2.91, gir1.2-gtksource-4, gir1.2-nm-1.0, gir1.2-secret-1, qemu-system-gui, freerdp3-x11, libvirt-daemon-system, libvirt-clients, virtinst, qemu-system-x86, qemu-system-modules-spice, qemu-utils, ovmf, swtpm-tools, virtiofsd, pkexec, polkitd, pciutils, openssh-client, libosinfo-bin, python3-opengl, libarchive-tools, openssl, acl, mtools, dosfstools, libguestfs0t64, python3-guestfs, ntfs-3g, 7zip, xorriso, gpgv, ubuntu-keyring, libei1, libxkbcommon0, python3-openssl, iproute2, xdg-desktop-portal, udisks2, pipewire-bin
+ Conflicts: virtmenu-looking-glass
+ Replaces: virtmenu-looking-glass
+ Recommends: virtmenu-drivers, tigervnc-standalone-server, llama.cpp-tools, network-manager, iputils-ping, gstreamer1.0-plugins-good, spice-client-glib-usb-acl-helper, dnsmasq-base
+diff -ruN -x bin a/helper/link.c b/helper/link.c
+--- a/helper/link.c	2026-12-26 19:13:09.158512369 +0000
++++ b/helper/link.c	2026-12-26 19:13:09.169010936 +0000
+@@ -163,6 +163,11 @@
+         return BAD;
+     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (void *)&one, sizeof one);
+     setsockopt(s, SOL_SOCKET, SO_SNDBUF, (void *)&big, sizeof big);
++#ifdef _WIN32
++    /* Room for a whole picture on its way in, or the sender has to wait again and again. It counts only when it is set before connecting. Windows starts small and
++     * grows it slowly, too slowly for pictures with pauses between them. Linux does it well by itself, and a fixed size would make it worse there. */
++    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (void *)&big, sizeof big);
++#endif
+ #ifdef TCP_SYNCNT
+     int tries = 2;                                  /* give up after seconds, not after two minutes */
+     setsockopt(s, IPPROTO_TCP, TCP_SYNCNT, (void *)&tries, sizeof tries);
+diff -ruN -x bin a/helper/show.c b/helper/show.c
+--- a/helper/show.c	2026-12-26 19:13:09.158257023 +0000
++++ b/helper/show.c	2026-12-26 19:13:09.168680090 +0000
+@@ -254,6 +254,45 @@
+     return 1;
+ }
+ 
++/* Undoes LZ4 (its block format): a row of pieces, each some bytes as they are and then a copy of earlier ones. The data comes from outside, so every length
++ * is checked against what is left on both sides. Returns 1 only when it fills "out" exactly. */
++static int unpack(const uint8_t *in, size_t in_size, uint8_t *out, size_t size)
++{
++    size_t i = 0, o = 0;
++    while (i < in_size) {
++        uint8_t token = in[i++], more;
++        size_t n = token >> 4;                      /* bytes as they are. 15 means that more of the number follows */
++        if (n == 15) do { if (i >= in_size) return 0; n += more = in[i++]; } while (more == 255);
++        if (n > in_size - i || n > size - o) return 0;
++        memcpy(out + o, in + i, n);
++        i += n;
++        o += n;
++        if (i == in_size) break;                    /* the last piece has no copy */
++        if (in_size - i < 2) return 0;
++        size_t back = in[i] | (size_t)in[i + 1] << 8;
++        i += 2;
++        n = token & 15;
++        if (n == 15) do { if (i >= in_size) return 0; n += more = in[i++]; } while (more == 255);
++        n += 4;
++        if (!back || back > o || n > size - o) return 0;
++        /* The copy may overlap what it makes: that is how a plain area becomes short. What is there already repeats, so each round can copy twice as much. */
++        for (size_t done = 0; done < n;) {
++            size_t part = back + done < n - done ? back + done : n - done;
++            memcpy(out + o + done, out + o - back, part);
++            done += part;
++        }
++        o += n;
++    }
++    return o == size;
++}
++
++static void changed(struct show *s, uint32_t from, uint32_t rows)       /* these rows of back are new */
++{
++    if (s->from >= s->to) { s->from = from; s->to = from + rows; }
++    if (from < s->from) s->from = from;
++    if (from + rows > s->to) s->to = from + rows;
++}
++
+ /* One message. Returns 0 when it makes no sense, which ends the connection. Only this thread writes to back, w and h, so rows can be
+  * received without the lock, and drawing goes on meanwhile. */
+ static int take(sock from, const struct head *h)
+@@ -283,9 +322,20 @@
+     } else if (kind == SHOW_ROWS) {
+         if (!s->back || h->a >= s->h || !h->b || h->b > s->h - h->a || h->size != (uint64_t)h->b * s->w * 4) return 0;
+         if (!get(from, s->back + (size_t)h->a * s->w, h->size)) return 0;
+-        if (s->from >= s->to) { s->from = h->a; s->to = h->a + h->b; }
+-        if (h->a < s->from) s->from = h->a;
+-        if (h->a + h->b > s->to) s->to = h->a + h->b;
++        changed(s, h->a, h->b);
++        return 1;
++    } else if (kind == SHOW_PACKED) {
++        static uint8_t *packed;                     /* only this thread uses it. It stays as large as the largest message */
++        static size_t room;
++        if (!s->back || h->a >= s->h || !h->b || h->b > s->h - h->a || h->size >= (uint64_t)h->b * s->w * 4) return 0;
++        if (h->size > room) {
++            free(packed);
++            packed = malloc(h->size);
++            room = packed ? h->size : 0;
++            if (!packed) return 0;
++        }
++        if (!get(from, packed, h->size) || !unpack(packed, h->size, (uint8_t *)(s->back + (size_t)h->a * s->w), (size_t)h->b * s->w * 4)) return 0;
++        changed(s, h->a, h->b);
+         return 1;
+     } else if (kind == SHOW_NOW && !h->size) {
+         if (!s->back) return 0;
+@@ -346,7 +396,7 @@
+             memset(now, 0, sizeof now);
+             int n = show_places(now, SHOWS);
+             if (n != count || memcmp(now, told, sizeof now)) {
+-                tell(SHOWN_MONITORS, (uint32_t)n, SHOW_CAN_ICON, now, (uint32_t)n * sizeof *now);
++                tell(SHOWN_MONITORS, (uint32_t)n, SHOW_CAN_ICON | SHOW_CAN_UNPACK, now, (uint32_t)n * sizeof *now);
+                 memcpy(told, now, sizeof told);
+                 count = n;
+             }
+diff -ruN -x bin a/helper/show.h b/helper/show.h
+--- a/helper/show.h	2026-12-26 19:13:09.159285826 +0000
++++ b/helper/show.h	2026-12-26 19:13:09.169665400 +0000
+@@ -18,14 +18,17 @@
+ #define SHOW_SILENCE 2500                           /* ms without a word from Virt Menu, after which every monitor is given back */
+ 
+ /* Every message starts with four numbers: kind | monitor << 8, a, b and the size of what follows. */
+-enum { SHOW_TAKE = 1, SHOW_ROWS, SHOW_NOW, SHOW_POINTER, SHOW_GIVE, SHOW_BEAT, SHOW_ICON };    /* to the VM. TAKE: a, b are the picture's size */
++enum { SHOW_TAKE = 1, SHOW_ROWS, SHOW_NOW, SHOW_POINTER, SHOW_GIVE, SHOW_BEAT, SHOW_ICON, SHOW_PACKED };    /* to the VM. TAKE: a, b are the picture's size */
+ enum { SHOWN_MONITORS = 1, SHOWN_NOW, SHOWN_INPUT, SHOWN_LEFT, SHOWN_CLOCK, SHOWN_ICON };    /* from the VM. LEFT: the person here wants it back */
+ /* NOW: a pictures are on the screen, and drawing took b microseconds. CLOCK: a microseconds went by from a key or button that was pressed
+  * here to the next change of the picture. Both ends of each time are read from the same clock, because those of two VMs differ.
+  * ICON to the VM: put an icon that opens this address where people look for programs, or take it away when there is no address. a is 1 when
+  * it shall also open by itself at each sign-in. ICON from the VM: a is 1 when that worked.
++ * PACKED is ROWS made smaller with LZ4. Most Windows VMs have a simulated Intel card on the private network, which is slow for whole pictures, and
++ * windows with text and plain areas shrink to a small part. What does not get smaller, such as a photo, comes as ROWS.
+  * MONITORS also says in b what this helper can do besides, so that an older one never gets a message that it does not know. */
+ #define SHOW_CAN_ICON 1
++#define SHOW_CAN_UNPACK 2
+ #define SHOW_ADDRESS 120                            /* longest one, with its zero */
+ 
+ struct place {                                      /* one of this VM's monitors, as Virt Menu gets to know it */
+diff -ruN -x bin a/helper/version.h b/helper/version.h
+--- a/helper/version.h	2026-12-26 19:13:09.158347373 +0000
++++ b/helper/version.h	2026-12-26 19:13:09.168765548 +0000
+@@ -1,8 +1,8 @@
+ /* The version of the helper itself. Virt Menu and All Shot ship the same file, so raise this with every change. */
+ #ifdef _WIN32
+-#define HELPER_NUMBERS 2,9,0,0
+-#define HELPER_VERSION "2.9.0"
++#define HELPER_NUMBERS 2,10,0,0
++#define HELPER_VERSION "2.10.0"
+ #else                                           /* 2.6.2 to 2.6.5 changed nothing for Windows, so there were no such files for it */
+-#define HELPER_VERSION "2.9.0"
++#define HELPER_VERSION "2.10.0"
+ #endif
+ #define HELPER_MARK "VM-PICTURE-HELPER "        /* in the file before the version, so that a copy can be recognized */
+diff -ruN -x bin a/tests/test_in_vm.py b/tests/test_in_vm.py
+--- a/tests/test_in_vm.py	2026-12-26 19:13:09.156935837 +0000
++++ b/tests/test_in_vm.py	2026-12-26 19:13:09.167490912 +0000
+@@ -292,3 +292,15 @@
+         server = s.server
+         s.close()
+     assert server.poll() is not None
++
++
++def test_the_first_window_starts_a_vm_after_the_one_that_shows_the_second_window():
++    """"Shut down and start" in a second window ends that window with its VM. The first one gets the order over the line, and later questions still work."""
++    import socket
++    asked, mine_its = [], socket.socketpair()
++    s = in_vm.Session("u", door=lambda uuid: 5901, turns=lambda uuid, others: asked.append((uuid, others)))
++    threading.Thread(target=s._listen, args=(mine_its[0],), daemon=True).start()
++    line = in_vm.Line(mine_its[1].detach(), lambda: None)
++    line.start_after("next", ["this one"])
++    assert line.port("x") == 5901
++    assert asked == [("next", ["this one"])]
+diff -ruN -x bin a/tests/test_lend.py b/tests/test_lend.py
+--- a/tests/test_lend.py	2026-12-26 19:13:09.157528795 +0000
++++ b/tests/test_lend.py	2026-12-26 19:13:09.168066523 +0000
+@@ -270,3 +270,19 @@
+     assert source.times() == {"copy": 0.002, "fetch": 0.0041}
+     M.map[ADAPTER:ADAPTER + 20] = b"Card".ljust(20, b"\0")
+     assert source.times() == {"copy": 0.002}
++
++
++def test_pictures_go_packed_to_a_helper_that_can_unpack_them():
++    """A plain picture becomes small. An older helper, which would hang up at a message that it does not know, gets it as it is."""
++    said = []
++    loan = lend.Loan.__new__(lend.Loan)
++    loan.monitor, loan.packed, loan.times = 1, b"", lend.Times("a trial")
++    data = (lend.ctypes.c_char * (1920 * 4 * 32))()
++    pixels, at = memoryview(data).cast("B"), lend.ctypes.addressof(data)
++    for can in (lend.CAN_ICON | lend.CAN_UNPACK, lend.CAN_ICON):
++        loan.guest = type("Guest", (), dict(can=can, say=lambda _self, *a: said.append(a)))()
++        loan._pixels(64, 32, pixels, at)
++    (kind, monitor, first, rows, small), plain = said
++    assert (kind, monitor, first, rows) == (lend.PACKED, 1, 64, 32) and len(small) < len(pixels) / 50
++    assert plain[0] == lend.ROWS_ARE and len(plain[4]) == len(pixels)
++    assert "MB of pictures" in loan.times.text()
+diff -ruN -x bin a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+--- a/virtmenu/gpu_pages.py	2026-12-26 19:13:09.162241221 +0000
++++ b/virtmenu/gpu_pages.py	2026-12-26 19:13:09.171845251 +0000
+@@ -7,7 +7,7 @@
+ 
+ from gi.repository import Gdk, GLib, Gtk
+ 
+-from . import boards, compare, compat, compendium, core, debug, explain, gpu, intent, patient, share, usb
++from . import boards, compare, compat, compendium, core, debug, explain, gpu, in_vm, intent, patient, share, usb
+ from .cards import ask_card
+ from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
+ from .ui import Form, Page, Table, button, clear, label, row
+@@ -79,17 +79,32 @@
+             cards = [devs[a].name for a in addrs if a in devs and devs[a].is_gpu]
+             lines.append(f"{shown[u]} is running and has {' and '.join(cards or [devs[a].name if a in devs else a for a in sorted(addrs)])}.")
+         names, one = " and ".join(shown.values()), len(shown) == 1
++        # In a second Virt Menu the VM that has to go off may be the very one whose monitor shows this window. That is easy to forget, so it is said first
++        mine = in_vm.SHOWN_IN in busy
++        if mine:
++            lines.insert(0, f"You are looking at this window on a monitor of {shown[in_vm.SHOWN_IN]}. The window goes away when that VM shuts down. The Virt Menu on the computer "
++                            f"itself then starts {v['name']}.\n")
++        lines += [f"The monitors of {shown[u]} that show something else now stop showing it." for u in busy if any(at == u for at, _n in self.lent)]
+         card = "card" if any(a in devs and devs[a].is_gpu for _n, addrs in busy.values() for a in addrs) else "hardware"
+         said = self.ask(f"Shut down {names} and start {v['name']}?", "\n".join(lines) + f"\n\n{v['name']} needs the same hardware, and only one VM can use it at a time. "
+                         f"Save your work in {names} first. {v['name']} starts as soon as {'it is' if one else 'they are'} off.\n\n"
+                         f"Or start {v['name']} without the {card} this time, for example to finish an installation. It then shows its virtual screen, and its setup stays as it is.",
+-                        "Shut down and start", other=f"Start without the {card} this time")
++                        "Shut down and start", danger=mine, other=f"Start without the {card} this time")
+         if said == "other":
+             self.leave_out = {**self.leave_out, v["uuid"]: sorted({a for _n, addrs in busy.values() for a in addrs})}
+             return True
+         if not said:
+             return False
+-        left = list(shown.items())
++        debug.log.info("The person lets %s shut down, so that %s can start with its hardware", names, v["name"])
++        if mine:                                # this program ends with that VM, so the first window has to do the rest
++            self.far.start_after(v["uuid"], list(shown))
++            return False
++        self.start_after(uri, v["name"], list(shown.items()), again)
++        return False
++
++    def start_after(self, uri, starts, left, again):
++        """Shut VMs down, then call again(). left: [(uuid, name)]. starts: the name of the VM that waits for it."""
++        host = self.hosts[uri]
+ 
+         def free_next(_result=None):
+             """One after the other. Then the start begins again, with all of its questions, because much can change until a VM is off."""
+@@ -97,10 +112,9 @@
+                 again()
+                 return
+             u, name = left.pop(0)
+-            self.bg(lambda: host.wake(u), lambda _r: self.when_off(uri, u, free_next, f"{v['name']} was not started. Shut {name} down from inside, or use Force off, then "
+-                                                                   f"start {v['name']} again."))
++            self.bg(lambda: host.wake(u), lambda _r: self.when_off(uri, u, free_next, f"{starts} was not started. Shut {name} down from inside, or use Force off, then "
++                                                                   f"start {starts} again."))
+         free_next()
+-        return False
+ 
+     def confirm_hand_over(self, uri, v, again):
+         """Before a VM starts: stop if its hardware changed, offer to shut down another VM that has it, warn if the desktop is about to close.
+diff -ruN -x bin a/virtmenu/in_vm.py b/virtmenu/in_vm.py
+--- a/virtmenu/in_vm.py	2026-12-26 19:13:09.159442706 +0000
++++ b/virtmenu/in_vm.py	2026-12-26 19:13:09.169790548 +0000
+@@ -277,9 +277,10 @@
+     end what was begun there, such as the installation of a VM. Several browser windows of the VM show the same screen, on as many monitors as one likes."""
+     SIZE = "1600x900"           # until the browser has said how large its window is
+ 
+-    def __init__(self, uuid, look=None, door=None, place=None):
++    def __init__(self, uuid, look=None, door=None, place=None, turns=None):
+         """place: the name of its folder, when it is not the only one of this VM. look: the desktop's style, for the second window. door: a function that gives the VNC port of a VM's main screen, see FarDoor."""
+         self.uuid, self.look, self.door, self.place = uuid, look or {}, door, place or uuid
++        self.turns = turns                      # turns(uuid, others): called from another thread, shuts the others down and then starts that VM
+         self.turn, self.server, self.program, self.line, self.at = threading.Lock(), None, None, None, ""
+ 
+     def runs(self):
+@@ -364,7 +365,12 @@
+         try:
+             with line.makefile("r") as words:
+                 for text in words:
+-                    uuid = json.loads(text)["door"]
++                    said = json.loads(text)
++                    if "start" in said:
++                        if self.turns:
++                            self.turns(said["start"], said["after"])
++                        continue
++                    uuid = said["door"]
+                     port = self.door(uuid) if self.door else 0
+                     line.sendall((json.dumps({"door": uuid, "port": port or 0}) + "\n").encode())
+         except (OSError, ValueError, KeyError) as e:
+@@ -400,9 +406,9 @@
+ class Rooms:
+     """All of this for the first window: which VMs may, their screens, and the door for their browsers."""
+ 
+-    def __init__(self, base, look, door, port=PORT):
++    def __init__(self, base, look, door, port=PORT, turns=None):
+         """base: the beginning of the addresses on the private network, such as "10.213.77."."""
+-        self.base, self.look, self.door, self.port = base, look, door, port
++        self.base, self.look, self.door, self.port, self.turns = base, look, door, port, turns
+         self.may, self.sessions, self.web, self.turn = {}, {}, None, threading.Lock()
+ 
+     def set(self, may):
+@@ -427,7 +433,7 @@
+             if uuid not in self.sessions:
+                 if uuid not in {u for u, _code in self.may.values()}:       # turned off in this very moment
+                     raise RuntimeError("it was turned off")
+-                self.sessions[uuid] = Session(uuid, self.look(), self.door)
++                self.sessions[uuid] = Session(uuid, self.look(), self.door, turns=self.turns)
+             return self.sessions[uuid]
+ 
+     def watched(self, address):
+@@ -479,6 +485,10 @@
+             self.news.wait_for(lambda: uuid in self.answers, wait)
+             return self.answers.get(uuid, 0)
+ 
++    def start_after(self, uuid, others):
++        """Let the first Virt Menu shut the others down and then start this VM. One of the others shows this window, so this program ends before that is done."""
++        self.sock.sendall((json.dumps({"start": uuid, "after": others}) + "\n").encode())
++
+ 
+ class FarDoor:
+     """Stands in for card_vnc.Door in the second Virt Menu. A VM's helper sends the picture of its graphics card once, to the first Virt Menu. That one offers
+diff -ruN -x bin a/virtmenu/in_vm_pages.py b/virtmenu/in_vm_pages.py
+--- a/virtmenu/in_vm_pages.py	2026-12-26 19:13:09.161678755 +0000
++++ b/virtmenu/in_vm_pages.py	2026-12-26 19:13:09.171439505 +0000
+@@ -42,7 +42,7 @@
+         self.in_vm_known = {}                   # uuid -> address on the private network, kept while libvirt does not answer
+         style = {n: Gtk.Settings.get_default().get_property(n) for n in STYLE}
+         style["gtk-font-name"] = f"{self.family} {self.usual:g}"        # the desktop's own. By now this program has made it larger for itself
+-        self.rooms = in_vm.Rooms(gpu.LINK_WAYS[gpu.link_way()], lambda: style, self.door_for_second)
++        self.rooms = in_vm.Rooms(gpu.LINK_WAYS[gpu.link_way()], lambda: style, self.door_for_second, turns=self.turns_for_second)
+         self.look_in_vm()
+         GLib.timeout_add_seconds(5, self.look_in_vm)        # a VM can get its network card later
+ 
+@@ -93,6 +93,18 @@
+         except queue.Empty:                     # the window is busy
+             return 0
+ 
++    def turns_for_second(self, uuid, others):
++        """The person chose "Shut down and start" in a second window that is on a monitor of one of the others. It comes from another thread. Until 1.49.0 the second
++        window did this itself. It ended together with that VM, and the other one never started."""
++        def go():
++            v = self.vm(gpu.URI, uuid)
++            if v:
++                log.info("Virt Menu in a VM asks to shut down %s and then start %s", ", ".join(others), v["name"])
++                self.start_after(gpu.URI, v["name"], [(u, (self.vm(gpu.URI, u) or {}).get("name", u)) for u in others],
++                                 lambda: self.power(gpu.URI, self.vm(gpu.URI, uuid) or v, "start"))
++            return False
++        GLib.idle_add(go)
++
+     def page_invm(self, uri, uuid):
+         """The switch for one VM, how to open the window there, and what to know about it. The same for every VM."""
+         v = self.vm(uri, uuid)
+diff -ruN -x bin a/virtmenu/lend.py b/virtmenu/lend.py
+--- a/virtmenu/lend.py	2026-12-26 19:13:09.160102437 +0000
++++ b/virtmenu/lend.py	2026-12-26 19:13:09.170242484 +0000
+@@ -27,13 +27,19 @@
+ 
+ PORT = 47800                                    # helper/show.h: 47800 + a VM's number belongs to its picture, and no VM has the number 0
+ HELLO = b"VMSHOW1\0"
+-TAKE, ROWS_ARE, NOW, POINTER, GIVE, BEAT, ICON = 1, 2, 3, 4, 5, 6, 7        # to the VM
++TAKE, ROWS_ARE, NOW, POINTER, GIVE, BEAT, ICON, PACKED = 1, 2, 3, 4, 5, 6, 7, 8     # to the VM
+ MONITORS, SHOWN, INPUT, LEFT, CLOCK, ICON_IS = 1, 2, 3, 4, 5, 6             # from the VM
+-CAN_ICON = 1                                    # what a helper can do besides, see helper/show.h
++CAN_ICON, CAN_UNPACK = 1, 2                     # what a helper can do besides, see helper/show.h
+ MOST = 8                                        # monitors of one VM
+ PLACE = struct.Struct("<4iI108s")
+ SILENT = 5                                      # seconds without a sign that a picture was shown, after which the VM counts as hanging
+ 
++try:                                            # makes the pictures smaller on their way
++    lz4 = ctypes.CDLL("liblz4.so.1").LZ4_compress_default
++    lz4.argtypes, lz4.restype = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int), ctypes.c_int
++except (OSError, AttributeError):
++    lz4 = None                                  # then they go as they are
++
+ Monitor = collections.namedtuple("Monitor", "x y width height main name edid model", defaults=("", ""))
+ 
+ 
+@@ -63,6 +69,7 @@
+ 
+     def __init__(self, title):
+         self.title, self.began, self.steps, self.size = title, time.strftime("%F %T"), {k: [0, collections.deque(maxlen=600)] for k in self.STEPS}, None
++        self.bytes = [0, 0]                     # of all pictures, and what went to the VM for them
+         self.recent.append(self)
+ 
+     def add(self, step, seconds):
+@@ -77,6 +84,8 @@
+             count, times = self.steps[key][0], sorted(1000 * t for t in list(self.steps[key][1]))
+             if times:
+                 out.append(f"  {name}: middle {times[len(times) // 2]:.1f} ms, 95 of 100 within {times[int((len(times) - 1) * 0.95)]:.1f}, longest {times[-1]:.1f} ({count} times)")
++        if self.bytes[0]:
++            out.append("  Sent to that VM: {1:.1f} MB for {0:.1f} MB of pictures".format(*(n / 1e6 for n in self.bytes)))
+         return "\n".join(out)
+ 
+     @classmethod
+@@ -373,6 +382,7 @@
+     def _send(self):
+         """Send what is new, for as long as the loan lasts. At most two pictures are under way: more would only wait in line and arrive late."""
+         size, seen, pointer, copy, picked = None, None, None, None, ()
++        self.packed = b""
+         while self.on:
+             now, idle = time.monotonic(), True
+             state = self.source.state(now)
+@@ -420,11 +430,27 @@
+                 y += n
+             if y > first:
+                 ctypes.memmove(mine + first * line, base + first * line, (y - first) * line)
+-                self.guest.say(ROWS_ARE, self.monitor, first, y - first, view[first * line:y * line])
++                self._pixels(first, y - first, view[first * line:y * line], mine + first * line)
+                 sent += y - first
+             y += min(ROWS, h - y)
+         return sent
+ 
++    def _pixels(self, first, rows, pixels, at):
++        """Send neighbouring rows, packed if that makes them at least a quarter smaller. at: the address of pixels.
++
++        The simulated Intel card that most Windows VMs have on the private network took 100 ms and more for one whole picture. Packing takes a few."""
++        n, small = len(pixels), 0
++        if lz4 and self.guest.can & CAN_UNPACK:
++            if len(self.packed) < n * 3 // 4:
++                self.packed = (ctypes.c_char * (n * 3 // 4))()
++            small = lz4(at, self.packed, n, n * 3 // 4)         # 0: it doesn't fit
++        if small > 0:
++            self.guest.say(PACKED, self.monitor, first, rows, memoryview(self.packed).cast("B")[:small])
++        else:
++            self.guest.say(ROWS_ARE, self.monitor, first, rows, pixels)
++        self.times.bytes[0] += n
++        self.times.bytes[1] += small or n
++
+ 
+ class Guest:
+     """A VM whose helper can lend monitors."""
+diff -ruN -x bin a/virtmenu/lend_pages.py b/virtmenu/lend_pages.py
+--- a/virtmenu/lend_pages.py	2026-12-26 19:13:09.160486318 +0000
++++ b/virtmenu/lend_pages.py	2026-12-26 19:13:09.170525044 +0000
+@@ -172,7 +172,7 @@
+         """A function that starts a Virt Menu of its own for this monitor, in the monitor's size. It ends when the monitor is given back."""
+         if not in_vm.there():
+             raise RuntimeError(f"This computer still needs a program for it. In a terminal: sudo apt install {in_vm.PACKAGE}")
+-        session = in_vm.Session(uuid, self.rooms.look(), self.door_for_second, place=f"{uuid}-{n + 1}")
++        session = in_vm.Session(uuid, self.rooms.look(), self.door_for_second, place=f"{uuid}-{n + 1}", turns=self.turns_for_second)
+         return lambda: lend.FromVnc(session.open, (m.width, m.height), session.close)
+ 
+     def in_vm_address(self, uuid):
+diff -ruN -x bin a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+--- a/virtmenu/vm_pages.py	2026-12-26 19:13:09.162065858 +0000
++++ b/virtmenu/vm_pages.py	2026-12-26 19:13:09.171727514 +0000
+@@ -10,7 +10,7 @@
+ from gi.repository import GLib, Gtk
+ 
+ from . import assistant as ai
+-from . import bootlog, bridge, builder, core, debug, devices, discs, drivers, firmware, gpu, made, networks, possible, room, share, sound, virtual_screen
++from . import bootlog, bridge, builder, core, debug, devices, discs, drivers, firmware, gpu, in_vm, made, networks, possible, room, share, sound, virtual_screen
+ from .advice import better, from_records, tip
+ from .cards import ask_card
+ from .details import device_keys, kind_of, mib, put_part, system_of, take_part, thread_count
+@@ -71,6 +71,11 @@
+                 f"{ {'reset': 'Reset', 'off': 'Force off', 'pause': 'Suspend'}[action]} {v['name']}?", warn[action],
+                 {"reset": "Reset", "off": "Force off", "pause": "Suspend"}[action], danger=action != "pause"):
+             return
++        ends = {"shutdown": "Shut down", "reboot": "Restart", "off": "Force off", "reset": "Reset", "save": "Save and stop", "pause": "Suspend"}
++        if action in ends and in_vm.SHOWN_IN == v["uuid"] and not self.ask(
++                f"{ends[action]} the VM that you are looking at?", f"This window is on a monitor of {v['name']}. It stops working or goes away when you do this.", ends[action], danger=True):
++            return
++        debug.log.info("%s: %s, asked for on the page %s", v["name"], action, self.current)
+         if action == "forget" and not self.ask("Discard the saved state?", "The VM will start fresh. Work that was open "
+                                                "in it is lost.", "Discard", danger=True):
+             return

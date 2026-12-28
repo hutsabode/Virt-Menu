@@ -1,0 +1,149 @@
+diff -ruN -x __pycache__ -x .pytest_cache a/tests/test_mesh.py b/tests/test_mesh.py
+--- a/tests/test_mesh.py	2026-12-25 19:59:46.000000000 +0000
++++ b/tests/test_mesh.py	2026-12-26 05:35:05.928864681 +0000
+@@ -184,3 +184,40 @@
+ 
+ def test_the_label_does_not_call_a_real_screen_simulated():
+     assert identify.of_other("mesh|s|a", (800, 600), False, {}, False, False) == ["Through MeshCentral", "800 x 600"]
++
++
++def two(accounts=("user//me", "user//me"), urls=("https://m/", "https://m/"), skips=((), ()), refused=(None, None), current="vms|x", known=("user//me", "user//me")):
++    """A window with two entries. accounts: who is signed in now. known: what the settings say about it."""
++    w = types.SimpleNamespace(current=current, gone=[], cfg={"mesh": [{"id": i, "name": i.upper(), "url": u, "account": k, "skip": list(x)} for i, u, k, x in zip("ab", urls, known, skips, strict=True)]})
++    w.mesh_servers = {i: types.SimpleNamespace(account=a, refused=r) for i, a, r in zip("ab", accounts, refused, strict=True)}
++
++    def forget(s):
++        w.gone.append(s["id"])
++        w.cfg["mesh"].remove(s)
++    w.forget_mesh = forget
++    return w
++
++
++def test_the_same_account_on_the_same_server_stands_there_once():
++    """The computers of a server were in the list twice after connecting to it a second time."""
++    w = two(skips=(["x", "y"], ["y"]))
++    mesh_pages.MeshPages.join_mesh(w)
++    assert w.gone == ["b"] and w.cfg["mesh"][0]["skip"] == ["y"]
++    w = two(current="mesh|b|node")                                              # its screen is open, so it stays, with the name of the older one
++    mesh_pages.MeshPages.join_mesh(w)
++    assert w.gone == ["a"] and w.cfg["mesh"][0]["id"] == "b" and w.cfg["mesh"][0]["name"] == "A"
++    w = two(accounts=("", "user//me"), refused=("no", None))                    # the older sign-in is no longer valid
++    mesh_pages.MeshPages.join_mesh(w)
++    assert w.gone == ["a"]
++
++
++def test_different_accounts_and_servers_stay_apart():
++    for w in (two(known=("user//me", "user//you"), accounts=("user//me", "user//you")), two(urls=("https://m/", "https://n/")), two(accounts=("", "user//me"))):
++        mesh_pages.MeshPages.join_mesh(w)
++        assert w.gone == []
++
++
++def test_connecting_again_finds_the_entry():
++    w = two(urls=("https://m/", "https://n/"))
++    assert mesh_pages.MeshPages.mesh_known(w, "https://m/", " Me")["id"] == "a"
++    assert mesh_pages.MeshPages.mesh_known(w, "https://m/", "you") is None and mesh_pages.MeshPages.mesh_known(w, "https://o/", "me") is None
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/mesh.py b/virtmenu/mesh.py
+--- a/virtmenu/mesh.py	2026-12-25 19:59:46.000000000 +0000
++++ b/virtmenu/mesh.py	2026-12-26 05:35:05.932857263 +0000
+@@ -263,6 +263,7 @@
+         self.problem, self.refused, self.connected, self.listed = "", None, False, False       # listed: the list came
+         self.ws, self.over, self.wake = None, False, threading.Event()
+         self.asked, self.lock = {}, threading.Lock()        # who waits for which answer
++        self.account = ""                       # the server's own name for who is signed in. A token's name does not say it
+         self.stale = 0.0                        # when to ask for the whole list again, 0 for never
+ 
+     def start(self):
+@@ -394,6 +395,8 @@
+             raise refused(m)
+         if what == "ping":
+             self.send({"action": "pong"})
++        elif what == "userinfo":
++            self.account = (m.get("userinfo") or {}).get("_id") or ""
+         elif what == "meshes":
+             self.groups = {g["_id"]: g.get("name") or "" for g in m.get("meshes") or () if "_id" in g}
+             self.tell()
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/mesh_pages.py b/virtmenu/mesh_pages.py
+--- a/virtmenu/mesh_pages.py	2026-12-26 02:32:01.000000000 +0000
++++ b/virtmenu/mesh_pages.py	2026-12-26 05:35:05.932938263 +0000
+@@ -83,6 +83,11 @@
+         if self.naming is not None:             # a title is being typed in the list, which must not change now, see App.take()
+             GLib.timeout_add(1000, self.mesh_news, sid)
+             return False
++        server, s = self.mesh_servers.get(sid), self.mesh_settings(sid)
++        if s and server and server.account and s.get("account") != server.account:
++            s["account"] = server.account       # kept, so that signing in again finds this entry, also when its sign-in is no longer valid
++            self.save()
++        self.join_mesh()
+         self.rebuild_tree()
+         kind, *args = self.current.split("|")
+         if kind == "mesh" and args[0] == sid:
+@@ -96,6 +101,31 @@
+             self.go(self.current)
+         return False
+ 
++    def join_mesh(self):
++        """Make one entry of two that are the same account on the same server. Until version 1.45, connecting to a server a second time made a second entry, and
++        all its computers stood in the list twice and were two stops each on the way through the screens. Two accounts on one server stay apart, since
++        each can have computers of its own."""
++        first = {}
++        for s in list(self.cfg["mesh"]):
++            server = self.mesh_servers.get(s["id"])
++            if not s.get("account") or not server or not (server.account or server.refused):
++                continue                        # who it is has to be sure, and that it is not just connecting
++            one = first.setdefault((s["url"], s["account"]), s)
++            if one is s:
++                continue
++            # Keep one that works, and rather the one whose page is open, so that nothing closes under the person's hands. The choices are the older one's.
++            keep = max((one, s), key=lambda x: (bool(self.mesh_servers[x["id"]].account), self.current.split("|")[1:2] == [x["id"]]))
++            drop = s if keep is one else one
++            # A computer that has its tick in one of the two stays a stop: people take one away because it came twice.
++            choices = {**{k: one[k] for k in ("name", "quality", "pause", "by_number") if k in one}, "skip": [c for c in one.get("skip", ()) if c in s.get("skip", ())]}
++            if keep is s:                       # in the older one's place in the list
++                self.cfg["mesh"].remove(s)
++                self.cfg["mesh"].insert(self.cfg["mesh"].index(one), s)
++            keep.update(choices)
++            first[(s["url"], s["account"])] = keep
++            log.info("MeshCentral: two entries were the same account on the same server. Now there is one")
++            self.forget_mesh(drop)
++
+     def mesh_settings(self, sid):
+         return next((s for s in self.cfg["mesh"] if s["id"] == sid), None)
+ 
+@@ -207,10 +237,14 @@
+             elif isinstance(got, mesh.MeshError):
+                 self.message("Signing in did not work.", str(got))
+             else:
+-                self.mesh_signed_in(s, url, key, mark, *got)
++                self.mesh_signed_in(s or self.mesh_known(url, a["user"]), url, key, mark, *got)
+         go.set_sensitive(False)
+         self.bg(work, done, "Signing in to MeshCentral", failed=lambda e: (go.set_sensitive(True), self.message("Signing in did not work.", str(e))))
+ 
++    def mesh_known(self, url, user):
++        """The entry that is there already for this account, or None. It then gets the new sign-in, instead of standing in the list twice."""
++        return next((s for s in self.cfg["mesh"] if s["url"] == url and s.get("account", "").split("/")[-1] == user.strip().lower()), None)
++
+     def mesh_signed_in(self, s, url, key, mark, user, password, token):
+         """It worked: keep what is needed for the next time. token: whether the sign-in is one of our own and not the person's password."""
+         if s is None:
+@@ -284,6 +318,12 @@
+         if not self.ask(f"Remove {s['name']} from Virt Menu?", "The server and its computers stay as they are. The sign-in that Virt Menu got there stays valid until you delete it on the "
+                         "server's page, under My Account.", "Remove it", danger=True):
+             return
++        self.forget_mesh(s)
++        self.rebuild_tree()
++        self.go("meshes")
++
++    def forget_mesh(self, s):
++        """Take a server out of the settings, with its open screens, its connection and its sign-in."""
+         for n in [n for n in self.panes if n.startswith(f"mesh|{s['id']}|")]:
+             self.panes[n].shut()
+         server = self.mesh_servers.pop(s["id"], None)
+@@ -293,8 +333,6 @@
+         self.bg(lambda: keep_secret.forget("mesh:" + s["id"]))
+         self.cfg["mesh"].remove(s)
+         self.save()
+-        self.rebuild_tree()
+-        self.go("meshes")
+ 
+     # -- one computer --------------------------------------------------------
+ 

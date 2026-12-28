@@ -1,0 +1,529 @@
+diff --git a/data/vfio-bind b/data/vfio-bind
+index 81f65ef..da728cb 100755
+--- a/data/vfio-bind
++++ b/data/vfio-bind
+@@ -12,6 +12,21 @@ if [ "$1" = spare ]; then
+     done
+     exit 1
+ fi
++if [ "$1" = desktop ]; then
++    # This card belongs to Ubuntu while no VM has it. The kernel option vfio_pci.ids can still name it, and vfio-pci takes it by that number.
++    a=$2
++    p=/sys/bus/pci/devices/$a
++    v=/sys/bus/pci/drivers/vfio-pci
++    read -r o < "$p/driver_override"
++    [ "$o" = vfio-pci ] && exit 0               # a VM has it right now
++    read -r vendor < "$p/vendor"; read -r device < "$p/device"
++    [ -e "$v/remove_id" ] && echo "${vendor#0x} ${device#0x}" > "$v/remove_id" 2>/dev/null
++    if [ -e "$v/$a" ]; then
++        echo "$a" > "$v/unbind"
++        echo "$a" > /sys/bus/pci/drivers_probe
++    fi
++    exit 0
++fi
+ a=$1
+ p=/sys/bus/pci/devices/$a
+ # Some cards do not wake up from the deep sleep that Linux puts them into while no VM uses them.
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index cfad3c7..4db5f13 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -116,6 +116,8 @@ def log(msg):
+         os.makedirs(os.path.dirname(P(LOG)), exist_ok=True)
+         with open(P(LOG), "a", encoding="utf-8") as f:
+             f.write(line + "\n")
++            f.flush()
++            os.fsync(f.fileno())                # the desktop closes during a hand-over, and a card can freeze the computer. The last line has to be on the disk then
+     except OSError:
+         pass
+ 
+@@ -523,6 +525,8 @@ def idle_cards(plans, devs, reserved=None):
+         return []
+     kept = {a for p in [*plans.values(), load_reserved() if reserved is None else reserved] if p for a in in_place(p, devs)}
+     kept -= lent()
++    from . import hand_over
++    kept -= hand_over.ours(devs)                # the person lets Ubuntu use these between VMs
+     cards = [d for d in gpus(devs) if d.addr in kept]
+     left = [d for d in gpus(devs) if d.addr not in kept]
+     if not left and cards:                      # the VMs have every card between them, so one takes turns with Ubuntu
+@@ -1099,9 +1103,10 @@ def vm_advice(xml):
+ 
+ # ---------------------------------------------------- system files (root)
+ 
+-def udev_rules(addrs, devs):
++def udev_rules(addrs, devs, desktop=()):
+     """The rules that keep Ubuntu's drivers away from these cards from the start of the computer. They check the device's maker and number as well, because an
+     address can belong to something else after a card was moved.
++    desktop: devices that Ubuntu uses between VMs. Kernel options such as vfio_pci.ids may name them, so vfio-pci is made to forget them at every start.
+     Ubuntu always gets the last graphics card, also when another one was taken out since: vfio-bind looks for that at every start."""
+     cards = [a for a in addrs if devs[a].is_gpu]
+     lines = [
+@@ -1117,6 +1122,9 @@ def udev_rules(addrs, devs):
+         check = f'PROGRAM=="{BIND_HELPER} spare {" ".join(cards)}", ' if a in cards else ""
+         lines.append(f'KERNEL=="{a}", ATTR{{vendor}}=="0x{d.vendor}", ATTR{{device}}=="0x{d.device}", {check}'
+                      'ATTR{driver_override}="vfio-pci", ENV{VIRTMENU_VFIO}="1"')
++    # vfio-pci is loaded first, on purpose: only then its list of numbers is there, and what is taken off it stays off
++    lines += [f'KERNEL=="{a}", ATTR{{vendor}}=="0x{devs[a].vendor}", ATTR{{device}}=="0x{devs[a].device}", RUN{{builtin}}+="kmod load vfio-pci", '
++              f'RUN{{program}}+="{BIND_HELPER} desktop %k"' for a in sorted(desktop)]
+     lines += [
+         'ENV{VIRTMENU_VFIO}=="1", RUN{builtin}+="kmod load vfio-pci", '
+         f'RUN{{program}}+="{BIND_HELPER} %k"',
+@@ -1224,14 +1232,19 @@ def system_files(plans, devs, reserved=None):
+     if gone:
+         log(f"No longer there or replaced: {', '.join(sorted(gone))}")
+     dracut = os.path.exists(P("/usr/bin/dracut"))
++    from . import hand_over
++    desktop = hand_over.ours(devs)
++    rule = bool(idle or desktop)
+     files = {
+-        UDEV_RULE: (udev_rules(idle, devs) if idle else None, 0o644),
+-        DRACUT_CONF: (DRACUT_TEXT if idle and dracut else None, 0o644),
+-        INITRAMFS_HOOK: (INITRAMFS_TEXT if idle and not dracut else None, 0o755),
++        UDEV_RULE: (udev_rules(idle, devs, desktop) if rule else None, 0o644),
++        DRACUT_CONF: (DRACUT_TEXT if rule and dracut else None, 0o644),
++        INITRAMFS_HOOK: (INITRAMFS_TEXT if rule and not dracut else None, 0o755),
+     }
+     for a, (path, driver) in driverctl_saved().items():
+         if a in idle and driver != "vfio-pci":  # it would give the device to another driver later in the startup
+             files[path] = (None, 0o644)
++        elif a in desktop and driver == "vfio-pci":         # the other way round: it would keep the card from Ubuntu
++            files[path] = (None, 0o644)
+     if not plans and not idle:
+         files[GRUB_CFG] = (None, 0o644)
+     elif options := wanted_options(idle):
+@@ -1646,6 +1659,9 @@ def undo(uuid, conn):
+         if conn and (plan.get("window") or {}).get("link"):
+             link_network(conn, plans)
+         log(f"Removed passthrough from {plan['vm']}.")
++    from . import hand_over
++    if uuid == "all" and os.path.exists(P(hand_over.CHOICE)):
++        os.unlink(P(hand_over.CHOICE))          # no VM takes a card any more, so there is nothing to choose
+     reboot = _commit(plans, scan())
+     if uuid == "all" and load_reserved():
+         from . import intent
+@@ -1823,8 +1839,10 @@ def holders(nodes):
+ 
+ def close_programs(addrs):
+     """Get programs to let go of the hardware: wait first, then ask them to end, then end them. A card that is taken while in use can freeze the
+-    computer."""
+-    nodes = device_nodes(addrs)
++    computer.
++
++    Programs that play sound are left out: they let go by themselves when the sound card disappears, and the VM's own sound may need them."""
++    nodes = {n for n in device_nodes(addrs) if not n.startswith("/dev/snd/")}
+     for sig, patience in ((None, 12), (signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+         busy = holders(nodes)
+         for pid, name in busy.items():
+@@ -2005,12 +2023,12 @@ def left_alone(devs):
+     Nothing, when this start of the computer goes without the rule, or when Ubuntu would have no other card."""
+     if "virtmenu_off" in read("/proc/cmdline"):
+         return set()
+-    kept = set(re.findall(r'^KERNEL=="([0-9a-f:.]+)"', current_text(UDEV_RULE) or "", re.M))
++    kept = set(re.findall(r'^KERNEL=="([0-9a-f:.]+)".*driver_override', current_text(UDEV_RULE) or "", re.M))
+     return kept if any(d.addr not in kept for d in gpus(devs)) else set()
+ 
+ 
+-def detach(plan):
+-    """Take the plan's hardware from the host. Undoes itself on failure."""
++def detach(plan, xml=""):
++    """Take the plan's hardware from the host. Undoes itself on failure. xml: the VM's definition, for what has to be right before the desktop closes."""
+     uuid, addrs = plan["uuid"], plan["devices"]
+     if not addrs:                               # USB only: libvirt does that by itself
+         return
+@@ -2024,8 +2042,10 @@ def detach(plan):
+     devs = scan()                               # another VM may have given it back just now
+     # attach() gives everything back to the driver that is noted here. A card that Ubuntu leaves alone stays with vfio-pci instead, also when Ubuntu got hold
+     # of it once or has not been restarted since the setup. Otherwise the desktop would open it after this VM, and close at the next start.
+-    stay = left_alone(devs)
+-    state = dict(uuid=uuid, vm=plan["vm"], drivers={a: "vfio-pci" if a in stay else devs[a].driver for a in addrs},
++    from . import hand_over
++    stay, desktop = left_alone(devs), hand_over.ours(devs)
++    drivers = {a: hand_over.BACK if a in desktop and devs[a].driver == "vfio-pci" else "vfio-pci" if a in stay else devs[a].driver for a in addrs}
++    state = dict(uuid=uuid, vm=plan["vm"], drivers=drivers,
+                  modules=[], services=[])
+     save_state(uuid, state)
+     try:
+@@ -2038,6 +2058,15 @@ def detach(plan):
+             log("Nothing on the screen uses this card, so the desktop stays open.")
+         elif live_gpus:
+             log(why)
++            # Everything that can be known beforehand is looked at now, while nothing is lost yet
++            ok, wrong, _fix = iommu_state()
++            wrong = "" if ok else wrong
++            if xml:
++                wrong = wrong or hand_over.memory_missing(ET.fromstring(xml))
++            if wrong:
++                raise GpuError(f"The desktop was not closed, because {plan['vm']} could not start anyway: {wrong}")
++            hand_over.keep_sound(state, xml)
++            save_state(uuid, state)
+             close_desktop(state, uuid)
+             close_programs(addrs)
+             consoles(False)
+@@ -2112,6 +2141,7 @@ def attach(uuid):
+         return
+     with open(path, encoding="utf-8") as f:
+         state = json.load(f)
++    from . import hand_over
+     if any(drv not in ("", "vfio-pci") for drv in state["drivers"].values()):       # the rest stays free for the next VM
+         log(f"Returning hardware from {state['vm']} to Ubuntu.")
+ 
+@@ -2122,7 +2152,7 @@ def attach(uuid):
+             log(str(e))
+ 
+     for a, drv in state["drivers"].items():
+-        if drv == "vfio-pci":
++        if drv in ("vfio-pci", hand_over.BACK):
+             continue
+         base = f"/sys/bus/pci/devices/{a}"
+         attempt(sysfs, base + "/driver_override", "")
+@@ -2131,14 +2161,23 @@ def attach(uuid):
+     for m in reversed(state["modules"]):
+         run("modprobe", m)
+     for a, drv in state["drivers"].items():
+-        if drv not in ("", "vfio-pci") and current_driver(a) != drv:
++        if drv not in ("", "vfio-pci", hand_over.BACK) and current_driver(a) != drv:
+             run("modprobe", drv)                # a harmless no-op for built-in drivers
+             if current_driver(a) != drv:
+                 attempt(sysfs, "/sys/bus/pci/drivers_probe", a)
+-            if current_driver(a) != drv:
+-                log(f"{a} did not return to {drv}. Restart this computer if something is missing.")
++    # What Ubuntu should have now but does not. Virt Menu tries again by itself: with any driver that fits, and then as if the card was plugged in anew
++    back = [a for a, drv in state["drivers"].items() if drv == hand_over.BACK or drv not in ("", "vfio-pci") and current_driver(a) != drv]
++    lost = hand_over.give(back) if back else []
++    lost = hand_over.again(lost) if lost else []
++    if lost:
++        log(f"No driver of Ubuntu took back {', '.join(lost)}. Restart this computer to get it back. If that does not help, turn its power off for half a minute.")
++    elif mine := [a for a, drv in state["drivers"].items() if drv not in ("", "vfio-pci")]:
++        plugged = hand_over.shown(mine)
++        log("The hardware is back with Ubuntu." + (f" Plugged in: {', '.join(plugged)}." if plugged else ""))
+     consoles(True)
+     start_services(state)
++    if state.get("linger") is not None:         # the sound of the VM needed the account to stay on
++        run("loginctl", "disable-linger", str(state["linger"]))
+     os.unlink(path)
+ 
+ 
+@@ -2152,8 +2191,7 @@ def hook(argv, xml):
+     uuid = root.findtext("uuid", "")
+     owned = [a for a in map(_hostdev_addr, root.findall("devices/hostdev")) if a]
+     if op == ("prepare", "begin"):
+-        from . import bootlog, sound
+-        sound.ready(xml)
++        from . import bootlog
+         try:
+             bootlog.ready(root)
+         except OSError as e:                    # no reason to keep a VM from starting
+@@ -2166,9 +2204,26 @@ def hook(argv, xml):
+             card_reset.awake(owned)             # vfio-pci lets a card sleep as soon as its VM is off
+         return
+     card_reset.awake(owned)
++    try:
++        take(root, uuid, owned, xml)
++        # Only now: closing the desktop ends the PipeWire that the VM's sound goes to, and this waits for the new one
++        from . import sound
++        sound.ready(xml)
++    except Exception:
++        attach(uuid)                            # does nothing when nothing was taken
++        raise
++
++
++def take(root, uuid, owned, xml):
++    """The part of the hook that hands the hardware to a VM that starts. owned: what the VM gets by its definition."""
+     plan = load_plans().get(uuid)
+-    if plan is None:
+-        return
++    if plan is None or not plan["devices"]:     # perhaps it got a card in another program
++        from . import hand_over
++        lent_plan = hand_over.borrowed(uuid, root.findtext("name", ""), owned, scan())
++        if lent_plan:
++            detach(lent_plan, xml)
++        if plan is None or lent_plan and not plan.get("window"):
++            return
+     # A VM can be started without its card for once, see Host.start_once(). Only what it really gets now is taken from Ubuntu.
+     left_out = bool(plan["devices"]) and not set(plan["devices"]) & set(owned)
+     notes = [] if left_out else follow(plan, scan())[1]     # what is left out may just as well be gone from the computer
+@@ -2184,7 +2239,7 @@ def hook(argv, xml):
+     if plan.get("own_hook"):
+         log("Your own hook hands the hardware over.")
+     else:
+-        detach(plan)
++        detach(plan, xml)
+ 
+ 
+ def connect():
+@@ -2216,6 +2271,8 @@ USAGE = """usage: virtmenu-gpu COMMAND
+   drivers-get [VERSION]           download Fedora's virtio drivers for Windows, the newest without VERSION
+   drivers-look VM-UUID            say which of them a Windows VM has
+   drivers-put VM-UUID [VERSION]   put them into a Windows VM
++  monitors on|off ADDRESS
++                  on: this computer uses the card and its monitors while no VM has it. off: Ubuntu leaves it alone, for VMs
+   card-reset ADDRESS
+                   reset a card that no running VM uses, such as 0000:01:00.0
+   let-go ADDRESS,… [PID …]
+@@ -2396,6 +2453,9 @@ def main(argv):
+             from . import host_sound
+             host_sound.change(args[0])
+             print("READY")
++        elif cmd == "monitors" and len(args) == 2 and args[0] in ("on", "off") and ADDR_RE.match(args[1]):
++            from . import hand_over
++            print("REBOOT" if hand_over.switch(args[1], args[0] == "on") else "READY")
+         elif cmd == "awake" and args and args[0] in ("on", "off"):
+             print("REBOOT" if keep_awake(args[0] == "on") else "READY")
+         elif cmd == "card-reset" and args:
+diff --git a/virtmenu/hand_over.py b/virtmenu/hand_over.py
+new file mode 100644
+index 0000000..6c14894
+--- /dev/null
++++ b/virtmenu/hand_over.py
+@@ -0,0 +1,251 @@
++"""Graphics cards that this computer uses itself while no VM has them.
++
++By default Ubuntu leaves the card of a VM alone from the start of the computer (gpu.idle_cards()), so its monitors stay dark until a VM runs. The person can
++choose the other way for each card: Ubuntu drives its monitors like all others, the VM takes the card when it starts, and Ubuntu gets it back when the VM
++stops. That is the method known as single GPU passthrough, used for one card of several.
++
++GNOME opens every card and keeps it open until the session ends, so the desktop has to close for the hand-over and opens again on the cards that are left.
++gpu.detach() and gpu.attach() do the hand-over itself. This module keeps the choice, and brings a card back to Ubuntu's driver.
++"""
++import json
++import os
++import re
++
++from . import gpu
++from .gpu import GpuError, P, log, read
++
++CHOICE = "/etc/virtmenu/desktop-cards.json"     # {address of the card: {"ids": "maker:model", "name": …}}
++VFIO = "/sys/bus/pci/drivers/vfio-pci"
++BACK = "ubuntu"             # noted in place of a driver's name when Ubuntu may choose the driver for a device that vfio-pci has now
++# Drivers for the picture, the best first. A computer can have several that fit one card: NVIDIA's own and nouveau, for example. The kernel's module list
++# also names drivers that never show a desktop, such as nvidiafb, so only these count.
++PICTURE = ("nvidia", "nouveau", "amdgpu", "radeon", "xe", "i915")
++
++
++def chosen():
++    """The cards that this computer uses between VMs, as the person chose them."""
++    try:
++        return json.loads(read(CHOICE, "{}") or "{}")
++    except ValueError as e:
++        raise GpuError(f"{CHOICE} is damaged: {e}") from e
++
++
++def parts(devs, addr):
++    """The addresses of all parts of a card, such as its picture and its sound."""
++    card = devs[addr]
++    return sorted({addr, *(d.addr for d in gpu.companions(devs, card))})
++
++
++def ours(devs):
++    """All parts of the chosen cards. An address is only a slot, so a card counts only while the same model is still in it."""
++    out = set()
++    for a, was in chosen().items():
++        if a in devs and gpu.identity(devs[a])["ids"] == was.get("ids"):
++            out |= set(parts(devs, a))
++    return out
++
++
++def shown(addrs):
++    """The monitors that are plugged into these cards, as far as Ubuntu's driver runs them: ["DP-1", …]."""
++    devs = gpu.scan()
++    return [m for a in addrs if a in devs for m in devs[a].displays]
++
++
++def modules(dev):
++    """The kernel modules that can drive a device, without vfio-pci. For a graphics card the best one comes first."""
++    alias = read(dev.base + "/modalias")
++    code, out = gpu.run("modprobe", "-R", alias) if alias else (1, "")
++    found = [] if code else [m.strip().replace("-", "_") for m in out.splitlines()]
++    if dev.is_gpu:
++        return [m for m in PICTURE if m in found]
++    return [m for m in found if m != "vfio_pci"]
++
++
++def forbidden(module):
++    """The files that keep this module from loading by itself. People often add such a line for passthrough and forget it."""
++    out = []
++    for folder in ("/etc/modprobe.d", "/run/modprobe.d", "/usr/lib/modprobe.d"):
++        for name in sorted(os.listdir(P(folder))) if os.path.isdir(P(folder)) else []:
++            text = read(f"{folder}/{name}").replace("-", "_")
++            if name.endswith(".conf") and re.search(rf"(?m)^\s*(blacklist\s+{module}\s*$|install\s+{module}\s+/bin/(true|false))", text):
++                out.append(f"{folder}/{name}")
++    return out
++
++
++def give(addrs):
++    """Root: Ubuntu's own drivers get these devices now. Returns those that no driver took. Goes on after errors, because half a card is better than none.
++
++    vfio-pci can know a card's numbers from the kernel options (vfio_pci.ids=…). It would then take the card again at once, so it has to forget them first."""
++    devs = gpu.scan()
++
++    def attempt(path, value):
++        try:
++            gpu.sysfs(path, value)
++        except (GpuError, OSError) as e:
++            log(str(e))
++
++    here = [a for a in addrs if a in devs]
++    for a in here:
++        d = devs[a]
++        attempt(f"{d.base}/driver_override", "")
++        if os.path.isdir(P(VFIO)):
++            try:                                # an error only says that vfio-pci never knew the number, which is the usual case
++                gpu.sysfs(f"{VFIO}/remove_id", f"{d.vendor} {d.device}")
++            except (GpuError, OSError):
++                pass
++        if gpu.current_driver(a) == "vfio-pci":
++            attempt(f"{d.base}/driver/unbind", a)
++    # the graphics part first: the sound of an HDMI cable asks the picture's driver what is plugged in
++    for a in sorted(here, key=lambda a: not devs[a].is_gpu):
++        if gpu.current_driver(a):
++            continue
++        for m in modules(devs[a]):
++            gpu.run("modprobe", m)
++            if m == "nvidia":                   # without this part NVIDIA's driver runs, but Ubuntu sees no monitor
++                gpu.run("modprobe", "nvidia_drm")
++            if not gpu.current_driver(a):
++                attempt("/sys/bus/pci/drivers_probe", a)
++            if gpu.current_driver(a):
++                break
++        else:
++            attempt("/sys/bus/pci/drivers_probe", a)        # its driver may be a fixed part of the kernel, which has no module
++    # A part without any driver at all, such as a USB-C controller that Ubuntu doesn't know, was without one before as well
++    return [a for a in here if gpu.current_driver(a) in ("", "vfio-pci") and (devs[a].is_gpu or modules(devs[a]))]
++
++
++def again(addrs):
++    """Root: the last try for a card that no driver took back. The kernel forgets it and looks for it anew, as if it had just been plugged in."""
++    log(f"Looking for {', '.join(addrs)} again, as if the card had just been plugged in.")
++    for a in addrs:
++        try:
++            gpu.sysfs(f"/sys/bus/pci/devices/{a}/remove", "1")
++        except (GpuError, OSError) as e:
++            log(str(e))
++    try:
++        gpu.sysfs("/sys/bus/pci/rescan", "1")
++    except (GpuError, OSError) as e:
++        log(str(e))
++    return give(addrs) + [a for a in addrs if not os.path.exists(P(f"/sys/bus/pci/devices/{a}"))]
++
++
++def switch(addr, on):
++    """Root: let this computer use a card between VMs, or keep it for VMs alone again. Returns whether a restart is needed."""
++    devs = gpu.scan()
++    if addr not in devs or not devs[addr].is_gpu:
++        raise GpuError(f"There is no graphics card at {addr}.")
++    name, all_parts = devs[addr].name, parts(devs, addr)
++    choice = {a: v for a, v in chosen().items() if a != addr}
++    if on:
++        choice[addr] = gpu.identity(devs[addr])
++    before = gpu.current_text(CHOICE)
++    gpu.write(CHOICE, json.dumps(choice, indent=1) + "\n", 0o644)
++    plans = gpu.load_plans()
++    try:                                        # the start of the computer has to know it too, and these files follow from the choice above
++        gpu._commit(plans, devs, gpu.system_files(plans, devs))
++    except GpuError:
++        if before is None:
++            os.unlink(P(CHOICE))
++        else:
++            gpu.write(CHOICE, before, 0o644)
++        raise
++    return _to_ubuntu(name, all_parts) if on else _to_vms(name, all_parts, plans)
++
++
++def _to_ubuntu(name, addrs):
++    """The part of switch() that acts on the card now. A card that a VM uses comes when that VM stops."""
++    for pid, uuid, vm, cards in gpu.qemu_processes():
++        if cards & set(addrs):
++            _note(uuid, vm, addrs)
++            log(f"{vm or 'A VM'} (process {pid}) uses {name} now. This computer gets it when that VM shuts down.")
++            return False
++    missing = give(addrs)
++    devs = gpu.scan()
++    card = next(devs[a] for a in addrs if devs[a].is_gpu)
++    if card.addr in missing:
++        why = [f"{f} forbids {m}." for m in modules(card) for f in forbidden(m)]
++        raise GpuError(f"No driver of Ubuntu took {name}. " + (" ".join(why) or "Restart this computer. If its monitors stay dark then, create a debug report."))
++    log(f"This computer uses {name} now, with the driver {card.driver}. " + (f"Plugged in: {', '.join(card.displays)}." if card.displays else
++                                                                               "No monitor is plugged into it, or it needs a few seconds more."))
++    late = [f"{f} keeps {card.driver} from loading at the start of the computer, so after a restart the monitors stay dark. Take that line out." for f in forbidden(card.driver)]
++    for text in late:
++        log(text)
++    return False
++
++
++def _to_vms(name, addrs, plans):
++    """The other direction. The desktop is not closed for this: a restart does the same without losing work."""
++    devs = gpu.scan()
++    idle = set(gpu.idle_cards(plans, devs))
++    if not idle & set(addrs):
++        log(f"{name} stays with this computer, because no VM is set up for it or because it is the last card with a monitor.")
++        return False
++    if gpu.desktop_uses(devs, [a for a in addrs if devs[a].driver not in ("", "vfio-pci")] or addrs) and any(devs[a].driver not in ("", "vfio-pci") for a in addrs if devs[a].is_gpu):
++        log(f"The desktop uses {name} now. From the next restart on, Ubuntu leaves it alone.")
++        return True
++    for a in addrs:
++        if devs[a].driver != "vfio-pci":
++            gpu.bind_vfio(a)
++    log(f"Ubuntu leaves {name} alone now. It waits for a VM.")
++    return False
++
++
++def _note(uuid, vm, addrs):
++    """A VM has the card already. Note that Ubuntu gets it at the VM's end, in the place where attach() looks then."""
++    try:
++        with open(gpu.state_path(uuid), encoding="utf-8") as f:
++            state = json.load(f)
++    except (OSError, ValueError):
++        state = dict(uuid=uuid, vm=vm, drivers={}, modules=[], services=[])
++    for a in addrs:
++        if state["drivers"].get(a) in (None, "", "vfio-pci"):
++            state["drivers"][a] = BACK
++    gpu.save_state(uuid, state)
++
++
++def borrowed(uuid, vm, owned, devs):
++    """A plan for a VM that got its card in another program, such as virt-manager, while Ubuntu's driver runs that card. Without one, libvirt would pull the card
++    away from under the open desktop. None when there is nothing to hand over, or when the person has a hook of their own for it."""
++    live = [a for a in owned if a in devs and devs[a].is_gpu and devs[a].driver not in ("", "vfio-pci")]
++    if not live:
++        return None
++    from . import intent
++    if intent.hooks_for(vm or "\0", devs, owned):
++        return None
++    addrs, errors = gpu.expand(devs, [a for a in owned if a in devs])
++    if errors:
++        raise GpuError("\n".join(errors))
++    return dict(uuid=uuid, vm=vm, mode="switch", devices=addrs)
++
++
++def memory_missing(root):
++    """What to say when the VM can't get its memory, or "". A VM with real hardware needs all of it at once, and QEMU would only find that out after the desktop
++    has closed for nothing."""
++    unit = {"b": 1, "bytes": 1, "KB": 1000, "k": 1024, "KiB": 1024, "MB": 10**6, "M": 1 << 20, "MiB": 1 << 20, "GB": 10**9, "G": 1 << 30, "GiB": 1 << 30,
++            "TB": 10**12, "T": 1 << 40, "TiB": 1 << 40}
++    m, free = root.find("memory"), re.search(r"(?m)^MemAvailable:\s+(\d+) kB", read("/proc/meminfo"))
++    if m is None or not free or root.find("memoryBacking/hugepages") is not None:      # huge pages were set aside before and don't count as free
++        return ""
++    wants = int(m.text) * unit.get(m.get("unit", "KiB"), 1024)
++    has = int(free[1]) * 1024
++    return "" if wants <= has else (f"The VM needs {wants / (1 << 30):.1f} GiB of memory at once, and only {has / (1 << 30):.1f} GiB are free. Shut another VM down, or give this one less.")
++
++
++def keep_sound(state, xml):
++    """Root, before the desktop closes: a VM's sound can go to the PipeWire of the person at the desk, which ends some seconds after the desktop. "Lingering" keeps
++    it running without a desktop. It is noted, so that it ends with the VM, unless the person had it on already."""
++    from . import sound
++    uid = sound.who_hears(xml or "")
++    if uid is None:
++        return
++    name = gpu.run("id", "-nu", str(uid))[1]
++    if name and not os.path.exists(P(f"/var/lib/systemd/linger/{name}")) and not gpu.run("loginctl", "enable-linger", str(uid))[0]:
++        state["linger"] = uid
++
++
++def about(devs, plan_addrs):
++    """For the question before a start: (names of the cards that go, monitors that go dark, the card the desktop comes back on or None)."""
++    going = [devs[a] for a in plan_addrs if a in devs and devs[a].is_gpu]
++    left = [d for d in gpu.gpus(devs) if d.addr not in plan_addrs and d.driver not in ("", "vfio-pci")]
++    # the one with a monitor counts, because on another one nobody would see the login screen
++    left.sort(key=lambda d: (not d.displays, not d.integrated, d.addr))
++    return [d.name for d in going], [m for d in going for m in d.displays], left[0] if left else None

@@ -1,0 +1,584 @@
+--- a/README.md
++++ b/README.md
+@@ -624,6 +624,10 @@
+ - Below the list you read what matters about the chosen devices and what came of a click, for example that Ubuntu loses its keyboard, mouse or network.
+ - A stick or drive that is open in Ubuntu is ejected first, also when a VM gets it at its start. If files on it are open, Virt Menu names the program, and you can take the drive anyway, or start the VM without it.
+   Only a drive that Ubuntu itself runs from can't be added.
++- Before a VM gets a device, Virt Menu takes this computer's driver off that one device, and puts it back when you remove the device or the VM shuts down. Other devices with the
++  same driver keep it. *Add* and *Remove* can ask for your password for this, a VM's start and shutdown do not.
++- **Bluetooth** adapters can need more. After *Add*, Virt Menu asks whether Bluetooth works in the VM. *Unload it and add again* unloads the whole Bluetooth driver of this
++  computer, and does so from then on for this adapter. It stays loaded while another adapter here uses it. The file `/etc/virtmenu/usb-whole-driver` lists such adapters.
+ - A device that you unplug and plug in again goes back to Ubuntu. Press **Add** once more.
+ - Of two devices of exactly the same model, a VM's settings can't say which one is meant. Those can only be added while the VM runs, and only until it shuts down.
+ - A click on **USB devices** folds the list away, for all VMs.
+--- /dev/null
++++ b/tests/test_usb_driver.py
+@@ -0,0 +1,134 @@
++"""This computer's driver lets go of a USB device before a VM gets it, and comes back afterwards."""
++import os
++
++import pytest
++
++pytest.importorskip("libvirt")
++from virtmenu import gpu, usb, usb_driver  # noqa: E402
++
++INTEL = "8087:0032"
++
++
++@pytest.fixture
++def pc(tmp_path, monkeypatch):
++    """A made-up /sys with devices whose drivers come and go as the kernel's do. pc.calls has what was run."""
++    class Pc:
++        calls = []
++
++        def plug(self, port, ids, driver, dev=3):
++            base = tmp_path / "sys/bus/usb/devices" / port
++            base.mkdir(parents=True)
++            for name, text in zip(("idVendor", "idProduct", "busnum", "devnum"), (*ids.split(":"), "1", str(dev))):
++                (base / name).write_text(text)
++            for i in (0, 1):
++                (base / f"{port}:1.{i}").mkdir()
++                os.symlink(base / f"{port}:1.{i}", base.parent / f"{port}:1.{i}")       # the kernel lists the parts beside the devices as well
++            self.give(port, driver)
++
++        def give(self, port, driver):
++            """The driver takes a whole device, or with "" it is let go of."""
++            for part in (tmp_path / "sys/bus/usb/devices" / port).glob("*:*"):
++                if os.path.lexists(part / "driver"):
++                    os.unlink(tmp_path / "sys/bus/usb/drivers" / os.path.basename(os.readlink(part / "driver")) / part.name)
++                    os.unlink(part / "driver")
++                if driver:
++                    folder = tmp_path / "sys/bus/usb/drivers" / driver
++                    folder.mkdir(parents=True, exist_ok=True)
++                    os.symlink(folder, part / "driver")
++                    os.symlink(part, folder / part.name)
++
++        def run(self, *cmd, **_k):
++            if cmd[0] == "sh":                  # sh -c SCRIPT sh PART FILE
++                self.calls.append((cmd[4], os.path.relpath(cmd[5], tmp_path / "sys/bus/usb")))
++                if cmd[5].endswith("unbind"):
++                    self.give(cmd[4].partition(":")[0], "")
++            else:
++                self.calls.append(cmd)
++                for port in [p.name for p in (tmp_path / "sys/bus/usb/devices").iterdir() if ":" not in p.name] if "-r" in cmd else ():
++                    if cmd[-1] in usb_driver.ours(port).values():
++                        self.give(port, "")
++            return 0, ""
++    got = Pc()
++    got.calls = []
++    monkeypatch.setattr(gpu, "ROOT", str(tmp_path))
++    monkeypatch.setattr(gpu, "run", got.run)
++    monkeypatch.setattr(gpu, "log", lambda _t: None)
++    monkeypatch.setattr(usb_driver, "SETTLE", 0)
++    got.path = tmp_path
++    return got
++
++
++def test_only_the_one_device_loses_its_driver(pc):
++    pc.plug("1-9", INTEL, "btusb")
++    pc.plug("1-2", "0a12:0001", "btusb")
++    usb_driver.take(["1-9"])
++    assert pc.calls == [("1-9:1.0", "drivers/btusb/unbind")]        # which freed the other part, too
++    assert not usb_driver.ours("1-9") and usb_driver.ours("1-2") and usb_driver.waits("1-9") and not usb_driver.waits("1-2")
++    pc.calls.clear()
++    usb_driver.give_back()
++    assert pc.calls == [("1-9:1.0", "drivers_probe"), ("1-9:1.1", "drivers_probe")] and not usb_driver.waits("1-9")
++
++
++def test_a_driver_that_the_person_turned_off_stays_off(pc):
++    pc.plug("1-9", INTEL, "")
++    usb_driver.take(["1-9"])
++    usb_driver.give_back()
++    assert not pc.calls
++
++
++def test_nothing_comes_back_while_a_vm_has_the_device(pc):
++    """That also holds for a VM that is still booting: no system in it has set the device up, so only QEMU's open file tells."""
++    pc.plug("1-9", INTEL, "btusb")
++    usb_driver.take(["1-9"])
++    pc.calls.clear()
++    pc.give("1-9", "usbfs")
++    usb_driver.give_back()
++    pc.give("1-9", "")
++    qemu = pc.path / "proc/77"
++    (qemu / "fd").mkdir(parents=True)
++    (qemu / "comm").write_text("qemu-system-x86\n")
++    os.symlink("/dev/bus/usb/001/003", qemu / "fd/9")
++    usb_driver.give_back()
++    assert not pc.calls and usb_driver.waits("1-9")
++    os.unlink(qemu / "fd/9")
++    usb_driver.give_back()
++    assert pc.calls and not usb_driver.taken()
++
++
++def test_the_whole_driver_goes_only_when_nothing_else_needs_it(pc):
++    pc.plug("1-9", INTEL, "btusb")
++    usb_driver.whole(INTEL)
++    usb_driver.take(["1-9"])
++    assert pc.calls == [("modprobe", "-r", "btusb")]
++    pc.calls.clear()
++    usb_driver.give_back()
++    assert pc.calls[0] == ("modprobe", "btusb")
++    pc.calls.clear()
++    pc.give("1-9", "btusb")
++    pc.plug("1-2", "0a12:0001", "btusb")
++    usb_driver.take(["1-9"])
++    assert pc.calls == [("1-9:1.0", "drivers/btusb/unbind")]
++
++
++HOST = type("Host", (), dict(local=True))()
++ADAPTER = dict(vendor="8087", product="0032", name="Adapter", port="1-9", kinds=["Bluetooth"], on=True)
++
++
++def test_without_the_password_only_bluetooth_stays_here(pc, monkeypatch):
++    pc.plug("1-9", INTEL, "btusb")
++
++    def cancelled(*_a):
++        raise usb.UsbError("The password was not entered.")
++    monkeypatch.setattr(usb, "as_root", cancelled)
++    with pytest.raises(usb.UsbError, match="does not work in the VM. The password"):
++        usb.free_driver(HOST, ADAPTER)
++    assert "was not taken off" in usb.free_driver(HOST, dict(ADAPTER, kinds=["sound"]))
++    assert usb.driver_back(HOST, ADAPTER) == ""         # the driver is where it was, so nobody is asked
++
++
++def test_only_an_adapter_that_was_just_added_is_asked_about(pc):
++    ask = lambda **k: usb.second_try(HOST, [dict(ADAPTER, **k)], ["Adapter"])
++    assert ask() and not ask(kinds=["sound"]) and not ask(on=False)
++    assert not usb.second_try(HOST, [ADAPTER], []) and not usb.second_try(HOST, [ADAPTER], ["Adapter"], [INTEL])
++    usb_driver.whole(INTEL)
++    assert not ask()
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -2256,11 +2256,23 @@
+         disk_use.passed(uuid, off=True)
+     else:
+         disk_use.gate(root)                     # first of all, before anything changes. It raises GpuError, and then libvirt does not start the VM
++    from . import usb_driver
+     try:
+         hand_over(op, xml, root, uuid, card_reset)
++        if op == ("prepare", "begin"):          # last, so that nothing can fail after it and leave this computer without its keyboard
++            try:
++                usb_driver.for_vm(root)
++            except Exception as e:              # QEMU then takes the devices by itself, as it does without us
++                log(f"The USB drivers were not taken off first: {e}")
+     except BaseException:
+         disk_use.passed(uuid, off=True)
+         raise
++    finally:
++        if op == ("release", "end"):            # also for what was added while the VM ran, which is not in this XML
++            try:
++                usb_driver.give_back()
++            except OSError as e:
++                log(f"The USB drivers were not put back: {e}")
+     if op == ("prepare", "begin"):
+         disk_use.passed(uuid)
+ 
+@@ -2331,6 +2343,10 @@
+                   mouse and keyboard, or take it out
+   share-port on|off [port]
+                   open or close port 24800, or another one, in this computer's firewall, for Deskflow and Barrier
++  usb-take PORT [whole], usb-back
++                  take this computer's driver off the USB device in a port, such as
++                  1-9, before a VM gets it; "whole" unloads the driver, now and in
++                  future. usb-back puts back what no VM has any more
+   drivers-get [VERSION]           download Fedora's virtio drivers for Windows, the newest without VERSION
+   drivers-look VM-UUID            say which of them a Windows VM has
+   drivers-put VM-UUID [VERSION]   put them into a Windows VM
+@@ -2445,6 +2461,18 @@
+         elif cmd == "share-port" and args and args[0] in ("on", "off") and all(re.fullmatch(r"\d{4,5}", a) and 1024 <= int(a) <= 65535 for a in args[1:]):
+             share_port(args[0] == "on", *map(int, args[1:2]))
+             print("READY")
++        elif cmd == "usb-take" and args and args[1:] in ([], ["whole"]):
++            from . import usb_driver
++            if not usb_driver.PORT.fullmatch(args[0]):
++                raise GpuError("This is not a USB port.")
++            if args[1:]:
++                usb_driver.whole(usb_driver.model(args[0]))
++            usb_driver.take([args[0]])
++            print("READY")
++        elif cmd == "usb-back" and not args:
++            from . import usb_driver
++            usb_driver.give_back()
++            print("READY")
+         elif cmd == "wheel" and args in (["on"], ["off"]):
+             wheel(args[0] == "on")
+             print("READY")
+--- a/virtmenu/usb.py
++++ b/virtmenu/usb.py
+@@ -14,7 +14,7 @@
+ 
+ import libvirt
+ 
+-from . import debug, gpu
++from . import debug, gpu, usb_driver
+ from .distro import HOST
+ 
+ ROOT = "/sys/bus/usb/devices"
+@@ -497,19 +497,25 @@
+     return next((r for r in look(host, uuid) if key(r) == key(wanted)), None)
+ 
+ 
+-def add(host, uuid, wanted, force=False):
++def add(host, uuid, wanted, force=False, whole=False):
+     """Give the VM a device: at once when it runs, and at every start from now on. Whoever uses it now, Ubuntu or another VM, loses it.
+ 
+     wanted: the row that the person saw. If a VM has begun to use the device since then, nothing happens, because they were not told.
+     force: take a drive also when Ubuntu cannot eject it. Without it, Held is raised then.
++    whole: unload the whole driver of this computer for it, also when the VM has the device already but it does not work there.
+     Returns what else the person should know, or ""."""
+     r = fresh(host, uuid, wanted)
+     if r is None or not r["here"]:
+         raise UsbError("It is not plugged in any more.")
+     if r["has"]:
+-        return ""
++        if not whole:
++            return ""
++        let_go_of(host.dom(uuid), r)
++        as_root("usb-back")                     # so that its driver is known and can be taken away as a whole
++        r = dict(r, has=False)
+     if why := stays(r):
+         raise UsbError(why)
++    said = ""
+     if r["on"] and user(r) and user(r) != user(wanted):
+         raise UsbError(f"{user(r)} began to use it in the meantime. Press Add again to take it from there.")
+     if r["on"]:                                 # a VM that is off gets it later: see before_start()
+@@ -517,15 +523,17 @@
+         clear_shells(host, uuid, r)
+         back = take_from_vm(host, r)
+         try:
++            said = free_driver(host, r, whole)
+             host.refuse_plugging(uuid, element(r, True))        # the drive in it can still be in a VM that has the whole controller
+             host.dom(uuid).attachDeviceFlags(element(r, True), libvirt.VIR_DOMAIN_AFFECT_LIVE)
+-        except (libvirt.libvirtError, *not_allowed()) as e:
++        except (libvirt.libvirtError, UsbError, *not_allowed()) as e:
++            driver_back(host, r)
+             for dom, xml in back:               # it did not come here, so the other VM should not lose it either
+                 try:
+                     dom.attachDeviceFlags(xml, libvirt.VIR_DOMAIN_AFFECT_LIVE)
+                 except libvirt.libvirtError as again:
+                     debug.log.warning("USB device not given back to %s: %s", dom.name(), again)
+-            if isinstance(e, not_allowed()):
++            if isinstance(e, (UsbError, *not_allowed())):
+                 raise UsbError(str(e)) from e
+             if not no_ports(e) or r["twin"]:
+                 who = programs([node(r)]) if host.local else []
+@@ -542,7 +550,57 @@
+             raise UsbError(f"The VM has it now, but does not get it by itself at the next start. {e}" if r["on"] else refused(e)) from e
+     # QEMU takes a device from the drivers of Ubuntu, but a program that speaks to the device itself keeps it, and QEMU does not say so
+     who = programs([node(r)]) if r["on"] and host.local else []
+-    return f"{listed(who)} in {HOST} still has {r['name']} open. If it does not work in the VM, close that program, then remove the device and add it again." if who else ""
++    return said or (f"{listed(who)} in {HOST} still has {r['name']} open. If it does not work in the VM, close that program, then remove the device and add it again." if who else "")
++
++
++def as_root(*args):
++    """Run virtmenu-gpu as root, which asks for the password. Raises UsbError when it did not work or when the person cancelled."""
++    try:
++        p = subprocess.run([*([] if os.geteuid() == 0 else ["pkexec"]), gpu.TOOL, *args], capture_output=True, text=True, timeout=300)
++    except OSError as e:
++        raise UsbError(str(e)) from e
++    if p.returncode in (126, 127):              # pkexec's own: cancelled, or not allowed
++        raise UsbError("The password was not entered.")
++    if p.returncode:
++        raise UsbError(p.stderr.strip().removeprefix("virtmenu: ") or "It did not work.")
++
++
++def free_driver(host, r, whole=False):
++    """Take this computer's driver off a device before a VM gets it, see usb_driver.py. Returns what to tell the person, or "".
++
++    When a VM starts with the device, libvirt's hook does this, without a password. Most devices also work when only QEMU takes them, so the person
++    gets them without the password as well. Bluetooth adapters are known not to."""
++    if not host.local or not usb_driver.ours(r["port"]):
++        return ""
++    try:
++        as_root("usb-take", r["port"], *(["whole"] if whole else []))
++    except UsbError as e:
++        if whole or "Bluetooth" in r["kinds"]:
++            raise UsbError(f"{HOST}'s driver has to let go of it first, or it does not work in the VM. {e}") from e
++        return f"{HOST}'s driver was not taken off {r['name']} first. If it does not work in the VM, remove it and add it again. {e}"
++    return ""
++
++
++def driver_back(host, r):
++    """Put the driver back after a device came back from a VM. Returns what to tell the person when that did not work, or ""."""
++    if not (host.local and r["port"] and usb_driver.waits(r["port"])):
++        return ""
++    try:
++        as_root("usb-back")
++    except UsbError as e:
++        return f"{HOST} can't use {r['name']} yet. Plug it in again, restart this computer, or run: sudo virtmenu-gpu usb-back. {e}"
++    return ""
++
++
++def second_try(host, rows, went, fine=()):
++    """After Bluetooth adapters were added: (their rows, the question whether they work). None when there is nothing to ask. Only the person can see
++    whether Bluetooth is on inside the VM. fine: the models, vendor:product, for which they said so before."""
++    mine = [r for r in rows if r["name"] in went and r["on"] and "Bluetooth" in r["kinds"] and not {f"{r['vendor']}:{r['product']}"} & {*fine} and
++            not usb_driver.is_whole(f"{r['vendor']}:{r['product']}")] if host.local else []
++    if not mine:
++        return None
++    return mine, (f"Does Bluetooth work in the VM now? If it stays off there, Virt Menu can unload {HOST}'s whole Bluetooth driver and add the adapter again. "
++                  "It then does so every time.")
+ 
+ 
+ def not_allowed():
+@@ -600,22 +658,28 @@
+ 
+ 
+ def remove(host, uuid, wanted):
+-    """Take a device out of the VM and out of its settings. Ubuntu has it again when this returns."""
++    """Take a device out of the VM and out of its settings. Ubuntu has it again when this returns. Returns what else the person should know, or ""."""
+     dom = host.dom(uuid)
+     r = fresh(host, uuid, wanted) or wanted
+-    if dom.isActive():
+-        mine = lambda e: fits(e, r) if r["here"] else e[:2] == (r["vendor"], r["product"])
+-        for e in [e for e in entries(ET.fromstring(dom.XMLDesc(0))) if mine(e)]:
+-            dom.detachDeviceFlags(ET.tostring(e[4], encoding="unicode"), libvirt.VIR_DOMAIN_AFFECT_LIVE)
+-        for _ in range(50):                     # the VM lets go a moment later
+-            if not dom.isActive() or not any(mine(e) for e in entries(ET.fromstring(dom.XMLDesc(0)))):
+-                break
+-            time.sleep(0.1)
+-        else:
+-            raise UsbError("The VM has not let go of it yet. Eject it inside the VM, then try again.")
++    let_go_of(dom, r)
+     for e in entries(ET.fromstring(dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))):
+         if fits(e, r):
+             dom.detachDeviceFlags(ET.tostring(e[4], encoding="unicode"), libvirt.VIR_DOMAIN_AFFECT_CONFIG)
++    return driver_back(host, r)
++
++
++def let_go_of(dom, r):
++    """Have the running VM give up a device, and wait until it has. Its settings stay."""
++    if not dom.isActive():
++        return
++    mine = lambda e: fits(e, r) if r["here"] else e[:2] == (r["vendor"], r["product"])
++    for e in [e for e in entries(ET.fromstring(dom.XMLDesc(0))) if mine(e)]:
++        dom.detachDeviceFlags(ET.tostring(e[4], encoding="unicode"), libvirt.VIR_DOMAIN_AFFECT_LIVE)
++    for _ in range(50):                         # the VM lets go a moment later
++        if not dom.isActive() or not any(mine(e) for e in entries(ET.fromstring(dom.XMLDesc(0)))):
++            return
++        time.sleep(0.1)
++    raise UsbError("The VM has not let go of it yet. Eject it inside the VM, then try again.")
+ 
+ 
+ def each(fn, host, uuid, rows, **more):
+--- /dev/null
++++ b/virtmenu/usb_driver.py
+@@ -0,0 +1,167 @@
++"""Takes this computer's driver off a USB device before a VM gets it, and puts it back when the VM no longer has the device. The changing part runs as root.
++
++QEMU can do this itself, in the very moment in which it takes the device. That is too late for some: an Intel AX210 Bluetooth adapter reached the VM, but
++never answered the VM's first question ("Reading Intel version command failed"), and Bluetooth stayed off there. It worked when this computer's driver had
++been gone for a while before. So the driver goes first here, and the device gets time to come to rest.
++
++It is done for the one device, not for the driver, because one driver often serves several devices: the same one has the keyboard and the mouse.
++Only for a device where that is not enough can the whole driver be unloaded, see WHOLE.
++
++Whatever was taken is written down in TAKEN, and only that is put back. A driver that the person turned off on their own stays off."""
++import contextlib
++import fcntl
++import glob
++import json
++import os
++import re
++import time
++
++from . import gpu
++
++USB = "/sys/bus/usb/devices"
++TAKEN = "/run/virtmenu-usb/drivers"             # {part of a device, such as 1-9:1.0: its driver}, and under "" the drivers that were unloaded
++WHOLE = "/etc/virtmenu/usb-whole-driver"        # the models, vendor:product, for which the whole driver is unloaded. One in a line, and the person may edit it
++SETTLE = 2                                      # seconds for a device to come to rest before a VM talks to it
++PORT = re.compile(r"\d+-\d+(\.\d+)*")           # where a device is plugged in, as the kernel writes it: bus 1, port 9 is 1-9
++
++
++def _text(path):
++    try:
++        with open(path, encoding="utf-8", errors="replace") as f:
++            return f.read().strip()
++    except OSError:                             # it is not there, or was pulled out this moment
++        return ""
++
++
++def _driver(part):
++    """The driver that has this part of a device, or "". While a VM has the device, that is usbfs."""
++    link = gpu.P(f"{USB}/{part}/driver")
++    return os.path.basename(os.path.realpath(link)) if os.path.exists(link) else ""
++
++
++def parts(port):
++    """The parts of the device in a port, each of which has a driver of its own: a headset is sound and buttons, for example."""
++    return sorted(os.path.basename(p) for p in glob.glob(gpu.P(f"{USB}/{port}/{port}:*")))
++
++
++def ours(port):
++    """{part: driver} for what drivers of this computer have of a device now."""
++    return {p: d for p in parts(port) if (d := _driver(p)) and d != "usbfs"}
++
++
++def model(port):
++    return f"{_text(gpu.P(f'{USB}/{port}/idVendor'))}:{_text(gpu.P(f'{USB}/{port}/idProduct'))}"
++
++
++def in_a_vm(port):
++    """Whether a VM has the device in this port. Its driver is usbfs then, but only once the system in the VM has set the device up. Until then, for
++    example while the VM's BIOS runs, the only sign is that QEMU has it open, and only root can see that."""
++    if any(_driver(p) == "usbfs" for p in parts(port)):
++        return True
++    bus, dev = (int(_text(gpu.P(f"{USB}/{port}/{n}")) or 0) for n in ("busnum", "devnum"))
++    for fd in glob.glob(gpu.P("/proc/[0-9]*/fd/*")):
++        try:
++            if os.readlink(fd) == f"/dev/bus/usb/{bus:03d}/{dev:03d}" and _text(os.path.dirname(os.path.dirname(fd)) + "/comm").startswith("qemu"):
++                return True
++        except OSError:                         # it was closed this moment, or it is somebody else's
++            pass
++    return False
++
++
++def taken():
++    """What is written down in TAKEN. Everybody may read it."""
++    try:
++        return json.loads(_text(gpu.P(TAKEN)) or "{}")
++    except ValueError:
++        return {}
++
++
++def waits(port):
++    """Whether the device in this port has parts without a driver because of us. Works without root."""
++    return any(p.partition(":")[0] == port and not _driver(p) for p in taken() if p) and bool(parts(port))
++
++
++def is_whole(vendor_product):
++    """Whether the whole driver goes for this model."""
++    return vendor_product in _text(gpu.P(WHOLE)).split()
++
++
++@contextlib.contextmanager
++def _notes():
++    """Root: TAKEN, to change it. Several VMs can start or stop at once, so one waits for the other."""
++    os.makedirs(gpu.P(os.path.dirname(TAKEN)), exist_ok=True)
++    with open(gpu.P(TAKEN + ".lock"), "w", encoding="utf-8") as lock:
++        fcntl.flock(lock, fcntl.LOCK_EX)
++        notes = taken()
++        try:
++            yield notes
++        finally:
++            new = gpu.P(TAKEN + ".new")
++            with open(new, "w", encoding="utf-8") as f:
++                json.dump(notes, f)
++            os.chmod(new, 0o644)
++            os.replace(new, gpu.P(TAKEN))
++
++
++def take(ports):
++    """Root: take the drivers off the devices in these ports. Ends when the devices have come to rest."""
++    with _notes() as notes:
++        had = {p: d for port in ports for p, d in ours(port).items()}
++        if not had:
++            return
++        notes.update(had)                       # first of all, so that it is known also when something goes wrong halfway
++        for driver in sorted({had[p] for p in had if is_whole(model(p.partition(":")[0]))}):
++            # Not while the driver still has a device that stays here
++            if {os.path.basename(p) for p in glob.glob(gpu.P(f"/sys/bus/usb/drivers/{driver}/*:*"))} <= set(had):
++                code, said = gpu.run("modprobe", "-r", driver)
++                if code:
++                    gpu.log(f"The driver {driver} could not be unloaded: {said}")
++                else:
++                    notes[""] = sorted({*notes.get("", []), driver})
++            else:
++                gpu.log(f"The driver {driver} stays loaded, because another device here needs it.")
++        for p, d in had.items():
++            if _driver(p) == d:                 # letting go of one part often frees the others, too
++                gpu.run("sh", "-c", 'echo "$1" > "$2"', "sh", p, gpu.P(f"/sys/bus/usb/drivers/{d}/unbind"), timeout=20)
++        gpu.log("USB drivers taken off: " + ", ".join(f"{p} {d}" for p, d in had.items()))
++    time.sleep(SETTLE)
++
++
++def give_back():
++    """Root: put the drivers back on every device that no VM has any more."""
++    with _notes() as notes:
++        back = {}
++        for port in sorted({p.partition(":")[0] for p in notes if p}):
++            if not in_a_vm(port):
++                back.update({p: notes.pop(p) for p in list(notes) if p.partition(":")[0] == port})
++        # An unloaded driver stays away while a VM still has a device of it
++        for driver in [d for d in notes.get("", []) if d not in [v for k, v in notes.items() if k]]:
++            code, said = gpu.run("modprobe", driver)
++            if code:
++                gpu.log(f"The driver {driver} did not come back: {said}")
++            notes[""].remove(driver)
++        if not notes.get(""):
++            notes.pop("", None)
++        for p, d in back.items():
++            # A device that was pulled out and plugged in again got its driver by itself
++            if os.path.isdir(gpu.P(f"{USB}/{p}")) and not _driver(p):
++                gpu.run("sh", "-c", 'echo "$1" > "$2"', "sh", p, gpu.P("/sys/bus/usb/drivers_probe"), timeout=20)
++        if back:
++            gpu.log("USB drivers put back: " + ", ".join(f"{p} {_driver(p) or 'none'}" for p in back))
++
++
++def for_vm(root):
++    """Root, from libvirt's hook: take the drivers off everything that a VM gets as it starts. root: the VM's XML."""
++    from . import usb                           # needs libvirt, which this file does without
++    wanted = usb.entries(root)
++    if wanted:
++        take([d["port"] for d in usb.plugged() if any(usb.fits(e, d) for e in wanted)])
++
++
++def whole(vendor_product):
++    """Root: from now on, unload the whole driver for this model."""
++    if not is_whole(vendor_product):
++        os.makedirs(gpu.P(os.path.dirname(WHOLE)), exist_ok=True)
++        with open(gpu.P(WHOLE), "a", encoding="utf-8") as f:
++            f.write(vendor_product + "\n")
++        os.chmod(gpu.P(WHOLE), 0o644)
+--- a/virtmenu/usb_panel.py
++++ b/virtmenu/usb_panel.py
+@@ -183,6 +183,7 @@
+         self.words.set_text("\n".join(filter(None, (self.result, asks["text"]))) if asks else self.result or usb.advice(rows) or HINT)
+         if asks:
+             self.yes.set_label(asks["yes"])
++            self.no.set_label(asks["no"])
+         self.answers.set_visible(bool(asks))
+ 
+     # -- the buttons ------------------------------------------------------
+@@ -196,9 +197,9 @@
+         elif rows:
+             self.give(rows)
+ 
+-    def ask(self, rows, text, yes, **more):
++    def ask(self, rows, text, yes, no="Cancel", **more):
+         """Put a question below the list. rows: what goes to the VM after a yes. more: for usb.add() then."""
+-        self.asked = dict(rows=rows, text=text, yes=yes, more=more)
++        self.asked = dict(rows=rows, text=text, yes=yes, no=no, more=more)
+         self.dress()
+ 
+     def agreed(self):
+@@ -208,6 +209,11 @@
+             self.give(asks["rows"], **asks["more"])
+ 
+     def never_mind(self):
++        """The other button. After "Does Bluetooth work" it means yes, and then nobody has to answer that again for this adapter."""
++        if self.asked and self.asked["more"].get("whole"):
++            fine = self.app.cfg.setdefault("usb_fine", [])
++            fine += [m for r in self.asked["rows"] if (m := f"{r['vendor']}:{r['product']}") not in fine]
++            self.app.save()
+         self.asked = None
+         self.dress()
+ 
+@@ -229,11 +235,13 @@
+         self.result = f"{doing} {usb.listed([r['name'] for r in rows])}…"
+         self.dress()
+ 
+-        def over(result, held=()):
++        def over(result, held=(), went=()):
+             self.working, self.result = False, result
+             self.dress()
+             if held:                            # drives with open files: the person decides whether they are taken all the same
+                 self.ask([r for r, _why in held], *usb.held_question(held), force=True)
++            elif fn is usb.add and (more_to_do := usb.second_try(host, rows, went, self.app.cfg.get("usb_fine", ()))):
++                self.ask(*more_to_do, "Unload it and add again", "It works", whole=True)
+             self.look()
+             self.app.poll()                     # the VM's hardware is listed beside the screen, too
+-        self.app.bg(lambda: usb.each(fn, host, self.uuid, rows, **more), lambda got: over(usb.outcome(done, *got), got[2]), failed=lambda e: over(str(e)))
++        self.app.bg(lambda: usb.each(fn, host, self.uuid, rows, **more), lambda got: over(usb.outcome(done, *got), got[2], got[0]), failed=lambda e: over(str(e)))

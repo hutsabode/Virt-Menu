@@ -1,0 +1,87 @@
+--- a/tests/test_share.py	2026-12-26 19:47:23.812636242 +0000
++++ b/tests/test_share.py	2026-12-26 19:48:44.812429386 +0000
+@@ -736,3 +736,22 @@
+     assert s.key(97, True, 0, keys) == 126 and s.key(97, False, 0, {}) == 126, "it comes up as what it went down"
+     assert s.key(56, True, 0, keys) is None and s.key(56, False, 0, keys) is None
+     assert s.key(100, True, 0xef7e, keys) == 100 and s.key(30, True, 0, keys) == 30 and s.key(30, False, 0, keys) == 30
++
++
++def test_what_is_dragged_on_this_computer_does_not_leave_it(agent, monkeypatch):
++    from types import SimpleNamespace as Some
++
++    from virtmenu import share_agent
++    Gdk = share_agent.Gdk
++    now = {"place": (None, 1910, 500, Gdk.ModifierType.BUTTON1_MASK)}
++    root = Some(get_device_position=lambda _m: now["place"])
++    display = Some(get_default_seat=lambda: Some(get_pointer=lambda: None), get_default_screen=lambda: Some(get_root_window=lambda: root))
++    monkeypatch.setattr(Gdk.Display, "get_default", staticmethod(lambda: display))
++    agent.capture.hit = 1919, 500
++    agent.on_entered("right", 0.5)
++    assert agent.inside is None and agent.capture.released == ("right", 0.5)
++    now["place"] = None, 300, 500, Gdk.ModifierType.BUTTON1_MASK           # the X server saw the mouse last elsewhere, so its button is old
++    assert not agent.dragging()
++    now["place"] = None, 1910, 500, Gdk.ModifierType.LOCK_MASK
++    agent.on_entered("right", 0.5)
++    assert agent.inside.uuid == "a"
+--- a/virtmenu/share_agent.py	2026-12-26 19:47:23.812887510 +0000
++++ b/virtmenu/share_agent.py	2026-12-26 19:47:23.856278238 +0000
+@@ -269,7 +269,7 @@
+         """The pointer went out where a VM's monitor stands. No delay and no double tap here, whatever is chosen for the grid: these monitors are to be like those of
+         this computer, and between those nobody has to wait."""
+         there = self.on_desk()
+-        to = None if self.home else self.desk.beside(side, x, y, there)
++        to = None if self.home or self.dragging() else self.desk.beside(side, x, y, there)
+         self.way, self.back, self.by_desk = (side, 0.5), self.desk.home(x, y), True
+         if not to:
+             self.capture.release(at=self.back)
+@@ -381,7 +381,7 @@
+         """The pointer pushed against an edge of this computer's screens. If a screen stands there, it gets the mouse, at the same height.
+         Otherwise the desktop gets it back at once. side: which edge. along: how far along it, from 0 to 1."""
+         guest = share.neighbour(self.spots(), share.HERE, side)
+-        if not guest or self.home:
++        if not guest or self.home or self.dragging():
+             self.capture.release(side, along)
+             return
+         if not self.may_cross(side):
+@@ -390,6 +390,22 @@
+         self.way, self.by_desk = (side, along), False
+         self.enter(guest, share.OPPOSITE[side], along)
+ 
++    NEARBY = 60                                 # pixels. The X server hears of a fast pointer a moment later than the edge does
++
++    def dragging(self):
++        """Whether a mouse button is down on this computer while the pointer hits the edge. GNOME gives us the mouse all the same. Then the button would come up on the
++        other screen, and the window here, or the VM in full screen, would go on dragging. So the pointer stays, like it does on a VM's screen.
++
++        GNOME does not tell us the buttons. The X server knows them for its windows, and Virt Menu's window is one. When its pointer is not where the edge was hit, the
++        mouse is over some other window, and what the X server says is old. A drag there is not noticed."""
++        display = Gdk.Display.get_default()
++        if not display or not self.capture.hit:
++            return False
++        mouse = display.get_default_seat().get_pointer()
++        _w, x, y, mask = display.get_default_screen().get_root_window().get_device_position(mouse)
++        down = mask & (Gdk.ModifierType.BUTTON1_MASK | Gdk.ModifierType.BUTTON2_MASK | Gdk.ModifierType.BUTTON3_MASK)
++        return bool(down) and max(abs(x - self.capture.hit[0]), abs(y - self.capture.hit[1])) <= self.NEARBY
++
+     def may_cross(self, side):
+         """Ask the gate, with what the person chose for all screens."""
+         chosen = share_options.for_all(self.config)
+--- a/virtmenu/share_input.py	2026-12-26 19:19:43.000000000 +0000
++++ b/virtmenu/share_input.py	2026-12-26 19:47:23.854995885 +0000
+@@ -64,6 +64,7 @@
+         self.corners = None                     # {corner: pixels} when the person chose them, see share_options.py
+         self.desk = ()                          # the pieces of edges that lead to a VM's monitor on the desk, see share_desk.py
+         self.full, self.sent = set(), None      # monitors in full screen, and what the edges were worked out from the last time
++        self.hit = None                         # where the pointer hit the edge the last time, on the desktop
+         self.rest = [0.0, 0.0]
+         self.stopping = self.armed = self.setting = False
+         try:
+@@ -237,7 +238,7 @@
+         self.activation = options.get("activation_id", 0)
+         if self.keys:
+             self.keys.let_go()
+-        x, y = options.get("cursor_position", (0, 0))
++        self.hit = x, y = options.get("cursor_position", (0, 0))
+         side = self.barriers.get(options.get("barrier_id"))
+         if isinstance(side, tuple):
+             self.rest = [0.0, 0.0]

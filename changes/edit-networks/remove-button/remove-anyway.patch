@@ -1,0 +1,117 @@
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index 32448bc..e2621b6 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -2083,8 +2083,9 @@ USAGE = """usage: virtmenu-gpu COMMAND
+                   make the network bridge br0 on the wired connection, or take it away
+   net-restart NETWORK, dev-restart DEVICE
+                   restart a network of libvirt, or a bridge or network card, with the VMs on it
+-  net-remove BRIDGE
+-                  remove a bridge other than br0. Its network card keeps this computer connected
++  net-remove BRIDGE [anyway]
++                  remove a bridge other than br0. Its network card keeps this computer connected. "anyway" also removes one whose card can't be
++                  put back for sure
+   net-forget DEVICE
+                   remove the settings saved for a network card, which then connects by itself
+   net-save DEVICE|UUID
+@@ -2142,9 +2143,9 @@ def main(argv):
+             from . import net_change
+             net_change.card_reset(args[0])
+             print("READY")
+-        elif cmd == "net-remove" and len(args) == 1:
++        elif cmd == "net-remove" and args and args[1:] in ([], ["anyway"]):
+             from . import net_change
+-            net_change.net_remove(args[0])
++            net_change.net_remove(args[0], len(args) == 2)
+             print("READY")
+         elif cmd == "net-save" and len(args) == 1:
+             from . import net_change
+diff --git a/virtmenu/net_change.py b/virtmenu/net_change.py
+index f9938a8..ca782ec 100644
+--- a/virtmenu/net_change.py
++++ b/virtmenu/net_change.py
+@@ -529,20 +529,42 @@ def plugs(dev, uuid):
+     return [u for u in connections() if bridge.value(u, "connection.master") in (dev, uuid)]
+ 
+ 
+-def net_remove(dev):
++def cards_in(dev):
++    """The real network cards in a bridge. The cables of VMs and containers have no device behind them."""
++    return [p for p in ports(dev) if os.path.exists(gpu.P(f"/sys/class/net/{p}/device"))]
++
++
++def no_way_back(dev, found):
++    """How to get the connection back by hand after this bridge is removed, or "" when Virt Menu sees to that itself.
++
++    It can't when the bridge holds a network card and its settings are in the files of another program or in some script. That is no reason
++    to refuse: the person is told what happens, and decides."""
++    cards = cards_in(dev)
++    if not cards or found["uuid"] and not found["who"] and not found["foreign"]:
++        return ""
++    if found["who"] == "systemd-networkd":
++        return "sudo netplan apply"
++    return "\n".join(f"sudo nmcli device connect {c}" for c in cards)
++
++
++def net_remove(dev, anyway=False):
+     """Root: remove a bridge of this computer.
+ 
+     The network card in it carries the computer's own connection. So the card gets a connection of its own first, and only when the network
+-    works through that is the bridge deleted. Otherwise the bridge comes back. br0 has its own way, see bridge.remove()."""
++    works through that is the bridge deleted. Otherwise the bridge comes back. br0 has its own way, see bridge.remove().
++    anyway: the person knows that there may be no way back, see no_way_back()."""
+     if not os.path.isdir(gpu.P(f"/sys/class/net/{checked(dev)}/bridge")):
+         raise GpuError(f"{dev} is not a bridge, so there is nothing to remove.")
+     found = look_up(dev)
+-    uuid, cards = found["uuid"], [p for p in ports(dev) if os.path.exists(gpu.P(f"/sys/class/net/{p}/device"))]
++    uuid, cards = found["uuid"], cards_in(dev)
+     if found["who"] or found["foreign"] or not uuid:
+-        if cards:                               # its settings are in some file or script, so there would be no way back
+-            raise GpuError(f"{dev} has the network card {', '.join(cards)} in it, and this computer would lose its network without a way back. " +
+-                           (lasting(dev, found["who"]) if found["who"] else "Press Edit and save it once. After that it can be removed safely."))
++        by_hand = no_way_back(dev, found)
++        if by_hand and not anyway:              # on the command line, nobody has seen the warning yet
++            raise GpuError(f"{dev} has the network card {', '.join(cards)} in it, so this computer may lose its network. To remove it anyway: virtmenu-gpu net-remove {dev} anyway")
+         take_away(dev, found["who"])
++        for card in cards:                      # it may well work, so it is tried
++            code, out = gpu.run("nmcli", "-w", "30", "device", "connect", card, timeout=45)
++            log(f"{card} connects by itself now." if not code else f"{card} is not connected: {out}\nTo connect it by hand, run in a terminal:\n{by_hand}\nIf that does not help, restart this computer.")
+         return
+     plugged, made, moved = plugs(dev, uuid), [], []
+     route, gateway = bridge.default_route()
+diff --git a/virtmenu/networks.py b/virtmenu/networks.py
+index a3fe7d9..09f0f4c 100644
+--- a/virtmenu/networks.py
++++ b/virtmenu/networks.py
+@@ -571,20 +571,26 @@ class NetworkPanel(Gtk.Box):
+     def remove_dev(self, dev, key):
+         """Remove a bridge of this computer. The question says who uses it, and whether this computer's own connection runs through it."""
+         def ask(found):
+-            users, own, who = found
++            users, own, x = found
++            who = x["who"]
+             if not self.alive:
+                 return
+             ours = key == "br0" and os.path.exists(gpu.P(bridge.STATE))
++            by_hand = "" if ours else net_change.no_way_back(dev, x)
+             text = " ".join(x for x in (f"It is used by {', '.join(users)}. {'They' if len(users) > 1 else 'It'} won't start without it, until you choose another network." if users else "Nothing that Virt Menu knows of uses it.",
+                                         "This computer's own connection runs through it. The network stops for a few seconds. " +
+                                         ("Then the wired connection from before the bridge is back." if ours else
+-                                         "Then the network card connects by itself, with an address from the router. Servers here may no longer be found at a new address.") if own else "",
++                                         "Then the network card connects by itself, with an address from the router. Servers here may no longer be found at a new address.") if own and not by_hand else "",
+                                         f"It belongs to {who}. What runs there loses its network, and {who} may make it again." if who else "") if x)
+-            if self.app.ask(f"Remove {dev}?", text, "Remove", danger=True):
++            if by_hand:                         # never refused: what may happen, how to get out of it, and the person decides
++                text = (f"This computer will probably lose its network, because its network card is part of {dev}, and Virt Menu can't put the old settings back. If you work on this computer from "
++                        f"somewhere else, you can't reach it any more.\n\nVirt Menu tries to connect the card by itself afterwards. If that fails, run this in a terminal on this computer:\n\n{by_hand}\n\n"
++                        "If that does not help, restart the computer. Write this down first.\n\n") + text
++            if self.app.ask(f"Remove {dev}?", text, "Remove anyway" if by_hand else "Remove", danger=True):
+                 # br0 is undone with what was written down when it was made, which brings the earlier settings back
+-                how = ["bridge", "remove"] if ours else ["net-remove", dev]
++                how = ["bridge", "remove"] if ours else ["net-remove", dev, *(["anyway"] if by_hand else [])]
+                 self.app.root_steps(f"Removing {dev}", [(how, None)], lambda _o: self.again("br0" if key == "br0" else "net:default"))
+-        self.app.bg(lambda: (self.users(bridge=dev), bridge.default_route()[0] == dev, net_change.look_up(dev)["who"]), ask)
++        self.app.bg(lambda: (self.users(bridge=dev), bridge.default_route()[0] == dev, net_change.look_up(dev)), ask)
+ 
+     def forget_card(self, dev, key):
+         """Remove for a card: what is saved for it goes, and the card connects by itself again."""

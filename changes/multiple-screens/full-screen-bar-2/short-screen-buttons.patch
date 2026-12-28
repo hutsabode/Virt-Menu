@@ -1,0 +1,29 @@
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 86c3d46..65f10c0 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -642,8 +642,9 @@ class FullScreenTab(Gtk.Window):
+             c.destroy()
+         pane, first = self.view.pane, None
+         self.keys.set_sensitive(bool(pane and pane.can_send_keys))      # it stays in its place, or the buttons beside it would move
+-        for i, name in self.view.screens() if hasattr(pane, "show_only") else ():
+-            b = Gtk.RadioButton.new_with_label_from_widget(first, name)
++        # Short names, the same for every VM, so that this part is small however many screens there are. The tooltip has all of the name.
++        for n, (i, name) in enumerate(self.view.screens() if hasattr(pane, "show_only") else ()):
++            b = Gtk.RadioButton.new_with_label_from_widget(first, str(n) if n else "All")
+             b.set_mode(False)                   # looks like a button
+             b.set_tooltip_text(name)
+             first = first or b
+@@ -709,12 +710,6 @@ class FullScreenTab(Gtk.Window):
+         needed = middle + 4 * self.GAP + 2 * self.SLANT
+         whole = max(0, screen - 2 * min(self.SHORT, side_width(screen, needed)))        # on a small screen the buttons matter more than free ends
+         side = side_width(whole, needed)
+-        choices = self.which.get_children()
+-        for b in choices:
+-            b.set_label(b.get_tooltip_text())   # the whole name, which an earlier and narrower layout may have cut
+-        if whole and self.which.get_preferred_width()[1] > side:        # too many screens for this place: "All", "1", "2". The tooltip has all of the name
+-            for n, b in enumerate(choices):
+-                b.set_label(str(n) if n else "All")
+         for part in (self.left, self.right):
+             part.set_size_request(side, -1)
+         self.screen_width, self.width, self.reach = screen, whole, middle // 2 + 60

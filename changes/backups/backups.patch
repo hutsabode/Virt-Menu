@@ -1,0 +1,2043 @@
+diff -ruN orig/virtmenu/README.md src/virtmenu/README.md
+--- orig/virtmenu/README.md	2026-12-27 00:20:34.000000000 +0000
++++ src/virtmenu/README.md	2026-12-27 00:44:01.127229462 +0000
+@@ -229,6 +229,23 @@
+ 
+ **This computer** stands below the VMs in the same list. Its page leads to its own screen, its hardware, storage and settings. It can also be suspended, restarted or shut down there. Virt Menu asks first and names the VMs that would stop with it.
+ 
++## Backups
++
++A backup is a copy of a whole VM in another place, best on another drive: its disks, its settings, the memory of its firmware, and its TPM. A snapshot is inside the VM's own disk and is lost together with it.
++**Backups** is under **More** below every VM's screen, in the menu of a right click, and under **Details**, **Tools**. **Computer**, **Backups** has those of all VMs, also of VMs that were deleted.
++
++- **Back up now** works while the VM runs, also with a graphics card passed through, and you can go on working in it. The copy is of the moment when it began. With a guest agent, the VM's system writes everything down first.
++  Without one, the copy is like after a power cut, which today's systems get over. Closing the window does not end a backup.
++- **A VM that is off can't start while its backup runs.** Launch offers to stop the backup. A backup that begins while the VM runs is never in the way.
++- **Every backup is compared** with the VM's disk when it is done, unless you turn that off under **Computer**, **Backups**. It is compressed, and empty parts of a disk take no room. Each one is complete, so none needs another one.
++- **Get files out…** opens a backup like a folder. Copy out single files or whole folders. Disks that are encrypted inside the VM (BitLocker, LUKS) can't be opened like that. Bring the VM back as a new one for those.
++- **Bring back…** makes a new VM beside the present one, or puts the VM back as it was, also when it was deleted. The disks that it had until then stay as files unless you tick that they go. Its settings from before are kept in `~/.local/state/virtmenu`.
++- **Automatic backups:** every day, every week or every 30 days for each VM, from an hour that you choose, and how many to keep. They need no open window, but you have to be signed in. What was missed, because the computer was off or the drive was not there, is made up for within an hour.
++  Only automatic backups are ever deleted by themselves, and only after a newer one has worked. **Advice** says when a VM has no backup, an old one, or one that failed.
++- **Not in a backup:** snapshots, discs in CD drives, shared folders, drives behind a controller that is passed through, and memory. Each of these VMs starts from off. If a disk is encrypted by libvirt outside of the VM, its copy is not encrypted.
++- **While a backup runs**, its disks can be read, but not changed, through a port that only this computer reaches. As with the VMs' VNC, there is no password, so another person who is signed in on this computer could read them in that time.
++- **Without Virt Menu:** each disk is an ordinary qcow2 image, and `vm.xml` is libvirt's definition. In a terminal: `virtmenu-backup help`.
++
+ ## Networks and Wi-Fi
+ 
+ The networks are listed as in virt-manager's Connection Details: details on the right of the list, and buttons to create, start and stop. The same
+diff -ruN orig/virtmenu/build.sh src/virtmenu/build.sh
+--- orig/virtmenu/build.sh	2026-12-26 06:18:28.000000000 +0000
++++ src/virtmenu/build.sh	2026-12-27 00:41:39.047741102 +0000
+@@ -33,6 +33,10 @@
+ rm -rf "$disc"
+ install -D -m 755 data/virtmenu "$d/usr/bin/virtmenu"
+ install -D -m 755 data/virtmenu-gpu "$d/usr/sbin/virtmenu-gpu"
++install -D -m 755 data/virtmenu-backup "$d/usr/bin/virtmenu-backup"
++# The timer for automatic backups. It belongs to each person and is off until they choose one, see backup.set_timer()
++install -D -m 644 data/virtmenu-backup.service "$d/usr/lib/systemd/user/virtmenu-backup.service"
++install -D -m 644 data/virtmenu-backup.timer "$d/usr/lib/systemd/user/virtmenu-backup.timer"
+ install -D -m 755 data/libvirt-hook "$d/etc/libvirt/hooks/qemu.d/virtmenu"
+ install -D -m 644 data/apparmor-sound "$d/etc/apparmor.d/abstractions/libvirt-qemu.d/virtmenu"
+ install -D -m 644 data/org.virtmenu.policy "$d/usr/share/polkit-1/actions/org.virtmenu.policy"
+diff -ruN orig/virtmenu/data/virtmenu-backup src/virtmenu/data/virtmenu-backup
+--- orig/virtmenu/data/virtmenu-backup	1970-01-01 00:00:00.000000000 +0000
++++ src/virtmenu/data/virtmenu-backup	2026-12-27 00:33:20.121583219 +0000
+@@ -0,0 +1,9 @@
++#!/usr/bin/python3
++"""Backs up VMs and brings them back. The window starts it, and so does the timer for automatic backups. "virtmenu-backup help" lists what it can do."""
++import os
++import sys
++HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
++# From the source, the program is beside this file. Installed, it is in /usr/lib/virtmenu.
++sys.path.insert(0, HERE if os.path.exists(os.path.join(HERE, "virtmenu", "backup.py")) else "/usr/lib/virtmenu")
++from virtmenu.backup import main
++sys.exit(main(sys.argv[1:]))
+diff -ruN orig/virtmenu/data/virtmenu-backup.service src/virtmenu/data/virtmenu-backup.service
+--- orig/virtmenu/data/virtmenu-backup.service	1970-01-01 00:00:00.000000000 +0000
++++ src/virtmenu/data/virtmenu-backup.service	2026-12-27 00:41:39.021292260 +0000
+@@ -0,0 +1,12 @@
++[Unit]
++Description=Back up the virtual machines whose time has come
++
++[Service]
++Type=oneshot
++# The computer doesn't go to sleep in the middle of a backup. Switching it off is never held up: the backup then ends cleanly and is made up for later.
++ExecStart=/usr/bin/systemd-inhibit --what=sleep "--who=Virt Menu" "--why=A backup is running" /usr/bin/virtmenu-backup due
++# A VM that could not be backed up is said in the window and in a message of the desktop. It is no fault of this service.
++SuccessExitStatus=1 3
++TimeoutStartSec=infinity
++Nice=15
++IOSchedulingClass=idle
+diff -ruN orig/virtmenu/data/virtmenu-backup.timer src/virtmenu/data/virtmenu-backup.timer
+--- orig/virtmenu/data/virtmenu-backup.timer	1970-01-01 00:00:00.000000000 +0000
++++ src/virtmenu/data/virtmenu-backup.timer	2026-12-27 00:41:39.022444967 +0000
+@@ -0,0 +1,11 @@
++[Unit]
++Description=Look every hour whether a virtual machine is to be backed up
++
++[Timer]
++OnCalendar=hourly
++# After signing in, what was missed is made up for, but not in the first minutes, when everything else starts, too
++OnStartupSec=5min
++RandomizedDelaySec=1min
++
++[Install]
++WantedBy=timers.target
+diff -ruN orig/virtmenu/tests/test_backup.py src/virtmenu/tests/test_backup.py
+--- orig/virtmenu/tests/test_backup.py	1970-01-01 00:00:00.000000000 +0000
++++ src/virtmenu/tests/test_backup.py	2026-12-27 00:44:01.129440830 +0000
+@@ -0,0 +1,144 @@
++"""Backups: when one is due, which ones go, what comes back, and that nothing else is ever deleted."""
++import datetime
++import json
++import os
++import shutil
++import xml.etree.ElementTree as ET
++
++import pytest
++
++backup = pytest.importorskip("virtmenu.backup")
++from virtmenu import core, inside_backup  # noqa: E402
++
++VM = """<domain type='kvm' id='4'><name>win11</name><title>Office</title><uuid>8fb7937f-713e-4130-baa9-622a7b28e15a</uuid>
++<os><nvram template='/t'>/var/lib/libvirt/qemu/nvram/win11_VARS.fd</nvram></os><devices>
++<disk type='file' device='disk'><driver name='qemu' type='qcow2'/><source file='/i/a.qcow2' index='2'/><backingStore type='file'><source file='/i/base'/></backingStore><target dev='vda' bus='virtio'/></disk>
++<disk type='block' device='disk'><driver name='qemu' type='raw'/><source dev='/dev/sdx'/><target dev='sdb' bus='sata'/></disk>
++<disk type='file' device='cdrom'><source file='/nowhere/x.iso'/><target dev='sdc' bus='sata'/><readonly/></disk>
++<interface type='network'><mac address='52:54:00:11:22:33'/></interface><graphics type='vnc' port='5901' autoport='no'/>
++<hostdev type='pci'/><tpm model='tpm-crb'><backend type='emulator' version='2.0'/></tpm></devices></domain>"""
++NOTE = dict(uuid="8fb7937f-713e-4130-baa9-622a7b28e15a", name="Office", real="win11", at=1798300000.0)
++
++
++@pytest.fixture(autouse=True)
++def apart(tmp_path, monkeypatch):
++    """Settings and history of its own for each test."""
++    monkeypatch.setattr(backup, "STATE", str(tmp_path / "state"))
++    monkeypatch.setattr(backup, "SETTINGS", str(tmp_path / "config" / "backup.json"))
++
++
++def at(day, hour, minute=0):
++    return datetime.datetime(2026, 12, day, hour, minute)
++
++
++@pytest.mark.parametrize("days, last, now, wanted", [
++    (0, None, at(20, 21), False),                       # automatic backups are off
++    (1, None, at(20, 9), True),                         # never made: at once
++    (1, at(20, 20, 5), at(21, 19, 59), False),
++    (1, at(20, 20, 5), at(21, 20, 0), True),
++    (1, at(21, 0, 30), at(21, 20, 0), True),            # yesterday's was late, after midnight. Today's still comes
++    (7, at(13, 20, 5), at(19, 23), False),
++    (7, at(13, 20, 5), at(20, 20), True),
++    (7, at(1, 20, 5), at(20, 9), True),                 # missed for days: made up for, whatever the hour
++])
++def test_when_one_is_due(days, last, now, wanted):
++    s = {"vms": {"u": {"days": days, "hour": 20}}}
++    assert backup.due("u", now, s, {"u": {"ok": last.timestamp()}} if last else {}) is wanted
++
++
++def test_only_automatic_ones_of_this_vm_are_ever_too_many():
++    all_ = [dict(uuid="u", at=n, auto=n % 2 == 0) for n in range(10)] + [dict(uuid="other", at=n, auto=True) for n in range(5)]
++    assert [b["at"] for b in backup.surplus("u", 3, all_)] == [2, 0]
++    assert len(backup.surplus("u", 0, all_)) == 4       # the newest always stays
++
++
++def one(folder, vm="Office", when="2026-12-20 20.00", **more):
++    d = os.path.join(folder, vm, when)
++    os.makedirs(d)
++    note = {**NOTE, "disks": [{"file": "vda.qcow2", "target": "vda"}], **more}
++    for name, text in ((backup.NOTE, json.dumps(note)), ("vda.qcow2", "x" * 10), ("vm.xml", VM)):
++        with open(os.path.join(d, name), "w", encoding="utf-8") as f:
++            f.write(text)
++    return d
++
++
++def test_finding_and_deleting_leaves_everything_else(tmp_path):
++    folder = str(tmp_path / "b")
++    a, b = one(folder), one(folder, when="2026-12-21 20.00", at=1798400000.0)
++    os.makedirs(os.path.join(folder, "Photos", "2025"))
++    open(os.path.join(a, "mine.txt"), "w").close()
++    one(folder, when="2026-12-22 20.00" + backup.UNFINISHED)
++    assert [x["dir"] for x in backup.found([folder, folder + "/"])] == [b, a]
++    backup.remove(a)
++    backup.remove(b)
++    assert os.listdir(a) == ["mine.txt"] and not os.path.exists(b) and backup.found([folder]) == []
++    with pytest.raises(core.HostError):
++        backup.remove(os.path.join(folder, "Photos", "2025"))
++    backup.sweep(folder)
++    assert sorted(os.listdir(folder)) == ["Office", "Photos"] and os.listdir(os.path.join(folder, "Office")) == ["2026-12-20 20.00"]
++
++
++def test_a_drive_that_is_not_there_is_not_replaced_by_its_empty_folder(tmp_path):
++    assert backup.folder_trouble("")
++    assert "plugged in" in backup.folder_trouble(str(tmp_path / "gone"))
++    assert backup.folder_trouble(str(tmp_path), backup.mount_of(str(tmp_path))) == ""
++    assert "not connected" in backup.folder_trouble(str(tmp_path), "/media/somebody/drive")
++
++
++def test_a_new_vm_beside_the_first_shares_nothing_with_it():
++    root = backup.restored_xml(VM, NOTE, {"vda": ("/i/new.qcow2", "qcow2")}, ("win11-restored", "new-uuid", "/n/new_VARS.fd"))
++    text = ET.tostring(root, encoding="unicode")
++    assert root.findtext("name") == "win11-restored" and root.findtext("uuid") == "new-uuid" and root.findtext("title").startswith("Office (")
++    assert "/i/a.qcow2" not in text and "/dev/sdx" not in text and "52:54:00:11:22:33" not in text and "win11_VARS" not in text and "/i/base" not in text
++    assert root.find("devices/graphics").get("port") is None and root.find("devices/hostdev") is not None and root.get("id") is None
++    assert backup.restored_xml(VM, NOTE, {}, ("a", "b", ""), hardware=False).find("devices/hostdev") is None
++
++
++def test_in_its_own_place_a_vm_stays_itself():
++    root = backup.restored_xml(VM, NOTE, {"vda": ("/i/new.qcow2", "qcow2")})
++    assert root.findtext("uuid") == NOTE["uuid"] and root.find("devices/interface/mac").get("address") == "52:54:00:11:22:33"
++    assert [s.get("file") or s.get("dev") for s in root.findall("devices/disk/source")] == ["/i/new.qcow2", "/dev/sdx", "/nowhere/x.iso"]
++
++
++def test_the_helper_can_only_read():
++    text, names = backup.reader_xml(backup.disks_of(ET.fromstring(VM)))
++    root = ET.fromstring(text)
++    assert names == {"vda": "vda", "vdb": "sdb"} and len(root.findall("devices/disk")) == len(root.findall("devices/disk/readonly")) == 2
++    assert root.findtext("name").startswith(core.OWN_HELPERS) and not root.findall("devices/interface")
++
++
++@pytest.mark.skipif(not shutil.which("qemu-img"), reason="needs qemu-img")
++def test_an_image_that_points_to_another_file_is_refused(tmp_path):
++    a, b = str(tmp_path / "a.qcow2"), str(tmp_path / "b.qcow2")
++    core.tool(["qemu-img", "create", "-f", "qcow2", a, "1M"])
++    core.tool(["qemu-img", "create", "-f", "qcow2", "-b", a, "-F", "qcow2", b])
++    assert backup.image_info(a)["virtual-size"] == 1 << 20
++    with pytest.raises(core.HostError):
++        backup.image_info(b)
++
++
++def test_what_the_advice_says():
++    day = 86400
++    assert backup.state_of("u")[0] == "none"
++    backup.remember("u", ok=1000 * day)
++    assert backup.state_of("u", 1001 * day)[0] == "good" and backup.state_of("u", 1040 * day)[0] == "old"
++    backup.remember("u", error="full")
++    assert backup.state_of("u", 1001 * day)[0] == "good"        # by hand it was said at once
++    backup.keep_vm("u", days=1)
++    assert backup.state_of("u", 1001 * day)[0] == "failed"
++
++
++def test_a_note_of_a_dead_program_is_no_running_backup():
++    backup._write(os.path.join(backup.STATE, "now.json"), dict(pid=os.getpid(), uuid="u"))
++    assert backup.running() == {}                               # this process is not the backup program
++
++
++def test_names():
++    assert backup.safe("Client: Smith/Jones ") == "Client_ Smith_Jones" and backup.safe("...") == "VM"
++
++
++def test_copies_never_replace_a_file(tmp_path):
++    p = str(tmp_path / "a.txt")
++    assert inside_backup.free_name(p) == p
++    open(p, "w").close()
++    assert inside_backup.free_name(p).endswith("a (2).txt")
+diff -ruN orig/virtmenu/virtmenu/advice.py src/virtmenu/virtmenu/advice.py
+--- orig/virtmenu/virtmenu/advice.py	2026-12-26 19:19:43.000000000 +0000
++++ src/virtmenu/virtmenu/advice.py	2026-12-27 00:41:39.019120279 +0000
+@@ -5,7 +5,7 @@
+ from gi.repository import GLib, Gtk, Pango
+ 
+ from . import assistant as ai
+-from . import boards, compat, compendium, core, gpu, guest, host_sound, intent, jobs, made, nested, sound, virtual_screen
++from . import backup, boards, compat, compendium, core, gpu, guest, host_sound, intent, jobs, made, nested, sound, virtual_screen
+ from .debug import log
+ from .details import system_of
+ from .names import ADD_HELPER
+@@ -99,6 +99,9 @@
+         out.append(tip("caution", f"{title} needs {low} GiB of memory, and this VM has {now['memory'] / 1024:g}.", f"memory|{at}"))
+     if h.uri != gpu.URI:
+         return out
++    level, words = backup.state_of(uuid)
++    if level != "good" and backup.disks_of(root) and (level == "failed" or not backup.of_vm(uuid)["quiet"]):
++        out.append(tip({"failed": "bad", "old": "caution"}.get(level, "tip"), words, f"backups|{at}", "Backups"))
+     way = sound.current(root)
+     trouble, _fix = sound.look(way)
+     if trouble:
+diff -ruN orig/virtmenu/virtmenu/app.py src/virtmenu/virtmenu/app.py
+--- orig/virtmenu/virtmenu/app.py	2026-12-26 19:55:03.000000000 +0000
++++ src/virtmenu/virtmenu/app.py	2026-12-27 00:41:21.657435194 +0000
+@@ -17,6 +17,7 @@
+ from .advice import AdvicePages, AdvicePanel  # noqa: E402
+ from .ai_room import AiRoom  # noqa: E402
+ from .ai_pages import AiPages  # noqa: E402
++from .backup_pages import BackupPages  # noqa: E402
+ from .bootlog_pages import BootPages  # noqa: E402
+ from .build_pages import BuildPages  # noqa: E402
+ from .cards import Card, CardPlace  # noqa: E402
+@@ -103,7 +104,7 @@
+     return full or now - left > 1
+ 
+ 
+-class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, SpreadPages, WallPages, MoreScreens, Screens):
++class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, BackupPages, SpreadPages, WallPages, MoreScreens, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+     def __init__(self):
+@@ -540,6 +541,8 @@
+         if self.launched.get(uuid) == float("inf"):
+             self.say(f"{name} is starting already.")    # a second start would find the port and the memory taken, by the first one
+             return
++        if not self.may_start(uri, uuid, name):         # a backup reads its disks now
++            return
+         without = self.leave_out.pop(uuid, ())
+         debug.log.info("Start %s, from %s%s", name, self.current, f", without {', '.join(without)}" if without else "")
+ 
+diff -ruN orig/virtmenu/virtmenu/backup.py src/virtmenu/virtmenu/backup.py
+--- orig/virtmenu/virtmenu/backup.py	1970-01-01 00:00:00.000000000 +0000
++++ src/virtmenu/virtmenu/backup.py	2026-12-27 00:41:21.662545985 +0000
+@@ -0,0 +1,936 @@
++"""Backups of whole VMs: a copy of a VM's disks and of everything that it needs to start, in a folder of the person's choice, and the way back.
++
++A snapshot lives inside the disk that it protects, so it is gone together with that disk. A backup is a copy somewhere else. It is made of ordinary files that also work
++without Virt Menu: each disk is a qcow2 image, and vm.xml is the VM's definition.
++
++How a disk is read: its image belongs to the system, and while the VM runs it changes all the time. So QEMU itself hands out the disk as it was at one moment (libvirt calls that a
++backup in pull mode), and qemu-img, which runs as the person, stores it. That is why no password is needed, a drive that only the person may use works, and the VM goes on running.
++For a VM that is off, a second, paused QEMU without a system opens the disks, only to read. So there is one way for both.
++
++All of it runs in a program of its own (virtmenu-backup), so that closing the window ends nothing, and so that a timer can start it. The window only reads the files that this program
++writes in STATE. No GTK here."""
++import contextlib
++import datetime
++import fcntl
++import json
++import os
++import re
++import shutil
++import signal
++import socket
++import subprocess
++import sys
++import threading
++import time
++import uuid as uuids
++import xml.etree.ElementTree as ET
++
++import libvirt
++
++from . import core, debug
++from .core import HostError, _try
++from .debug import log
++
++STATE = os.path.join(os.path.dirname(core.DELETED), "backup")
++SETTINGS = os.path.join(os.path.dirname(core.CONFIG), "backup.json")
++NOTE = "virtmenu-backup.json"                   # the file in a backup's folder that says what it is. A folder without it is never touched
++PREFIX = core.OWN_HELPERS.rstrip("-")                   # the beginning of the names of the paused helper, of the storage pools and of the exports, so that leftovers can be told apart
++UNFINISHED = ".unfinished"                      # the end of a folder's name while it is being filled
++TPM = "/var/lib/libvirt/swtpm"                  # where the system's libvirt keeps what the VMs' TPMs remember, in a folder for each VM
++TIMER = "virtmenu-backup.timer"
++PERIODS = [(0, "Never"), (1, "Every day"), (7, "Every week"), (30, "Every 30 days")]
++USUAL = dict(folder="", mount="", folders=[], verify=True, vms={})
++USUAL_VM = dict(days=0, hour=20, keep=3, skip=[], quiet=False)
++
++
++class Stopped(HostError):
++    """The person stopped it."""
++
++
++class WentOff(HostError):
++    """The VM was switched off or on in the middle, so the way of reading its disks is gone."""
++
++
++# -- settings and what happened -----------------------------------------------
++
++def _read(path, otherwise):
++    try:
++        with open(path, encoding="utf-8") as f:
++            found = json.load(f)
++        return found if isinstance(found, type(otherwise)) else otherwise
++    except (OSError, ValueError):
++        return otherwise
++
++
++def _write(path, what):
++    """Written beside the old file and then exchanged, so that a reader never sees half of it."""
++    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
++    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
++    with open(tmp, "w", encoding="utf-8") as f:
++        json.dump(what, f, indent=1)
++    os.replace(tmp, path)
++
++
++def settings():
++    return {**USUAL, "folders": [], "vms": {}, **_read(SETTINGS, {})}
++
++
++def of_vm(uuid, s=None):
++    """What was chosen for one VM."""
++    return {**USUAL_VM, **((s or settings())["vms"].get(uuid) or {})}
++
++
++def keep_settings(**new):
++    _write(SETTINGS, {**settings(), **new})
++
++
++def keep_vm(uuid, **new):
++    s = settings()
++    keep_settings(vms={**s["vms"], uuid: {**(s["vms"].get(uuid) or {}), **new}})
++
++
++def history():
++    """{uuid: dict(ok=when the last good backup began, tried=…, error=what went wrong since, told=…)}"""
++    return _read(os.path.join(STATE, "history.json"), {})
++
++
++def remember(uuid, **new):
++    h = history()
++    h[uuid] = {**h.get(uuid, {}), **new}
++    _write(os.path.join(STATE, "history.json"), h)
++
++
++def running():
++    """What is being done now: dict(pid, uuid, name, job, step, percent, live, at), or {}. A note that a crash left behind doesn't count."""
++    now = _read(os.path.join(STATE, "now.json"), {})
++    return now if now and ours(now.get("pid")) else {}
++
++
++def ours(pid):
++    """Whether this process is there and is this program. Numbers of processes come round again."""
++    try:
++        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
++            return b"virtmenu-backup" in f.read()
++    except (OSError, TypeError, ValueError):
++        return False
++
++
++# -- the folder ---------------------------------------------------------------
++
++def mount_of(path):
++    """Where the drive with this folder is mounted."""
++    path = os.path.realpath(path)
++    while not os.path.ismount(path):
++        path = os.path.dirname(path)
++    return path
++
++
++def folder_trouble(folder, mount=""):
++    """Why nothing can be stored there now, or "". mount: where its drive was mounted when the person chose it. A drive that is not plugged in can leave its empty folder behind, and
++    the backups would fill this computer's own disk without anybody noticing."""
++    if not folder:
++        return "No folder for backups is chosen yet."
++    if not os.path.isdir(folder):
++        return f"The folder {folder} is not there. Is its drive plugged in and switched on?"
++    if mount and mount_of(folder) != mount:
++        return f"The drive with the folder {folder} is not connected now."
++    if not os.access(folder, os.W_OK | os.X_OK):
++        return f"You may not write into {folder}. Choose a folder that belongs to you."
++    return ""
++
++
++def kind_of_drive(folder):
++    """The file system of a folder, such as ext4 or vfat."""
++    try:
++        return core.tool(["stat", "-f", "-c", "%T", folder], timeout=10).strip()
++    except HostError:
++        return ""
++
++
++def drives_of(path):
++    """The names of the real drives below a folder, such as {"nvme0n1"}, also through encryption, LVM and RAID. Empty for a network folder."""
++    try:
++        dev = os.stat(path).st_dev
++        source = core.tool(["findmnt", "-n", "-o", "SOURCE", "-T", path], timeout=10).strip().split("[")[0]
++        at = os.path.realpath(source) if source.startswith("/dev/") else f"/dev/block/{os.major(dev)}:{os.minor(dev)}"
++        out = core.tool(["lsblk", "-n", "-s", "-r", "-o", "NAME,TYPE", at], timeout=10)
++    except (OSError, HostError):
++        return set()
++    return {line.split()[0] for line in out.splitlines() if line.split()[1:] == ["disk"]}
++
++
++def folder_notes(folder, images=("/var/lib/libvirt/images",)):
++    """What the person should know about this folder. Nothing here forbids it."""
++    out = []
++    if drives_of(folder) & set().union(*(drives_of(i) for i in images)):
++        out.append("This folder is on the same drive as the VMs. A backup there helps when a VM is damaged, but if the drive fails, both are gone. Another drive is safer.")
++    if kind_of_drive(folder) in ("msdos", "vfat"):
++        out.append("This drive is formatted with FAT, which can't hold files over 4 GiB, so a backup of most VMs will fail there. exFAT, NTFS and ext4 can.")
++    return out
++
++
++# -- what there is -------------------------------------------------------------
++
++def safe(name):
++    """A VM's name as the name of a folder that every file system takes."""
++    return re.sub(r"[^\w.+ &(),'-]", "_", name).strip(". ") or "VM"
++
++
++def found(folders=None):
++    """All backups in the folders that were ever chosen, the newest first: the note of each, with "dir" for its folder and "size" in bytes. Only reads."""
++    out, seen = [], set()
++    s = settings()
++    for folder in folders if folders is not None else {s["folder"], *s["folders"]} - {""}:
++        for vm in _try_list(folder):
++            for one in _try_list(os.path.join(folder, vm)):
++                d = os.path.join(folder, vm, one)
++                if one.endswith(UNFINISHED) or os.path.realpath(d) in seen:
++                    continue
++                note = _read(os.path.join(d, NOTE), {})
++                if note.get("uuid") and isinstance(note.get("at"), (int, float)):
++                    seen.add(os.path.realpath(d))
++                    out.append({**note, "dir": d, "size": sum(_size(e) for e in _try_list(d, True))})
++    return sorted(out, key=lambda b: -b["at"])
++
++
++def _try_list(folder, whole=False):
++    try:
++        return [os.path.join(folder, n) if whole else n for n in sorted(os.listdir(folder))]
++    except OSError:                             # its drive is not there, or it is a file
++        return []
++
++
++def _size(path):
++    try:
++        return os.stat(path).st_size
++    except OSError:
++        return 0
++
++
++def remove(folder):
++    """Delete one backup. Only the files that a backup consists of, so that nothing else goes that somebody has put there."""
++    note = _read(os.path.join(folder, NOTE), {})
++    if not note.get("uuid"):
++        raise HostError(f"{folder} is not a backup.")
++    os.unlink(os.path.join(folder, NOTE))       # first, so that half a backup never counts as one
++    _clear(folder, note)
++
++
++def sweep(folder):
++    """Clear away what a backup had copied when its program was killed or the power failed. Only call it when no backup runs. Only files with the names that a backup uses are deleted."""
++    for vm in _try_list(folder):
++        for one in _try_list(os.path.join(folder, vm)):
++            if one.endswith(UNFINISHED):
++                part = os.path.join(folder, vm, one)
++                log.info("Backup: %s was never finished, so it goes", part)
++                _clear(part, {"disks": [{"file": f} for f in _try_list(part) if f == NOTE or re.fullmatch(r"[a-z]+\d*\.qcow2", f)]})
++
++
++def _clear(folder, note):
++    for name in {"vm.xml", "nvram.fd", "tpm.state", *(d["file"] for d in note.get("disks", ()))}:
++        with contextlib.suppress(OSError):
++            os.unlink(os.path.join(folder, os.path.basename(name)))
++    for d in (folder, os.path.dirname(folder)):
++        with contextlib.suppress(OSError):
++            os.rmdir(d)                         # stays when something else is in it
++
++
++# -- the automatic ones ---------------------------------------------------------
++
++def slot(now, hour):
++    """The last time that this hour began, up to now."""
++    at = now.replace(hour=hour, minute=0, second=0, microsecond=0)
++    return at if at <= now else at - datetime.timedelta(days=1)
++
++
++def due(uuid, now, s=None, h=None):
++    """Whether an automatic backup of this VM is to be made now. now: a datetime. One that was missed, because the computer was off or the drive wasn't there, is made as soon as it can be."""
++    v, last = of_vm(uuid, s), (h if h is not None else history()).get(uuid, {}).get("ok")
++    if not v["days"]:
++        return False
++    if not last:
++        return True
++    return (slot(now, v["hour"]).date() - slot(datetime.datetime.fromtimestamp(last), v["hour"]).date()).days >= v["days"]
++
++
++def surplus(uuid, keep, backups):
++    """The automatic backups of a VM that are more than the person wants to keep, all but the newest ones. Those that the person made by hand are never among them."""
++    return [b for b in sorted(backups, key=lambda b: -b["at"]) if b["uuid"] == uuid and b.get("auto")][max(keep, 1):]
++
++
++def set_timer():
++    """Turn the timer on when a VM has automatic backups, and off when none has. It belongs to the person and not to the system, so it needs no password, and runs while they are signed in."""
++    on = any(of_vm(u)["days"] for u in settings()["vms"])
++    core.tool(["systemctl", "--user", *(["enable", "--now"] if on else ["disable", "--now"]), TIMER], timeout=30)
++
++
++def state_of(uuid, now=None):
++    """(level, sentence) about how well a VM is protected, for the advice: "none", "old", "failed" or "good"."""
++    h, v = history().get(uuid, {}), of_vm(uuid)
++    now = now or time.time()
++    if h.get("error") and v["days"]:
++        return "failed", f"Its last automatic backup did not work: {h['error']}"
++    if not h.get("ok"):
++        return "none", "It has no backup. If its disk is damaged or deleted, everything in the VM is gone."
++    days = int((now - h["ok"]) // 86400)
++    if days > max(30, 2 * v["days"]):
++        return "old", f"Its last backup is {days} days old."
++    return "good", f"Its last backup is from {when(h['ok'])}."
++
++
++def when(t):
++    return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
++
++
++# -- the program that does it ---------------------------------------------------
++
++class Work:
++    """One job, from its beginning to its end: what it says about itself, how it is stopped, and what it has to put right afterwards."""
++
++    def __init__(self, uuid, name, job):
++        self.now = dict(pid=os.getpid(), uuid=uuid, name=name, job=job, step="Waiting for another backup to finish", percent=0, live=False, at=time.time())
++        self.child, self.stop, self.said = None, False, 0
++
++    def __enter__(self):
++        """One at a time, because two would only make each other slow. The next one waits here."""
++        os.makedirs(STATE, mode=0o700, exist_ok=True)
++        signal.signal(signal.SIGTERM, self.end)
++        signal.signal(signal.SIGINT, self.end)
++        self.lock = open(os.path.join(STATE, "lock"), "w")
++        try:
++            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        except BlockingIOError:
++            self.waits = os.path.join(STATE, f"waits-{os.getpid()}.json")
++            _write(self.waits, self.now)
++            try:
++                fcntl.flock(self.lock, fcntl.LOCK_EX)
++            finally:
++                os.unlink(self.waits)
++        self.say("Beginning", force=True)
++        return self
++
++    def __exit__(self, *_):
++        with contextlib.suppress(OSError):
++            os.unlink(os.path.join(STATE, "now.json"))
++        self.lock.close()
++
++    def end(self, *_):
++        """The person stopped it, or the computer shuts down."""
++        self.stop = True
++        if self.child:
++            with contextlib.suppress(OSError):
++                self.child.terminate()
++        raise Stopped("It was stopped.")
++
++    def say(self, step=None, percent=0.0, force=False, **more):
++        """Tell the window how far it is. Not more than twice a second."""
++        new = step is not None and step != self.now["step"]
++        self.now.update(more, percent=round(percent, 1), **({"step": step} if step else {}))
++        if force or new or time.monotonic() - self.said > 0.5:
++            self.said = time.monotonic()
++            _write(os.path.join(STATE, "now.json"), self.now)
++
++    def image_tool(self, step, *args):
++        """Run qemu-img, pass its progress on, and return its exit code and what it said. It goes to the back of every queue for the processor and the drives, so that work and games come first."""
++        self.say(step, 0, force=True)
++        cmd = ["nice", "-n", "15", *(["ionice", "-c", "3"] if shutil.which("ionice") else []), "qemu-img", args[0], "-p", *args[1:]]
++        log.info("Backup: %s", " ".join(cmd))
++        self.child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++        said = []
++        reader = threading.Thread(target=lambda: said.append(self.child.stderr.read()))
++        reader.start()                          # apart, or a long error would fill its pipe and stop both
++        rest = b""
++        try:
++            while some := self.child.stdout.read1(4096):
++                rest = (rest + some)[-200:]
++                if hits := re.findall(rb"\((\d+\.\d+)/100%\)", rest):
++                    self.say(percent=float(hits[-1]))
++            code = self.child.wait()
++        except BaseException:
++            self.child.kill()
++            self.child.wait()
++            raise
++        finally:
++            reader.join()
++            self.child = None
++        return code, said[0].decode(errors="replace").strip()
++
++
++def waiting():
++    """The jobs that wait for the one that runs."""
++    out = [_read(p, {}) for p in _try_list(STATE, True) if os.path.basename(p).startswith("waits-")]
++    return [w for w in out if w and ours(w.get("pid"))]
++
++
++@contextlib.contextmanager
++def pool(conn, folder, build=False):
++    """A storage pool of libvirt for a folder, for as long as it is needed. libvirt can read and write there with the rights of the system. build: make the folder when it is missing.
++    libvirt refuses a second pool for a folder, so one that is there already is used."""
++    folder = folder.rstrip("/")
++    for p in conn.listAllStoragePools(libvirt.VIR_CONNECT_LIST_STORAGE_POOLS_ACTIVE):
++        if (ET.fromstring(p.XMLDesc(0)).findtext("target/path") or "").rstrip("/") == folder:
++            p.refresh()
++            yield p
++            return
++    root = ET.Element("pool", type="dir")
++    ET.SubElement(root, "name").text = f"{PREFIX}-{uuids.uuid4().hex[:8]}"
++    ET.SubElement(ET.SubElement(root, "target"), "path").text = folder
++    p = conn.storagePoolCreateXML(ET.tostring(root, encoding="unicode"), libvirt.VIR_STORAGE_POOL_CREATE_WITH_BUILD if build else 0)
++    try:
++        yield p
++    finally:
++        _try(p.destroy)
++
++
++def fetch(conn, path, to):
++    """Copy a small file that belongs to the system, such as the memory of a VM's firmware. False when there is none."""
++    try:
++        with pool(conn, os.path.dirname(path)) as p:
++            vol = p.storageVolLookupByName(os.path.basename(path))
++            stream = conn.newStream(0)
++            vol.download(stream, 0, 0, 0)
++            with open(to, "wb", opener=lambda n, f: os.open(n, f, 0o600)) as f:
++                while some := stream.recv(1 << 18):
++                    f.write(some)
++            stream.finish()
++        return True
++    except libvirt.libvirtError as e:
++        log.info("Backup: %s can't be read: %s", path, e)
++        return False
++
++
++def put(conn, source, path, build=False):
++    """The way back for such a file. One that is there is written over, and keeps its owner."""
++    with open(source, "rb") as f:
++        data = f.read()
++    with pool(conn, os.path.dirname(path), build) as p:
++        vol = _try(lambda: p.storageVolLookupByName(os.path.basename(path)))
++        if vol is None:
++            root = ET.Element("volume")
++            ET.SubElement(root, "name").text = os.path.basename(path)
++            ET.SubElement(root, "capacity").text = str(len(data))
++            target = ET.SubElement(root, "target")
++            ET.SubElement(target, "format", type="raw")
++            ET.SubElement(ET.SubElement(target, "permissions"), "mode").text = "0600"
++            vol = p.createXML(ET.tostring(root, encoding="unicode"), 0)
++        elif vol.info()[1] != len(data):
++            vol.resize(len(data), libvirt.VIR_STORAGE_VOL_RESIZE_SHRINK if vol.info()[1] > len(data) else 0)
++        stream = conn.newStream(0)
++        vol.upload(stream, 0, len(data), 0)
++        for i in range(0, len(data), 1 << 18):
++            stream.send(data[i:i + (1 << 18)])
++        stream.finish()
++
++
++def tpm_file(root):
++    """Where the TPM of a VM keeps what it remembers, or "". BitLocker's key and Windows' PIN depend on it."""
++    if root.find("devices/tpm/backend[@type='emulator']") is None:
++        return ""
++    return f"{TPM}/{root.findtext('uuid')}/tpm2/tpm2-00.permall"
++
++
++def disks_of(root):
++    """The VM's own disks: [(target, <disk>)]. Without CD drives and floppies, whose discs are not part of the VM, and without disks that it can only read."""
++    out = []
++    for d in root.findall("devices/disk"):
++        if d.get("device", "disk") in ("disk", "lun") and d.find("readonly") is None and d.find("source") is not None and d.find("target") is not None:
++            out.append((d.find("target").get("dev"), d))
++    return out
++
++
++def place_of(disk):
++    """Where a disk is, in one line for people."""
++    s = disk.find("source")
++    return s.get("file") or s.get("dev") or "/".join(filter(None, (s.get("pool"), s.get("volume")))) or f"{s.get('protocol', '')} {s.get('name', '')}".strip()
++
++
++def real_drive(disk):
++    """Whether it is a whole drive or partition of this computer instead of an image file."""
++    return disk.get("type") == "block"
++
++
++def free_port():
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++def reader_xml(disks):
++    """The definition of the paused helper that opens the disks of a VM that is off. It has no system, no network and no screen, and never runs one instruction."""
++    root = ET.fromstring(f"<domain type='qemu'><name>{PREFIX}-{uuids.uuid4().hex[:8]}</name><memory unit='MiB'>64</memory><vcpu>1</vcpu><os><type arch='x86_64' machine='q35'>hvm</type></os>"
++                         "<devices><controller type='usb' model='none'/><memballoon model='none'/></devices></domain>")
++    names = {}
++    for n, (target, d) in enumerate(disks):
++        new = ET.SubElement(root.find("devices"), "disk", type=d.get("type", "file"), device="disk")
++        driver, source = d.find("driver"), ET.fromstring(ET.tostring(d.find("source")))
++        ET.SubElement(new, "driver", name="qemu", type=driver.get("type", "raw") if driver is not None else "raw")
++        source.attrib.pop("startupPolicy", None)
++        source.attrib.pop("index", None)
++        new.append(source)
++        names[f"vd{chr(97 + n)}"] = target
++        ET.SubElement(new, "target", dev=f"vd{chr(97 + n)}", bus="virtio")
++        ET.SubElement(new, "readonly")          # so QEMU can't change the disks, whatever happens
++    return ET.tostring(root, encoding="unicode"), names
++
++
++@contextlib.contextmanager
++def opened(work, conn, dom, disks):
++    """Hand out the disks as they are at this moment, as long as the block runs: {target: address for qemu-img}. The VM goes on meanwhile. What it changes is set aside in a scratch
++    file beside its disk, which goes away at the end."""
++    live, helper = bool(dom.isActive()), None
++    names = {t: t for t, _d in disks}
++    if not live:
++        text, back = reader_xml(disks)
++        helper = conn.createXML(text, libvirt.VIR_DOMAIN_START_PAUSED | libvirt.VIR_DOMAIN_START_AUTODESTROY)       # it also ends when this program dies
++        names = {t: n for n, t in back.items()}
++    work.say(live=live, force=True)
++    source, port = helper or dom, free_port()
++    root = ET.Element("domainbackup", mode="pull")
++    # Only this computer reaches the address. Like the VMs' VNC, it is open to the other people who are signed in here, as long as the backup runs, and it can only be read.
++    ET.SubElement(root, "server", transport="tcp", name="127.0.0.1", port=str(port))
++    listed = ET.SubElement(root, "disks")
++    every = {d.find("target").get("dev") for d in ET.fromstring(source.XMLDesc(0)).findall("devices/disk")}
++    exports = {t: f"{PREFIX}-{uuids.uuid4().hex}" for t in names}
++    for t, n in names.items():
++        ET.SubElement(listed, "disk", name=n, backup="yes", type="file", exportname=exports[t])
++    for n in every - set(names.values()):
++        ET.SubElement(listed, "disk", name=n, backup="no")
++    begun = False
++    try:
++        # The guest agent lets the system write everything down and hold still for this moment. Without it, the copy is like after a power cut, which today's file systems survive.
++        work.now["calm"] = not live
++        if live and _try(lambda: dom.fsFreeze()) is not None:
++            work.now["calm"] = True
++        try:
++            source.backupBegin(ET.tostring(root, encoding="unicode"), None, 0)
++            begun = True
++        finally:
++            if live and work.now["calm"]:
++                for _again in range(3):         # a system that stays frozen would hang
++                    if _try(lambda: dom.fsThaw()) is not None:
++                        break
++        yield {t: f"nbd://127.0.0.1:{port}/{x}" for t, x in exports.items()}
++    finally:
++        if begun:
++            _try(source.abortJob)
++        if helper is not None:
++            _try(helper.destroy)
++
++
++def tidy(conn):
++    """End what a backup left behind whose program was killed. In a VM that runs, its scratch file would grow for ever. Only call it when no backup runs."""
++    for d in conn.listAllDomains(libvirt.VIR_CONNECT_LIST_DOMAINS_ACTIVE):
++        if d.name().startswith(PREFIX):
++            _try(d.destroy)
++        elif PREFIX in (_try(lambda d=d: d.backupGetXMLDesc(0)) or ""):
++            log.info("Backup: ending one that was left behind in %s", d.name())
++            _try(d.abortJob)
++
++
++def make(uri, uuid, auto=False):
++    """Back up one VM. Returns the new backup's folder."""
++    s = settings()
++    conn = libvirt.open(uri)
++    dom = conn.lookupByUUIDString(uuid)
++    flags = libvirt.VIR_DOMAIN_XML_SECURE | (libvirt.VIR_DOMAIN_XML_INACTIVE if dom.isPersistent() else 0)
++    title = lambda: ET.fromstring(dom.XMLDesc(flags)).findtext("title") or dom.name()
++    with Work(uuid, title(), "backup") as work:
++        remember(uuid, tried=time.time())
++        try:
++            for last in (False, True):
++                try:
++                    out = _make(work, conn, dom, flags, s, auto)
++                    break
++                except WentOff:
++                    if last:
++                        raise
++                    log.info("Backup: %s was switched on or off meanwhile, once more from the beginning", work.now["name"])
++        except Stopped:
++            raise
++        except Exception as e:
++            remember(uuid, error=str(e))
++            raise
++        remember(uuid, ok=work.now["began"], error="", told="")
++        for old in surplus(uuid, of_vm(uuid, s)["keep"], found([s["folder"]])) if auto else ():
++            log.info("Backup: %s is older than those to keep, so it goes", old["dir"])
++            with contextlib.suppress(OSError):
++                remove(old["dir"])
++        return out
++
++
++def _number(dom):
++    """libvirt's number for this run of the VM, or -1 while it is off."""
++    return dom.ID() if dom.isActive() else -1
++
++
++def switched(dom, number):
++    """Whether the VM was switched on or off since it had this number. QEMU is gone a moment before libvirt says so, hence the patience."""
++    for _again in range(10):
++        if _number(dom) != number:
++            return True
++        time.sleep(0.5)
++    return False
++
++
++def _make(work, conn, dom, flags, s, auto):
++    if trouble := folder_trouble(s["folder"], s["mount"]):
++        raise HostError(trouble)
++    tidy(conn)
++    uuid, chosen = dom.UUIDString(), of_vm(dom.UUIDString(), s)
++    text = dom.XMLDesc(flags)
++    root = ET.fromstring(text)
++    current = dict(disks_of(ET.fromstring(dom.XMLDesc(0)))) if dom.isActive() else dict(disks_of(root))
++    mine = disks_of(root)
++    disks = [(t, current[t]) for t, _d in mine if t in current and t not in chosen["skip"]]
++    if not disks:
++        raise HostError("This VM has no disk that can be copied. A drive that it has through its own controller can't be read from here.")
++    left = [dict(target=t, place=place_of(d), why="not ticked" if t in chosen["skip"] else "new, and only there from the VM's next start") for t, d in mine if t not in dict(disks)]
++    began, number = time.time(), _number(dom)
++    work.now["began"] = began
++    sweep(s["folder"])
++    first = os.path.join(s["folder"], safe(work.now["name"]), time.strftime("%Y-%m-%d %H.%M", time.localtime(began)))
++    folder = next(f for f in (first, *(f"{first} ({n})" for n in range(2, 10000))) if not os.path.exists(f))
++    part = folder + UNFINISHED
++    note = dict(uuid=uuid, uri=conn.getURI(), name=work.now["name"], real=dom.name(), at=began, auto=auto, live=bool(dom.isActive()), left=left, disks=[], version=1)
++    for t, d in disks:
++        note["disks"].append(dict(target=t, file=f"{t}.qcow2", place=place_of(d), format=(d.find("driver").get("type") if d.find("driver") is not None else None) or "raw", drive=real_drive(d)))
++    os.makedirs(part, mode=0o700)
++    done = False
++    try:
++        with open(os.path.join(part, "vm.xml"), "w", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as f:
++            f.write(text)                       # it can hold the password of a screen
++        nvram = root.findtext("os/nvram") or (root.find("os/nvram/source").get("file") if root.find("os/nvram/source") is not None else "")
++        try:
++            with opened(work, conn, dom, disks) as at:
++                note["calm"] = work.now["calm"]
++                # right after the moment that the disks are from, so that all of it fits together
++                note["nvram"] = bool(nvram and fetch(conn, nvram, os.path.join(part, "nvram.fd")))
++                tpm = tpm_file(root)
++                note["tpm"] = bool(tpm and fetch(conn, tpm, os.path.join(part, "tpm.state")))
++                for n, d in enumerate(note["disks"], 1):
++                    which, to = f"disk {n} of {len(disks)}" if len(disks) > 1 else "the disk", os.path.join(part, d["file"])
++                    # -f raw: what comes out of QEMU is the contents. If qemu-img were to guess, a VM could write the beginning of an image file on its disk, and qemu-img would follow what that says.
++                    code, said = work.image_tool(f"Copying {which}", "convert", "-f", "raw", "-O", "qcow2", "-c", "-o", "compression_type=zstd", "-W", "-m", "8", at[d["target"]], to)
++                    if not code and s["verify"]:
++                        code, said = work.image_tool(f"Comparing {which} with the VM", "compare", "-f", "raw", "-F", "qcow2", at[d["target"]], to)
++                    if code:
++                        if switched(dom, number):
++                            raise WentOff("The VM was switched on or off during the backup.")
++                        raise HostError(why(said, s["folder"]))
++        except libvirt.libvirtError as e:
++            if switched(dom, number):
++                raise WentOff("The VM was switched on or off during the backup.") from e
++            raise HostError(f"libvirt could not hand out the VM's disks: {e}") from e
++        note["checked"], note["took"] = bool(s["verify"]), round(time.time() - began)
++        work.say("Writing everything to the drive", 100, force=True)
++        with open(os.path.join(part, NOTE), "w", encoding="utf-8") as f:
++            json.dump(note, f, indent=1)
++        for p in _try_list(part, True):         # a drive that is pulled out right afterwards must have all of it
++            fd = os.open(p, os.O_RDONLY)
++            try:
++                os.fsync(fd)
++            finally:
++                os.close(fd)
++        os.rename(part, folder)
++        done = True
++    finally:
++        if not done:
++            _clear(part, {"disks": [*note["disks"], {"file": NOTE}]})
++    return folder
++
++
++def why(said, folder):
++    """The reason in words, where qemu-img's own don't help."""
++    try:
++        free = shutil.disk_usage(folder).free
++    except OSError:
++        return f"The drive with the backups went away in the middle: {said}"
++    if "No space left" in said or free < 1 << 24:
++        return "The drive with the backups is full. Delete older backups, or choose another drive."
++    if "File too large" in said:
++        return "The drive with the backups can't hold files this large. It is probably formatted with FAT."
++    return said or "The copy differs from the VM's disk, so it was thrown away."
++
++
++# -- the way back ---------------------------------------------------------------
++
++def fresh_name(conn, name):
++    """A name that no VM has yet."""
++    taken = {d.name() for d in conn.listAllDomains()}
++    return next(n for n in (name, *(f"{name}-{i}" for i in range(2, 10000))) if n not in taken)
++
++
++def set_source(disk, path, form):
++    """Let a disk of a definition use this image file."""
++    for tag in ("source", "backingStore", "mirror", "encryption", "auth"):
++        for e in disk.findall(tag):
++            disk.remove(e)
++    disk.set("type", "file")
++    disk.set("device", "disk")
++    driver = disk.find("driver")
++    if driver is None:
++        driver = ET.Element("driver", name="qemu")
++        disk.insert(0, driver)
++    driver.set("type", form)
++    disk.insert(list(disk).index(driver) + 1, ET.Element("source", file=path))
++
++
++def restored_xml(text, note, paths, beside=None, hardware=True):
++    """The definition of the VM that comes back. paths: {target: (image file, format)}. beside: (name, uuid, nvram) for a VM of its own beside the first one, or None for the VM itself."""
++    root = ET.fromstring(text)
++    devices = root.find("devices")
++    root.attrib.pop("id", None)
++    for t, d in disks_of(root):
++        if t in paths:
++            set_source(d, *paths[t])
++        elif beside:                            # it was left out of the backup, and two VMs must not write to one disk
++            devices.remove(d)
++    for d in devices.findall("disk"):
++        source = d.find("source")
++        path = source.get("file") if source is not None else None
++        if d.get("device") in ("cdrom", "floppy") and path and os.access(os.path.dirname(path), os.X_OK) and not os.path.exists(path):
++            d.remove(source)                    # a disc that is gone by now would keep the VM from starting
++    if not hardware:
++        for h in devices.findall("hostdev"):
++            devices.remove(h)
++    if beside:
++        name, uuid, nvram = beside
++        root.find("name").text, root.find("uuid").text = name, uuid
++        if root.find("title") is not None:
++            root.find("title").text = f"{note['name']} ({when(note['at'])})"
++        for i in devices.findall("interface"):  # two VMs with one address would take the network from each other
++            for mac in i.findall("mac"):
++                i.remove(mac)
++        for g in devices.findall("graphics"):   # and with one port, only one of them could start
++            if g.get("autoport") != "yes":
++                g.set("autoport", "yes")
++                g.attrib.pop("port", None)
++        for e in root.findall("os/nvram"):
++            for child in list(e):
++                e.remove(child)
++            e.text = nvram or None
++    return root
++
++
++def bring_back(folder, beside=False, hardware=True, drop=False):
++    """Make a VM from a backup. Returns (its uuid, notes for the person).
++
++    beside: a new VM next to the one that is there. Otherwise the VM itself becomes what it was then, or comes back when it was deleted. In both cases the disks are new files, and what
++    the VM has now is only let go when everything else is done, so a failure on the way changes nothing. drop: delete the disks that the VM has now, at the very end."""
++    note = _read(os.path.join(folder, NOTE), {})
++    if not note.get("uuid"):
++        raise HostError(f"{folder} is not a complete backup.")
++    h = core.Host(note.get("uri") or "qemu:///system")
++    conn = h.open()
++    with Work(note["uuid"], note["name"], "restore") as work:
++        there = _try(lambda: conn.lookupByUUIDString(note["uuid"]))
++        if there is not None and there.isActive() and not beside:
++            raise HostError("Shut the VM down first. Its disks can't be exchanged while it runs.")
++        with open(os.path.join(folder, "vm.xml"), encoding="utf-8") as f:
++            text = f.read()
++        missing = [d["file"] for d in note["disks"] if not os.path.exists(os.path.join(folder, d["file"]))]
++        if missing:
++            raise HostError(f"The backup lacks {', '.join(missing)}.")
++        stamp, paths, made, notes = time.strftime("%Y%m%d-%H%M%S"), {}, [], []
++        real = fresh_name(conn, f"{safe(note['real'])}-restored") if beside else there.name() if there is not None else fresh_name(conn, note["real"])
++        home = conn.storagePoolLookupByName(h.pool_for_new_disks().name())
++        try:
++            for n, d in enumerate(note["disks"], 1):
++                form = d["format"] if d["format"] in ("raw", "qcow2") else "qcow2"
++                name = f"{safe(real).replace(' ', '_')}-{d['target']}-{stamp}-{uuids.uuid4().hex[:4]}.{'img' if form == 'raw' else 'qcow2'}"
++                # beside the disk that it replaces, if that is a file in a folder that is still there, otherwise where new disks go
++                spot = os.path.dirname(d["place"]) if not d["drive"] and d["place"].startswith("/") and os.path.isdir(os.path.dirname(d["place"])) else ""
++                step = f"Copying disk {n} of {len(note['disks'])} back" if len(note["disks"]) > 1 else "Copying the disk back"
++                with pool(conn, spot) if spot else contextlib.nullcontext(home) as to:
++                    vol = _copy_back(work, note.get("uri"), conn, os.path.join(folder, d["file"]), to, name, form, step)
++                    made.append(vol.path())
++                    paths[d["target"]] = (vol.path(), form)
++                if d["drive"]:
++                    notes.append(f"Its disk {d['target']} was the drive {d['place']}. It is an image file now, and the drive itself was not touched.")
++            work.say("Putting the VM together", 100, force=True)
++            uuid = str(uuids.uuid4()) if beside else note["uuid"]
++            old = ET.fromstring(text)
++            nvram = old.findtext("os/nvram") or ""
++            if beside and nvram:
++                nvram = os.path.join(os.path.dirname(nvram), f"{safe(real).replace(' ', '_')}_VARS{os.path.splitext(nvram)[1] or '.fd'}")
++            root = restored_xml(text, note, paths, (real, uuid, nvram) if beside else None, hardware)
++            root.find("name").text = real
++            was = h.xml(uuid) if there is not None and not beside else None
++            old_disks = {x["path"]: x["keep"] for x in h.storage(uuid)} if was is not None else {}
++            if was is not None:                 # what it is now can be had again by hand: its definition, its firmware's memory and its TPM
++                keep = os.path.join(STATE, "before", f"{safe(real)}-{stamp}")
++                os.makedirs(keep, mode=0o700)
++                core.keep_definition(there)
++                for path, name in ((was.findtext("os/nvram"), "nvram.fd"), (tpm_file(was), "tpm.state")):
++                    if path:
++                        fetch(conn, path, os.path.join(keep, name))
++                if there.hasManagedSaveImage(0):
++                    there.managedSaveRemove(0)  # the memory of a system that sleeps on the old disks would destroy the new ones
++                snapshots = there.listAllSnapshots()
++                if snapshots:                   # they are inside the old disks, and libvirt would look for them in the new ones
++                    notes.append(f"Its {len(snapshots)} snapshot{'s' * (len(snapshots) > 1)} belonged to the disks that it had until now, so the list of them is empty.")
++                    for x in snapshots:
++                        x.delete(libvirt.VIR_DOMAIN_SNAPSHOT_DELETE_METADATA_ONLY)
++            h.define(root)
++        except BaseException:
++            for path in made:                   # nothing uses these copies yet
++                _try(lambda path=path: h._delete_file(path))
++            raise
++        if note.get("nvram") and nvram:
++            put(conn, os.path.join(folder, "nvram.fd"), nvram)
++        if note.get("tpm") and (path := tpm_file(root)):
++            put(conn, os.path.join(folder, "tpm.state"), path, build=True)
++        if was is not None:
++            replaced = {d.find("source").get("file") for t, d in disks_of(was) if t in paths} - {None}
++            for path in sorted(replaced):
++                stays = old_disks.get(path, "it could not be looked at")       # such as "win10 uses it"
++                if drop and not stays:
++                    try:
++                        h._delete_file(path)
++                        continue
++                    except libvirt.libvirtError as e:
++                        stays = str(e)
++                notes.append(f"The disk that it had until now is still there: {path}" + (f" ({stays})" if drop else ""))
++        remember(uuid, **({} if beside else dict(restored=time.time())))
++        return uuid, notes
++
++
++def image_info(source):
++    """What qemu-img says about an image of a backup. One that points to another file is refused: what opens it has the rights of the system, and it could bring any file of this computer into a VM."""
++    info = json.loads(core.tool(["qemu-img", "info", "-U", "-f", "qcow2", "--output=json", source]))
++    if info.get("backing-filename") or (info.get("format-specific") or {}).get("data", {}).get("data-file"):
++        raise HostError(f"{source} is not an image that Virt Menu made.")
++    return info
++
++
++def _copy_back(work, uri, conn, source, to, name, form, step):
++    """Copy an image from the backup into a storage pool and unpack it on the way. libvirt runs qemu-img for this with the rights of the system. How far it is shows in how much room the new file takes."""
++    work.say(step, 0, force=True)
++    info = image_info(source)
++    root = ET.Element("volume")
++    ET.SubElement(root, "name").text = name
++    ET.SubElement(root, "capacity").text = str(info["virtual-size"])
++    ET.SubElement(root, "allocation").text = "0"
++    ET.SubElement(ET.SubElement(root, "target"), "format", type=form)
++    text = ET.tostring(root, encoding="unicode")
++    # How much there is to unpack: what the image holds, without its empty parts
++    held = sum(x["length"] for x in json.loads(core.tool(["qemu-img", "map", "-U", "--output=json", source])) if x["data"]) or 1
++    path, over = os.path.join(ET.fromstring(to.XMLDesc(0)).findtext("target/path") or "", name), threading.Event()
++
++    def watch():
++        while not over.wait(1):
++            with contextlib.suppress(OSError):
++                work.say(percent=min(99.0, os.stat(path).st_blocks * 512 * 100 / held))
++    threading.Thread(target=watch, daemon=True).start()
++    try:
++        with pool(conn, os.path.dirname(source)) as there:
++            vol = _try(lambda: there.storageVolLookupByName(os.path.basename(source)))
++            if vol is not None:
++                return to.createXMLFrom(text, vol, 0)
++    except libvirt.libvirtError as e:
++        if e.get_error_code() not in (libvirt.VIR_ERR_NO_STORAGE_VOL, libvirt.VIR_ERR_OPERATION_FAILED, libvirt.VIR_ERR_SYSTEM_ERROR) or _try(lambda: to.storageVolLookupByName(name)) is not None:
++            raise
++        log.info("Backup: the system can't read %s: %s", source, e)
++    finally:
++        over.set()
++    # A drive that only the person can read, such as a network folder opened in Files: this program reads it and hands it over, and libvirt unpacks it afterwards.
++    packed = ET.fromstring(text)
++    packed.find("name").text = name + ".packed"
++    packed.find("target/format").set("type", "raw")
++    packed.find("capacity").text = str(size := os.path.getsize(source))
++    vol = to.createXML(ET.tostring(packed, encoding="unicode"), 0)
++    try:
++        stream, sent = conn.newStream(0), 0
++        vol.upload(stream, 0, size, 0)
++        with open(source, "rb") as f:
++            while some := f.read(1 << 18):
++                stream.send(some)
++                sent += len(some)
++                work.say(percent=sent * 50 / size)
++        stream.finish()
++        to.refresh()
++        return to.createXMLFrom(text, to.storageVolLookupByName(name + ".packed"), 0)
++    finally:
++        _try(lambda: vol.delete(0))
++
++
++# -- the command line -------------------------------------------------------------
++
++def notify(title, text):
++    """A message of the desktop, for a backup that failed while nobody looked."""
++    if shutil.which("gdbus"):
++        with contextlib.suppress(HostError):
++            core.tool(["gdbus", "call", "--session", "--dest=org.freedesktop.Notifications", "--object-path=/org/freedesktop/Notifications", "--method=org.freedesktop.Notifications.Notify",
++                       "--", "Virt Menu", "uint32 0", "virtmenu", json.dumps(title), json.dumps(text), "@as []", "@a{sv} {}", "int32 -1"], timeout=10)
++
++
++def run_due(uri="qemu:///system"):
++    """What the timer starts every hour: back up the VMs whose time has come. One that fails doesn't keep the others from theirs, and is tried again an hour later."""
++    s, bad = settings(), 0
++    for uuid in s["vms"]:
++        if not due(uuid, datetime.datetime.now(), s):
++            continue
++        name = "A VM"
++        try:
++            conn = libvirt.open(uri)
++            dom = _try(lambda conn=conn, uuid=uuid: conn.lookupByUUIDString(uuid))
++            if dom is None:                     # deleted. Its backups stay, and so does what was chosen for it, in case it comes back
++                continue
++            name = ET.fromstring(dom.XMLDesc(0)).findtext("title") or dom.name()
++            make(uri, uuid, auto=True)
++        except Stopped:
++            raise
++        except Exception as e:
++            log.warning("Automatic backup of %s failed: %s", name, e)
++            bad += 1
++            today = time.strftime("%Y-%m-%d")
++            if history().get(uuid, {}).get("told") != today:        # once a day is enough
++                remember(uuid, told=today, error=str(e))
++                notify(f"No backup of {name}", str(e))
++    return bad
++
++
++def start(*args):
++    """Begin a job in a program of its own. It gets its own session, so that it goes on when the window closes. Returns the process."""
++    exe = "/usr/bin/virtmenu-backup"
++    here = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "virtmenu-backup")        # started from the source
++    cmd = [sys.executable, here if os.path.exists(here) else exe, *args]
++    keep_awake = ["systemd-inhibit", "--what=sleep", "--who=Virt Menu", "--why=A backup is running"]
++    if shutil.which("systemd-inhibit") and os.path.isdir("/run/systemd/system"):
++        cmd = keep_awake + cmd
++    return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
++
++
++def stop(uuid=None):
++    """Stop the job that runs, or the one for this VM, also one that only waits. What it has copied so far is thrown away."""
++    for w in [running(), *waiting()]:
++        if w and (uuid is None or w["uuid"] == uuid):
++            os.kill(w["pid"], signal.SIGTERM)
++
++
++def main(argv):
++    """virtmenu-backup run URI UUID | due | list | restore FOLDER [beside] [bare] [drop]. The last line is JSON for the window: what came out of it, or {"error": …}."""
++    cmd, args = (argv[0] if argv else "help"), argv[1:]
++    debug.start("backup")                       # a log of its own, because the window may write in its one at the same time
++    try:
++        if cmd == "run" and len(args) == 2:
++            print(json.dumps(dict(dir=make(*args))))
++        elif cmd == "due":
++            return 1 if run_due() else 0
++        elif cmd == "list":
++            for b in found():
++                print(f"{when(b['at'])}  {core.human(b['size']):>10}  {b['name']}  {b['dir']}")
++        elif cmd == "restore" and args and set(args[1:]) <= {"beside", "bare", "drop"}:
++            uuid, notes = bring_back(args[0], "beside" in args, "bare" not in args, "drop" in args)
++            print(json.dumps(dict(uuid=uuid, notes=notes)))
++        else:
++            print(main.__doc__)
++            return 0 if cmd in ("help", "-h", "--help") else 2
++    except Stopped:
++        print(json.dumps(dict(stopped=True)))
++        return 3
++    except (HostError, libvirt.libvirtError, OSError) as e:
++        log.warning("Backup, %s: %s", cmd, e)
++        print(json.dumps(dict(error=str(e))))
++        return 1
++    return 0
+diff -ruN orig/virtmenu/virtmenu/backup_pages.py src/virtmenu/virtmenu/backup_pages.py
+--- orig/virtmenu/virtmenu/backup_pages.py	1970-01-01 00:00:00.000000000 +0000
++++ src/virtmenu/virtmenu/backup_pages.py	2026-12-27 00:46:30.877836907 +0000
+@@ -0,0 +1,500 @@
++"""The pages for backups: one for each VM, one for the whole computer, and one that shows the files in a backup. backup.py does the work, in a program of its own."""
++import json
++import os
++import shutil
++import subprocess
++import threading
++import time
++
++from gi.repository import GLib, Gtk
++
++from . import backup, core, debug, gpu
++from .cards import file_card
++from .gpu_pages import as_root
++from .ui import Form, Page, Table, beside, button, clear, label, row
++
++NAMES = {"backup": "Backing up", "restore": "Bringing back"}
++
++
++def kind_words(b):
++    """How a backup came about, in one or two words for the list."""
++    return "automatic" if b.get("auto") else "by hand"
++
++
++def state_words(b):
++    """What the VM did at that moment. "calm" says that its system had written everything down."""
++    return "off" if not b.get("live") else "on, prepared" if b.get("calm") else "on"
++
++
++class Looker:
++    """The connection to the root program that has a backup open, see inside_backup.py. One question at a time, answered on the window's thread."""
++
++    def __init__(self, folder, answer):
++        """answer: a function for each answer. It also gets {"error": …} when the program ends by itself."""
++        self.answer, self.over = answer, False
++        self.child = subprocess.Popen([*as_root(), gpu.TOOL, "look-in", folder], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
++        threading.Thread(target=self._listen, daemon=True).start()
++
++    def _listen(self):
++        for line in self.child.stdout:
++            try:
++                said = json.loads(line)
++            except ValueError:
++                debug.log.info("Looking into a backup: %s", line.rstrip())
++                continue
++            GLib.idle_add(self._tell, said)
++        wrong, code = self.child.stderr.read().strip(), self.child.wait()
++        GLib.idle_add(self._tell, dict(error="The password was not entered." if code in (126, 127) else wrong[-600:] or "The program that reads the backup ended.", ended=True))
++
++    def _tell(self, said):
++        if not self.over:
++            self.answer(said)
++        return False
++
++    def ask(self, **what):
++        try:
++            self.child.stdin.write(json.dumps(what) + "\n")
++            self.child.stdin.flush()
++        except OSError:
++            pass                                # it ended, and _listen() says so
++
++    def close(self):
++        """The program ends when nobody asks any more."""
++        self.over = True
++        try:
++            self.child.stdin.close()
++        except OSError:
++            pass
++
++
++class BackupPages:
++    looking_in = None                           # the backup whose files the page inbackup shows
++
++    # -- one VM ------------------------------------------------------------
++
++    def page_backups(self, uri, uuid):
++        """The backups of a VM: make one, use one, and let them be made automatically. The same for every VM."""
++        v = self.vm(uri, uuid)
++        p = Page(f"Backups of {v['name']}", "A backup is a copy of the whole VM in another place. You can make one while the VM runs. "
++                 "A snapshot is quicker, but it is inside the VM's own disk and is lost together with it.")
++        if uri != gpu.URI:
++            p.add_row(label("This VM is on another computer. Virt Menu can only back up the VMs of the computer that it runs on, so open Virt Menu there.", "caution"))
++            return p
++        s, mine = backup.settings(), backup.of_vm(uuid)
++        level, words = backup.state_of(uuid)
++        p.add_row(label(words, *(["caution"] if level != "good" else [])))
++        self.progress_row(p, uuid, lambda: self.current == f"backups|{uri}|{uuid}" and self.go(self.current))
++        p.add_row(row(button("Back up now", lambda: self.back_up(uri, uuid), "suggested-action", tip="Copies the VM's disks and settings. You can go on working in it")))
++        self.folder_rows(p, s)
++        p.heading("What there is")
++        self.backup_list(p, lambda b: b["uuid"] == uuid, 160)
++        p.heading("Automatic backups")
++        f = p.add_row(Form())
++        f.combo("days", "Make one", [(str(d), t) for d, t in backup.PERIODS], str(mine["days"]))
++        f.combo("hour", "From", [(str(h), f"{h:02}:00") for h in range(24)], str(mine["hour"]),
++                hint="One that was missed is made up for within an hour, when the computer is on, you are signed in and the drive is there. Virt Menu's window need not be open.")
++        f.spin("keep", "Keep the newest", mine["keep"], 1, 999, 1, "Older automatic ones are deleted after a new one has worked. Those that you make yourself always stay.")
++        ticks = {}
++        for t, d in backup.disks_of(self.hosts[uri].xml(uuid)):
++            ticks[t] = f.check(f"disk-{t}", f"Copy the disk {t}: {backup.place_of(d)}", t not in mine["skip"],
++                               "This is a whole drive or partition. All of it that isn't empty is copied." if backup.real_drive(d) else "")
++        f.check("remind", "Remind me under Advice when this VM has no recent backup", not mine["quiet"])
++
++        def save():
++            a = f.answers()
++            skip = [t for t in ticks if not a[f"disk-{t}"]]
++            backup.keep_vm(uuid, days=int(a["days"]), hour=int(a["hour"]), keep=a["keep"], skip=skip, quiet=not a["remind"])
++            debug.log.info("Backups of %s: %s", v["name"], backup.of_vm(uuid))
++            if int(a["days"]) and not s["folder"] and not self.ask_backup_folder():
++                self.message("Choose a folder, too", "The automatic backups begin as soon as there is a folder for them.", Gtk.MessageType.INFO)
++            self.bg(backup.set_timer, lambda _r: (self.say("Saved"), self.show_advice()), failed=lambda e: self.message("Automatic backups could not be turned on or off.", str(e)))
++        p.add_row(label("Without a tick, a disk is left out of every backup, also of those that you make yourself.", "dim-label"))
++        p.add_row(row(button("Save", save, "suggested-action"), button("All backups on this computer", lambda: self.go("allbackups"))))
++        return p
++
++    def folder_rows(self, p, s):
++        """Where the backups go, with what is to be said about that place."""
++        where = p.add_row(label(""))
++        notes = p.add_row(label("", "caution"))
++        notes.set_no_show_all(True)
++        p.add_row(row(button("Choose the folder…", lambda: self.ask_backup_folder() and self.go(self.current)),
++                      *([button("Open the folder", lambda: self.open_folder(s["folder"]))] if s["folder"] else [])))
++
++        def look():
++            """Not on the window's thread: a drive that sleeps takes seconds to answer."""
++            trouble = backup.folder_trouble(s["folder"], s["mount"])
++            free = "" if trouble else core.human(shutil.disk_usage(s["folder"]).free)
++            return trouble, free, [] if trouble else backup.folder_notes(s["folder"])
++
++        def got(found):
++            trouble, free, more = found
++            if not where.get_parent():
++                return
++            where.set_text(f"They go to {self.short(s['folder'])}, which has {free} free." if free else f"They go to {self.short(s['folder'])}." if s["folder"] else "They need a folder, best on another drive than the VMs.")
++            text = "\n".join([trouble] * bool(trouble and s["folder"]) + more)
++            notes.set_text(text)
++            notes.set_visible(bool(text))
++        self.bg(look, got, failed=lambda e: got((str(e), "", [])))
++
++    def ask_backup_folder(self):
++        """Choose the folder. True when there is one afterwards."""
++        dlg = file_card("A folder for backups", self, Gtk.FileChooserAction.SELECT_FOLDER)
++        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Use this folder", Gtk.ResponseType.OK)
++        s = backup.settings()
++        if s["folder"] and os.path.isdir(s["folder"]):
++            dlg.set_current_folder(s["folder"])
++        folder = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
++        dlg.destroy()
++        if not folder:
++            return False
++        trouble = backup.folder_trouble(folder)
++        if trouble:
++            self.message("That folder can't be used.", trouble)
++            return False
++        # The earlier folders stay known, so that the backups in them are still listed
++        backup.keep_settings(folder=folder, mount=backup.mount_of(folder), folders=sorted({*s["folders"], s["folder"], folder} - {""}))
++        debug.log.info("Backups go to %s", folder)
++        return True
++
++    @staticmethod
++    def open_folder(folder):
++        Gtk.show_uri_on_window(None, GLib.filename_to_uri(folder), Gtk.get_current_event_time())
++
++    def backup_list(self, p, wanted, height, names=False):
++        """The backups for which wanted(backup) is true, and what can be done with the chosen one."""
++        table = Table([*(["VM"] if names else []), "When", "Made", "The VM was", "Size", "Compared"], [], height=height, on_open=lambda b: self.look_into(b))
++        found = p.add_row(label("Looking…", "dim-label"))
++
++        def got(backups):
++            if not table.get_parent():
++                return
++            rows = [b for b in backups if wanted(b)]
++            table.fill([((*([b["name"]] if names else []), backup.when(b["at"]), kind_words(b), state_words(b), core.human(b["size"]), "yes" if b.get("checked") else "no"), b) for b in rows])
++            found.set_text(f"{len(rows)} backup{'s' * (len(rows) != 1)}, {core.human(sum(b['size'] for b in rows))} together." if rows else "None that can be reached now. A drive with older ones may not be connected.")
++            if rows:
++                table.select(0)
++
++        def need(fn):
++            return lambda: fn(table.selected) if table.selected else self.message("Select a backup in the list first.", kind=Gtk.MessageType.INFO)
++
++        def delete(b):
++            if self.ask(f"Delete the backup from {backup.when(b['at'])}?", f"It is a copy of {b['name']} and takes {core.human(b['size'])}. The VM itself does not change. The backup can't be brought back afterwards.", "Delete", danger=True):
++                self.do("Deleting the backup", lambda: backup.remove(b["dir"]), "reload")
++        p.add_row(beside(table, button("Get files out…", need(self.look_into), tip="Look into the backup and copy single files and folders out of it"),
++                         button("Bring back…", need(self.ask_bring_back), tip="Make the whole VM from this backup"),
++                         button("Show the files", need(lambda b: self.open_folder(b["dir"])), tip="Opens the folder of this backup in Files"),
++                         button("Delete", need(delete), "destructive-action")))
++        self.bg(backup.found, got, failed=lambda e: found.set_text(str(e)))
++        return table
++
++    # -- what runs ----------------------------------------------------------
++
++    def progress_row(self, p, uuid=None, over=lambda: None):
++        """How far the job is that runs now. It is there on each of these pages, also when another window or the timer began it. uuid: only the jobs of this VM have the button to stop.
++        over: what to do when a job has ended."""
++        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, no_show_all=True)
++        words, bar = label(""), Gtk.ProgressBar()
++        end = button("Stop it", lambda: self.stop_backup(uuid), tip="What it has copied so far is thrown away. The VM does not change")
++        for w in (words, bar, row(end)):
++            w.show_all()
++            box.pack_start(w, False, False, 0)
++        p.add_row(box)
++        was = []
++
++        def look():
++            now = backup.running()
++            waits = [w for w in backup.waiting() if uuid in (None, w["uuid"])]
++            box.set_visible(bool(now))
++            mine = uuid in (None, now.get("uuid")) if now else False
++            if now:
++                rest = f"  {len(waits)} more wait{'s' * (len(waits) == 1)}." if waits else ""
++                words.set_text(f"{NAMES.get(now['job'], '')} {now['name']}: {now['step']}…  {now['percent']:.0f}%{rest}")
++                bar.set_fraction(min(1, now["percent"] / 100))
++                end.set_visible(mine or bool(waits))
++            if was and was[-1] and not mine:    # this one has just ended
++                was.clear()
++                GLib.idle_add(lambda: over() and False)
++                return True                     # the page removes its timers itself when it is left
++            was[:] = [mine]
++            return True
++        look()
++        self.every(1, look)
++
++    def stop_backup(self, uuid):
++        now = backup.running()
++        if not now or self.ask("Stop it?", "What it has copied so far is thrown away. The VM and the finished backups stay as they are.", "Stop"):
++            self.bg(lambda: backup.stop(uuid), failed=lambda _e: None)
++
++    def follow_job(self, child, title, done):
++        """Wait for a job in the background and say how it ended. The window can close meanwhile. The job goes on without it."""
++        def wait():
++            out, wrong = child.communicate()
++            lines = out.strip().splitlines()
++            try:
++                return json.loads(lines[-1])
++            except (IndexError, ValueError):
++                raise core.HostError(wrong.strip()[-600:] or "The backup program ended without an answer.") from None
++
++        def got(said):
++            self.poll()
++            self.show_advice()
++            if said.get("stopped"):
++                self.say(f"{title}: stopped")
++            elif "error" in said:
++                self.message(f"{title} did not work.", said["error"])
++            else:
++                self.say(f"{title}: done")
++                done(said)
++        self.bg(wait, got, failed=lambda e: self.message(f"{title} did not work.", str(e)))
++
++    def back_up(self, uri, uuid):
++        """The button. Everything that can go wrong at once is asked or said here, before minutes pass."""
++        s, name = backup.settings(), self.vm(uri, uuid)["name"]
++        if not s["folder"]:
++            if not self.ask_backup_folder():
++                return
++            s = backup.settings()
++        if trouble := backup.folder_trouble(s["folder"], s["mount"]):
++            self.message("No backup was made.", trouble)
++            return
++        if any(j and j["uuid"] == uuid for j in (backup.running(), *backup.waiting())):
++            self.say(f"{name} is being backed up already.")
++            return
++        self.say(f"Backing up {name}…")
++        self.follow_job(backup.start("run", uri, uuid), f"Backup of {name}", lambda _said: None)
++        # The page shows the progress as soon as the program is up
++        GLib.timeout_add(900, lambda: self.current in (f"backups|{uri}|{uuid}", "allbackups") and self.go(self.current) and False)
++
++    def may_start(self, uri, uuid, name):
++        """Before a VM starts. While a backup reads its disks because it was off, QEMU would refuse to start it. True when it can start now."""
++        now = backup.running() if uri == gpu.URI else {}
++        if not now or now["uuid"] != uuid or now.get("live"):
++            return True
++        if now["job"] == "restore":
++            return self.message(f"{name} can start in a while.", f"Its disks are being brought back from a backup now ({now['percent']:.0f}%).", Gtk.MessageType.INFO)
++        if not self.ask(f"Stop the backup and start {name}?", f"A backup is reading its disks ({now['percent']:.0f}% of this step), and the VM can't start until that ends. What it has copied so far would be thrown away. "
++                        "A backup that begins while the VM runs does not get in its way.", "Stop the backup and start"):
++            return False
++        backup.stop(uuid)
++        until = time.monotonic() + 10           # it needs a moment to let go of the disks
++        while backup.running().get("uuid") == uuid and time.monotonic() < until:
++            time.sleep(0.05)
++            while Gtk.events_pending():
++                Gtk.main_iteration()
++        return True
++
++    # -- the way back ---------------------------------------------------------
++
++    def ask_bring_back(self, b):
++        """Ask how a VM shall come back: beside the one that is there, or in its place."""
++        v = self.vm(gpu.URI, b["uuid"])
++        dlg = self.backup_card(f"Bring back {b['name']} from {backup.when(b['at'])}")
++        box = dlg.get_content_area()
++        box.set_spacing(10)
++        beside_it = Gtk.RadioButton.new_with_label_from_widget(None, "As a new VM beside it" if v else "As a new VM")
++        instead = Gtk.RadioButton.new_with_label_from_widget(beside_it, "In place of the present one" if v else "As the VM that it was, with its old name and identity")
++        drop = Gtk.CheckButton(label="Then delete the disks that it has now")
++        bare = Gtk.CheckButton(label="Leave out its real hardware, such as graphics cards and USB devices")
++        if v:
++            notes = ["The present VM does not change. The new one gets a name, a network address and an identity of its own, so Windows may ask to be activated again.",
++                     f"{v['name']} becomes what it was then: its disks, its settings, its firmware's memory and its TPM. Everything that changed in it since then is no longer there."
++                     + ("" if v["state"] in ("shut off", "crashed") else f" It is {core.shown(v['state'])} now, so shut it down first.")]
++        else:
++            notes = ["It gets a name, a network address and an identity of its own, so Windows may ask to be activated again.", "This VM is not on this computer now, so nothing is in the way."]
++        for w, text in ((beside_it, notes[0]), (instead, notes[1])):
++            box.pack_start(w, False, False, 0)
++            words = label(text, "dim-label")
++            words.set_margin_start(28)
++            box.pack_start(words, False, False, 0)
++        if v:
++            drop.set_margin_start(28)
++            box.pack_start(drop, False, False, 0)
++            warn = label("Without this tick they stay as files, and you can delete them later. With it, they are erased for good once the backup is in place.", "dim-label")
++            warn.set_margin_start(52)
++            box.pack_start(warn, False, False, 0)
++        else:
++            instead.set_active(True)
++        box.pack_start(bare, False, False, 0)
++        if b.get("left"):
++            box.pack_start(label("Not in this backup: " + ", ".join(f"{d['target']} ({d['place']})" for d in b["left"]) + ". A new VM comes without them.", "caution"), False, False, 0)
++        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
++        dlg.add_button("Bring it back", Gtk.ResponseType.OK).get_style_context().add_class("suggested-action")
++        dlg.show_all()
++        ok = dlg.run() == Gtk.ResponseType.OK
++        how = [*(["beside"] if beside_it.get_active() else []), *(["bare"] if bare.get_active() else []), *(["drop"] if v and instead.get_active() and drop.get_active() else [])]
++        dlg.destroy()
++        if not ok:
++            return
++
++        def done(said):
++            uuid = said["uuid"]
++            self.message(f"{b['name']} is back." if "beside" not in how else f"{b['name']} is back as a new VM.", "\n\n".join(["It is in the list and is off. Start it when you like.", *said["notes"]]), Gtk.MessageType.INFO)
++            debug.log.info("Brought back as %s", uuid)
++        self.follow_job(backup.start("restore", b["dir"], *how), f"Bringing back {b['name']}", done)
++        GLib.timeout_add(900, lambda: (self.current or "").split("|")[0] in ("backups", "allbackups") and self.go(self.current) and False)
++
++    def backup_card(self, title):
++        from .cards import ask_card
++        dlg = ask_card(title, self)
++        dlg.set_default_size(620, -1)
++        return dlg
++
++    # -- all VMs --------------------------------------------------------------
++
++    def page_allbackups(self):
++        """The backups of all VMs, also of those that were deleted."""
++        p = Page("Backups", "Copies of your VMs in another place, for the day when a drive fails, a VM is damaged, or somebody needs back what they deleted.")
++        self.progress_row(p, None, lambda: self.current == "allbackups" and self.go("allbackups"))
++        s = backup.settings()
++        self.folder_rows(p, s)
++        p.heading("Your VMs")
++        d = self.data.get(gpu.URI)
++        rows = []
++        for v in d["vms"] if isinstance(d, dict) else ():
++            level, words = backup.state_of(v["uuid"])
++            mine = backup.of_vm(v["uuid"], s)
++            rows.append(((v["name"], dict(backup.PERIODS).get(mine["days"], ""), {"none": "None yet"}.get(level, words.removeprefix("Its last backup is ").removeprefix("from ").rstrip(".").capitalize())), v["uuid"]))
++        table = Table(["Name", "Automatic", "Last backup"], rows, height=180, on_open=lambda u: self.go(f"backups|{gpu.URI}|{u}"))
++
++        def need(fn):
++            return lambda: fn(table.selected) if table.selected else self.message("Select a VM in the list first.", kind=Gtk.MessageType.INFO)
++        p.add_row(beside(table, button("Back up now", need(lambda u: self.back_up(gpu.URI, u)), "suggested-action"), button("Its backups…", need(lambda u: self.go(f"backups|{gpu.URI}|{u}")))))
++        p.heading("All backups")
++        self.backup_list(p, lambda _b: True, 220, names=True)
++        p.heading("How they are made")
++        check = Gtk.CheckButton(label="Compare every backup with the VM's disk when it is done", active=s["verify"])
++        check.connect("toggled", lambda w: backup.keep_settings(verify=w.get_active()))
++        p.add_row(check)
++        p.add_row(label("That takes about as long again, and finds a drive that stores wrong data. Without it, you would find out on the day when you need the backup.", "dim-label"))
++        p.add_row(row(button("Add a folder that has backups…", self.add_backup_folder, tip="For example from an old computer, or a drive whose name has changed")))
++        return p
++
++    def add_backup_folder(self):
++        """List the backups in one more folder, without storing new ones there."""
++        dlg = file_card("A folder that has backups", self, Gtk.FileChooserAction.SELECT_FOLDER)
++        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Look there", Gtk.ResponseType.OK)
++        folder = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
++        dlg.destroy()
++        if not folder:
++            return
++        # The person may have picked the folder of a VM or of one backup instead of the one around them
++        fits = next((f for f in (folder, os.path.dirname(folder), os.path.dirname(os.path.dirname(folder))) if backup.found([f])), None)
++        if fits is None:
++            self.message("No backups are in that folder.", "Choose the folder that has a folder for each VM in it.", Gtk.MessageType.INFO)
++            return
++        backup.keep_settings(folders=sorted({*backup.settings()["folders"], fits}))
++        self.go(self.current)
++
++    # -- the files in a backup --------------------------------------------------
++
++    def look_into(self, b):
++        self.looking_in = b
++        self.go("inbackup")
++
++    def page_inbackup(self):
++        """The files in a backup. The person walks through them and copies out what they need."""
++        b = self.looking_in
++        if not b:
++            return self.page_allbackups()
++        p = Page(f"Files of {b['name']} from {backup.when(b['at'])}", "Open folders with a double click. Copy out what you need: a file, or a folder with everything in it. The backup itself does not change.")
++        said = p.add_row(label("Opening the backup. This takes about 10 seconds, and needs your password, because Ubuntu lets only the system read other systems' disks."))
++        spin = p.add_row(Gtk.Spinner(halign=Gtk.Align.START))
++        spin.start()
++        f = p.add_row(Form())
++        part = f.combo("part", "Drive", [])
++        where = p.add_row(label("", "section"))
++        table = Table(["Name", "Size", "Changed"], [], height=320, on_open=lambda e: opened(e))
++        state = dict(parts=[], n=None, path="/", busy=True)
++
++        def tell(text, bad=False):
++            said.set_text(text)
++            (said.get_style_context().add_class if bad else said.get_style_context().remove_class)("caution")
++
++        def show(path):
++            """Ask for a folder. The answer fills the list."""
++            if state["n"] is None:
++                return
++            if state["busy"]:                   # one question at a time. This one comes next, or the list would show another drive than the one that is chosen
++                state["next"] = path
++                return
++            state.update(busy=True, wanted=path)
++            looker.ask(do="list", drive=state["n"], path=path)
++
++        def opened(e):
++            if e == "up":
++                show(os.path.dirname(state["path"]))
++            elif e and e["dir"]:
++                show(os.path.join(state["path"], e["name"]))
++
++        def chosen(*_):
++            """Another drive was picked."""
++            i = part.get_active_id()
++            one = next((x for x in state["parts"] if str(x["n"]) == i), None)
++            if one is None:
++                return
++            if one["why"]:
++                state["n"] = None
++                table.fill([])
++                where.set_text("")
++                tell(f"This drive can't be looked into: it is {one['why']}." + (" Bring the whole VM back as a new one instead, and take the file out of it there." if "encrypted" in one["why"] else ""), True)
++                return
++            state["n"] = one["n"]
++            show("/")
++
++        def copy():
++            e = table.selected
++            if not e or e == "up":
++                self.message("Select a file or a folder in the list first.", kind=Gtk.MessageType.INFO)
++                return
++            if state["busy"]:
++                return
++            dlg = file_card(f"Copy {e['name']} to", self, Gtk.FileChooserAction.SELECT_FOLDER)
++            dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Copy it here", Gtk.ResponseType.OK)
++            to = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
++            dlg.destroy()
++            if to:
++                state.update(busy=True, to=to)
++                tell(f"Copying {e['name']}…")
++                spin.start()
++                looker.ask(do="copy", drive=state["n"], paths=[os.path.join(state["path"], e["name"])], to=to)
++
++        def answer(a):
++            """What the root program says."""
++            if not table.get_parent():
++                return
++            if "now" in a:
++                tell(f"Copying… {a['now']['files']} files, {core.human(a['now']['bytes'])}")
++                return
++            spin.stop()
++            state["busy"] = False
++            if (then := state.pop("next", None)) is not None and not a.get("ended"):
++                show(then)
++                if "list" in a:                 # the answer to a question that no longer counts
++                    return
++            if "error" in a:
++                tell(a["error"], True)
++            elif "drives" in a:
++                state["parts"] = a["drives"]
++                for x in a["drives"]:
++                    part.append(str(x["n"]), ", ".join(filter(None, (x["name"] or f"Drive {x['n'] + 1}", core.human(x["size"]), x["why"] or x["kind"]))))
++                tell("Choose a drive, then the folder." if len(a["drives"]) > 1 else "")
++                # the largest one that can be read has the person's files
++                best = max((x for x in a["drives"] if not x["why"]), key=lambda x: x["size"], default=None) or next(iter(a["drives"]), None)
++                if best is None:
++                    tell("No files were found on the disks of this backup.", True)
++                else:
++                    part.set_active_id(str(best["n"]))
++            elif "list" in a:
++                state["path"] = state["wanted"]
++                where.set_text(state["path"])
++                rows = [((e["name"] + ("/" if e["dir"] else ""), "" if e["dir"] else core.human(e["size"]), backup.when(e["at"])), e) for e in a["list"]]
++                table.fill([(("..  (back)", "", ""), "up")] * (state["path"] != "/") + rows)
++            elif "copied" in a:
++                c = a["copied"]
++                tell(f"{c['files']} file{'s' * (c['files'] != 1)} copied to {self.short(state['to'])}, {core.human(c['bytes'])}." + (f" {len(c['left']) + c['more']} left out:\n" + "\n".join(c["left"][:8]) if c["left"] else ""), bool(c["left"]))
++        part.connect("changed", chosen)
++        p.add_row(beside(table, button("Copy it out…", copy, "suggested-action"), button("Folder above", lambda: opened("up")),
++                         button("Open the copies", lambda: self.open_folder(state["to"]) if state.get("to") else self.message("Nothing was copied out yet.", kind=Gtk.MessageType.INFO))))
++        looker = Looker(b["dir"], answer)
++        p.connect("destroy", lambda _p: looker.close())
++        return p
+diff -ruN orig/virtmenu/virtmenu/core.py src/virtmenu/virtmenu/core.py
+--- orig/virtmenu/virtmenu/core.py	2026-12-26 19:55:03.000000000 +0000
++++ src/virtmenu/virtmenu/core.py	2026-12-27 00:41:21.661965707 +0000
+@@ -106,6 +106,7 @@
+ CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                       "virtmenu", "config.json")
+ DELETED = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "virtmenu", "deleted")
++OWN_HELPERS = "virtmenu-backup-"                # what backup.py needs for a moment: a paused helper that reads disks, and storage pools. They are no VMs or pools of the person
+ DEFAULTS = dict(advice=True, connections=["qemu:///system"], remotes=[], firmware="uefi", screens="both",
+                 cpu="host-passthrough", disk_format="qcow2", interval=2, confirm=True,
+                 scaling="fit", lists_at="far", ai_model="normal", text_size=2, list_chars=40, window=None, display="console", bridge_offered=False,
+@@ -350,13 +351,13 @@
+         libvirt's name, for commands and files that go by it. Two VMs can have the same title, but never the same real name."""
+         c = self.open()
+         vms = [dict(uuid=d.UUIDString(), real=d.name(), state=_try(lambda d=d: state_of(d)), crashed=bool(_try(lambda d=d: has_crashed(d))), boot=bool(_try(lambda d=d: d.autostart())), **dict(zip(("hw", "short"), self._hardware(d), strict=True)))
+-               for d in c.listAllDomains()]
++               for d in c.listAllDomains() if not d.name().startswith(OWN_HELPERS)]
+         for v in vms:
+             v["name"] = self.titles.get(v["uuid"]) or v["real"]
+         vms = [v for v in vms if v["state"]]    # without those that were deleted this moment
+         # something can go away between the list and the question, such as the pool that deleting a disk uses
+         nets = [dict(name=n.name(), active=bool(on), bridge=own_bridge(n)) for n in _try(c.listAllNetworks, []) if (on := _try(n.isActive)) is not None]
+-        pools = [dict(name=p.name(), active=bool(on)) for p in _try(c.listAllStoragePools, []) if (on := _try(p.isActive)) is not None]
++        pools = [dict(name=p.name(), active=bool(on)) for p in _try(c.listAllStoragePools, []) if not p.name().startswith(OWN_HELPERS) and (on := _try(p.isActive)) is not None]
+         key = lambda x: x["name"].lower()
+         return dict(vms=vm_order.in_order(self.uri, vms, self._ages), nets=sorted(nets, key=key), pools=sorted(pools, key=key))
+ 
+diff -ruN orig/virtmenu/virtmenu/debug.py src/virtmenu/virtmenu/debug.py
+--- orig/virtmenu/virtmenu/debug.py	2026-12-26 06:41:08.000000000 +0000
++++ src/virtmenu/virtmenu/debug.py	2026-12-27 00:41:21.664747291 +0000
+@@ -234,5 +234,6 @@
+            section("Monitors taken from VMs: how long each step took", part(lend.Times.report)),
+            section("Program log", tail(LOG, 800)),
+            section("Log of Virt Menu on a VM's monitors", tail(os.path.join(FOLDER, "virtmenu-in-vm.log"), 300)),
++           section("Log of the backups", tail(os.path.join(FOLDER, "virtmenu-backup.log"), 200)),
+            section("Crashes", tail(os.path.join(FOLDER, "crash.log"), 100))]
+     return clean("".join(out), names())
+diff -ruN orig/virtmenu/virtmenu/details.py src/virtmenu/virtmenu/details.py
+--- orig/virtmenu/virtmenu/details.py	2026-12-26 18:50:50.000000000 +0000
++++ src/virtmenu/virtmenu/details.py	2026-12-27 00:41:21.660635709 +0000
+@@ -417,7 +417,7 @@
+                 ("Start into BIOS setup", lambda: self.start_into_bios(uri, uuid), on or off), ("Save and stop", act("save"), on),
+                 ("Reset now", act("reset"), on), ("Force off", act("off"), not off), None,
+                 ("Open without starting", lambda: self.go(f"screen|{uri}|{uuid}"), True), ("Edit title", lambda: self.title_from_menu(uri, uuid), True),
+-                ("Clone…", lambda: self.go(f"clone|{uri}|{uuid}"), off), ("Move…", lambda: self.go(f"move|{uri}|{uuid}"), True),
++                ("Backups…", lambda: self.go(f"backups|{uri}|{uuid}"), True), ("Clone…", lambda: self.go(f"clone|{uri}|{uuid}"), off), ("Move…", lambda: self.go(f"move|{uri}|{uuid}"), True),
+                 ("Higher in the list", lambda: self.shift_vm(uri, uuid, -1), uuid != order[0]), ("Lower in the list", lambda: self.shift_vm(uri, uuid, 1), uuid != order[-1]),
+                 # the same as the box in the list of VMs, also for whoever works with the keyboard or is in another list
+                 ("Don't start at boot" if v.get("boot") else "Start at boot", lambda: self.boot_with(uri, [v], not v.get("boot")), True),
+diff -ruN orig/virtmenu/virtmenu/gpu.py src/virtmenu/virtmenu/gpu.py
+--- orig/virtmenu/virtmenu/gpu.py	2026-12-26 02:22:30.000000000 +0000
++++ src/virtmenu/virtmenu/gpu.py	2026-12-27 00:41:21.663553309 +0000
+@@ -2238,6 +2238,7 @@
+                   set up a MeshCentral server here, behind the nginx that runs already, or take it away
+   wheel on|off    let Virt Menu have the click with the wheel on this computer's
+                   desktop, for the person who asks, or never again
++  look-in FOLDER  read the files in a backup, for the window, which asks in JSON
+   restore         return handed-over hardware to Ubuntu right now
+ """
+ 
+@@ -2278,6 +2279,9 @@
+         elif cmd == "build":
+             from . import builder
+             builder.serve(sys.stdin, connect)
++        elif cmd == "look-in" and len(args) == 1:
++            from . import inside_backup
++            return inside_backup.serve(os.path.abspath(args[0]), sys.stdin, lambda a: print(json.dumps(a), flush=True), int(os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID") or 0))
+         elif cmd == "net-restart" and len(args) == 1:
+             from . import net_change
+             net_change.restart(connect(), args[0], sys.stdin.read())
+diff -ruN orig/virtmenu/virtmenu/inside_backup.py src/virtmenu/virtmenu/inside_backup.py
+--- orig/virtmenu/virtmenu/inside_backup.py	1970-01-01 00:00:00.000000000 +0000
++++ src/virtmenu/virtmenu/inside_backup.py	2026-12-27 00:38:22.674572502 +0000
+@@ -0,0 +1,172 @@
++"""Looks into a backup and copies single files out of it. Runs as root, because libguestfs needs the kernel, which Ubuntu lets nobody else read.
++
++Most of the time nobody wants a whole VM back, but one document that was deleted last week. The window starts this once with the person's password (virtmenu-gpu look-in FOLDER) and then
++asks it line by line, in JSON, so that a click on a folder is answered at once. It ends when the window closes its end. The backup is only read, and what is copied out is written with the
++rights of the person who asked, so it belongs to them and goes nowhere where they may not write."""
++import contextlib
++import json
++import os
++import posixpath
++import pwd
++import stat
++
++from . import backup
++from .core import HostError
++
++NO_FILES = {"swap": "swap space", "crypto_LUKS": "encrypted (LUKS)", "BitLocker": "encrypted (BitLocker)", "unknown": "not readable", "": "not readable", "LVM2_member": "a part of LVM"}
++
++
++def entries(g, path):
++    """[dict(name, dir, size, at, other)] of a folder, folders first. other: neither a file nor a folder, such as a link."""
++    names = [n for n in g.ls(path) if n not in (".", "..") and "/" not in n]
++    out = []
++    for name, s in zip(names, g.lstatnslist(path, names) if names else (), strict=True):
++        kind = stat.S_IFMT(s["st_mode"])
++        out.append(dict(name=name, dir=kind == stat.S_IFDIR, size=s["st_size"], at=s["st_mtime_sec"], other=kind not in (stat.S_IFDIR, stat.S_IFREG)))
++    return sorted(out, key=lambda e: (not e["dir"], e["name"].lower()))
++
++
++def free_name(path):
++    """The same name, or with a number when it is taken, so that nothing is ever written over."""
++    base, end = os.path.splitext(path)
++    n = 2
++    while os.path.lexists(path):
++        path, n = f"{base} ({n}){end}", n + 1
++    return path
++
++
++@contextlib.contextmanager
++def as_person(uid):
++    """Write with the rights of this person."""
++    if os.geteuid() or not uid:
++        yield
++        return
++    who = pwd.getpwuid(uid)
++    groups = os.getgroups()
++    os.setgroups(os.getgrouplist(who.pw_name, who.pw_gid))
++    os.setegid(who.pw_gid)
++    os.seteuid(uid)
++    try:
++        yield
++    finally:
++        os.seteuid(0)
++        os.setegid(0)
++        os.setgroups(groups)
++
++
++class Inside:
++    """An opened backup."""
++
++    def __init__(self, folder, uid):
++        """Start the small system that libguestfs reads the disks with."""
++        note = backup._read(os.path.join(folder, backup.NOTE), {})
++        if not note.get("uuid"):
++            raise HostError(f"{folder} is not a complete backup, or the system can't read this drive. Then copy the backup's folder to another drive first, and choose that one.")
++        try:
++            import guestfs
++        except ImportError:
++            raise HostError("Install the python3-guestfs package to look into a backup.") from None
++        os.environ.setdefault("LIBGUESTFS_BACKEND", "direct")
++        self.uid, self.on, self.g = uid, None, guestfs.GuestFS(python_return_dict=True)
++        for d in note["disks"]:
++            path = os.path.join(folder, os.path.basename(d["file"]))
++            backup.image_info(path)
++            self.g.add_drive_opts(path, format="qcow2", readonly=True)
++        self.g.launch()
++        self.drives = self.g.list_filesystems()             # {device: file system}, in the order of the disks
++
++    def look(self):
++        """The parts of the disks that hold files, as (number, words), and those that can't be read with the reason."""
++        g, out = self.g, []
++        for n, (dev, kind) in enumerate(self.drives.items()):
++            size = self._ask(lambda dev=dev: g.blockdev_getsize64(g.mountable_device(dev)), 0)
++            if self._ask(lambda dev=dev: g.pread_device(g.mountable_device(dev), 11, 0), b"")[3:11] == b"-FVE-FS-":
++                kind = "BitLocker"
++            name = self._ask(lambda dev=dev: g.vfs_label(dev), "")
++            out.append(dict(n=n, name=name, kind=kind, size=size, why=NO_FILES.get(kind, "")))
++        return out
++
++    @staticmethod
++    def _ask(fn, otherwise):
++        try:
++            return fn()
++        except RuntimeError:
++            return otherwise
++
++    def mount(self, n):
++        """Open one part of the disks. One at a time, so that a path means the same in all of them."""
++        if self.on != n:
++            self.g.umount_all()
++            self.on = None
++            self.g.mount_ro(list(self.drives)[n], "/")
++            self.on = n
++
++    def list(self, n, path):
++        self.mount(n)
++        return entries(self.g, path)
++
++    def copy(self, n, paths, to, tell):
++        """Copy files and whole folders out. Returns (files, bytes, [what was left out and why])."""
++        self.mount(n)
++        g, done, left, mine = self.g, [0, 0], [], lambda: as_person(self.uid)
++
++        def one(path, e, target):
++            if e["other"]:
++                left.append(f"{path}: a link or a device, not a file")
++                return
++            try:
++                if e["dir"]:
++                    with mine():
++                        os.mkdir(target)
++                    for x in entries(g, path):
++                        one(posixpath.join(path, x["name"]), x, os.path.join(target, x["name"]))
++                else:
++                    with mine():
++                        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
++                    try:                        # libguestfs gets the open file, because it needs its own rights for everything else that it does
++                        g.download(path, f"/dev/fd/{fd}")
++                    finally:
++                        os.close(fd)
++                    done[0], done[1] = done[0] + 1, done[1] + e["size"]
++                    tell(dict(files=done[0], bytes=done[1]))
++                with mine():
++                    os.utime(target, (e["at"], e["at"]))
++            except (RuntimeError, OSError) as x:    # one damaged file doesn't keep the others
++                left.append(f"{path}: {x}")
++        for path in paths:
++            e = next((x for x in entries(g, posixpath.dirname(path)) if x["name"] == posixpath.basename(path)), None)
++            if e:
++                with mine():
++                    target = free_name(os.path.join(to, e["name"]))
++                one(path, e, target)
++        return done[0], done[1], left
++
++    def close(self):
++        with contextlib.suppress(RuntimeError):
++            self.g.shutdown()
++        self.g.close()
++
++
++def serve(folder, asked, say, uid):
++    """Answer the window until it closes its end. asked: lines of JSON. say: a function that sends one answer."""
++    try:
++        it = Inside(folder, uid)
++    except (HostError, RuntimeError, OSError) as e:
++        say(dict(error=str(e)))
++        return 1
++    try:
++        say(dict(drives=it.look()))
++        for line in asked:
++            a = json.loads(line)
++            try:
++                if a["do"] == "list":
++                    say(dict(list=it.list(int(a["drive"]), a["path"])))
++                elif a["do"] == "copy":
++                    files, size, left = it.copy(int(a["drive"]), a["paths"], a["to"], lambda now: say(dict(now=now)))
++                    say(dict(copied=dict(files=files, bytes=size, left=left[:200], more=max(0, len(left) - 200))))
++            except (RuntimeError, OSError) as e:
++                it.on = None
++                say(dict(error=str(e)))
++    finally:
++        it.close()
++    return 0
+diff -ruN orig/virtmenu/virtmenu/jobs.py src/virtmenu/virtmenu/jobs.py
+--- orig/virtmenu/virtmenu/jobs.py	2026-12-26 06:41:08.000000000 +0000
++++ src/virtmenu/virtmenu/jobs.py	2026-12-27 00:41:21.661233377 +0000
+@@ -36,6 +36,7 @@
+     "firmware": ("the VM's BIOS, UEFI, Secure Boot or TPM, for example because Windows 11 asks for them", "hw|{at}|firmware", "Here you choose the VM's firmware, Secure Boot and the TPM.", False),
+     "boot-order": ("which disk or disc the VM starts from first", "hw|{at}|boot", "Here you choose what the VM starts from.", False),
+     "drivers": ("Windows drivers from Fedora (VirtIO)", "vmdrivers|{at}", "This page shows the Windows drivers that the VM has.", False),
++    "backup": ("back up the VM to another drive, restore it from a backup, or get a deleted file back", "backups|{at}", "Here you make backups of the VM, and get the whole VM or single files back.", True),
+     "snapshots": ("save the state of the VM, or go back to one", "snapshots|{at}", "Here you take snapshots and go back to them.", False),
+     "terminal": ("a command line inside the VM", "terminal|{at}", "This is a command line inside the VM.", False),
+     "power": ("start, stop, restart, suspend or force off the VM", "power|{at}", "Start or stop the VM with these buttons. I don't press them for you.", False),
+diff -ruN orig/virtmenu/virtmenu/menu.py src/virtmenu/virtmenu/menu.py
+--- orig/virtmenu/virtmenu/menu.py	2026-12-26 18:56:37.000000000 +0000
++++ src/virtmenu/virtmenu/menu.py	2026-12-27 00:42:36.420830426 +0000
+@@ -35,14 +35,14 @@
+ IN_LIST = {"overview": "overview", "cpu": "cpu", "memory": "memory", "firmware": "firmware", "boot": "boot", "xml": "overview"}
+ LIST_NODES = ("vm", "screen", "view", "clone", "move", "made", "manage")        # these lead from a VM's own screen to the list, for another VM
+ SHOW_NODES = (*LIST_NODES, "virtual", "picture", "share", "terminal", "bootlog", "power", "performance", "vmrdp", "invm")
+-SET_NODES = ("facts", "hw", "group", "more", "add", "gpu", "inside", "vmdrivers", "snapshots", "wrong", "vmdebug", "spread", *IN_LIST)
++SET_NODES = ("facts", "hw", "group", "more", "add", "gpu", "inside", "vmdrivers", "snapshots", "backups", "wrong", "vmdebug", "spread", *IN_LIST)
+ VM_NODES = (*SHOW_NODES, *SET_NODES, "own")
+ PC_NODES = ("home", "host", "drivers", "pools", "pool", "newpool", "poolxml", "problems", "connections", "prefs", "layout", "debug", "sources", "program", "awake", "images", "next")
+ BASIC = ("overview", "cpu", "memory", "firmware", "boot")
+ GPU_MENU = [("gpu-auto", "Automatic setup"), ("gpu-single", "Single GPU"), ("gpu-multi", "Multiple GPUs"), ("gpu-custom", "Choose hardware"),
+             ("gpu-groups", "Devices and IOMMU groups"), ("gpu-board", "Your motherboard"), ("gpu-status", "Check this computer"), ("gpu-files", "Driver settings"),
+             ("gpu-undo", "Undo passthrough")]
+-GROUPS = {"basics": "Its name, processor, memory and how it starts.", "pass": "Real hardware of this computer that the VM gets, and what goes with that.", "tools": "Copies of its state, and help."}
++GROUPS = {"basics": "Its name, processor, memory and how it starts.", "pass": "Real hardware of this computer that the VM gets, and what goes with that.", "tools": "Copies of the VM and of its state, and help."}
+ 
+ 
+ def area_of(node):
+@@ -702,7 +702,7 @@
+                           ([(f"gpu|{at}", "Hardware passthrough", "video-display-symbolic"), (f"inside|{at}", "VMs inside this VM", "computer-symbolic")] if local else []) +
+                           [(f"vmdrivers|{at}", "Windows drivers", "application-x-firmware-symbolic")])
+         yield from branch("tools", "Tools", "applications-utilities-symbolic",
+-                          [(f"snapshots|{at}", "Snapshots", "document-open-recent-symbolic"),
++                          [(f"backups|{at}", "Backups", "drive-harddisk-symbolic"), (f"snapshots|{at}", "Snapshots", "document-open-recent-symbolic"),
+                            (f"wrong|{at}", "Find what's wrong", "edit-find-symbolic"), (f"vmdebug|{at}", "Debug report", "dialog-question-symbolic")])
+ 
+     def rows_net(self):
+@@ -732,6 +732,7 @@
+                 yield key, "gpu-home", text, ""
+             yield "drivers", None, "Windows drivers", "application-x-firmware-symbolic"
+             yield "problems", None, "Problems found" + (f"  ({len(self.problems)})" if self.problems else ""), "dialog-warning-symbolic"
++            yield "allbackups", None, "Backups", "drive-harddisk-symbolic"
+         yield "wall", None, "Arrange all screens", "video-display-symbolic"
+         yield "program", None, "Virt Menu itself", "help-about-symbolic"
+         for key, text, icon in (("home", "Start here", "go-home-symbolic"), ("layout", "Layout", "view-dual-symbolic"), ("prefs", "Preferences", "preferences-system-symbolic"), ("next", "Next VM", "go-next-symbolic"), ("connections", "Connections", "network-server-symbolic"),
+@@ -1045,7 +1046,7 @@
+         kind, *args = (node or "home").split("|")
+         at = "|".join(args[:2])
+         near = [node, {"picture": f"virtual|{at}", "net": f"nets|{args[0]}" if args else None, "newnet": f"nets|{args[0]}" if args else None, "netxml": f"net|{at}", "poolxml": f"pool|{at}", "awake": "gpu-status",
+-                       "images": "gpu-status"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
++                       "images": "gpu-status", "inbackup": "allbackups"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
+         return next((nodes[n] for n in near if n in nodes), None)
+ 
+     def row_text(self, node):
+diff -ruN orig/virtmenu/virtmenu/screens.py src/virtmenu/virtmenu/screens.py
+--- orig/virtmenu/virtmenu/screens.py	2026-12-26 22:17:44.000000000 +0000
++++ src/virtmenu/virtmenu/screens.py	2026-12-27 00:41:21.659880053 +0000
+@@ -589,7 +589,7 @@
+         discs = [(DRIVER_DISC, lambda: self.app.driver_disc(self.uri, self.uuid)), None] if self.uri == gpu.URI else []
+         # Everyday things whose pages are deep in Details or behind a right click. These only lead there.
+         at = f"{self.uri}|{self.uuid}"
+-        daily = [("Snapshots", lambda: self.app.go(f"snapshots|{at}")), ("Share a folder with the VM", lambda: self.app.go(f"add|{at}|Shared folder")),
++        daily = [("Backups", lambda: self.app.go(f"backups|{at}")), ("Snapshots", lambda: self.app.go(f"snapshots|{at}")), ("Share a folder with the VM", lambda: self.app.go(f"add|{at}|Shared folder")),
+                  ("Start into BIOS setup", lambda: self.app.start_into_bios(self.uri, self.uuid)), ("Clone, move or delete", lambda: self.app.go(f"manage|{at}")), None]
+         fill(self.more, [*items, *([None] if items else []), *daily, *discs,
+                          ("Edit XML", lambda: self.app.pick_view(self, "xml")),

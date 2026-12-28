@@ -1,0 +1,213 @@
+diff --git a/tests/test_identify.py b/tests/test_identify.py
+index 98f71f2..831128f 100644
+--- a/tests/test_identify.py
++++ b/tests/test_identify.py
+@@ -93,3 +93,12 @@ def test_the_helpers_log_is_repeated_only_once():
+     assert fresh_lines(log + log, "3.0 c") == []            # sent again
+     assert fresh_lines(log + log + ["4.0 d"], "3.0 c") == ["4.0 d"]
+     assert len(fresh_lines([str(i) for i in range(100)], "gone")) == 40
++
++
++def test_the_middle_of_the_full_screen_bar_does_not_move():
++    """Its buttons stand at the same place for every VM: the sides are equal, whatever the VM's name and its screens need."""
++    from virtmenu.screens import side_width
++    for whole in (1280, 1600, 1920, 3840):
++        side = side_width(whole, 750)
++        assert 0 <= whole - 750 - 2 * side <= 1
++    assert side_width(640, 750) == 0
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 489fc54..64e0fda 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -57,7 +57,7 @@ CSS = b"""
+ .picture-line button label { color: @theme_text_color; }
+ .menu-tree { padding: 6px 0; }
+ .menu-tab { padding: 4px 6px; }
+-.full-tab { border-radius: 0 0 10px 10px; border: 1px solid alpha(currentColor, 0.3); }
++.full-tab { border-bottom: 1px solid alpha(currentColor, 0.3); }
+ .statusbar { padding: 4px 12px; }
+ button.in-line { padding: 0 10px; min-height: 0; }
+ button.choice { background: @theme_base_color; border: 1px solid @borders; border-radius: 8px; padding: 9px 12px; box-shadow: none; text-shadow: none; color: @theme_text_color; }
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 4ed2039..546c741 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -516,59 +516,98 @@ def way_out(locked, old_helper):
+             *(["Mouse off? The VM's helper is an older one, and Set up again helps"] if old_helper else [])]
+ 
+ 
++def side_width(whole, middle):
++    """How wide each side of the bar is, so that its middle part stands in the middle of the screen. Never less than nothing on a small screen."""
++    return max(0, (whole - middle) // 2)
++
++
+ class FullScreenTab(Gtk.Window):
+-    """A tab that drops from the top middle of the screen when the pointer comes near.
++    """A bar across the whole top of the screen, which drops down when the pointer comes near the middle of the edge.
+ 
+-    It is a window of its own because RDP and Direct Accesss are drawn over normal widgets. For the mouse it is the only way out of full
++    It is a window of its own because RDP and Direct Access are drawn over normal widgets. For the mouse it is the only way out of full
+     screen, so nothing in the VM may keep it from coming: it goes by where this computer's pointer is, and not by what the VM makes of that.
++
++    No button ever moves, so that people can press Next VM again and again without looking for it. That is why the bar has three parts:
++    the VM's name on the left, which is cut off when it is long, the same buttons for every VM in the middle, and on the right the VM's screens,
++    whose number differs. Both sides are equally wide whatever they hold. One bar also serves for all VMs until full screen ends, because a
++    new one would drop in again from the edge, away from the pointer.
+     """
+     NEAR, STEP = 6, 40                          # pixels from the edge, milliseconds per check
+     REST = 0.7                                  # seconds at the edge. Far from the middle, the mouse may only be on its way to a menu of the VM
++    GAP = 8                                     # pixels around and between the parts
+ 
+     def __init__(self, app, view, greet=6):
+-        """The tab at the top in full screen. It is a window of its own, because the display would cover anything inside the main one.
+-        greet: for how many seconds it shows at first."""
++        """The bar at the top in full screen. greet: for how many seconds it shows at first."""
+         super().__init__(type=Gtk.WindowType.POPUP, transient_for=app)
+         self.app = app
+         self.get_style_context().add_class("full-tab")
+-        box = Gtk.Box(spacing=10, margin=8)
+-        box.pack_start(Gtk.Label(label=view.title), False, False, 6)
+-        box.pack_start(button("Back to normal window (F11)", app.normal_window, "suggested-action"), False, False, 0)
+-        box.pack_start(button("Next VM (Ctrl+F11)", app.next_vm), False, False, 0)
+-        if view.pane and view.pane.can_send_keys:
+-            box.pack_start(button("Ctrl+Alt+Delete", lambda: view.pane.send(displays.KEYS["Ctrl+Alt+Delete"])),
+-                           False, False, 0)
+-        box.pack_start(button("Identify", lambda: self.app.identify(self.view)), False, False, 0)     # "More" is not to be seen in full screen
+-        # Here for every display. What cannot be read from the VM is copied from the window.
+-        box.pack_start(button("Screenshot", lambda: self.view.screenshot()), False, False, 0)
++        self.name = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=1, hexpand=True)     # 1: a long name asks for no room
++        self.keys = button("Ctrl+Alt+Delete", lambda: self.view.pane and self.view.pane.send(displays.KEYS["Ctrl+Alt+Delete"]))
++        self.middle = Gtk.Box(spacing=10)
++        for b in (button("Back to normal window (F11)", app.normal_window, "suggested-action"),
++                  button("Next VM (Ctrl+F11)", app.next_vm),
++                  self.keys,
++                  button("Identify", lambda: self.app.identify(self.view)),         # "More" is not to be seen in full screen
++                  button("Screenshot", lambda: self.view.screenshot())):            # for every display. What can't be read from the VM is copied from the window
++            self.middle.pack_start(b, False, False, 0)
+         self.which = Gtk.Box()
+         self.which.get_style_context().add_class("linked")
+-        box.pack_start(self.which, False, False, 0)
+-        self.view, self.pressed = view, True
+-        self.box = box
+-        self.add(box)
+-        self.offer()
++        self.left, self.right = Gtk.Box(), Gtk.Box()
++        self.left.pack_start(self.name, True, True, 6)
++        self.right.pack_end(self.which, False, False, 0)
++        self.box = Gtk.Box(margin=self.GAP, spacing=self.GAP)
++        for part in (self.left, self.middle, self.right):
++            self.box.pack_start(part, False, False, 0)
++        self.add(self.box)
++        self.width = self.height = self.reach = 0
+         self.shown = 0                          # how many pixels are out
+-        self.out, self.hold = True, time.monotonic() + greet    # so it is known to be there
+-        self.edge = self.was_locked = None      # since when the pointer is at the edge, and whether the mouse belonged to the VM at the last look
++        self.edge = None                        # since when the pointer is at the edge
++        self.follow(view, greet)
+         self.timer = GLib.timeout_add(self.STEP, self.again)
+ 
++    def follow(self, view, greet=2):
++        """Serve this VM from now on, and stay out for a moment to show its name. Under the pointer the bar stays out in any case."""
++        self.view, self.pressed = view, True    # F11 may still be down from the press that led here
++        self.was_locked = None                  # whether the mouse belonged to the VM at the last look
++        self.name.set_text(view.title)
++        self.name.set_tooltip_text(view.title)
++        self.out, self.hold = True, time.monotonic() + greet
++        self.offer()
++
+     def offer(self):
+-        """The screens of this VM, to go from one to the other without leaving full screen."""
++        """What differs from VM to VM: its screens, to go from one to the other without leaving full screen, and whether it takes keys."""
+         for c in self.which.get_children():
+             c.destroy()
+         pane, first = self.view.pane, None
++        self.keys.set_sensitive(bool(pane and pane.can_send_keys))      # it stays in its place, or the buttons beside it would move
+         for i, name in self.view.screens() if hasattr(pane, "show_only") else ():
+             b = Gtk.RadioButton.new_with_label_from_widget(first, name)
+             b.set_mode(False)                   # looks like a button
++            b.set_tooltip_text(name)
+             first = first or b
+             b.set_active(i == pane.alone)
+             b.connect("toggled", lambda b, i=i: b.get_active() and self.view.show_only(i))
+             self.which.pack_start(b, False, False, 0)
+         self.box.show_all()
+-        size = self.box.get_preferred_size()[1]
+-        self.width, self.height = size.width + 4, size.height + 4
+-        self.resize(self.width, self.height)
++        self.arrange(self.width)
++
++    def arrange(self, whole):
++        """Lay the bar out for a screen of this width."""
++        middle = self.middle.get_preferred_width()[1]
++        side = side_width(whole, middle + 4 * self.GAP)
++        choices = self.which.get_children()
++        for b in choices:
++            b.set_label(b.get_tooltip_text())   # the whole name, which an earlier and narrower layout may have cut
++        if whole and self.which.get_preferred_width()[1] > side:        # too many screens for this place: "All", "1", "2". The tooltip has all of the name
++            for n, b in enumerate(choices):
++                b.set_label(str(n) if n else "All")
++        for part in (self.left, self.right):
++            part.set_size_request(side, -1)
++        self.width, self.reach = whole, middle // 2 + 60
++        self.height = self.box.get_preferred_height()[1]
++        if whole:
++            self.set_size_request(whole, self.height)
++            self.resize(whole, self.height)
+ 
+     def away(self):
+         """Go at once and not step by step, so that a screenshot does not show the bar. It comes back when the pointer goes to the edge again."""
+@@ -588,7 +627,7 @@ class FullScreenTab(Gtk.Window):
+     failed = False
+ 
+     def check(self):
+-        """Runs many times a second: slide the tab out when the mouse is near the top middle, and in again when it leaves. The mouse is asked for
++        """Runs many times a second: slide the bar out when the mouse is near the top middle, and in again when it leaves. The mouse is asked for
+         its position, since the display gets all its events."""
+         gdk = self.app.get_window()
+         if gdk is None:
+@@ -604,18 +643,21 @@ class FullScreenTab(Gtk.Window):
+         mouse = self.get_display().get_default_seat().get_pointer()
+         _s, x, y = mouse.get_position()
+         _o, left, top = gdk.get_origin()
+-        mid = left + gdk.get_width() // 2
+-        reach = self.width // 2 + 60
++        wide = gdk.get_width()
++        if wide != self.width:                  # full screen has only now got its size, or the monitor changed
++            self.arrange(wide)
++            self.shown = min(self.shown, self.height - 1)       # so that it is put in its place below
++        mid = left + wide // 2
+         # Another program's window can be in front, and then the bar would be in its way. But the desktop is not always right about which window
+         # is the active one, so the pointer over our own window counts, too.
+         if self.app.is_active() or self.shown or mouse.get_window_at_position()[0]:
+-            now, at_edge = time.monotonic(), left <= x < left + gdk.get_width() and top <= y <= top + self.NEAR
++            now, at_edge = time.monotonic(), left <= x < left + wide and top <= y <= top + self.NEAR
+             self.edge = (self.edge or now) if at_edge else None
+-            if at_edge and abs(x - mid) <= reach:
++            if at_edge and abs(x - mid) <= self.reach:
+                 self.out = True
+             elif at_edge and now - self.edge > self.REST:
+                 self.out, self.hold = True, now + 4     # time to get to it
+-            elif time.monotonic() > self.hold and (abs(x - mid) > reach or y > top + self.height + 30):
++            elif now > self.hold and not (left <= x < left + wide and top <= y <= top + self.height + 30):     # anywhere on the bar keeps it
+                 self.out = False
+         want = self.height if self.out else 0
+         if self.shown != want:
+@@ -623,7 +665,7 @@ class FullScreenTab(Gtk.Window):
+             self.shown = min(want, self.shown + step) if want else max(0, self.shown - step)
+             if self.shown:
+                 self.show()
+-                self.move(mid - self.width // 2, top + self.shown - self.height)
++                self.move(left, top + self.shown - self.height)
+                 self.get_window().raise_()
+             else:
+                 self.hide()
+@@ -770,8 +812,7 @@ class Screens:
+                 self.dress_full(view)
+             self.show_note(old, ["No other VM to show"] + (skipped or ["Only VMs that are running take part"]))
+             return
+-        self.full.close_tab()
+-        self.full = FullScreenTab(self, view, 2)
++        self.full.follow(view)                  # the same bar, so that Next VM stays under the pointer
+         self.dress_full(view)
+         on = [name for name, state in vms if state == "running"]
+         name = tuple(view.node.split("|")[1:3])

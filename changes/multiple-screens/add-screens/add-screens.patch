@@ -1,0 +1,267 @@
+diff --git a/README.md b/README.md
+index e1a2b8f..071538e 100644
+--- a/README.md
++++ b/README.md
+@@ -446,6 +446,9 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   ends it. With helper 2.9.0, the VM's desktop is arranged like your monitors until full screen ends, so the mouse goes on over every edge,
+   also onto the monitors at VMs' cards and back. Where a monitor stands above, it goes up along the whole edge, and the bar comes when the pointer rests at the middle of the edge for a moment. With RDP, Windows makes a screen for each of
+   this computer's monitors that you chose. SPICE and VNC use one monitor. Tried with simulated monitors so far.
++- More screens for a VM: a VM offers as many screens as its graphics card has monitors. *Add a screen to a VM* on the page, or *Add a screen…* on the page of one VM, gives it another one without a cable.
++  First its virtual screen joins the desktop, at once. After that, each step adds a virtual video card, which is there after the VM was off once. This needs Direct Access. Take such a card out
++  again under *Display and sound*. Not tried with Windows yet.
+ - MeshCentral computers in the arrangement: the page shows the servers first. Double-click one for its groups, and a group for its computers. That connects to none of them.
+ - *Scroll Lock* keeps the mouse in the VM for games. *Super+Shift+Escape* always brings it back. A VM that hangs loses it after about three seconds.
+ - The grid shows this computer in the middle, the VMs, and computers with Deskflow or Barrier. The pointer goes from each screen straight to the next one in its
+diff --git a/tests/test_more_screens.py b/tests/test_more_screens.py
+new file mode 100644
+index 0000000..b7f9b74
+--- /dev/null
++++ b/tests/test_more_screens.py
+@@ -0,0 +1,29 @@
++"""One more screen for a VM, added by hand. See virtmenu/more_screens.py."""
++import xml.etree.ElementTree as ET
++
++import pytest
++
++pytest.importorskip("gi")
++more = pytest.importorskip("virtmenu.more_screens")
++from virtmenu import virtual_screen  # noqa: E402
++
++
++def vm(devices):
++    return ET.fromstring(f"<domain><os><type machine='q35'>hvm</type></os><devices>{devices}</devices></domain>")
++
++
++def test_each_time_one_more():
++    root = vm("<graphics type='spice'/><video><model type='virtio' heads='1' primary='yes'/></video>")
++    for n in (2, 3):
++        more.add(root)
++        assert more.virtual(root) == n
++    first, *others = root.findall("devices/video/model")
++    assert first.get("primary") == "yes" and all(m.get("type") == "virtio" and m.get("primary") is None for m in others)
++
++
++def test_one_that_was_turned_off_comes_back_first():
++    root = vm("<graphics type='spice'/><video><model type='virtio' heads='1' primary='yes'/></video>")
++    virtual_screen.change(root, virtual_screen.OFF)
++    assert more.virtual(root) == 0
++    more.add(root)
++    assert more.virtual(root) == 1 and root.find("devices/video/model").get("primary") == "yes"
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 12f88e5..2a5e1aa 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -48,6 +48,7 @@ from .identify import Identify  # noqa: E402
+ from .layout_page import LayoutPages  # noqa: E402
+ from .diagnose_page import DiagnosePages  # noqa: E402
+ from .sound_pages import SoundPages  # noqa: E402
++from .more_screens import MoreScreens  # noqa: E402
+ from .spread import Spread, SpreadPages  # noqa: E402
+ from .wall_pages import WallPages  # noqa: E402
+ from .wall_windows import Wall  # noqa: E402
+@@ -102,7 +103,7 @@ def f11_counts(now, did, seen, left, full):
+     return full or now - left > 1
+ 
+ 
+-class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, SpreadPages, WallPages, Screens):
++class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, SpreadPages, WallPages, MoreScreens, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+     def __init__(self):
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index 97e2212..72c90a2 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -114,6 +114,7 @@ DEFAULTS = dict(advice=True, connections=["qemu:///system"], remotes=[], firmwar
+                 next_wheel_here=False,           # whether the wheel's click counts on this computer's desktop, too, see WheelHere there
+                 at_edge={},                      # {VM: what the mouse does at the edge of full screen when the VM has another screen there}, see beyond.py
+                 spread={},                       # {VM: {monitor of this computer: number of the VM's screen, from 0}} for full screen, see spread.py and wall.of_vm(). Or "here", see like_here.py
++                joins=[],                       # the VMs whose virtual screen shall join their desktop when they run next, see more_screens.py
+                 stood={},                        # {VM: [[screen, area]]}: how the screens stood on its desktop before full screen arranged them like this computer's
+                 wall={},                         # the page that arranges the screens of all VMs on all monitors, see wall.py
+                 mesh=[],                         # the MeshCentral servers, see mesh_pages.py
+diff --git a/virtmenu/more_screens.py b/virtmenu/more_screens.py
+new file mode 100644
+index 0000000..057839a
+--- /dev/null
++++ b/virtmenu/more_screens.py
+@@ -0,0 +1,108 @@
++"""One more screen for a VM, added by hand.
++
++A VM has as many screens as its graphics cards have monitors, and one virtual screen, which its desktop leaves alone while the card has a monitor. So a VM whose card has one cable
++offers only one screen to put on the monitors under "Arrange all screens". More can be had without a cable: first the virtual screen, which only has to join the desktop, and then
++further virtual graphics cards. Each of those brings one more screen, for Windows and Linux alike, and the helper sends it like any other."""
++import time
++import xml.etree.ElementTree as ET
++
++from gi.repository import GLib, Gtk
++
++from . import display, gpu, virtual_screen
++from .debug import log
++from .names import ADD_HELPER
++from .picture_memory import HEADS
++
++WAIT = 25                                       # seconds for the VM's display to open, and the helper in it to answer
++
++
++def _model(video):
++    model = video.find("model")
++    return "" if model is None else model.get("type")
++
++
++def virtual(root):
++    """How many virtual screens a definition has."""
++    return sum(_model(v) != "none" for v in root.findall("devices/video"))
++
++
++def add(root):
++    """One more virtual screen. A VM whose virtual screen was turned off gets that one back first, because it carries the picture while the VM starts."""
++    if virtual_screen.state(root) != virtual_screen.ON:
++        virtual_screen.change(root, virtual_screen.ON)
++        return
++    # Always this model: it is the one that may stand beside others in every kind of machine. Windows needs its driver, which the VM has when its first one is like this
++    ET.SubElement(ET.SubElement(root.find("devices"), "video"), "model", type=display.VIRTIO, heads="1")
++
++
++class MoreScreens:
++    """The button on the page with the drawn monitors."""
++
++    def add_screen(self, uri, uuid):
++        """Whatever is the next step for this VM. Everything can be tried. What may not work is said before."""
++        name, root = self.vm(uri, uuid)["name"], self.hosts[uri].xml(uuid)
++        if not self.sends_main(uri, uuid) and not self.ask(
++                f"Add a screen to {name} without Direct Access?", f"{name} gets the screen, but Virt Menu can show only the first one over SPICE and VNC. For more of them, the VM needs its "
++                "own graphics card and Direct Access.", "Add it anyway"):
++            return
++        if self.vm_gpus(uri, uuid) and virtual_screen.state(root) == virtual_screen.ON and uuid not in self.cfg.get("both_screens", []):
++            self.use_virtual_too(uri, uuid)
++            return
++        if virtual(root) >= HEADS - 1:
++            self.message(f"{name} has all the screens that Virt Menu can show.", f"The helper sends up to {HEADS}. You can still add video cards under Display and sound.", Gtk.MessageType.INFO)
++            return
++
++        def saved(*_):
++            self.cfg["both_screens"] = [*(u for u in self.cfg.get("both_screens", []) if u != uuid), uuid]      # or the helper would take it off the desktop again
++            self.save()
++            log.info("%s gets one more virtual screen", name)
++            if self.vm(uri, uuid)["state"] not in ("running", "paused"):
++                self.say(f"{name} has one more screen from its next start")
++            elif self.ask(f"Restart {name} now?", f"The new screen is there after {name} was off once. It is shut down and started again. Save your work in it first.", "Restart it"):
++                self.start_afresh(uri, uuid)
++            else:
++                self.say(f"{name} has one more screen after it was shut down and started again")
++        self.approve_settings(uri, uuid, f"One more screen for {name}", add, saved)
++
++    def join(self, uuid):
++        """Tell the helper to bring the virtual screen onto the desktop, when it can be told. Returns whether it was."""
++        view = self.panes.get(f"gpuview|{gpu.URI}|{uuid}")
++        pane = view and view.pane
++        if not (pane and hasattr(pane, "use_virtual") and pane.monitors[0] and pane.memory.can_only()):
++            return False
++        view.use_virtual(True)                  # it says so itself when the screen doesn't come
++        self.say(f"{self.vm(gpu.URI, uuid)['name']} gets its virtual screen as one more. It appears in a few seconds")
++        return True
++
++    def join_later(self):
++        """For VMs that were off when the person chose it. Windows remembers which screens it used, so the setting alone would not bring the screen back."""
++        for uuid in list(self.cfg["joins"]):
++            if not self.vm(gpu.URI, uuid) or self.join(uuid):
++                self.cfg["joins"] = [u for u in self.cfg["joins"] if u != uuid]
++                self.save()
++        return not self.closed
++
++    def use_virtual_too(self, uri, uuid):
++        """The virtual screen that the VM has already joins its desktop, at once and without a restart. Only the display in Direct Access can tell that to the helper, so it is opened."""
++        name, until = self.vm(uri, uuid)["name"], time.monotonic() + WAIT
++        self.cfg["both_screens"] = [*self.cfg.get("both_screens", []), uuid]
++        self.save()
++        if self.vm(uri, uuid)["state"] != "running":
++            self.cfg["joins"] = [*(u for u in self.cfg["joins"] if u != uuid), uuid]
++            self.save()
++            self.say(f"{name} uses its virtual screen as one more when its screen is opened after the next start")
++            return
++        node = f"gpuview|{uri}|{uuid}"
++        if not (self.panes.get(node) and self.panes[node].pane):
++            self.go(f"screen|{uri}|{uuid}")
++
++        def look():
++            if self.join(uuid):
++                return False
++            if self.closed or time.monotonic() > until:
++                if not self.closed:
++                    self.message(f"The new screen of {name} did not come yet.", f"The helper in the VM did not answer over Direct Access. Open the VM's screen with Direct Access. If that shows no "
++                                 f"picture, press {ADD_HELPER} below it.", Gtk.MessageType.INFO)
++                return False
++            return True
++        GLib.timeout_add(500, look)
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 133b1b1..96987ee 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -943,6 +943,8 @@ class FullScreenTab(Gtk.Window):
+         locked = getattr(self.view.pane, "locked", False)
+         if locked and self.was_locked is False:     # from now on the pointer cannot come up here
+             self.app.tell_way_out(self.view)
++        if locked != self.was_locked:
++            self.app.spread.tell_mouse()        # a game that holds the mouse must not lose it over an edge
+         self.was_locked = locked
+         _s, x, y = self.get_display().get_default_seat().get_pointer().get_position()
+         _o, left, top = gdk.get_origin()
+diff --git a/virtmenu/spread.py b/virtmenu/spread.py
+index 14482b0..6305636 100644
+--- a/virtmenu/spread.py
++++ b/virtmenu/spread.py
+@@ -200,8 +200,10 @@ class Spread:
+         return {k: s for k, s in mine.items() if isinstance(s, int) and s >= 0} if isinstance(mine, dict) else {}
+ 
+     def tell_mouse(self):
+-        """Say which places on the desk the display in full screen takes the mouse to by itself. The program that shares the mouse opens the edges to all others."""
+-        full_screen.keep(None if not self.view else [list(a) for a in self.reaches(self.view)])
++        """Say which places on the desk the display in full screen takes the mouse to by itself. The program that shares the mouse opens the edges to all others.
++        While Scroll Lock keeps the mouse in the VM, all of them stay closed."""
++        pane = self.view and self.view.pane
++        full_screen.keep(None if not self.view or getattr(pane, "locked", False) else [list(a) for a in self.reaches(self.view)])
+ 
+     def reaches(self, view):
+         """Those places. When nothing was chosen for this VM, it takes the mouse nowhere, and then the shared mouse can go to its own monitors as well. If the person
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index 8f0a9d3..9cdd2bf 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -97,6 +97,7 @@ class WallPages:
+         """At the start of the program: from now on, tell the program that shares the mouse how the monitors stand. In a Virt Menu that a VM shows, this belongs to the first one."""
+         if not in_vm.SHOWN_IN:
+             GLib.timeout_add_seconds(2, self.desk_tell)
++            GLib.timeout_add_seconds(3, self.join_later)
+ 
+     desk_told = None
+     desk_others = ()                            # the places of the VMs' monitors that the mouse goes to over an edge
+@@ -399,6 +400,7 @@ class WallPages:
+                 match.connect("toggled", matched)
+                 acts.pack_start(match, False, False, 0)
+                 acts.pack_start(row(show, button("Only one monitor, as at first", only_one), button("Show the monitors' names", self.name_monitors),
++                                    button("Add a screen…", lambda: self.add_screen(*one), tip="One more screen for this VM, without a cable"),
+                                     button("Arrange the screens of all VMs…", lambda: self.go("wall"), tip="Different VMs on your monitors at the same time")), False, False, 0)
+                 acts.show_all()
+                 return
+@@ -407,7 +409,7 @@ class WallPages:
+                                     tooltip_text="Also onto the monitors at VMs' cards and back, without full screen as well. The keyboard goes with it. Super+Shift+Escape always brings both back")
+             mouse.connect("toggled", lambda c: (self.wall_keep({**self.cfg["wall"], "mouse": c.get_active()}), tell(special(desk.chosen))))
+             acts.pack_start(mouse, False, False, 0)
+-            acts.pack_start(row(show, one_vm(), button("Clear all", lambda: keep({})), button("Show the monitors' names", self.name_monitors)), False, False, 0)
++            acts.pack_start(row(show, one_vm(), more(), button("Clear all", lambda: keep({})), button("Show the monitors' names", self.name_monitors)), False, False, 0)
+             acts.pack_start(row(entry, button("Save", store), menu_button("Saved arrangements", items if names else [("Nothing is saved yet", lambda: None)])), False, False, 0)
+             acts.show_all()
+ 
+@@ -416,6 +418,11 @@ class WallPages:
+             items = [(title.split("  (")[0], lambda tiles=tiles: keep(wall.spread_out(state["found"], [s for s, _n, _x in tiles]))) for title, _c, tiles in state["groups"][1:] if str(tiles[0][0]).startswith("vm|")]
+             return menu_button("One VM on all", items or [("There is no VM yet", lambda: None)])
+ 
++        def more():
++            """A VM offers only the screens that it has. Here it gets another one."""
++            vms = [(v["name"], lambda at=(uri, v["uuid"]): self.add_screen(*at)) for uri in self.hosts for v in ((self.data.get(uri) or {}).get("vms") or ())]
++            return menu_button("Add a screen to a VM", vms or [("There is no VM yet", lambda: None)])
++
+         def kept_desktops():
+             """The VMs whose desktop shall stay as it is."""
+             kept = self.cfg["wall"].get("keep_desktop")

@@ -1,0 +1,695 @@
+diff -ruN -x __pycache__ -x .pytest_cache a/README.md b/README.md
+--- a/README.md	2026-12-26 06:18:28.000000000 +0000
++++ b/README.md	2026-12-26 06:35:32.940441509 +0000
+@@ -516,6 +516,10 @@
+ - **Settings of** the server: picture quality, speed, whether letters go as keys (some games need it), and which computers the key for the next VM stops at.
+ - **MeshCentral > Set up a server on this computer** installs one behind the nginx that runs here already, under a web address of its own. It adds one site and leaves the others alone. It goes into `/var/www/meshcentral`, which only its own user can look into; an install in `/opt/meshcentral` moves there. A certificate that certbot has for the address is used as it is. If nginx has a site for the address already, a tick lets MeshCentral's take its place, and taking the server off brings yours back. Two-step sign-in is required unless you take that tick away, also later (in a terminal: `--two-step off`). nginx has to approve the
+   new site before it is used, or the old state comes back. The same page takes it off again. In a terminal: `sudo virtmenu-gpu mesh-setup install mesh.example.com`.
++- **Its database**: MeshCentral's built-in one, or MySQL or MariaDB. On the setup page, or with `--database existing|new|builtin`. **A database that exists** takes its address, name, user and password. **A new one** is made
++  in the MySQL of this computer, which is installed if it is missing, with a user and a made-up password of its own. An empty database gets everything that the server has. Before that, a copy of the server's data goes to
++  `/var/www/meshcentral/before-database-change-…`, and if anything is missing afterwards, the server goes on with the old database. A database that has a MeshCentral already is used as it is and never written over; if the
++  server has accounts as well, that needs the tick **Use what is in the database** (`--take`). Its computers only come back if the server also has the keys that it had then, in the old `meshcentral-data` folder.
+ - **Wayland**, which Ubuntu 26.04 has: the agent for Linux that server 1.3.3 hands out by itself can't show it, so the setup makes the server hand out the MeshCentral project's newer test version. Computers with the
+   older agent get it by themselves when they connect. The tick **Show Wayland desktops of Linux computers**, or `--wayland on|off` in the command, changes it later. A server that somebody else runs needs the same change there.
+ 
+diff -ruN -x __pycache__ -x .pytest_cache a/tests/test_mesh_setup.py b/tests/test_mesh_setup.py
+--- a/tests/test_mesh_setup.py	2026-12-26 02:32:01.000000000 +0000
++++ b/tests/test_mesh_setup.py	2026-12-26 06:34:58.426862514 +0000
+@@ -1,6 +1,8 @@
+ """The setup of a MeshCentral server: what it writes, and what it refuses. Running it for real was tried in an Ubuntu 26.04, see NOTES.md."""
+ import json
+ 
++import pytest
++
+ from virtmenu import mesh_setup
+ 
+ 
+@@ -138,3 +140,115 @@
+     for tag, old in ((mesh_setup.OLD_AGENT, True), ("1.4.0", False)):
+         (agents / "agent-defaults.json").write_text(json.dumps({"releases": [{"tag": tag, "files": [{"filename": "meshagent_x86-64"}]}]}))
+         assert mesh_setup.old_agents() is old
++
++
++# ------------------------------------------------ the database
++
++def test_the_database_is_found_however_it_is_written():
++    """MeshCentral takes the names in any case, a block or one line, and the built-in one when there is nothing."""
++    look = mesh_setup.database_in
++    assert look({}) == ("", {}) and look({"settings": {"mySQL": None}}) == ("", {})
++    assert look({"settings": {"MySQL": {"Host": "db", "user": "m"}}}) == ("mysql", {"host": "db", "user": "m"})
++    assert look({"settings": {"mariadb": "mariadb://m:pw@db:3307/mc"}}) == ("mariadb", {"user": "m", "password": "pw", "host": "db", "port": "3307", "database": "mc"})
++    assert look({"settings": {"mongoDb": "mongodb://127.0.0.1"}})[0] == "mongodb"
++    assert look({"settings": {"mySQL": {"host": "a"}, "mariaDB": {"host": "b"}}}) == ("mariadb", {"host": "b"})      # the one that MeshCentral takes
++
++
++def test_only_the_database_changes_in_the_settings():
++    before = {"settings": {"MySQL": {"host": "a"}, "port": 1}, "domains": {"": {"title": "Mine"}}}
++    after = mesh_setup.with_database(before, "mariadb", {"host": "b"})
++    assert after == {"settings": {"mariaDB": {"host": "b"}, "port": 1}, "domains": {"": {"title": "Mine"}}}
++    assert mesh_setup.with_database(after)["settings"] == {"port": 1} and "MySQL" in before["settings"]
++
++
++class Server:
++    """A server whose commands are only written down. mine: its accounts. there: what the chosen database says about itself."""
++
++    def __init__(self, monkeypatch, tmp_path, config=None, mine=(), there=None):
++        self.ran, self.said, self.data = [], "", tmp_path / "meshcentral-data"
++        self.data.mkdir()
++        (self.data / "config.json").write_text(json.dumps(config or {"settings": {"port": 1}}))
++        self.there = {"version": "8.4.13", "there": True, "tables": [], "ours": False, "count": {}, **(there or {})}
++        for name, value in (("HOME", str(tmp_path)), ("DATA", str(self.data)), ("NEW_DB", str(self.data / "new.json")), ("USER", None), ("driver", lambda _n: None),
++                            ("dump_tool", lambda _k, c: c), ("look_into", lambda _w: self.there), ("accounts", lambda: list(mine)), ("run", self.run), ("mesh_command", self.command)):
++            monkeypatch.setattr(mesh_setup, name, value)
++
++    def run(self, *args, **_k):
++        self.ran.append(args)
++        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
++
++    def command(self, *args):
++        self.ran.append(args)
++        return self.said
++
++    def kind(self):
++        return mesh_setup.database_in(json.loads((self.data / "config.json").read_text()))[0]
++
++
++WAY = {"host": "db", "port": "3306", "user": "m", "password": "pw", "database": "mc"}
++FULL = {"tables": ["main"], "ours": True, "count": {"user": 1, "node": 5}}
++
++
++def test_nobody_is_asked_about_the_database_unless_they_choose(monkeypatch, tmp_path):
++    s = Server(monkeypatch, tmp_path, mine=["user//a"])
++    assert mesh_setup.database("") is False and mesh_setup.database("builtin") is False and not s.ran
++
++
++def test_two_servers_with_accounts_are_never_mixed(monkeypatch, tmp_path):
++    s = Server(monkeypatch, tmp_path, mine=["user//a"], there=FULL)
++    with pytest.raises(mesh_setup.Stop, match="can't be joined"):
++        mesh_setup.database("existing", WAY)
++    assert s.kind() == "" and not s.ran
++    assert mesh_setup.database("existing", WAY, take=True) and s.kind() == "mysql"
++    assert ("--nedbtodb",) not in s.ran                                         # theirs is used as it is, and nothing is put into it
++
++
++def test_a_new_server_goes_on_with_what_the_database_has(monkeypatch, tmp_path):
++    s = Server(monkeypatch, tmp_path, there={**FULL, "version": "11.8.6-MariaDB-5"})
++    assert mesh_setup.database("existing", WAY) and s.kind() == "mariadb"
++
++
++def test_the_database_of_another_program_is_left_alone(monkeypatch, tmp_path):
++    s = Server(monkeypatch, tmp_path, there={"tables": ["main", "posts"]})
++    with pytest.raises(mesh_setup.Stop, match="another program"):
++        mesh_setup.database("existing", WAY, take=True)
++    assert s.kind() == "" and not s.ran
++
++
++def test_a_move_that_loses_something_is_taken_back(monkeypatch, tmp_path):
++    """MeshCentral says "Done" also when the database refused, so the numbers decide."""
++    s = Server(monkeypatch, tmp_path, mine=["user//a"], there={"tables": ["main"], "ours": True})
++    s.said = "Done. 2 record(s), 0 event(s), 0 power change(s), 0 stat(s)."
++    (s.data / "meshcentral.db").write_text('{"_id":"user//a","type":"user"}\n{"_id":"node//1","type":"node"}\n{"_id":"node//1","$$deleted":true}\nnot json\n')
++    before = (s.data / "config.json").read_text()
++    with pytest.raises(mesh_setup.Stop, match="Not everything"):
++        mesh_setup.database("existing", WAY)
++    assert (s.data / "config.json").read_text() == before and s.ran[-1] == ("systemctl", "start", "meshcentral")
++    assert any(r[0] == "cp" for r in s.ran)                                     # the copy was made before anything else
++    s.there["count"] = {}
++    s.said = "Done. 1 record(s), 0 event(s), 0 power change(s), 0 stat(s)."
++    looks = iter([{**s.there}, {**s.there, "count": {"user": 1}, "events": 0, "power": 0}])
++    monkeypatch.setattr(mesh_setup, "look_into", lambda _w: next(looks))
++    assert mesh_setup.database("existing", WAY) and s.kind() == "mysql"
++
++
++def test_a_new_password_keeps_what_the_person_added(monkeypatch, tmp_path):
++    s = Server(monkeypatch, tmp_path, {"settings": {"mySQL": {"host": "db", "port": 3306, "user": "m", "password": "old", "database": "mc", "ssl": {"x": 1}}}}, ["user//a"], FULL)
++    assert mesh_setup.database("existing", WAY)
++    way = mesh_setup.database_in(json.loads((s.data / "config.json").read_text()))[1]
++    assert way["password"] == "pw" and way["ssl"] == {"x": 1}
++
++
++def test_a_name_that_would_be_a_command_is_refused(monkeypatch, tmp_path):
++    s = Server(monkeypatch, tmp_path)
++    for bad in ("a;drop", "a b", "a`", "é"):
++        with pytest.raises(mesh_setup.Stop):
++            mesh_setup.database("existing", {**WAY, "database": bad})
++        with pytest.raises(mesh_setup.Stop):
++            mesh_setup.database("new", {"database": bad})
++    assert not s.ran
++
++
++def test_the_password_of_the_database_is_in_no_draft():
++    from virtmenu import later
++    assert "db_password" in later.SECRET
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/later.py b/virtmenu/later.py
+--- a/virtmenu/later.py	2026-12-25 01:57:15.000000000 +0000
++++ b/virtmenu/later.py	2026-12-26 06:34:58.410947200 +0000
+@@ -9,7 +9,7 @@
+ from .ui import Options
+ 
+ FOLDER = os.path.expanduser("~/.local/share/virtmenu/drafts")
+-SECRET = ("password", "again", "key")           # never written to a file
++SECRET = ("password", "again", "key", "db_password")           # never written to a file
+ VERSION = 1
+ 
+ 
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/mesh_pages.py b/virtmenu/mesh_pages.py
+--- a/virtmenu/mesh_pages.py	2026-12-26 06:09:43.000000000 +0000
++++ b/virtmenu/mesh_pages.py	2026-12-26 06:35:32.938394893 +0000
+@@ -15,7 +15,7 @@
+ from . import keep_secret, mesh_setup
+ from .cards import ask_card
+ from .debug import log
+-from .share_options_pages import note
++from .share_options_pages import note, only_when
+ from .ui import Form, Page, Table, button, label, row
+ 
+ try:
+@@ -498,7 +498,7 @@
+                  "sites are not changed.")
+         f = p.add_row(Form())
+         f.entry("name", "Web address", "", "Add it first where you manage your domain, leading to the same place as your other site.")
+-        f.entry("user", "Name for your account", "", "Only you can sign in. Nobody else can make an account.")
++        f.entry("user", "Name for your account", "", "Only you can sign in. Nobody else can make an account. Leave it empty if the server or its database has accounts already.")
+         f.entry("password", "Password for it", "", "At least 10 characters.", secret=True)
+         f.entry("again", "The same once more", "", secret=True)
+         f.check("replace", "Replace the site, if nginx has one for this address already", False, "Your file is kept, and taking the server off puts it back. Without the tick, the setup stops at such a site.")
+@@ -508,21 +508,43 @@
+         f.check("wayland", "Show Wayland desktops of Linux computers", True, "Ubuntu 26.04 has one. The server hands out MeshCentral's newer agent for that, and computers that have the older one "
+                 "get it by themselves. You can change this later, too.")
+         note(f, "wayland", mesh_setup.TRIAL, lambda on: on)
++        # Its database. Each choice brings its own fields and its own warning, so the page stays short for those who don't care.
++        f.combo("store", "Database", [("", "As it is now (a new server: built-in)"), ("existing", "MySQL or MariaDB: a database that exists"), ("new", "MySQL: make a new database on this computer"),
++                                      ("builtin", "Go back to the built-in one")], "", "Where the accounts and computers are kept. An empty database gets everything that this server has now, after a copy was put aside.")
++        f.entry("db_host", "Computer with the database", "127.0.0.1", "127.0.0.1 is this one.")
++        f.spin("db_port", "Port", 3306, 1, 65535)
++        f.entry("db_name", "Name of the database", "meshcentral")
++        f.entry("db_user", "User of the database", "meshcentral", "Not your own account, but the one that MeshCentral signs in to the database with.")
++        f.entry("db_password", "Password of that user", "", secret=True)
++        f.check("take", "Use what is in the database, if it has a MeshCentral already", False, "Its accounts and computers take the place of this server's. This server's stay in its folder. "
++                "Without the tick, the setup stops if both have accounts.")
++        only_when(f, "store", ("db_host", "db_port", "db_user", "db_password", "take"), lambda c: c == "existing")
++        only_when(f, "store", ("db_name",), lambda c: c in ("existing", "new"))
++        note(f, "store", mesh_setup.KEYS, lambda c: c == "existing")
++        note(f, "store", mesh_setup.BACK, lambda c: c == "builtin")
+         p.add_row(label("The server can then be reached from the internet, and whoever gets into your account controls all of its computers. So choose a password that you use "
+                         "nowhere else.", "caution"))
+ 
+         def go():
+             a = f.answers()
+             name = a["name"].strip().lower().removeprefix("https://").strip("/")
+-            if not name or not a["user"]:
+-                self.message("Fill in the web address and the name for your account.")
++            if not name:
++                self.message("Fill in the web address.")
++            elif a["password"] and not a["user"]:
++                self.message("Fill in the name for your account, too, or leave its password empty.")
+             elif a["password"] != a["again"]:
+                 self.message("The two passwords are not the same.")
+-            elif len(a["password"]) < 10:
++            elif a["user"] and len(a["password"]) < 10:
+                 self.message("The password needs at least 10 characters.")
+             else:
+-                who = json.dumps({"user": a["user"].strip(), "password": a["password"]}).encode()      # over standard input, where no other program can read it
+-                self.root_steps("Setting up MeshCentral", [(["mesh-setup", "install", name, "--stdin", "--two-step", "on" if a["two_step"] else "off", "--wayland", "on" if a["wayland"] else "off", *(["--replace"] if a["replace"] else [])], who)], lambda _out: done(name, a["two_step"]))
++                who, more = {"user": a["user"].strip(), "password": a["password"]}, ["--replace"] if a["replace"] else []
++                if a["store"]:
++                    more += ["--database", a["store"], *(["--take"] if a["take"] and a["store"] == "existing" else [])]
++                    who["database"] = {"database": a["db_name"]}
++                    if a["store"] == "existing":        # the password exactly as typed: it was made elsewhere, and a form cuts off spaces at its ends
++                        who["database"].update(host=a["db_host"], port=a["db_port"], user=a["db_user"], password=f.fields["db_password"]())
++                who = json.dumps(who).encode()  # over standard input, where no other program can read it
++                self.root_steps("Setting up MeshCentral", [(["mesh-setup", "install", name, "--stdin", "--two-step", "on" if a["two_step"] else "off", "--wayland", "on" if a["wayland"] else "off", *more], who)], lambda _out: done(name, a["two_step"]))
+ 
+         def done(name, second):
+             Gtk.show_uri_on_window(self, f"https://{name}/", Gdk.CURRENT_TIME)
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/mesh_setup.py b/virtmenu/mesh_setup.py
+--- a/virtmenu/mesh_setup.py	2026-12-26 02:32:01.000000000 +0000
++++ b/virtmenu/mesh_setup.py	2026-12-26 06:29:54.600006788 +0000
+@@ -3,6 +3,7 @@
+ 
+     sudo python3 mesh_setup.py install mesh.example.com     set it up, or go on where it stopped the last time
+     sudo python3 mesh_setup.py check mesh.example.com       only look, and say what "install" would do
++    sudo python3 mesh_setup.py install mesh.example.com --database existing     the same, with your MySQL or MariaDB
+     sudo python3 mesh_setup.py remove                       take the server and its site away. Its data stays
+     sudo python3 mesh_setup.py remove --data                the data as well
+ 
+@@ -23,6 +24,8 @@
+ - MeshCentral runs as a user of its own without rights, not as root.
+ - Linux computers get the MeshCentral project's own newer agent, because the one that this server hands out by itself can't show a Wayland desktop. The
+   server checks each file against the fingerprint below. --wayland off goes back to the older one.
++- The accounts and computers are in MeshCentral's built-in database, or in MySQL or MariaDB if the person chooses so: --database existing or new. A
++  server moves there with everything in it, after a copy of its data was put aside. A database that holds a MeshCentral already is never written over.
+ - Nobody can make an account by themselves. Each account has to set up two-step sign-in, unless the person chooses otherwise: --two-step off.
+ """
+ import argparse
+@@ -62,6 +65,18 @@
+ RISK = "Without it, the password alone opens the server from anywhere on the internet, and with it every computer that has an agent."
+ 
+ 
++# Where MeshCentral keeps its accounts and computers. When its settings name several, it takes the first of these, so the order matters (see db.js there).
++KINDS = ("sqlite3", "acebase", "mariadb", "mysql", "postgres", "mongodb")
++SQL = {"mysql": "mySQL", "mariadb": "mariaDB"}  # the two that this file can set up, as MeshCentral's guide writes them
++SHOWN = {"": "the built-in database", "mysql": "MySQL", "mariadb": "MariaDB", "postgres": "PostgreSQL", "mongodb": "MongoDB", "sqlite3": "SQLite", "acebase": "AceBase"}
++NEW_DB = f"{DATA}/new-database.json"            # the sign-in of a database that this file made, until config.json has it
++DB_NAME = re.compile(r"[A-Za-z0-9_]{1,64}")     # MeshCentral puts the name into its commands without quotes
++# What the person has to know about each choice, here and in Virt Menu
++KEYS = ("The computers in it only come back if this server also has the keys that it had then: the old meshcentral-data folder. Without them their agents refuse this server. "
++        "The accounts work either way.")
++BACK = "The built-in database is as it was when the server left it. What was added since then stays behind in MySQL."
++
++
+ # The agent for Linux that MeshCentral 1.3.3 hands out ("legacy-1.2.6") only knows X11. The project's test release of September 2026 can show Wayland, too.
+ # MeshCentral can be given a list of other agent files (agentDownloads.manifest): it fetches them from this release, compares size and SHA384, and updates the
+ # computers that have the older agent by itself. Files that are not in the list stay as they are, so Windows and Mac keep theirs.
+@@ -310,7 +325,7 @@
+ SERVICE = f"""{MARK}
+ [Unit]
+ Description=MeshCentral server
+-After=network-online.target nginx.service
++After=network-online.target nginx.service mysql.service mariadb.service
+ Wants=network-online.target
+ 
+ [Service]
+@@ -524,23 +539,281 @@
+     return changed
+ 
+ 
++# ------------------------------------------------ its database
++
++def database_in(config):
++    """Which database these settings name, and how to reach it: ("mysql", {...}), or ("", {}) for the built-in one. MeshCentral takes the names in any
++    case, and the way there as a block or as one line."""
++    found = {k.lower(): v for k, v in config.get("settings", {}).items() if v}
++    kind = next((k for k in KINDS if k in found), "")
++    way = found.get(kind, {})
++    if kind in SQL and isinstance(way, str):    # taken apart just as MeshCentral does it
++        way = dict(zip(("user", "password", "host", "port", "database"), re.split(r"[:@/]+", way)[1:]))
++    return kind, {k.lower(): v for k, v in way.items()} if isinstance(way, dict) else {}
++
++
++def with_database(config, kind="", way=None):
++    """The settings with another database in them. Without a kind it is the built-in one."""
++    out = json.loads(json.dumps(config))
++    s = out.setdefault("settings", {})
++    for key in [k for k in s if k.lower() in KINDS]:
++        del s[key]
++    if kind:
++        s[SQL[kind]] = way
++    return out
++
++
++def config_now():
++    """The server's settings as they are in the file."""
++    try:
++        return json.loads(read(f"{DATA}/config.json") or "{}")
++    except ValueError as e:
++        raise Stop(f"{DATA}/config.json has a mistake in it: {e}") from e
++
++
++def mesh_command(*args):
++    """Ask MeshCentral itself to do something with its database, whichever that is. It ends with 0 also when it failed, so look at what it says."""
++    r = as_user("node", f"{HOME}/node_modules/meshcentral", *args, check=False)
++    return f"{r.stdout}\n{r.stderr}".strip()
++
++
++def accounts():
++    """The accounts on the server. The built-in database is a file that must not be opened twice, so the server only stops when a look at it is not enough."""
++    if not database_in(config_now())[0]:
++        found = re.findall(r'"_id":"(user/[^"]+)"', read(f"{DATA}/meshcentral.db"))
++        if found:
++            return sorted(set(found))
++        run("systemctl", "stop", "meshcentral", check=False)
++    said = mesh_command("--listuserids")
++    found = sorted({x.strip() for x in said.splitlines() if x.startswith("user/")})
++    if not found and re.search(r"unable to connect|database failed|connection error|SQLERR", said, re.I):
++        raise Stop(f"MeshCentral does not reach its database, so nothing was changed there:\n{said[-600:]}")
++    return found
++
++
+ def account(user, password):
+     """The first account, which may do everything on the server. Only while there is none, and before the server runs, because it keeps the accounts
+     in memory. The password goes to Node over a pipe, and only its hash is on a command line, where other programs could see it."""
+-    if '"user' in read(f"{DATA}/meshcentral.db") and re.search(r'"_id":"user/', read(f"{DATA}/meshcentral.db")):
++    if accounts():
+         say("There is an account already, so no new one was made.")
+         return
++    if not user:
++        raise Stop("This server has no account yet. Run this again with a name and a password for yours.")
+     mc = f"{HOME}/node_modules/meshcentral"
+     code = f"let p='';process.stdin.on('data',d=>p+=d).on('end',()=>require('{mc}/pass').hash(p,(e,s,h)=>{{if(e)process.exit(1);process.stdout.write(s+','+h)}}))"
+     hashed = as_user("node", "-e", code, stdin=password, quiet=True).stdout.strip()
+     run("systemctl", "stop", "meshcentral", check=False)
+-    as_user("node", mc, "--createaccount", user, "--hashpass", hashed, quiet=True)
+-    as_user("node", mc, "--adminaccount", user, quiet=True)
+-    if not re.search(r'"_id":"user/', read(f"{DATA}/meshcentral.db")):
++    mesh_command("--createaccount", user, "--hashpass", hashed)
++    mesh_command("--adminaccount", user)
++    if not accounts():
+         raise Stop("MeshCentral did not make the account.")
+     say(f"Made the account {user}.")
+ 
+ 
++# Looks into a database without changing anything. The sign-in comes over standard input. "ours" says whether the table "main" is MeshCentral's, because
++# other programs may have one of that name.
++LOOK = """let t='';process.stdin.on('data',d=>t+=d).on('end',async()=>{
++const w=JSON.parse(t),name=w.database;delete w.database;const out={};
++try{const c=await require('mysql2/promise').createConnection({...w,connectTimeout:10000});
++const q=async(s,a)=>(await c.query(s,a))[0];
++out.version=(await q('SELECT VERSION() AS v'))[0].v;
++out.there=(await q('SELECT 1 FROM information_schema.schemata WHERE schema_name=?',[name])).length>0;
++out.tables=(await q('SELECT table_name AS n FROM information_schema.tables WHERE table_schema=?',[name])).map(r=>r.n);
++const cols=(await q("SELECT column_name AS n FROM information_schema.columns WHERE table_schema=? AND table_name='main'",[name])).map(r=>r.n);
++out.ours=['id','type','domain','extra','extraex','doc'].every(x=>cols.includes(x));
++out.count={};
++if(out.ours){for(const r of await q('SELECT type AS t, COUNT(*) AS n FROM `'+name+'`.main GROUP BY type'))out.count[r.t]=Number(r.n);
++for(const x of ['events','power'])if(out.tables.includes(x))out[x]=Number((await q('SELECT COUNT(*) AS n FROM `'+name+'`.'+x))[0].n);}
++await c.end();}catch(e){out.error=e.message||e.code||String(e)}
++process.stdout.write(JSON.stringify(out),()=>process.exit())})"""
++
++
++def look_into(way):
++    """What is in a database: see LOOK."""
++    r = as_user("node", "-e", LOOK, stdin=json.dumps(way), quiet=True)
++    try:
++        out = json.loads(r.stdout)
++    except ValueError as e:
++        raise Stop("The database could not be looked at.") from e
++    if out.get("error"):
++        raise Stop(f"No way into the database at {way['host']}: {out['error']}\nThe server's own database was not changed.")
++    return out
++
++
++def in_words(count):
++    """How many accounts and computers, for the person."""
++    return " and ".join(f"{n} {word}{'' if n == 1 else 's'}" for n, word in ((count.get("user", 0), "account"), (count.get("node", 0), "computer")))
++
++
++def driver(name):
++    """The part that MeshCentral needs to talk to this kind of database, in the version that it asks for. Without this it would fetch it at its next start."""
++    if os.path.isdir(f"{HOME}/node_modules/{name}"):
++        return
++    wanted = re.search(rf"'({name}@[\d.]+)'", read(f"{HOME}/node_modules/meshcentral/meshcentral.js"))
++    say(f"Fetching the part of MeshCentral for this database ({name})…")
++    as_user("npm", "install", "--no-audit", "--no-fund", "--loglevel=error", wanted[1] if wanted else name)
++
++
++def dump_tool(kind, config):
++    """MeshCentral's own backups of such a database need the program mysqldump. Newer MariaDB packages may only have it under its new name."""
++    if shutil.which("mysqldump"):
++        return config
++    if not shutil.which("mariadb-dump"):
++        say("Installing the program that MeshCentral makes its backups with…")
++        run("apt-get", "install", "-y", "-q", "--no-install-recommends", "mysql-client" if kind == "mysql" else "mariadb-client")
++    if not shutil.which("mysqldump") and shutil.which("mariadb-dump"):
++        key = next((k for k in config["settings"] if k.lower() == "autobackup"), "autoBackup")
++        if isinstance(config["settings"].setdefault(key, {}), dict):        # false there means that the person wants no backups
++            config["settings"][key].setdefault("mysqlDumpPath", shutil.which("mariadb-dump"))
++    return config
++
++
++def new_database(name):
++    """A database of its own in the MySQL or MariaDB of this computer, with a user who may do nothing else there, and a password that nobody has to know.
++    Root gets in without a password on Ubuntu. What exists is left alone. Its sign-in is kept, so that a second try finds it again."""
++    with contextlib.suppress(ValueError):
++        kept = json.loads(read(NEW_DB))
++        if kept.get("database") == name:
++            return kept
++    if not any(shutil.which(x, path="/usr/sbin:/usr/bin:/usr/local/sbin:/usr/libexec") for x in ("mysqld", "mariadbd")):
++        say("Installing MySQL from Ubuntu…")
++        run("apt-get", "install", "-y", "-q", "mysql-server")
++    client = shutil.which("mysql") or shutil.which("mariadb")
++    if not client:
++        raise Stop("The program mysql is missing here. Put it in with:  sudo apt install mysql-client")
++
++    def sql(text):
++        """Over standard input, so that the password is on no command line."""
++        r = run(client, "--protocol=socket", "-N", "-B", stdin=text, check=False)
++        if r.returncode:
++            raise Stop(f"The database server here does not let root in, or refused:\n{r.stderr.strip()[-500:]}\nYou can make the database and its user yourself, "
++                       "and choose the database that exists.")
++        return r.stdout.strip()
++    if sql(f"SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='{name}';") != "0":
++        raise Stop(f"There is a database {name} here already, perhaps from an earlier MeshCentral. To use it, choose the database that exists, with its user and password. "
++                   "Or give the new one another name. Nothing was changed.")
++    if sql(f"SELECT COUNT(*) FROM mysql.user WHERE user='{name[:32]}';") != "0":
++        raise Stop(f"There is a user {name[:32]} in the database server already. Give the new database another name. Nothing was changed.")
++    port = sql("SELECT @@port;")
++    way = {"host": "127.0.0.1", "port": int(port), "user": name[:32], "password": secrets.token_urlsafe(24), "database": name}
++    write(NEW_DB, json.dumps(way) + "\n", 0o600, USER)
++    # Both names of this computer, because a server that looks up no names only knows the number. An underscore would stand for any letter in a GRANT.
++    people = [f"'{way['user']}'@'{h}'" for h in ("localhost", "127.0.0.1")]
++    try:
++        sql(f"CREATE DATABASE `{name}` CHARACTER SET utf8mb4;" + "".join(
++            f"CREATE USER {who} IDENTIFIED BY '{way['password']}'; GRANT ALL PRIVILEGES ON `{name.replace('_', chr(92) + '_')}`.* TO {who};" for who in people))
++    except Stop:
++        os.unlink(NEW_DB)                       # a sign-in that leads nowhere must not be found the next time
++        raise
++    say(f"Made the database {name} here, with a user of its own.")
++    return way
++
++
++def database(choice, given=None, take=False):
++    """Put the server onto the database that the person chose. Returns whether anything changed.
++
++    choice: "" leaves it as it is, "existing" is one that they give the sign-in for, "new" makes one here, "builtin" goes back to the file.
++    take: go on with the accounts and computers that the database has, and leave the server's present ones behind. Nothing is mixed or written over, because
++    two servers in one database would damage both."""
++    config = config_now()
++    kind, now = database_in(config)
++    if choice in ("", None) or (choice == "builtin" and not kind):
++        return False
++    if choice == "builtin":
++        say(f"Going back to the built-in database. {BACK}")
++        return switch(with_database(config))
++    given = {k: v for k, v in (given or {}).items() if v not in ("", None)}
++    name = str(given.get("database", "meshcentral"))
++    if not DB_NAME.fullmatch(name):
++        raise Stop("The name of the database can only have letters, numbers and underscores. MeshCentral doesn't take others.")
++    if choice == "new" and kind in SQL and now.get("host") in ("127.0.0.1", "localhost") and now.get("database", "meshcentral") == name:
++        say(f"The server is on {SHOWN[kind]} already.")     # the second time with the same answers
++        return False
++    driver("mysql2")                            # also for looking into MariaDB, which speaks the same language
++    if choice == "new":
++        way = new_database(name)
++    else:
++        if not given.get("user"):
++            raise Stop("The name of the database's user is missing.")
++        try:
++            port = int(given.get("port", 3306))
++        except ValueError as e:
++            raise Stop("The port has to be a number.") from e
++        way = {"host": given.get("host", "127.0.0.1"), "port": port, "user": given["user"], "password": given.get("password", ""), "database": name}
++    there = look_into(way)
++    target = "mariadb" if "mariadb" in there["version"].lower() else "mysql"
++    if there["tables"] and not there["ours"]:
++        raise Stop(f"The database {name} belongs to another program. MeshCentral needs one for itself. Nothing was changed.")
++    say(f"Reached {SHOWN[target]} {there['version'].split('-')[0]} at {way['host']}." + (f" It has a MeshCentral with {in_words(there['count'])}." if there["count"].get("user") else ""))
++    if "'" in way["password"]:
++        say("Note: MeshCentral can't make its own backups with a ' in the database password. Everything else works.")
++    if way["host"] not in ("127.0.0.1", "localhost", "::1"):
++        say("Note: the way to that computer is not encrypted. To change that, add \"ssl\" to the database in config.json, as MeshCentral's guide shows.")
++    driver("mysql2" if target == "mysql" else "mariadb")
++    same = kind in SQL and (str(now.get("host")), str(now.get("port", 3306)), now.get("database", "meshcentral")) == (way["host"], str(way["port"]), name)
++    if same:                                    # only another user or password, so what else the person wrote there stays
++        new = with_database(config, target, {**now, **way})
++        return new != config and switch(new)
++    new = dump_tool(target, with_database(config, target, way))
++    filled = any(there["count"].get(x) for x in ("user", "node", "mesh"))
++    mine = accounts()
++    if filled and mine and not take:
++        raise Stop(f"Both have accounts: this server, and the database with {in_words(there['count'])}. They can't be joined. To go on with the ones in the database and leave this server's "
++                   "behind, tick “Use what is in the database” in Virt Menu, or add --take to the command. Nothing was changed.")
++    if filled:
++        say(f"Using what is in the database. {KEYS}")
++        return switch(new)
++    if mine and kind:
++        raise Stop(f"This server is on {SHOWN[kind]} now, and only the built-in database can be moved from here. Copy it with the tools of {SHOWN[kind]} first, and then choose the copy as the "
++                   "database that exists. Nothing was changed.")
++    return switch(new, way if mine else None)
++
++
++def switch(new, move_to=None):
++    """Give the server these settings while it stands still, with a copy of its data put aside first. move_to: the empty database that everything goes into.
++    If anything goes wrong, the server runs on as before, with the old settings. The built-in database is only read, so it is complete then."""
++    was_running = run("systemctl", "is-active", "meshcentral", check=False).returncode == 0
++    old = read(f"{DATA}/config.json")
++    try:
++        run("systemctl", "stop", "meshcentral", check=False)
++        aside = f"{HOME}/before-database-change-{time.strftime('%Y%m%d-%H%M%S')}"
++        run("cp", "-a", DATA, aside)            # the folder is closed to others, and so is its copy
++        say(f"A copy of the server's data is in {aside}.")
++        write(f"{DATA}/config.json", json.dumps(new, indent=2) + "\n", 0o600, USER)
++        if move_to:
++            say("Moving the accounts and computers…")
++            moved_all(mesh_command("--nedbtodb"), move_to)
++        elif database_in(new)[0]:
++            accounts()                          # stops here if MeshCentral itself doesn't get in
++    except BaseException:
++        write(f"{DATA}/config.json", old, 0o600, USER)
++        if was_running:
++            run("systemctl", "start", "meshcentral", check=False)
++        raise
++    with contextlib.suppress(FileNotFoundError):
++        os.unlink(NEW_DB)                       # config.json has it now
++    return True
++
++
++def moved_all(said, way):
++    """Whether everything came over. MeshCentral says "Done" also when the database refused something, so this counts in both places."""
++    done = re.search(r"Done\. (\d+) record\D+(\d+) event\D+(\d+) power", said)
++    sent = {}
++    for line in read(f"{DATA}/meshcentral.db").splitlines():
++        with contextlib.suppress(ValueError):   # the last line for each thing counts, and it may say that the thing is gone. A database with a key of its own can't be read here
++            x = json.loads(line)
++            if "_id" in x:
++                sent[x["_id"]] = None if x.get("$$deleted") else x.get("type")
++    want = {t: sum(1 for v in sent.values() if v == t) for t in ("user", "node", "mesh")}
++    have = look_into(way)
++    if not done or any(have["count"].get(t, 0) < n for t, n in want.items()) or sum(have["count"].values()) < int(done[1]):
++        raise Stop("Not everything arrived in the new database, so the server goes on with the old one. The new one may have a part of it now. Empty it before you try again."
++                   f"\n{said[-600:]}")
++    say(f"Moved {in_words(have['count'])}, and the server's history.")
++    if have.get("events", 0) < int(done[2]) or have.get("power", 0) < int(done[3]):
++        say("Note: some lines of the history did not come over. They are still in the copy. The accounts and computers are complete.")
++
++
+ def set_aside(path):
+     """Take the person's own site for this name out of nginx, and note how it was. path: its file in sites-enabled or conf.d. The file itself is kept. Returns the
+     note, for put_back()."""
+@@ -630,8 +903,8 @@
+     return False
+ 
+ 
+-def install(name, user="", password="", hosts=False, replace=False, two_step=None, wayland=None):
+-    """All steps, one after the other. Without a DNS entry it stops after the server, and goes on from there the next time."""
++def install(name, user="", password="", hosts=False, replace=False, two_step=None, wayland=None, store="", way=None, take=False):
++    """All steps, one after the other. Without a DNS entry it stops after the server, and goes on from there the next time. store, way, take: see database()."""
+     now = look(name)
+     if now["taken"] and not replace:
+         raise Stop(f"nginx has a site for {name} already: {now['taken']}. To have MeshCentral's take its place, tick “Replace the site” in Virt Menu, or add --replace to the command. Yours is "
+@@ -640,9 +913,16 @@
+     programs()
+     move()
+     port = free_port()
++    was_up = run("systemctl", "is-active", "meshcentral", check=False).returncode == 0
+     changed = server(name, port, two_step, wayland)
+-    if user:
++    try:
++        changed |= bool(database(store, way, take))
+         account(user, password)
++    except Stop:
++        # Looking for accounts may have stopped a server that ran. It goes on as it was.
++        if was_up:
++            run("systemctl", "start", "meshcentral", check=False)
++        raise
+     pair, proof = now["pair"], PROOF
+     if pair:
+         say(f"Using the certificate that you have: {pair[0]}")
+@@ -708,21 +988,26 @@
+     text = read("/etc/hosts")
+     if "# MeshCentral, by Virt Menu" in text:
+         write("/etc/hosts", "".join(x for x in text.splitlines(True) if "# MeshCentral, by Virt Menu" not in x))
++    kept = ""
++    with contextlib.suppress(ValueError, AttributeError):       # a mistake in the settings must not keep the server from being removed
++        kept = database_in(json.loads(read(f"{DATA}/config.json") or "{}"))[0]
+     for home in (HOME, OLD):
+         if ours(f"{home}/.virtmenu"):
+             if data:
+                 shutil.rmtree(home)
+-                say(f"Its accounts, settings and computers in {home} are deleted.")
++                say(f"Its accounts, settings and computers in {home} are deleted." + (f" What it had in {SHOWN[kept]} is still there." if kept else ""))
+             else:
+                 shutil.rmtree(f"{home}/node_modules", ignore_errors=True)
+                 say(f"Its accounts, settings and computers are still in {home}/meshcentral-data. Setting it up again goes on with them.")
+ 
+ 
+-def ask_account():
+-    """The first account, typed in a terminal."""
+-    if any('"_id":"user/' in read(f"{home}/meshcentral-data/meshcentral.db") for home in (HOME, OLD)):
+-        return "", ""
++def ask_account(may_skip=False):
++    """The first account, typed in a terminal. may_skip: an empty name is fine, because there may be accounts already."""
++    if any('"_id":"user/' in read(f"{home}/meshcentral-data/meshcentral.db") for home in (HOME, OLD)) or database_in(config_now())[0]:
++        return "", ""                           # with a database elsewhere, account() looks there and says so if there is none
+     user = input("Name for your account on MeshCentral: ").strip()
++    if may_skip and not user:
++        return "", ""
+     if not ACCOUNT.fullmatch(user):
+         raise Stop("Letters, numbers, dots and dashes only, please.")
+     while True:
+@@ -732,6 +1017,14 @@
+         print("Too short, or not the same twice.")
+ 
+ 
++def ask_database():
++    """The way to a database that exists, typed in a terminal. The password doesn't show."""
++    print("\nThe database for MeshCentral. Press Enter to take what is in brackets.")
++    way = {"host": input("Computer [127.0.0.1]: ").strip(), "port": input("Port [3306]: ").strip(), "database": input("Name of the database [meshcentral]: ").strip(),
++           "user": input("Its user [meshcentral]: ").strip() or "meshcentral"}
++    return {**way, "password": getpass.getpass("Password of that user: ")}
++
++
+ def ask_two_step():
+     """Whether every account must have a second step. Asked once, together with the first account."""
+     print("\nTwo-step sign-in asks for a code from an authenticator app besides the password. The app takes the secret as text, too, without a camera.")
+@@ -749,6 +1042,10 @@
+     p.add_argument("--two-step", choices=("on", "off"), help="whether every account must have two-step sign-in. Works on a server that is there, too")
+     p.add_argument("--replace", action="store_true", help="take the place of a site that nginx has for this name already. It is kept, and remove puts it back")
+     p.add_argument("--wayland", choices=("on", "off"), help="whether Linux computers get the newer agent, which can show Wayland desktops. On unless you turn it off")
++    p.add_argument("--database", choices=("existing", "new", "builtin"), help="where the accounts and computers are kept. existing: a MySQL or MariaDB database that you have. new: one that "
++                   "is made here. builtin: MeshCentral's own file. Without this it stays as it is. An empty database gets everything that the server has now")
++    p.add_argument("--database-name", default="", help="with --database new: its name, meshcentral if you don't say")
++    p.add_argument("--take", action="store_true", help="with --database existing: use the accounts and computers in it, and leave this server's present ones behind")
+     a = p.parse_args(argv)
+     choice = {"on": True, "off": False}
+     name, two_step, wayland = a.name.strip().lower(), choice.get(a.two_step), choice.get(a.wayland)
+@@ -769,7 +1066,7 @@
+         else:
+             if a.stdin:
+                 who = json.loads(sys.stdin.read(65536) or "{}")
+-                user, password = who.get("user", ""), who.get("password", "")
++                user, password, way = who.get("user", ""), who.get("password", ""), who.get("database") or {}
+                 if user and (not ACCOUNT.fullmatch(user) or len(password) < 10):
+                     raise Stop("The account needs a name of letters and numbers, and a password of at least 10 characters.")
+             else:
+@@ -780,10 +1077,13 @@
+                     a.replace = input("Replace it? [y/N] ").strip().lower() in ("y", "yes")
+                     if not a.replace:
+                         raise Stop("Nothing was changed.")
+-                user, password = ask_account()
++                way = ask_database() if a.database == "existing" else {}
++                if way:
++                    print("\nIf the database has accounts already, they are used, and you can leave the next question empty.")
++                user, password = ask_account(bool(way))
+                 if user and two_step is None:
+                     two_step = ask_two_step()
+-            install(name, user, password, a.hosts, a.replace, two_step, wayland)
++            install(name, user, password, a.hosts, a.replace, two_step, wayland, a.database, {**way, **({"database": a.database_name} if a.database_name else {})}, a.take)
+     except Stop as e:
+         say(f"\n{e}")
+         return 1
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/share_options_pages.py b/virtmenu/share_options_pages.py
+--- a/virtmenu/share_options_pages.py	2026-12-26 01:39:44.000000000 +0000
++++ b/virtmenu/share_options_pages.py	2026-12-26 06:34:31.084843402 +0000
+@@ -71,6 +71,21 @@
+     look()
+ 
+ 
++def only_when(form, key, keys, when):
++    """Rows that only make sense for some answers. key: the field that decides, a list to choose from. keys: the rows below it. when: whether its answer needs them.
++    A hidden field keeps what was typed, so changing back and forth loses nothing."""
++    parts = [w for k in keys for w in form.rows[k]]
++    for w in parts:
++        w.show_all()                            # what is inside, for a control made of several. From here on show_all() of the page leaves them alone
++        w.set_no_show_all(True)
++
++    def look(*_):
++        for w in parts:
++            w.set_visible(bool(when(form.fields[key]())))
++    form.rows[key][1].connect("changed", look)
++    look()
++
++
+ def keep(uuid, chosen):
+     """Save the settings of one screen, as long as it is still there."""
+     config = share.load()

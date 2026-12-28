@@ -1,0 +1,102 @@
+diff --git a/README.md b/README.md
+index 25e7415..4f83775 100644
+--- a/README.md
++++ b/README.md
+@@ -403,7 +403,7 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+ - Ubuntu's desktop asks at every start, so after each sign-in and each update of Virt Menu. Turn on the switch in its window, then click *Share*. GNOME 50 cannot
+   remember the answer. Tick *Start without Ubuntu's question*, and Virt Menu takes the mouse from GNOME directly. That changes no setting of Ubuntu. If GNOME does
+   not offer it, for example after an upgrade, the question comes back.
+-- While Virt Menu shows a VM in full screen, the edges of that monitor stay closed, and the keyboard stays with the VM. Leave with F11, or go over another monitor.
++- While Virt Menu shows a VM in full screen, the edges of all monitors stay closed, and the keyboard stays with the VM. Press F11 first to go to another screen of the grid.
+ - The corners of your screens stay closed as well, about 90 pixels from each end. The buttons of a large window are there.
+ - *Scroll Lock* keeps the mouse in the VM for games. *Super+Shift+Escape* always brings it back. A VM that hangs loses it after about three seconds.
+ - The grid shows this computer in the middle, the VMs, and computers with Deskflow or Barrier. The pointer goes from each screen straight to the next one in its
+diff --git a/tests/test_share.py b/tests/test_share.py
+index d10f15c..db0271d 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -285,16 +285,15 @@ def test_without_the_question_and_with_it_when_the_desktop_has_no_other_way(agen
+     assert type(made[-1]).__name__ == "Asks" and agent.state == "refused"       # a no stays a no
+ 
+ 
+-def test_the_edges_of_a_monitor_in_full_screen_stay_closed(home, monkeypatch):
++def test_all_edges_stay_closed_in_full_screen(home, monkeypatch):
+     left, right = (1920, 1080, 0, 0), (1920, 1080, 1920, 0)
+     outer = share.edge([left, right], "right")[0]
+     top = share.edge([left, right], "top")[0]
+-    assert share.still_open(outer, "right", [left, right], {right}) == [] and share.still_open(outer, "right", [left, right], {left}) == outer
+-    assert share.still_open(top, "top", [left, right], {left}) == [top[1]] and share.still_open(top, "top", [left, right], set()) == top
+-    assert share.still_open(top, "top", [left, right], {(2560, 1440, 0, 0)}) == [], "not known where it is"
+-    assert share.still_open(outer, "right", [left, right], set(), 90) == [(3840, 90, 3840, 989)], "the corners stay closed"
+-    assert share.still_open(top, "top", [left, right], set(), 90)[1] == (2010, 0, 3749, 0)
+-    assert share.still_open([(0, 0, 0, 99)], "left", [(100, 100, 0, 0)], set(), 90) == [(0, 16, 0, 83)], "most of a small edge stays open"
++    assert share.still_open(outer, {right}) == [] and share.still_open(outer, {left}) == [], "also those of the other monitor"
++    assert share.still_open(outer, set()) == outer and share.still_open(top, set()) == top
++    assert share.still_open(outer, set(), 90) == [(3840, 90, 3840, 989)], "the corners stay closed"
++    assert share.still_open(top, set(), 90)[1] == (2010, 0, 3749, 0)
++    assert share.still_open([(0, 0, 0, 99)], set(), 90) == [(0, 16, 0, 83)], "most of a small edge stays open"
+     from virtmenu import full_screen
+     assert share.filled() == set()
+     full_screen.say([list(left)])
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index ac8edd1..e6f9d8a 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -248,16 +248,16 @@ def edge(zones, side):
+ CORNER = 90                                     # pixels of the desktop: GNOME's top bar and the title bar of a window below it
+ 
+ 
+-def still_open(parts, side, zones, full, corner=0):
+-    """The parts of an edge, without those of monitors that a VM fills. zones: all monitors. full: the filled ones. If one of those is not among the
+-    monitors, for example because the desktop counts in larger pixels, nobody knows where it is, and then no part is open.
++def still_open(parts, full, corner=0):
++    """The parts of an edge where the pointer may leave this computer. full: the monitors that Virt Menu's window fills. While there is one, no part
++    of any monitor is open. Closing only the edges of the filled one is not enough: nothing stops the pointer between two monitors, so one that is
++    thrown at the bar on top of the VM flies on over the monitor above, to that one's outer edge. Mouse and keyboard were gone then, and F11 with them.
+     corner: how much of each end stays closed as well. The buttons of a large window are there, and the desktop's own menus. Whoever reaches for
+     them pushes the pointer against the edge, and would lose mouse and keyboard to the next computer without wanting to."""
+-    if not full <= {tuple(z) for z in zones}:
++    if full:
+         return []
+-    shut = {edge([z], side)[0][0] for z in full}
+     # On a very small monitor the corners give way, so that two thirds of the edge stay open
+-    cut = [(p, min(corner, (p[2] - p[0] + p[3] - p[1]) // 6)) for p in parts if p not in shut]
++    cut = [(p, min(corner, (p[2] - p[0] + p[3] - p[1]) // 6)) for p in parts]
+     return [(a, b + c, x, y - c) if a == x else (a + c, b, x - c, y) for (a, b, x, y), c in cut]
+ 
+ 
+diff --git a/virtmenu/share_input.py b/virtmenu/share_input.py
+index f1cf70a..ce9a7da 100644
+--- a/virtmenu/share_input.py
++++ b/virtmenu/share_input.py
+@@ -189,7 +189,7 @@ class Capture:
+         self.ways, barriers, self.barriers, self.sent = {}, [], {}, self._basis()
+         for side in sorted(self.sides):
+             parts, self.ways[side] = edge(self.zones, side)
+-            for part in still_open(parts, side, self.zones, self.full, self.corner):
++            for part in still_open(parts, self.full, self.corner):
+                 n = len(barriers) + 1
+                 self.barriers[n] = side
+                 barriers.append({"barrier_id": GLib.Variant("u", n), "position": GLib.Variant("(iiii)", part)})
+@@ -374,7 +374,7 @@ class Direct(Capture):
+         self.ways, self.barriers, parts, self.sent = {}, {}, [], self._basis()
+         for side in sorted(self.sides):
+             pieces, self.ways[side] = edge(self.zones, side)
+-            parts += [(side, piece) for piece in still_open(pieces, side, self.zones, self.full, self.corner)]
++            parts += [(side, piece) for piece in still_open(pieces, self.full, self.corner)]
+ 
+         def add(*_):
+             if not parts:
+diff --git a/virtmenu/share_pages.py b/virtmenu/share_pages.py
+index cd15c27..734e297 100644
+--- a/virtmenu/share_pages.py
++++ b/virtmenu/share_pages.py
+@@ -13,7 +13,7 @@ from .ui import Page, button, label, row  # noqa: E402
+ HOW = ("•  Push the pointer against the edge of Ubuntu's screens where the VM is in the grid. It comes out on the VM's monitor, and the keyboard goes with it. From there "
+        "it goes back, or on to the next screen in the grid.\n"
+        "•  Scroll Lock keeps the mouse in the VM, for games. Press it again to let go.\n"
+-       "•  While a VM fills a monitor, the edges of that monitor stay closed, so that F11 and all other keys stay with the VM. Press F11 to go to another screen, or go over another monitor. The corners of the screens always stay closed, so that you can reach the buttons of a large window.\n"
++       "•  While a VM is in full screen, the edges of all your monitors stay closed, so that F11 and all other keys stay with the VM. Press F11 first to go to another screen of the grid. The corners of the screens always stay closed, so that you can reach the buttons of a large window.\n"
+        "•  Super+Shift+Escape always brings the mouse back to Ubuntu. If a VM hangs, it comes back by itself after about three seconds.\n"
+        "•  Ubuntu asks at every start if Virt Menu may do this. Turn on the switch in that window, then click Share. On the page with the grid, tick Start without Ubuntu's question, and it does not ask.\n"
+        "•  Quit Deskflow, Input Leap or Synergy on both sides, so that two programs don't fight over the mouse.")

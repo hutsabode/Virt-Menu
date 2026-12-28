@@ -1,0 +1,466 @@
+diff -ruN -x __pycache__ -x .pytest_cache a/README.md b/README.md
+--- a/README.md	2026-12-26 05:58:18.689076284 +0000
++++ b/README.md	2026-12-26 06:08:39.192498853 +0000
+@@ -497,6 +497,8 @@
+ 
+ - **MeshCentral > Connect to a server**: the address, your user name and your password. A code is asked for when your account has two steps. Your password is used once. The server then gives Virt Menu a sign-in
+   of its own, which is kept in your desktop's keyring and can be deleted on the server under **My Account**.
++- The list follows the server by itself: new computers, new names, and which ones are on. A lost connection to the server, or to a computer whose screen is open, is noticed after about 20 seconds, and Virt Menu connects
++  again by itself. Until then the page says so.
+ - A computer that is off can be woken, and its screen opens by itself when it comes on. **More** has restart, sleep and shut down, and copies text in both directions. **Type the copied text** also works at a
+   sign-in screen.
+ - Pause, a click with the wheel and Ctrl+F11 stop at those that are on, after your VMs and this computer.
+diff -ruN -x __pycache__ -x .pytest_cache a/tests/test_menu.py b/tests/test_menu.py
+--- a/tests/test_menu.py	2026-12-26 05:58:18.690242816 +0000
++++ b/tests/test_menu.py	2026-12-26 05:58:18.773145074 +0000
+@@ -270,6 +270,7 @@
+ def test_each_list_keeps_its_cursor():
+     """MeshCentral has a list of its own. A page about a computer brings the list that it is in, and other pages leave the list as it is."""
+     m = Parts()
++    m.retry_mesh = lambda: None
+     m.search, m.cursors, m.cfg, m.last = SimpleNamespace(set_visible=lambda _on: None), {}, {"mesh": [{"id": "s", "name": "S"}]}, {}
+     m.first_page, m.show_tab, m.moving = lambda: "vms|qemu:///system", lambda: None, 0
+     m.rebuild_tree = lambda: setattr(m, "nodes", {f"vm|{AT}": 1, "vm|qemu:///system|w": 1} if m.listing == "vms" else {"mesh|s|a": 1, "mesh|s|b": 1})
+diff -ruN -x __pycache__ -x .pytest_cache a/tests/test_mesh.py b/tests/test_mesh.py
+--- a/tests/test_mesh.py	2026-12-26 05:58:18.689926757 +0000
++++ b/tests/test_mesh.py	2026-12-26 06:07:09.492070233 +0000
+@@ -205,7 +205,7 @@
+ def two(accounts=("user//me", "user//me"), urls=("https://m/", "https://m/"), skips=((), ()), refused=(None, None), current="vms|x", known=("user//me", "user//me")):
+     """A window with two entries. accounts: who is signed in now. known: what the settings say about it."""
+     w = types.SimpleNamespace(current=current, gone=[], cfg={"mesh": [{"id": i, "name": i.upper(), "url": u, "account": k, "skip": list(x)} for i, u, k, x in zip("ab", urls, known, skips, strict=True)]})
+-    w.mesh_servers = {i: types.SimpleNamespace(account=a, refused=r) for i, a, r in zip("ab", accounts, refused, strict=True)}
++    w.mesh_servers = {i: types.SimpleNamespace(account=a, refused=r, connected=bool(a) and not r) for i, a, r in zip("ab", accounts, refused, strict=True)}
+ 
+     def forget(s):
+         w.gone.append(s["id"])
+@@ -237,3 +237,77 @@
+     w = two(urls=("https://m/", "https://n/"))
+     assert mesh_pages.MeshPages.mesh_known(w, "https://m/", " Me")["id"] == "a"
+     assert mesh_pages.MeshPages.mesh_known(w, "https://m/", "you") is None and mesh_pages.MeshPages.mesh_known(w, "https://o/", "me") is None
++
++
++def test_the_entry_that_works_stays():
++    """Joining two entries must never leave the one that can't connect, whatever is open and whichever is the older one."""
++    w = two(refused=("no", None), current="mesh|a|node")                        # it had worked, and is refused now
++    mesh_pages.MeshPages.join_mesh(w)
++    assert w.gone == ["a"]
++    w = two(accounts=("", "user//me"), refused=("no", None), known=("", "user//me"))        # from before 1.46, which did not write down whose it is
++    mesh_pages.MeshPages.join_mesh(w)
++    assert w.gone == ["a"]
++    w = two()
++    w.mesh_servers["a"].connected = False                                       # it is only connecting again, so wait and see
++    mesh_pages.MeshPages.join_mesh(w)
++    assert w.gone == []
++    w = two(accounts=("", ""), refused=("no", "no"), known=("", ""))            # none works: the person decides
++    mesh_pages.MeshPages.join_mesh(w)
++    assert w.gone == []
++
++
++class Line:
++    """A connection to an agent that says what the test wants, and then nothing more."""
++    def __init__(self, *says):
++        self.says, self.sent = list(says), []
++
++    def settimeout(self, _seconds):
++        pass
++
++    def recv_data(self):
++        if self.says:
++            return self.says.pop(0)
++        raise mesh.websocket.WebSocketTimeoutException()
++
++    def send(self, data):
++        self.sent.append(data)
++
++    send_binary = send
++
++
++def listen(monkeypatch, *says):
++    """Let a screen listen to such a line, with a clock that is a second later each time. Returns (what the person is told, the line)."""
++    clock = iter(range(10 ** 6))
++    monkeypatch.setattr(mesh, "time", types.SimpleNamespace(monotonic=lambda: next(clock), time=lambda: 0))
++    told = []
++    s = mesh.Screen(None, "n", lambda what, got=None: told.append((what, got)))
++    s.ws, s.join = Line((mesh.websocket.ABNF.OPCODE_TEXT, b"c"), *says), lambda: None
++    line, real = s.ws, s.look_dark
++
++    def look(now):
++        real(now)
++        s.over = s.over or now > 500                                            # it would go on for ever
++    s.look_dark = look
++    s.run()
++    return told, line
++
++
++def test_an_agent_that_falls_silent_is_noticed(monkeypatch):
++    """A computer that is reset can't say goodbye. Its last picture stayed on the screen for ever."""
++    text, data = mesh.websocket.ABNF.OPCODE_TEXT, mesh.websocket.ABNF.OPCODE_BINARY
++    told, _line = listen(monkeypatch, (text, b'{"ctrlChannel":"102938","type":"rtt","time":0}'))
++    assert told == [("lost", "This computer has stopped answering.")]
++    told, _line = listen(monkeypatch)                                           # an old agent that does not know the question
++    assert told == []
++    told, line = listen(monkeypatch, (data, mesh.command(mesh.SIZE, b"\0\x10\0\x10")))
++    assert [t[0] for t in told] == ["size", "say"] and mesh.command(mesh.REFRESH) in line.sent, "it is there but sends no picture"
++
++
++def test_an_agent_that_is_not_ready_yet_is_tried_again(monkeypatch):
++    """After a restart it is on the server's list a moment before it can show its screen. The person was left with "The connection ended"."""
++    for says, how in ((None, "lost"), (b'{"ctrlChannel":"102938","type":"console","msg":"Denied"}', "end")):
++        told = []
++        s = mesh.Screen(None, "n", lambda what, got=None, told=told: told.append((what, got)))
++        s.ws, s.join = Line(*([(mesh.websocket.ABNF.OPCODE_TEXT, says)] if says else []), (mesh.websocket.ABNF.OPCODE_CLOSE, b"")), lambda: None
++        s.run()
++        assert told[-1][0] == how
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/menu.py b/virtmenu/menu.py
+--- a/virtmenu/menu.py	2026-12-26 05:58:18.691982979 +0000
++++ b/virtmenu/menu.py	2026-12-26 05:58:18.773545949 +0000
+@@ -421,6 +421,7 @@
+                 self.show_information(uri)
+         elif area == "mesh":                    # the same screen as All VMs, with other computers in the list. This VM stays on or off meanwhile
+             self.show_list("mesh")
++            self.retry_mesh()
+             self.go(self.main_page() if self.cfg["mesh"] else "meshes")
+         elif self.lit_area() != area:
+             self.go(node or {"net": f"nets|{uri}", "pc": f"host|{uri}" if uri else "home"}[area])
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/mesh.py b/virtmenu/mesh.py
+--- a/virtmenu/mesh.py	2026-12-26 05:58:18.692392221 +0000
++++ b/virtmenu/mesh.py	2026-12-26 06:07:09.491288976 +0000
+@@ -33,7 +33,10 @@
+ AGENT = 1                                       # the bit of a computer's "conn" that says its agent is connected
+ DESKTOP = 1                                     # the bit of an agent's "caps" that says it can show a screen
+ PATIENCE = 20                                   # seconds for connecting and for an answer
+-AWAKE = 40                                      # seconds between two pings. Many proxies cut a connection that is silent for a minute
++ASK = 5                                         # seconds between two pings. They keep proxies from cutting a silent connection, and show that the other end is there
++GONE = 20                                       # after so many seconds without a word, not even an answer to those pings, the connection is dead
++FRESH = 120                                     # seconds after which the whole list is fetched again, in case that news about a change got lost
++LATER = 300                                     # seconds until a sign-in that had worked and is refused now is tried again. Servers shut out who tries often
+ WAITS = (5, 10, 20, 40, 60)                     # seconds before connecting again, longer each time
+ MACS = (16, 29, 10005)                          # agent types that run on a Mac, see isMacNode() in MeshCentral's page
+ OFF, RESTART, SLEEP = 2, 3, 4                   # MeshCentral's numbers for these
+@@ -292,7 +295,7 @@
+             try:
+                 self.ws, said = sign_in(self.url, self.key, self.mark, self.user, self.password)
+                 log.info("MeshCentral: connected")
+-                self.problem, self.connected, tries = "", True, 0
++                self.problem, self.refused, self.connected, tries = "", None, True, 0
+                 self.send({"action": "meshes"})
+                 self.send({"action": "nodes"})
+                 for m in said:
+@@ -324,15 +327,18 @@
+             for c in self.nodes.values():       # nothing is known about them now
+                 c["conn"] = 0
+             self.tell()
+-            if self.refused:
++            if self.refused and not self.account:   # it never worked, so only the person can help
+                 return
+-            self.wake.wait(WAITS[min(tries, len(WAITS) - 1)])
++            self.wake.wait(LATER if self.refused else WAITS[min(tries, len(WAITS) - 1)])
+             self.wake.clear()
+             tries += 1
+ 
+     def listen(self):
+-        """Take messages until the connection ends. In the pauses, keep it awake and ask for the list again when something in it changed."""
+-        ws, pinged, seen = self.ws, time.monotonic(), time.monotonic()
++        """Take messages until the connection ends. In the pauses, keep it awake and ask for the list again when something in it changed.
++
++        A line can go dead without an end, for example when a router forgets it or this computer slept. Then the list would stay as it was, with computers that
++        can't be opened and without new ones, so the server is asked often whether it is there."""
++        ws, pinged, seen, full = self.ws, time.monotonic(), time.monotonic(), time.monotonic()
+         ws.settimeout(1)
+         while not self.over:
+             try:
+@@ -349,13 +355,14 @@
+                 log.info("MeshCentral: %s", e)
+                 return
+             now = time.monotonic()
+-            if now - pinged > AWAKE:
++            if now - pinged > ASK:
+                 pinged = now
+                 self.send({"action": "ping"})
+-            if now - seen > 3 * AWAKE:          # pings get an answer, so the line is dead, for example after this computer slept
++            if now - seen > GONE:               # pings get an answer, so the line is dead
++                log.info("MeshCentral: the server has stopped answering")
+                 return
+-            if self.stale and now > self.stale:
+-                self.stale = 0.0
++            if self.stale and now > self.stale or now - full > FRESH:
++                self.stale, full = 0.0, now
+                 self.send({"action": "meshes"})
+                 self.send({"action": "nodes"})
+ 
+@@ -489,17 +496,23 @@
+         yield what, data[skip + 4:skip + size]
+ 
+ 
++class Silent(MeshError):
++    """The agent does not answer, or stopped without a goodbye, as when its computer was reset, lost its network or went to sleep. It can come back."""
++
++
+ class Screen:
+     """The screen of one computer: a thread that receives, and functions that send keys and the mouse.
+ 
+     heard: called from the thread with (what, details): ("size", (w, h)), ("tile", (x, y, jpeg)), ("copy", six numbers), ("displays", ([numbers], the
+-    one that shows)), ("cursor", number), ("say", text or ""), ("end", why)."""
++    one that shows)), ("cursor", number), ("say", text or ""), ("end", why), and ("lost", why) in place of that when the agent only fell silent."""
+ 
+     def __init__(self, server, node, heard, quality=60, pause=50, display=None):
+         """quality: of the JPEG pictures, in percent. pause: milliseconds between two pictures. display: the monitor to show, None for the agent's
+         own choice."""
+         self.server, self.node, self.heard, self.quality, self.pause, self.display = server, node, heard, quality, pause, display
+         self.ws, self.over, self.live, self.said = None, False, False, ""
++        self.sized = 0                          # when the agent said how large the screen is. 0 before that, None once a picture has come
++        self.dark = False                       # the person was told that no picture comes
+ 
+     def start(self):
+         threading.Thread(target=self.run, daemon=True, name="MeshCentral screen").start()
+@@ -507,52 +520,77 @@
+ 
+     def run(self):
+         """Have the server connect us with the agent, then receive until it ends."""
+-        why = ""
++        why, how = "", "end"
+         try:
+             self.join()
+             self.receive()
++            if not (self.live or self.over or self.said):      # the server gave up waiting. An agent that has just started is there before it can do this
++                raise Silent("The agent on this computer does not answer.")
+             why = "" if self.over else self.said or "The connection to this computer ended."
+         except MeshError as e:
+-            why = str(e)
++            why, how = str(e), "lost" if isinstance(e, Silent) else "end"
+         except Exception:
+             log.exception("A screen through MeshCentral")
+             why = "Something unexpected came from this computer. The debug report has the details."
+         self.live = False
+         if not self.over:
+-            self.heard("end", why)
++            self.heard(how, why)
++
++    def reaches(self):
++        """Whether the agent can be reached now. The server may still take one for connected that is gone. Not from the window's thread, because it waits.
++        The agent is not told what the connection is for, so it shows nothing and tells nobody."""
++        try:
++            self.join(5)                        # 5: files. It does nothing before it is asked for one
++            self.ws.settimeout(PATIENCE / 2)
++            return self.ws.recv() in ("c", "cr", b"c", b"cr")
++        except (MeshError, websocket.WebSocketException, OSError):
++            return False
++        finally:
++            self.close()
+ 
+-    def join(self):
+-        """Both ends call the server with the same made-up number, which is how it knows that they belong together."""
++    def join(self, use=2):
++        """Both ends call the server with the same made-up number, which is how it knows that they belong together. use: 2 is the screen."""
+         s, number = self.server, secrets.token_hex(8)
+         cookies = s.ask({"action": "authcookie"}, "authcookie")
+-        query = {"browser": 1, "p": 2, "nodeid": self.node, "id": number, "auth": cookies["cookie"], **({"key": s.key} if s.key else {})}
++        query = {"browser": 1, "p": use, "nodeid": self.node, "id": number, "auth": cookies["cookie"], **({"key": s.key} if s.key else {})}
+         self.ws = dial(s.url, "meshrelay.ashx", query, s.mark)
+         if self.over:                           # closed while this was going on
+             self.ws.close()
+             return
+         folder = urllib.parse.urlsplit(s.url).path      # "*" is the server as the agent knows it
+-        s.send({"action": "msg", "type": "tunnel", "nodeid": self.node, "usage": 2,
+-                "value": f"*{folder}meshrelay.ashx?p=2&nodeid={self.node}&id={number}&rauth={cookies['rcookie']}"})
++        s.send({"action": "msg", "type": "tunnel", "nodeid": self.node, "usage": use,
++                "value": f"*{folder}meshrelay.ashx?p={use}&nodeid={self.node}&id={number}&rauth={cookies['rcookie']}"})
+ 
+     def receive(self):
+-        """First the server's word that the agent is there, then its messages."""
+-        parts, began, pinged = Parts(), time.monotonic(), time.monotonic()
++        """First the server's word that the agent is there, then its messages.
++
++        An agent whose computer is reset can't say goodbye, and the server keeps our end open. So the last picture would stay there for ever, and it is black
++        when the screen went dark first. That is why a silent agent is asked for a sign of life. Only one that has answered before is given up when it
++        does not, because an older agent may not know the question, and a screen on which nothing moves is silent, too."""
++        parts, began, pinged, answers = Parts(), time.monotonic(), float("-inf"), False        # the first question goes out at once
++        last = began                            # when anything came
+         self.ws.settimeout(2)
+         while not self.over:
++            now = time.monotonic()              # not only in pauses: a blinking cursor is enough for there to be none
++            if self.live and now - pinged > ASK:
++                pinged = now
++                self.post(json.dumps({"ctrlChannel": "102938", "type": "rtt", "time": int(time.time() * 1000)}))
+             try:
+                 kind, data = self.ws.recv_data()
+             except websocket.WebSocketTimeoutException:
+                 now = time.monotonic()
+                 if not self.live and now - began > 2 * PATIENCE and not self.said:       # said: the person there is being asked
+-                    raise MeshError("The agent on this computer does not answer.") from None
+-                if self.live and now - pinged > AWAKE:
+-                    pinged = now
+-                    self.post(json.dumps({"ctrlChannel": 102938, "type": "rtt", "time": int(time.time() * 1000)}))
++                    raise Silent("The agent on this computer does not answer.") from None
++                if self.live and answers and now - last > GONE:
++                    raise Silent("This computer has stopped answering.") from None
++                self.look_dark(now)
+                 continue
+             except (websocket.WebSocketException, OSError):
+                 return
+             if kind == websocket.ABNF.OPCODE_CLOSE:
+                 return
++            last = time.monotonic()
++            answers = answers or kind == websocket.ABNF.OPCODE_TEXT and b'"rtt"' in data
+             if not self.live:
+                 if data in (b"c", b"cr"):       # cr: the server records the session
+                     self.live = True
+@@ -569,6 +607,15 @@
+                 for what, body in parts.feed(data):
+                     self.message(what, body)
+ 
++    def look_dark(self, now):
++        """The agent is there but sends no picture, as it does while the other screen is asleep. Ask for one again, and tell the person why it is black."""
++        if self.live and self.sized and now - self.sized > 3:
++            self.sized = now
++            self.refresh()
++            if not self.dark and not self.said:
++                self.dark = True
++                self.heard("say", "No picture comes from this computer. Its screen may be asleep. A key or a click can wake it.")
++
+     def control(self, data):
+         """Text beside the picture: notes for the person, for example that somebody at the other computer has to agree first."""
+         try:
+@@ -588,11 +635,17 @@
+     def message(self, what, b):
+         """One message of the agent. Unknown ones are left alone, because newer agents may send more."""
+         if what == PICTURE and len(b) > 4:
++            self.sized = None                   # from now on it is not looked for any more
++            if self.dark:
++                self.dark = False
++                self.heard("say", self.said)
+             self.heard("tile", (*struct.unpack_from(">HH", b), b[4:]))
+         elif what == COPY and len(b) >= 12:
+             self.heard("copy", struct.unpack_from(">6H", b))
+         elif what == SIZE and len(b) >= 4:
+             self.heard("size", struct.unpack_from(">HH", b))
++            if self.sized == 0:
++                self.sized = time.monotonic()
+             self.set_picture()
+             self.post(command(PAUSE, b"\0"))    # it waits for this before it sends the first picture
+             self.post(command(DISPLAYS))
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/mesh_pages.py b/virtmenu/mesh_pages.py
+--- a/virtmenu/mesh_pages.py	2026-12-26 05:58:18.692494896 +0000
++++ b/virtmenu/mesh_pages.py	2026-12-26 05:58:18.774045946 +0000
+@@ -1,4 +1,4 @@
+-"""MeshCentral computers in the list of VMs: signing in to a server, the page of each computer, and which ones the Pause key stops at.
++"""The list of MeshCentral computers: signing in to a server, the page of each computer, and which ones the Pause key stops at.
+ 
+ The settings keep for each server what is no secret: its address, the fingerprint of a certificate that the person accepted, and the choices on its
+ page. The name and password that Virt Menu signs in with are in the desktop's keyring, see keep_secret.py, and never in the settings or the log.
+@@ -7,6 +7,7 @@
+ make the others change their names."""
+ import json
+ import secrets
++import time
+ import urllib.parse
+ 
+ from gi.repository import Gdk, GLib, Gtk
+@@ -74,6 +75,12 @@
+             self.mesh_news(s["id"])
+         self.bg(lambda: self.mesh_secrets.get(s["id"]) or keep_secret.find("mesh:" + s["id"]), got)
+ 
++    def retry_mesh(self):
++        """The person looks at the list, so a server that is waiting for its next try is tried now."""
++        for server in self.mesh_servers.values():
++            if not server.connected and not server.refused:
++                server.again()
++
+     def stop_mesh(self):
+         for server in self.mesh_servers.values():
+             server.close()
+@@ -105,16 +112,23 @@
+         """Make one entry of two that are the same account on the same server. Until version 1.45, connecting to a server a second time made a second entry, and
+         all its computers stood in the list twice and were two stops each on the way through the screens. Two accounts on one server stay apart, since
+         each can have computers of its own."""
++        works = lambda s: bool((server := self.mesh_servers.get(s["id"])) and server.connected and server.account)
++        for s in list(self.cfg["mesh"]):
++            server = self.mesh_servers.get(s["id"])
++            # One from before 1.46 whose sign-in is refused. Whose it was can't be known any more, but nothing can be done with it, and another one works.
++            if server and server.refused and not s.get("account") and any(x is not s and x["url"] == s["url"] and works(x) for x in self.cfg["mesh"]):
++                log.info("MeshCentral: an entry that the server refuses goes, because another one for the same server works")
++                self.forget_mesh(s)
+         first = {}
+         for s in list(self.cfg["mesh"]):
+             server = self.mesh_servers.get(s["id"])
+-            if not s.get("account") or not server or not (server.account or server.refused):
++            if not s.get("account") or not (works(s) or server and server.refused):
+                 continue                        # who it is has to be sure, and that it is not just connecting
+             one = first.setdefault((s["url"], s["account"]), s)
+             if one is s:
+                 continue
+             # Keep one that works, and rather the one whose page is open, so that nothing closes under the person's hands. The choices are the older one's.
+-            keep = max((one, s), key=lambda x: (bool(self.mesh_servers[x["id"]].account), self.current.split("|")[1:2] == [x["id"]]))
++            keep = max((one, s), key=lambda x: (works(x), self.current.split("|")[1:2] == [x["id"]]))
+             drop = s if keep is one else one
+             # A computer that has its tick in one of the two stays a stop: people take one away because it came twice.
+             choices = {**{k: one[k] for k in ("name", "quality", "pause", "by_number") if k in one}, "skip": [c for c in one.get("skip", ()) if c in s.get("skip", ())]}
+@@ -399,7 +413,14 @@
+ 
+         def make(on_end, mode):
+             """Look the connection up each time: signing in again makes a new one."""
+-            return mesh_pane.MeshPane(on_end, mode, self.mesh_servers[sid], c.id, c.mac, s.get("quality", 60), s.get("pause", 50), s.get("by_number", False))
++            def ended(why=""):
++                """When the computer only fell silent, the screen comes back by itself as soon as it can be reached again."""
++                lost = pane.lost
++                on_end(f"{why} Virt Menu connects again when it is back." if lost else why)
++                if lost:
++                    self.mesh_again(page, time.monotonic() + 600)
++            pane = mesh_pane.MeshPane(ended, mode, self.mesh_servers[sid], c.id, c.mac, s.get("quality", 60), s.get("pause", 50), s.get("by_number", False))
++            return pane
+ 
+         def leave():
+             self.panes[page].shut()
+@@ -411,6 +432,31 @@
+                            ("Shut it down…", lambda: self.mesh_power(sid, c, mesh.OFF))]
+         view.dress()
+ 
++    def mesh_again(self, page, until):
++        """The computer of this page fell silent. Try it every few seconds until its screen is back, or until the person did something else about it. A try is
++        a connection of its own that nobody sees, so that the page does not flicker. until: when to give up, so that nothing goes on for ever."""
++        _kind, sid, node = page.split("|", 2)
++
++        def reached(ok):
++            view = self.panes.get(page)
++            if not view or view.pane or time.monotonic() > until:      # closed, or connected by hand or by mesh_news()
++                return
++            if ok:
++                log.info("MeshCentral: a computer that had stopped answering is back")
++                view.start()
++            else:
++                GLib.timeout_add(5000, look)
++
++        def look():
++            view, c, server = self.panes.get(page), self.mesh_computer(sid, node), self.mesh_servers.get(sid)
++            if view and not view.pane:
++                if c and c.shows:
++                    self.bg(lambda: mesh.Screen(server, node, lambda *_: None).reaches(), reached, failed=lambda _e: reached(False))
++                else:
++                    reached(False)
++            return False
++        look()
++
+     def mesh_power(self, sid, c, what):
+         """Ask first, because these reach a computer at which somebody else may be working."""
+         words = {mesh.OFF: ("Shut down", "Afterwards it can be reached again only when somebody turns it on, or when it can be woken over the network."),
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/mesh_pane.py b/virtmenu/mesh_pane.py
+--- a/virtmenu/mesh_pane.py	2026-12-26 05:58:18.692441038 +0000
++++ b/virtmenu/mesh_pane.py	2026-12-26 05:58:18.774161755 +0000
+@@ -114,6 +114,7 @@
+ 
+ class MeshPane(Pane):
+     """A screen that comes through MeshCentral."""
++    lost = False                                # it ended because the other computer fell silent, see MeshPages.mesh_again()
+     modes = (FIT, ACTUAL)                       # the agent has no way to give the other computer another resolution
+ 
+     def __init__(self, on_end, mode, server, node, mac=False, quality=60, pause=50, by_number=False):
+@@ -205,7 +206,8 @@
+     def _news(self, what, got):
+         if self.ended:
+             return False
+-        if what == "end":
++        if what in ("end", "lost"):
++            self.lost = what == "lost"
+             self.end(got)
+         elif what == "say":
+             # For example that the person at the other computer has to agree first.

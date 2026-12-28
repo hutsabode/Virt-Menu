@@ -1,0 +1,1609 @@
+diff --git a/README.md b/README.md
+index a51535a..7ecf009 100644
+--- a/README.md
++++ b/README.md
+@@ -16,8 +16,9 @@ Each VM's VNC has a port of its own, counted up from 5900, which only this compu
+ **RDP and VNC show the VM's main screen**, also when that is on a graphics card of its own:
+ 
+ - **VNC** shows the virtual screen while the VM starts, and changes to the main screen by itself a few seconds after the VM's system runs. It follows when you make another screen the main one.
+-  The helper in the VM sends the picture, so it needs the helper 2.6.0 or newer and the guest agent. If the helper is missing or older, the line below the screen has **Set it up…**.
+-  Nothing in the VM listens on the network for this: the helper calls Virt Menu, once, when you open VNC.
++  It needs Direct Access to be set up, and nothing else in the VM: no guest agent. Both screens are ordinary VNC servers (RFC 6143), so any VNC viewer on this computer can open them, too.
++  Their addresses are under **More**, **Turn displays on or off…**. As with every VM's VNC, there is no password, and other computers can't reach them.
++  SPICE is QEMU's own server and shows the virtual screen.
+ - **RDP in Ubuntu** shares the main screen of whoever is signed in on the VM's own screen. Ubuntu does not share a locked screen or the sign-in, so use VNC to unlock it or to sign in.
+ - **RDP in Windows Pro** moves your desktop with its task bar to one screen in this window, and locks the VM's own screens meanwhile.
+ 
+diff --git a/tests/test_card_vnc.py b/tests/test_card_vnc.py
+new file mode 100644
+index 0000000..d59f026
+--- /dev/null
++++ b/tests/test_card_vnc.py
+@@ -0,0 +1,270 @@
++"""VNC from the pictures that the helper sends: a small helper calls the real connection, and a small VNC viewer looks at the result."""
++import socket
++import struct
++import threading
++import time
++
++import pytest
++
++from virtmenu import card_vnc, link
++from virtmenu.gpu import GpuError
++from virtmenu.picture_memory import BUTTON, FRAMES, KEY, MONITOR, MOVE_TO, WHEEL
++
++W, H = 96, 64
++DOORS = []
++
++
++class Helper:
++    """What the helper in a VM does: a connection for each monitor, a beat, one picture, and it notes what the window sends."""
++
++    def __init__(self, port, names, main):
++        self.got, self.ended, self.colour = [], False, {}
++        self.main, self.names, self.port = main, names, port
++        for i in range(len(names)):
++            self.colour[i] = 10 * (i + 1)
++            threading.Thread(target=self.serve, args=(i,), daemon=True).start()
++
++    def serve(self, i):
++        while not self.ended:
++            try:
++                with socket.create_connection(("127.0.0.1", self.port), 2) as s:
++                    s.sendall(b"VMLINK1\0" if not i else b"VMHEAD%d\0" % i)
++                    threading.Thread(target=self.hear, args=(s,), daemon=True).start()
++                    self.talk(s, i)
++            except OSError:
++                time.sleep(0.05)
++
++    def talk(self, s, i):
++        beat, sent = 0, None
++        while not self.ended:
++            beat += 1
++            state = struct.pack("<10I", beat, 7, W + i * 32, H, 3, beat, 0, 1, 0, 9) + struct.pack("<2I4H2I", len(self.names), i, 0, 0, 0, 0, 3, self.main)
++            s.sendall(struct.pack("<4I", link.STATE, 0, 0, 192) + state + self.names[i].encode().ljust(128, b"\0"))
++            if sent != self.colour[i]:
++                sent = self.colour[i]
++                px = bytes([sent, 0, 0, 0]) * ((W + i * 32) * H)
++                s.sendall(struct.pack("<4I", link.ROWS, 0, H, len(px)) + px + struct.pack("<4I", link.SHOW, 0, 0, 0))
++            time.sleep(0.03)
++
++    def hear(self, s):
++        try:
++            while head := s.recv(16, socket.MSG_WAITALL):
++                kind, _a, _b, size = struct.unpack("<4I", head)
++                data = s.recv(size, socket.MSG_WAITALL) if size else b""
++                if kind == link.INPUT:
++                    self.got.append(struct.unpack("<Iiii", data))
++        except (OSError, struct.error):
++            pass
++
++
++class Viewer:
++    """As much of a VNC viewer as is needed."""
++
++    def __init__(self, s):
++        self.s = s
++        s.settimeout(5)
++        assert self.read(12) == b"RFB 003.008\n"
++        s.sendall(b"RFB 003.008\n")
++        assert self.read(2) == b"\1\1"
++        s.sendall(b"\1")
++        assert self.read(4) == bytes(4)
++        s.sendall(b"\1")
++        self.size = struct.unpack(">HH", self.read(4))
++        self.read(16)
++        assert self.read(struct.unpack(">I", self.read(4))[0]) == b"Main screen"
++        s.sendall(struct.pack(">BxH4i", 2, 4, 0, -223, -258, -314))
++        self.keys = False
++
++    def read(self, n):
++        out = b""
++        while len(out) < n:
++            part = self.s.recv(n - len(out))
++            if not part:
++                raise EOFError
++            out += part
++        return out
++
++    def picture(self, all_=False):
++        """The first pixel of the next picture."""
++        while True:
++            self.s.sendall(struct.pack(">BB4H", 3, int(not all_), 0, 0, *self.size))
++            pixel = None
++            for _ in range(struct.unpack(">2xH", self.read(4))[0]):
++                _x, y, w, h, kind = struct.unpack(">4Hi", self.read(12))
++                if kind == 0:
++                    data = self.read(w * h * 4)
++                    pixel = data[0] if y == 0 else pixel
++                elif kind == -223:
++                    self.size = w, h
++                elif kind == -258:
++                    self.keys = True
++                else:
++                    self.read(4 + w * h * 4)
++            if pixel is not None:
++                return pixel
++
++
++def dial(where, **more):
++    door = card_vnc.Door(*where, **more)
++    DOORS.append(door)
++    return socket.create_connection(("127.0.0.1", door.port), 5)
++
++
++def wait(what, seconds=5):
++    end = time.monotonic() + seconds
++    while not what() and time.monotonic() < end:
++        time.sleep(0.01)
++    return what()
++
++
++@pytest.fixture
++def vm(monkeypatch, tmp_path):
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        monkeypatch.setattr(link, "PORT", s.getsockname()[1])
++    path = tmp_path / "memory"
++    path.write_bytes(bytes(FRAMES + 4096))
++    made = []
++
++    def make(names, main):
++        made.append(Helper(link.PORT, names, main))
++        return made[-1]
++    yield (str(path), FRAMES + 4096, (0, "127.0.0.1")), make
++    for h in made:
++        h.ended = True
++    while DOORS:
++        DOORS.pop().close()
++    assert wait(lambda: not link._open)         # whoever used the connection let go of it
++
++
++def test_the_cards_screen_wins_over_the_simulated_one(vm):
++    where, make = vm
++    helper = make(["Microsoft Basic Display Adapter", "AMD Radeon RX"], 1)      # Windows calls the simulated one its main one
++    v = Viewer(dial(where))
++    assert v.size == (W + 32, H) and v.picture(True) == 20 and v.keys
++    helper.colour[1] = 99
++    assert v.picture() == 99
++    v.s.close()
++
++
++def test_mouse_and_keys_go_to_that_screen(vm):
++    where, make = vm
++    helper = make(["AMD", "AMD"], 2)
++    v = Viewer(dial(where))
++    v.s.sendall(struct.pack(">BBHH", 5, 1, 7, 9) + struct.pack(">BBHH", 5, 8, 7, 9) + struct.pack(">BBHII", 255, 0, 1, 0, 0xcb))
++    assert wait(lambda: any(k & 0xffff == KEY for k, *_ in helper.got))
++    got = [g for g in helper.got if g[0] != MONITOR]
++    assert got == [(MOVE_TO, 7, 9, 2), (BUTTON, 1, 1, 0), (MOVE_TO, 7, 9, 2), (BUTTON, 1, 0, 0), (WHEEL, 120, 0, 0), (KEY | 105 << 16, 0x4b, 1, 1)]
++    v.s.close()
++
++
++def test_it_follows_another_main_screen(vm):
++    where, make = vm
++    helper = make(["AMD", "AMD"], 1)
++    v = Viewer(dial(where))
++    assert v.size == (W, H) and v.picture(True) == 10
++    helper.main = 2
++    assert v.picture() == 20 and v.size == (W + 32, H)
++    v.s.close()
++
++
++def test_direct_access_keeps_its_connection_when_vnc_ends(vm):
++    where, make = vm
++    make(["AMD", "AMD"], 1)
++    mine = link.shared(*where[2])
++    mine.want_all(True, "me")
++    v = Viewer(dial(where))
++    assert v.picture(True) == 10
++    v.s.close()
++    assert wait(lambda: mine.users == 1)
++    assert mine.sock and mine.heads and not mine.closed
++    mine.close("me")
++    assert mine.closed
++
++
++def test_it_ends_when_the_helper_stops(vm):
++    where, make = vm
++    helper = make(["AMD"], 1)
++    v = Viewer(dial(where))
++    v.picture(True)
++    helper.ended = True
++    v.s.settimeout(9)
++    with pytest.raises(EOFError):
++        v.picture()
++
++
++def test_the_reason_without_a_helper(vm, monkeypatch):
++    door = card_vnc.Door(*vm[0])
++    with pytest.raises(GpuError, match="helper"):
++        door.look(0.3)
++    first = card_vnc.first_picture
++    monkeypatch.setattr(card_vnc, "first_picture", lambda s, _w: first(s, 0.3))
++    s = socket.create_connection(("127.0.0.1", door.port), 5)       # any viewer gets the reason, in the place that the standard has for it
++    s.settimeout(None)                          # with one, the reads below would return early
++    s.sendall(b"RFB 003.008\n")
++    got = s.recv(17, socket.MSG_WAITALL)
++    assert got[12] == 0 and b"helper" in s.recv(struct.unpack(">I", got[13:])[0], socket.MSG_WAITALL)
++    door.close()
++
++
++@pytest.mark.parametrize("version", [b"003", b"005", b"007", b"008", b"889"])
++def test_every_version_of_the_standard(vm, version):
++    where, make = vm
++    make(["AMD"], 1)
++    s = dial(where)
++    s.settimeout(None)
++    s.sendall(b"RFB 003." + version + b"\n")
++    read = lambda n: s.recv(n, socket.MSG_WAITALL)
++    assert read(12) == b"RFB 003.008\n"
++    if version in (b"003", b"005"):
++        assert read(4) == b"\0\0\0\1"
++    else:
++        assert read(2) == b"\1\1"
++        s.sendall(b"\1")
++        if version != b"007":
++            assert read(4) == bytes(4)
++    s.sendall(b"\1")
++    assert struct.unpack(">HH", read(4)) == (W, H)
++    s.close()
++
++
++@pytest.mark.parametrize("asked, pixel, want", [
++    ((16, 16, 0, 1, 31, 63, 31, 11, 5, 0), b"\x10\x80\xff", struct.pack("<H", 31 << 11 | 32 << 5 | 2)),
++    ((16, 16, 1, 1, 31, 63, 31, 11, 5, 0), b"\x10\x80\xff", struct.pack(">H", 31 << 11 | 32 << 5 | 2)),
++    ((8, 8, 0, 1, 7, 7, 3, 0, 3, 6), b"\xff\0\xff", bytes([3 << 6 | 7])),
++    ((32, 24, 1, 1, 255, 255, 255, 16, 8, 0), b"\x10\x80\xff", b"\0\xff\x80\x10"),
++    ((32, 24, 0, 1, 255, 255, 255, 0, 8, 16), b"\x10\x80\xff", b"\xff\x80\x10\0")])
++def test_colours_as_the_viewer_wants_them(asked, pixel, want):
++    bits, _depth, *rest = asked
++    assert bytes(card_vnc.Colours(bits, *rest).turn((pixel + b"\0") * 3)) == want * 3
++
++
++def test_a_viewer_that_knows_nothing_extra(vm):
++    """It sends keys as letters, wants 8 bits with a palette, asks for a part, and cannot follow another size."""
++    where, make = vm
++    helper = make(["AMD", "AMD"], 1)
++    v = Viewer(dial(where, keys={0x61: 30}))
++    v.s.sendall(struct.pack(">BxH", 2, 0) + struct.pack(">B3x4B3H3B3x", 0, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0) + struct.pack(">BB2xI", 4, 1, 0x61))
++    v.s.sendall(struct.pack(">BB4H", 3, 0, 8, 4, 16, 10))
++    assert struct.unpack(">BxHH", v.read(6)) == (1, 0, 256) and v.read(6 * 256)
++    n = struct.unpack(">2xH", v.read(4))[0]
++    total = 0
++    for _ in range(n):
++        x, y, w, h, kind = struct.unpack(">4Hi", v.read(12))
++        assert (x, w, kind) == (8, 16, 0) and 4 <= y and y + h <= 14
++        total += len(v.read(w * h))
++    assert total == 160
++    assert wait(lambda: (KEY | 30 << 16, 30, 1, 0) in helper.got)
++    helper.main = 2                             # a wider one: the size stays, and what is outside is cut off
++    time.sleep(0.3)
++    v.s.sendall(struct.pack(">BB4H", 3, 0, 0, 0, W, H))
++    n = struct.unpack(">2xH", v.read(4))[0]
++    for _ in range(n):
++        x, y, w, h, kind = struct.unpack(">4Hi", v.read(12))
++        assert (x, w, kind) == (0, W, 0) and v.read(w * h)
++    v.s.close()
++
++
++def test_every_key_has_its_own_number():
++    assert card_vnc.LINUX[0x45] == 69 and card_vnc.LINUX[0xc6] == 119 and card_vnc.LINUX[0x1e] == 30 and card_vnc.LINUX[0xdb] == 125
++    assert len(set(card_vnc.LINUX.values())) >= len(card_vnc.LINUX) - 1
+diff --git a/tests/test_main_screen.py b/tests/test_main_screen.py
+deleted file mode 100644
+index 1d21058..0000000
+--- a/tests/test_main_screen.py
++++ /dev/null
+@@ -1,139 +0,0 @@
+-"""The VM's main screen over VNC: how this computer and the helper in the VM find each other, and what the helper then says."""
+-import shutil
+-import socket
+-import subprocess
+-import threading
+-import time
+-
+-import pytest
+-
+-from virtmenu import guest, main_screen as ms, rdp_inside
+-from virtmenu.gpu import GpuError
+-
+-
+-
+-class Vm:
+-    """A guest agent, and a helper that calls when it finds the line that was left for it. says: what it answers instead of the token."""
+-    version, system_, says, dies = ms.NEEDS, "linux", None, False
+-
+-    def __init__(self, _dom=None):
+-        pass
+-
+-    def system(self):
+-        return self.system_ and (self.system_, "x")
+-
+-    def helper_version(self, _system):
+-        return self.version
+-
+-    def write(self, data, path):
+-        assert path == ms.ASK[self.system_]
+-        Vm.asked = data.decode()
+-        mark, ip, port, token = data.decode().split()
+-        assert mark == "VMVNC1" and data.endswith(b"\n")
+-
+-        def call():
+-            with socket.create_connection((ip, int(port))) as s:
+-                s.sendall((self.says or f"ID:{token}").encode().ljust(250, b"\0"))
+-                if not self.dies:
+-                    s.sendall(b"RFB 003.008\n")
+-                    time.sleep(0.3)
+-        threading.Thread(target=call, daemon=True).start()
+-
+-
+-@pytest.fixture
+-def vm(monkeypatch):
+-    kind = type("Kind", (Vm,), {})
+-    monkeypatch.setattr(guest, "Agent", kind)
+-    monkeypatch.setattr(ms, "reachable", lambda a: list(a))
+-    return kind
+-
+-
+-@pytest.mark.parametrize("system", ["linux", "windows"])
+-def test_the_vm_calls_and_speaks_vnc(vm, system):
+-    vm.system_ = system
+-    with ms.connect(None, ["127.0.0.1"]) as s:
+-        assert s.recv(12) == b"RFB 003.008\n"      # looking whether it speaks took nothing away
+-
+-
+-def test_a_stranger_is_turned_away(vm, monkeypatch):
+-    vm.says = "ID:" + "0" * 48
+-    monkeypatch.setattr(ms, "wait_for_call", lambda d, p, t, _u, real=ms.wait_for_call: real(d, p, t, time.monotonic() + 0.5))
+-    with pytest.raises(GpuError, match="could not reach"):
+-        ms.connect(None, ["127.0.0.1"])
+-
+-
+-def test_only_the_vm_may_call():
+-    with socket.create_server(("127.0.0.1", 0)) as door:
+-        s = socket.create_connection(door.getsockname())
+-        s.sendall(b"ID:abc".ljust(250, b"\0"))
+-        assert ms.wait_for_call(door, ["10.1.2.3"], "abc", time.monotonic() + 0.5) is None
+-        s.close()
+-
+-
+-def test_a_dark_screen_is_no_picture(vm):
+-    vm.dies = True
+-    with pytest.raises(GpuError, match="shows nothing"):
+-        ms.connect(None, ["127.0.0.1"])
+-
+-
+-@pytest.mark.parametrize("version", [None, (2, 5, 9)])
+-def test_an_old_helper_is_said_to_be_the_reason(vm, version):
+-    vm.version = version
+-    with pytest.raises(ms.NeedsHelper):
+-        ms.connect(None, ["127.0.0.1"])
+-
+-
+-def test_without_an_agent_it_may_work_later(vm):
+-    vm.system_ = None
+-    with pytest.raises(GpuError) as e:
+-        ms.connect(None, ["127.0.0.1"])
+-    assert not isinstance(e.value, ms.NeedsHelper)
+-
+-
+-def test_addresses_inside_the_vm_are_not_tried_first(monkeypatch):
+-    way = {"172.17.0.1": "self", "10.8.0.2": "far", "192.168.1.7": "near"}
+-    monkeypatch.setattr(ms, "way_to", way.get)
+-    assert ms.reachable(list(way)) == ["192.168.1.7", "10.8.0.2"]
+-
+-
+-@pytest.mark.skipif(not shutil.which("ip"), reason="needs iproute2")
+-def test_this_computer_is_not_the_vm():
+-    assert ms.way_to("127.0.0.1") == "self" and ms.way_to("nonsense") == "far"
+-
+-
+-@pytest.mark.parametrize("said, word", [("NOBODY", "signed in"), ("OTHER", "not GNOME"), ("NOCERT", "could not be changed"), ("boom secret", "boom …")])
+-def test_why_remote_desktop_did_not_start(monkeypatch, said, word):
+-    class Agent:
+-        def __init__(self, _dom): pass
+-        def system(self): return "linux", "Ubuntu"
+-        def run(self, *_a, **_k): return 0, said
+-    monkeypatch.setattr(rdp_inside, "Agent", Agent)
+-    monkeypatch.setattr(rdp_inside, "reachable", lambda a: list(a))
+-    with pytest.raises(GpuError, match=word):
+-        rdp_inside.turn(None, True, ["127.0.0.1"], "u", "secret")
+-
+-
+-def test_the_port_comes_from_the_vm(monkeypatch):
+-    class Agent:
+-        def __init__(self, _dom): pass
+-        def system(self): return "linux", "Ubuntu"
+-        def run(self, *_a, **_k): return 0, "some words\nREADY 3390"
+-    monkeypatch.setattr(rdp_inside, "Agent", Agent)
+-    monkeypatch.setattr(rdp_inside, "reachable", lambda a: list(a))
+-    assert rdp_inside.turn(None, True, ["127.0.0.1"], "u", "secret") == ("127.0.0.1", 3390)
+-
+-
+-@pytest.mark.parametrize("script", [rdp_inside.GNOME, rdp_inside.GNOME_OFF, rdp_inside.GNOME_STATE])
+-def test_the_scripts_are_correct_shell(script):
+-    assert subprocess.run(["sh", "-n", "-c", script], capture_output=True).returncode == 0
+-
+-
+-@pytest.mark.parametrize("system, said, word", [("linux", "LOCKED\n", "locked"), ("linux", "NOBODY\n", "signed in"), ("linux", "OPEN\n", ""), ("windows", "", "")])
+-def test_why_remote_desktop_closed(monkeypatch, system, said, word):
+-    class Agent:
+-        def __init__(self, _dom): pass
+-        def system(self): return system, "a system"
+-        def run(self, *_a, **_k): return 0, said
+-    monkeypatch.setattr(rdp_inside, "Agent", Agent)
+-    why = rdp_inside.why_closed(None)
+-    assert word in why and bool(word) == bool(why)
+diff --git a/tests/test_rdp_inside.py b/tests/test_rdp_inside.py
+new file mode 100644
+index 0000000..657ddce
+--- /dev/null
++++ b/tests/test_rdp_inside.py
+@@ -0,0 +1,57 @@
++"""Remote Desktop in a VM: which address to use, and why it does not work."""
++import shutil
++import subprocess
++
++import pytest
++
++from virtmenu import rdp_inside
++from virtmenu.gpu import GpuError
++
++
++def test_addresses_inside_the_vm_are_not_tried_first(monkeypatch):
++    way = {"172.17.0.1": "self", "10.8.0.2": "far", "192.168.1.7": "near"}
++    monkeypatch.setattr(rdp_inside, "way_to", way.get)
++    assert rdp_inside.reachable(list(way)) == ["192.168.1.7", "10.8.0.2"]
++
++
++@pytest.mark.skipif(not shutil.which("ip"), reason="needs iproute2")
++def test_this_computer_is_not_the_vm():
++    assert rdp_inside.way_to("127.0.0.1") == "self" and rdp_inside.way_to("nonsense") == "far"
++
++
++@pytest.mark.parametrize("said, word", [("NOBODY", "signed in"), ("OTHER", "not GNOME"), ("NOCERT", "could not be changed"), ("boom secret", "boom …")])
++def test_why_remote_desktop_did_not_start(monkeypatch, said, word):
++    class Agent:
++        def __init__(self, _dom): pass
++        def system(self): return "linux", "Ubuntu"
++        def run(self, *_a, **_k): return 0, said
++    monkeypatch.setattr(rdp_inside, "Agent", Agent)
++    monkeypatch.setattr(rdp_inside, "reachable", lambda a: list(a))
++    with pytest.raises(GpuError, match=word):
++        rdp_inside.turn(None, True, ["127.0.0.1"], "u", "secret")
++
++
++def test_the_port_comes_from_the_vm(monkeypatch):
++    class Agent:
++        def __init__(self, _dom): pass
++        def system(self): return "linux", "Ubuntu"
++        def run(self, *_a, **_k): return 0, "some words\nREADY 3390"
++    monkeypatch.setattr(rdp_inside, "Agent", Agent)
++    monkeypatch.setattr(rdp_inside, "reachable", lambda a: list(a))
++    assert rdp_inside.turn(None, True, ["127.0.0.1"], "u", "secret") == ("127.0.0.1", 3390)
++
++
++@pytest.mark.parametrize("script", [rdp_inside.GNOME, rdp_inside.GNOME_OFF, rdp_inside.GNOME_STATE])
++def test_the_scripts_are_correct_shell(script):
++    assert subprocess.run(["sh", "-n", "-c", script], capture_output=True).returncode == 0
++
++
++@pytest.mark.parametrize("system, said, word", [("linux", "LOCKED\n", "locked"), ("linux", "NOBODY\n", "signed in"), ("linux", "OPEN\n", ""), ("windows", "", "")])
++def test_why_remote_desktop_closed(monkeypatch, system, said, word):
++    class Agent:
++        def __init__(self, _dom): pass
++        def system(self): return system, "a system"
++        def run(self, *_a, **_k): return 0, said
++    monkeypatch.setattr(rdp_inside, "Agent", Agent)
++    why = rdp_inside.why_closed(None)
++    assert word in why and bool(word) == bool(why)
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index e164eb9..f67f717 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -213,6 +213,9 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+             self.keep_draft(d)
+         for p in list(self.panes.values()):
+             p.shut()
++        for desk in self.desks.values():
++            desk.drop_main()
++            desk.shut_door()
+         if self.engine:
+             self.engine.stop()
+         Gtk.main_quit()
+diff --git a/virtmenu/card_vnc.py b/virtmenu/card_vnc.py
+new file mode 100644
+index 0000000..f32d0af
+--- /dev/null
++++ b/virtmenu/card_vnc.py
+@@ -0,0 +1,517 @@
++"""A VM's main screen as VNC, from the pictures that its helper already sends to this program.
++
++Direct Access gets every screen of the VM from the helper, over the private network or through shared memory. This offers the main one of
++them as an ordinary VNC server (RFB, RFC 6143) on an address of this computer, as QEMU does with the simulated screen. Virt Menu's own VNC
++button connects to it like any other viewer does, with no way in of its own. In the VM it needs only the helper that Direct Access needs
++anyway: no guest agent and no second setup.
++
++What the standard asks of a server is all here, also what Virt Menu's own display never uses: the older versions 3.3 and 3.7, any colour
++format, keys by their letter, viewers that cannot follow another resolution, and viewers that do not draw the pointer themselves.
++The rest is only sent to viewers that say that they know it. All of it is in the public list of VNC's numbers (IANA).
++"""
++import ctypes
++import socket
++import struct
++import threading
++import time
++
++from . import link
++from .arrange import MAIN_SCREEN, picked
++from .debug import log
++from .gpu import GpuError
++from .picture_memory import BUTTON, CURSOR_PIXELS, KEY, MONITOR, MOVE_BY, MOVE_TO, READING, VIRTUAL, WHEEL, Memory
++from .scancodes import SCANCODES
++
++# What a VNC viewer can ask for. The negative ones are messages in the shape of a picture: "desktop size", "cursor", "QEMU extended key
++# event" and "cursor with alpha" in the public list.
++RAW, NEW_SIZE, POINTER, KEY_NUMBERS, POINTER_ALPHA = 0, -223, -239, -258, -314
++PORT = 15900                                    # of the first VM. QEMU's own servers for the simulated screens count up from 5900
++OUR_COLOURS = (32, 0, 1, 255, 255, 255, 16, 8, 0)       # bits, highest byte first, colours and not a palette, largest red, green, blue, and where they are
++ROWS = 32                                       # rows that are compared together
++BUTTONS = {0: 1, 1: 2, 2: 3, 7: 4, 8: 5}        # VNC's bit for a button: the helper's number
++STEPS = {3: (120, 0), 4: (-120, 0), 5: (0, -120), 6: (0, 120)}         # the wheel is a button that is pressed for each step
++# VNC names a key by the number that an old PC keyboard sends, with 128 added for the later keys. The helper wants Linux's number, too.
++LINUX = {**{n: n for n in range(1, 89)}, **{scan | extended << 7: n for n, (scan, extended) in SCANCODES.items() if n < 183}, 0x45: 69, 0xc6: 119}
++same = ctypes.CDLL(None).memcmp
++same.argtypes, same.restype = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t), ctypes.c_int
++
++
++class Source:
++    """All screens of one VM as its helper sends them, and which of them is the main one. Only one thread may use it."""
++
++    def __init__(self, path, size, end):
++        """path, size: the VM's shared memory. end: (number, address) of the private network, for a VM that cannot use that memory, or None.
++        The connection is shared with Direct Access, because the helper makes only one."""
++        self.path, self.shared = path, Memory(path, size)
++        self.link = link.shared(*end) if end else None
++        self.main, self.parts, self.division, self.asked, self.beats = self.shared, {}, None, 0.0, {}
++
++    def close(self):
++        for m in (*self.parts.values(), self.shared):
++            m.close()
++        self.parts = {}
++        if self.link:
++            self.link.close(self)
++
++    def alive(self, m, now):
++        """Whether the helper goes on writing here. Memory that a stopped helper left behind does not count."""
++        s = m.state()
++        beat, at = self.beats.get(id(m), (None, 0.0))
++        if s and s[0] != beat:
++            at = now if beat is not None else 0.0
++            self.beats[id(m)] = s[0], at
++        return bool(s) and now - at < 3
++
++    def follow(self, now):
++        """Say that somebody looks, and see which screens there are."""
++        if self.link:
++            self.link.tick()
++            self.link.want_all(True, self)
++        self.main = self.link if self.link and self.link.sock else self.shared
++        self.shared.tick()
++        if self.main is self.shared:
++            division = self.main.split()
++            if division and division[0] != self.division:          # the memory was shared out anew, for another number of screens or another size
++                for m in self.parts.values():
++                    m.close()
++                self.division, self.parts = division[0], {}
++                for i, part in enumerate(division[1][1:], 1):
++                    try:
++                        self.parts[i] = Memory(self.path, part=part)
++                    except (OSError, ValueError) as e:
++                        log.warning("VNC: monitor %d: %s", i + 1, e)
++            for m in self.parts.values():
++                m.tick()
++        if now - self.asked > 1 and self.main.state():             # again and again, because a helper that starts anew has forgotten it
++            self.asked = now
++            self.main.send(MONITOR, self.wanted(), 1)
++
++    def screens(self):
++        """{number from 0: its memory}."""
++        return {0: self.main, **({i: m for i, m in dict(self.link.heads).items() if m.sock} if self.main is self.link else self.parts)}
++
++    def wanted(self):
++        """The number of the main screen, from 0. One on a real card wins over the simulated one, as in Direct Access: Windows often goes on
++        calling the screen that it booted on its main one, when everything is on the card already."""
++        count, chief, here = self.main.monitors()[0], self.main.main(), self.screens()
++        names = {i: m.adapter() for i, m in here.items()}
++        simulated = {i for i in range(count) if VIRTUAL.search(names.get(i, "")) or i and i == chief - 1 and not names.get(i)}
++        return picked(MAIN_SCREEN, count, chief, simulated)
++
++    def picture(self):
++        """(number, memory) of the main screen, or None while no picture of it is here."""
++        i, here = self.wanted(), self.screens()
++        if not self.main.can_all():             # an older helper sends one screen, always in the first place
++            if self.main.monitors()[0] > 1 and self.main.monitors()[1] != i:
++                return None
++            m = self.main
++        else:
++            m = here.get(i)
++        s = m and m.state()
++        return (i, m) if s and s[3] and s[4] else None
++
++
++def letters():
++    """{the letter on a key, as X and VNC name it: Linux's number for the key}, with the keyboard layout of this computer. For viewers that send
++    letters, which cannot say where the key is. Only for the window's own thread."""
++    from gi.repository import Gdk
++    keymap, found = Gdk.Keymap.get_for_display(Gdk.Display.get_default()), {}
++    for code in range(9, 256):
++        ok, keys, names = keymap.get_entries_for_keycode(code)
++        for key, name in zip(keys, names) if ok else ():
++            found.setdefault(name, []).append((key.group, key.level, code - 8))
++    return {name: min(places)[2] for name, places in found.items() if name}      # the easiest way to type it
++
++
++def first_picture(source, wait):
++    """Wait until the VM's main screen has a picture. Returns why there is none, or "" when it is there."""
++    began, nudged, alive = time.monotonic(), 0, False
++    while (now := time.monotonic()) - began < wait:
++        source.follow(now)
++        alive = source.alive(source.main, now)
++        if alive and source.picture():
++            return ""
++        if alive and not source.main.state()[3] and now - began > 1.5 + 3 * nudged:
++            nudged += 1                         # the VM's monitors may sleep, and moving the mouse a little wakes them
++            source.main.send(MOVE_BY, 1)
++            source.main.send(MOVE_BY, -1)
++        time.sleep(0.02)
++    return ("The VM's main screen shows nothing now." if alive else
++            "The Virt Menu helper in the VM does not answer yet. If it is not in the VM, set it up once under Direct Access.")
++
++
++class Door:
++    """The address on this computer where viewers find one VM's main screen. Other computers can't reach it, as with QEMU's own VNC."""
++
++    def __init__(self, path, size, end, keys=None, port=0):
++        """path, size, end: see Source. keys: {the letter on a key, as X names it: Linux's number}, for viewers that send letters.
++        port: where to begin looking for a free one."""
++        self.where, self.keys, self.lines, self.closed = (path, size, end), keys or {}, set(), False
++        for n in range(20):
++            try:
++                self.door = socket.create_server(("127.0.0.1", port + n if port else 0), backlog=4)
++                break
++            except OSError:
++                if n == 19:
++                    raise
++        self.port = self.door.getsockname()[1]
++        threading.Thread(target=self._wait, daemon=True, name="card vnc").start()
++
++    def look(self, wait=4):
++        """Wait for a picture. Returns the Source, which keeps the connection to the VM until somebody closes it. Takes seconds, so not for the
++        window's own thread. Raises GpuError with the reason when no picture comes."""
++        try:
++            source = Source(*self.where)
++        except (OSError, ValueError) as e:
++            raise GpuError(f"The picture memory cannot be opened. {e}") from e
++        why = first_picture(source, wait)
++        if why:
++            source.close()
++            raise GpuError(why)
++        return source
++
++    def _wait(self):
++        while not self.closed:
++            try:
++                s = self.door.accept()[0]
++            except OSError:
++                break
++            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++            self.lines.add(s)
++            threading.Thread(target=self._serve, args=(s,), daemon=True, name="card vnc out").start()
++
++    def _serve(self, s):
++        try:
++            Server(self, s).run()
++        finally:
++            self.lines.discard(s)
++
++    def close(self):
++        """Nobody comes in any more, and those who are in have to leave."""
++        self.closed = True
++        for s in (self.door, *list(self.lines)):
++            try:
++                s.shutdown(socket.SHUT_RDWR)
++            except OSError:
++                pass
++        self.door.close()
++
++
++class Colours:
++    """Turns the VM's pixels into those that a viewer asked for. In the VM's memory they are blue, green, red, and a byte without meaning."""
++
++    def __init__(self, bits, high_first, true, *rest):
++        """rest: the largest value of red, green and blue, and by how many bits each is moved up."""
++        if bits not in (8, 16, 32):
++            raise ValueError("a viewer asked for pixels of an impossible size")
++        self.same, self.bytes = (bits, high_first, true, *rest) == OUR_COLOURS, bits // 8
++        self.palette = not true
++        if self.palette:                        # the viewer wants to be told what each number means. The numbers are made like small colours
++            rest = (7, 7, 3, 0, 3, 6)
++        most, up = rest[:3], rest[3:]
++        value = [[(v * m + 127) // 255 << u for v in range(256)] for m, u in zip(most, up)]
++        # Which bits each colour gives to each byte of the pixel. Looking that up is quick for a whole picture at once.
++        self.tables = [[bytes(v >> 8 * k & 255 for v in c) for c in value] for k in range(self.bytes)]
++        if high_first:
++            self.tables.reverse()
++
++    def entries(self):
++        """The palette, as red, green and blue from 0 to 65535."""
++        return struct.pack(">BxHH", 1, 0, 256) + b"".join(
++            struct.pack(">3H", (i & 7) * 65535 // 7, (i >> 3 & 7) * 65535 // 7, (i >> 6) * 65535 // 3) for i in range(256))
++
++    def turn(self, px):
++        if self.same:
++            return px
++        px, n = bytes(px), len(px) // 4
++        colours, out = (px[2::4], px[1::4], px[0::4]), bytearray(n * self.bytes)
++        for k, tables in enumerate(self.tables):
++            whole = 0
++            for colour, table in zip(colours, tables):
++                whole |= int.from_bytes(colour.translate(table), "little")
++            out[k::self.bytes] = whole.to_bytes(n, "little")
++        return out
++
++
++class Server:
++    """One viewer. There is no password: only programs on this computer can connect, as with QEMU's own VNC."""
++
++    def __init__(self, door, sock):
++        self.sock, self.keys, self.where, self.source, self.ended = sock, door.keys, door.where, None, False
++        self.can, self.colours, self.new_colours = set(), Colours(*OUR_COLOURS), None
++        self.turn, self.asked, self.news = threading.Lock(), None, threading.Event()    # asked: (left, top, right, bottom, all of it) that the viewer waits for
++        self.index = self.memory = self.shape = self.seq = self.at = None
++        self.size, self.sent, self.buttons, self.stale = (0, 0), None, 0, True
++
++    def run(self):
++        """Serve until one side ends. Another thread listens."""
++        try:
++            self.source = Source(*self.where)
++            if self._greet():
++                threading.Thread(target=self._listen, daemon=True, name="card vnc in").start()
++                log.info("VNC: monitor %d of the VM, %d x %d, from the helper's pictures", self.index + 1, *self.size)
++                self._talk()
++        except (OSError, ValueError, struct.error) as e:
++            log.info("VNC: %s", e)
++        finally:
++            self.ended = True
++            try:
++                self.sock.shutdown(socket.SHUT_RDWR)
++            except OSError:
++                pass
++            self.sock.close()
++            if self.source:
++                self.source.close()
++
++    # -- what the viewer says ----------------------------------------------
++
++    def _read(self, n):
++        data = bytearray(n)
++        link.LinkMemory._into(self.sock, memoryview(data))
++        return data
++
++    def _greet(self):
++        """The start of a connection, which differs a little between the versions. Returns False when there is no picture to offer."""
++        self.sock.sendall(b"RFB 003.008\n")
++        said = bytes(self._read(12))
++        if said[:4] != b"RFB " or said[7:8] != b"." or not said[8:11].isdigit():
++            raise ValueError("this is no VNC viewer")
++        version = int(said[8:11])
++        version = version if version in (7, 8) else 3 if version < 7 else 8     # the standard: unknown ones count as 3.3, and newer ones know 3.8
++        why = first_picture(self.source, 10)
++        if why:                                 # the standard has a place for the reason, so that the viewer can show it
++            text = why.encode()
++            self.sock.sendall((bytes(4) if version == 3 else b"\0") + struct.pack(">I", len(text)) + text)
++            log.info("VNC: %s", why)
++            return False
++        if version == 3:
++            self.sock.sendall(struct.pack(">I", 1))        # there, the server chooses: no password
++        else:
++            self.sock.sendall(b"\1\1")          # one way to sign in: none
++            if self._read(1)[0] != 1:
++                raise ValueError("the viewer wants another way to sign in")
++            if version == 8:
++                self.sock.sendall(bytes(4))
++        self._read(1)                           # whether it wants to be alone. Everybody can watch here, as with QEMU's "force-shared"
++        self.index, self.memory = self.source.picture()
++        self.size = self.memory.state()[1:3]
++        self.sent = bytearray(self.size[0] * self.size[1] * 4)
++        bits, high, true, *rest = OUR_COLOURS
++        name = b"Main screen"
++        self.sock.sendall(struct.pack(">HH4B3H3B3xI", *self.size, bits, 24, high, true, *rest, len(name)) + name)
++        return True
++
++    def _listen(self):
++        """Read messages until the connection ends or makes no sense."""
++        try:
++            while not self.ended:
++                kind = self._read(1)[0]
++                if kind == 0:
++                    bits, _depth, *rest = struct.unpack(">3x4B3H3B3x", self._read(19))
++                    self.new_colours = Colours(bits, int(bool(rest[0])), int(bool(rest[1])), *rest[2:])
++                elif kind == 2:
++                    n = struct.unpack(">xH", self._read(3))[0]
++                    self.can = set(struct.unpack(f">{n}i", self._read(4 * n)))
++                elif kind == 3:
++                    self._ask(*struct.unpack(">B4H", self._read(9)))
++                elif kind == 4:                 # a key by the letter on it
++                    down, letter = struct.unpack(">B2xI", self._read(7))
++                    self._key(self.keys.get(letter), down)
++                elif kind == 5:
++                    self._point(*struct.unpack(">BHH", self._read(5)))
++                elif kind == 6:                 # copied text. The helper has no way to take it, so it is only read past
++                    left = struct.unpack(">3xI", self._read(7))[0]
++                    while left:
++                        left -= len(self._read(min(left, 65536)))
++                elif kind == 255 and KEY_NUMBERS in self.can:       # a key by its number, which works with every keyboard layout
++                    sub, down, letter, number = struct.unpack(">BHII", self._read(11))
++                    if sub:
++                        raise ValueError("unknown message")
++                    self._key(LINUX.get(number) or self.keys.get(letter), down)
++                else:
++                    raise ValueError(f"unknown message {kind}")
++        except (OSError, ValueError, struct.error) as e:
++            log.debug("VNC: %s", e)
++        self.ended = True
++        self.news.set()
++
++    def _ask(self, only_changes, x, y, w, h):
++        """The viewer is ready for the next picture of this part. When it already waits for another part, it gets both."""
++        with self.turn:
++            now = (x, y, min(x + w, self.size[0]), min(y + h, self.size[1]), not only_changes)
++            was = self.asked or now
++            self.asked = (min(was[0], now[0]), min(was[1], now[1]), max(was[2], now[2]), max(was[3], now[3]), was[4] or now[4])
++        self.news.set()
++
++    def _key(self, code, down):
++        if code:
++            scan, extended = SCANCODES.get(code, (code if code <= 88 else 0, 0))
++            self.source.main.send(KEY | code << 16, scan, int(bool(down)), extended)
++
++    def _point(self, buttons, x, y):
++        to = self.source.main                   # it takes the mouse for all screens. The last number says which one x and y are on
++        to.send(MOVE_TO, x, y, self.index + 1)
++        for bit in range(9):
++            if (buttons ^ self.buttons) >> bit & 1:
++                down = buttons >> bit & 1
++                if bit in BUTTONS:
++                    to.send(BUTTON, BUTTONS[bit], down)
++                elif down:
++                    to.send(WHEEL, *STEPS[bit])
++        self.buttons = buttons
++
++    # -- the picture -------------------------------------------------------
++
++    def _update(self, *parts):
++        """The answer to one wish. parts: (x, y, width, height, kind, data)."""
++        with self.turn:                         # before it is sent, because the next wish may come before that is done
++            self.asked = None
++            self.news.clear()
++        self.sock.sendall(struct.pack(">BxH", 0, len(parts)))
++        for x, y, w, h, kind, data in parts:
++            self.sock.sendall(struct.pack(">4Hi", x, y, w, h, kind))
++            if data:
++                self.sock.sendall(data)
++
++    def _talk(self):
++        told_keys, seen = False, time.monotonic()
++        while not self.ended:
++            now = time.monotonic()
++            self.source.follow(now)
++            if self.source.alive(self.source.main, now):
++                seen = now
++            elif now - seen > 4:
++                raise ValueError("the helper in the VM stopped sending")
++            if not self.news.wait(0.1):         # a viewer gets nothing that it did not ask for
++                continue
++            if self.ended:
++                break
++            if self.new_colours:
++                self.colours, self.new_colours, self.stale, self.shape = self.new_colours, None, True, None
++                if self.colours.palette:
++                    self.sock.sendall(self.colours.entries())
++            if KEY_NUMBERS in self.can and not told_keys:
++                told_keys = True                # an empty part says that keys may come as numbers
++                self._update((0, 0, *self.size, KEY_NUMBERS, b""))
++                continue
++            found = self.source.picture()
++            if not found:                       # it just changes. The last picture stays
++                time.sleep(0.02)
++                continue
++            if found[1] is not self.memory:     # another screen became the main one
++                log.info("VNC: monitor %d of the VM is the main one now", found[0] + 1)
++                self.seq = self.shape = None
++            self.index, self.memory = found
++            s = self.memory.state()
++            if not s or not s[3]:
++                continue
++            if s[1:3] != self.size and NEW_SIZE in self.can:
++                self.size, self.sent, self.stale = s[1:3], bytearray(s[1] * s[2] * 4), True
++                self._update((0, 0, *self.size, NEW_SIZE, b""))
++            elif not (self._pointer() or self._picture(s)):
++                time.sleep(0.004)
++
++    def _copy(self, s):
++        """The newest picture in the size that the viewer knows, with the pointer in it if the viewer does not draw that. None when the VM just
++        changed it. A viewer that can't follow another resolution keeps its size: what is larger is cut off, and what is smaller gets black."""
++        m, (w, h) = self.memory, s[1:3]
++        m.put(READING, s[5] + 1)                # say which picture is being read, so that nobody writes into it meanwhile
++        now = m.state()
++        if not now or now[1:3] != (w, h) or not now[3]:
++            m.put(READING, 0)
++            return None
++        m.put(READING, now[5] + 1)
++        at = m.frame(w, h, now[5])
++        if (w, h) == self.size:
++            out = bytearray(m.map[at:at + w * h * 4])
++        else:
++            out, wide = bytearray(len(self.sent)), min(w, self.size[0]) * 4
++            for y in range(min(h, self.size[1])):
++                to = y * self.size[0] * 4
++                out[to:to + wide] = m.map[at + y * w * 4:at + y * w * 4 + wide]
++        m.put(READING, 0)
++        after = m.state()
++        if not after or after[1:3] != (w, h):   # what was read may be a mix
++            return None
++        self.seq = now[4]
++        if not {POINTER, POINTER_ALPHA} & self.can:
++            self._draw_pointer(out)
++        return out
++
++    def _draw_pointer(self, out):
++        """Put the VM's pointer into the picture, for a viewer that does not know about pointers."""
++        _seq, visible, x, y, hx, hy, w, h = self.memory.cursor()
++        px, (wide, high) = self.memory.map[CURSOR_PIXELS:CURSOR_PIXELS + w * h * 4], self.size
++        for i in range(w * h if visible else 0):
++            a, tx, ty = px[i * 4 + 3], x - hx + i % w, y - hy + i // w
++            if a and 0 <= tx < wide and 0 <= ty < high:
++                to = (ty * wide + tx) * 4
++                for c in range(3):
++                    out[to + c] = (px[i * 4 + c] * a + out[to + c] * (255 - a)) // 255
++
++    def _picture(self, s):
++        """Send what changed in the part that the viewer waits for, or all of that part. Returns whether something was sent."""
++        with self.turn:
++            asked = self.asked
++        if not asked:
++            return False
++        left, top, right, bottom, afresh = asked
++        pointer = None if {POINTER, POINTER_ALPHA} & self.can else self.memory.cursor()[:4]
++        if s[4] == self.seq and pointer == self.at and not afresh and not self.stale:
++            return False
++        new = self._copy(s)
++        if new is None:
++            return False
++        self.at = pointer
++        row, wide, parts = self.size[0] * 4, (right - left) * 4, []
++        if wide <= 0 or bottom <= top:          # it asked for nothing, and that is what it gets
++            self._update()
++            return True
++        old_at, new_at = (ctypes.addressof(ctypes.c_char.from_buffer(b)) for b in (self.sent, new))
++        whole = wide == row
++        for y in range(top, bottom, ROWS):
++            n = min(ROWS, bottom - y)
++            if afresh or self.stale or (same(old_at + y * row, new_at + y * row, n * row) if whole else
++                                        any(same(old_at + r * row + left * 4, new_at + r * row + left * 4, wide) for r in range(y, y + n))):
++                for r in (y,) if whole else range(y, y + n):
++                    ctypes.memmove(old_at + r * row + left * 4, new_at + r * row + left * 4, n * row if whole else wide)
++                if parts and parts[-1][0] + parts[-1][1] == y:
++                    parts[-1][1] += n
++                else:
++                    parts.append([y, n])
++        if whole and (top, bottom) == (0, self.size[1]):
++            self.stale = False
++        elif len(parts) or not whole:           # another part may have changed, too, and the next wish may be for that one
++            self.seq = None
++        if not parts:
++            return False
++        view = memoryview(self.sent)
++        cut = lambda y, n: view[y * row:(y + n) * row] if whole else b"".join(view[r * row + left * 4:r * row + right * 4] for r in range(y, y + n))
++        self._update(*((left, y, right - left, n, RAW, self.colours.turn(cut(y, n))) for y, n in parts))
++        return True
++
++    def _pointer(self):
++        """The shape of the VM's pointer, when it changed. Most viewers draw it themselves, so the mouse feels as quick as this computer's own."""
++        seq, visible, _x, _y, hx, hy, w, h = self.memory.cursor()
++        kind = next((k for k in (POINTER_ALPHA, POINTER) if k in self.can), None)
++        if kind is None or not seq or seq & 1 or not w or (seq, visible) == self.shape:
++            return False
++        px = self.memory.map[CURSOR_PIXELS:CURSOR_PIXELS + w * h * 4]
++        if self.memory.cursor()[0] != seq:      # it was being written. Next time
++            return False
++        self.shape = seq, visible
++        if not visible:                         # a program in the VM hides it, for example a game
++            hx, hy, w, h, px = 0, 0, 1, 1, bytes(4)
++        if kind == POINTER_ALPHA:               # red, green, blue and how solid it is
++            out = bytearray(px)
++            out[0::4], out[2::4] = px[2::4], px[0::4]
++            data = struct.pack(">i", RAW) + bytes(out)
++        else:                                   # pixels, then one bit for each that says whether it is there
++            line = (w + 7) // 8
++            mask = bytearray(line * h)
++            for i, a in enumerate(px[3::4]):
++                if a > 127:
++                    mask[i // w * line + i % w // 8] |= 0x80 >> i % w % 8
++            data = bytes(self.colours.turn(px)) + mask
++        self._update((hx, hy, w, h, kind, data))
++        return True
+diff --git a/virtmenu/link.py b/virtmenu/link.py
+index fe118db..86c19b0 100644
+--- a/virtmenu/link.py
++++ b/virtmenu/link.py
+@@ -22,6 +22,21 @@ STATE, ROWS, SHOW, POINTER, TEXT = 1, 2, 3, 4, 5
+ BEAT, INPUT, SHOWN = 1, 2, 3
+ 
+ 
++_open, _opening = {}, threading.Lock()          # (number, address): the connection that is open for this VM
++
++
++def shared(number, host="10.213.77.1"):
++    """The connection to this VM. The helper calls one port, so Direct Access and VNC use it together. Each of them ends its own part with
++    close(itself), and the last one closes the door."""
++    with _opening:
++        m = _open.get((number, host))
++        if m is None:
++            m = _open[number, host] = LinkMemory(number, host)
++        else:
++            m.users += 1
++        return m
++
++
+ class LinkMemory(Memory):
+     """The first monitor, which also takes keys and the mouse. When the window wants all of them, each further one has a connection of its
+     own and stands in "heads"."""
+@@ -35,7 +50,7 @@ class LinkMemory(Memory):
+         self.base = ctypes.addressof(ctypes.c_char.from_buffer(self.map))
+         self.view = memoryview(self.map)
+         self.host, self.number, self.beat, self.beat_at = host, number, 0, 0.0
+-        self.sock = None
++        self.sock, self.users, self.wants = None, 1, set()
+         self.closed, self.out, self.shape = False, queue.Queue(1000), (0, 0)
+         self.slots_now = self.newest = self.count = 0
+         self.building = None
+@@ -56,18 +71,28 @@ class LinkMemory(Memory):
+             self.put(IN_HEAD, self.u32(IN_HEAD) + 1)
+             self._say(INPUT, struct.pack("<Iiii", kind, a, b, c))
+ 
+-    def want_all(self, on):
+-        """Whether the further monitors may connect. Those that did are closed when they are not wanted any more."""
+-        self.every = on
+-        if not on:
++    def want_all(self, on, who=None):
++        """Whether the further monitors may connect. Those that did are closed when nobody wants them any more. who: which view says it."""
++        (self.wants.add if on else self.wants.discard)(who)
++        self.every = bool(self.wants)
++        if not self.every:
+             heads, self.heads = self.heads, {}
+             for h in heads.values():
+                 h.close()
+ 
+-    def close(self):
+-        """End it from the window's side. The sockets are shut down before they are closed, because only that wakes a thread that waits in one of
++    def close(self, who=None):
++        """End it from the window's side, once nobody uses it any more. who: which view leaves. The sockets are shut down before they are closed, because only that wakes a thread that waits in one of
+         them."""
++        with _opening:
++            self.users -= 1
++            last = self.users <= 0
++            if last and _open.get((self.number, self.host)) is self:
++                del _open[self.number, self.host]
++        self.want_all(False, who)
++        if not last:
++            return
+         self.closed = True
++        self.wants.clear()
+         self.want_all(False)
+         for s in (self.sock, getattr(self, "door", None)):
+             if s:
+diff --git a/virtmenu/main_screen.py b/virtmenu/main_screen.py
+deleted file mode 100644
+index 7f9b46d..0000000
+--- a/virtmenu/main_screen.py
++++ /dev/null
+@@ -1,125 +0,0 @@
+-"""The VM's main screen over VNC, from inside the VM.
+-
+-QEMU's own VNC server shows only the simulated screen. A VM with a graphics card has its desktop on that card, so there VNC showed nothing
+-useful. The helper in the VM sees the card's screens. When it is asked, it sends the main one, speaking plain VNC (helper/vnc.c).
+-
+-How they find each other: this computer opens a door for one connection and tells the helper through the guest agent where that is, with a
+-token for this one time. Then the helper calls. So nothing in the VM listens on the network and its firewall is not in the way. Everything
+-here is independent of the window, so that any page can use it.
+-"""
+-import hmac
+-import json
+-import secrets
+-import socket
+-import subprocess
+-import time
+-
+-from . import guest
+-from .debug import log
+-from .gpu import GpuError
+-
+-NEEDS = (2, 6, 0)                               # the first helper that speaks VNC, the same number for Windows and Linux
+-ASK = {"linux": "/run/virtmenu-vnc/ask",        # both can only be read by the system itself in the VM
+-       "windows": r"C:\Windows\System32\config\systemprofile\virtmenu-vnc.txt"}
+-HELLO = 250                                     # bytes of the first block, as VNC's repeaters have it: "ID:" and the token
+-
+-
+-class NeedsHelper(GpuError):
+-    """The VM has no helper, or one that is too old. Asking again is of no use before that is changed."""
+-
+-
+-def way_to(address):
+-    """How this computer reaches an address: "near" (directly), "far" (through a router) or "self" (it is an address of this computer)."""
+-    r = subprocess.run(["ip", "-j", "route", "get", address], capture_output=True, text=True)
+-    try:
+-        found = json.loads(r.stdout)[0]
+-    except (ValueError, IndexError):
+-        return "far"
+-    return "self" if found.get("type") == "local" else "far" if found.get("gateway") else "near"
+-
+-
+-def reachable(addresses):
+-    """A VM's addresses, best first. A VM also reports those of its own inner networks, such as Docker's, which lead nowhere from here. The
+-    first address in the list could be one of them, and then nothing ever answered."""
+-    ways = {a: way_to(a) for a in addresses}
+-    return [a for a in addresses if ways[a] == "near"] + [a for a in addresses if ways[a] == "far"]
+-
+-
+-def looking_from(address):
+-    """Which of this computer's addresses the VM sees."""
+-    with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM) as s:
+-        s.connect((address, 9))                 # sends nothing
+-        return s.getsockname()[0]
+-
+-
+-def wait_for_call(door, peers, token, until):
+-    """The connection that says the token, or None when time is up. Whatever else connects is turned away."""
+-    while (left := until - time.monotonic()) > 0:
+-        door.settimeout(left)
+-        try:
+-            s, peer = door.accept()
+-        except TimeoutError:
+-            return None
+-        s.settimeout(3)
+-        got = b""
+-        try:
+-            while peer[0] in peers and len(got) < HELLO and (part := s.recv(HELLO - len(got))):
+-                got += part
+-        except OSError:
+-            pass
+-        if hmac.compare_digest(got, f"ID:{token}".encode().ljust(HELLO, b"\0")):
+-            return s
+-        s.close()
+-    return None
+-
+-
+-def picture_comes(s, wait=16):
+-    """Wait until the VM begins to speak VNC, which it does as soon as it has a picture. Nothing is taken out of the connection."""
+-    s.settimeout(wait)
+-    try:
+-        return s.recv(4, socket.MSG_PEEK) == b"RFB "
+-    except OSError:
+-        return False
+-    finally:
+-        s.settimeout(None)
+-
+-
+-def connect(dom, addresses):
+-    """Ask a running VM for its main screen. Returns a connected socket on which it speaks VNC as the server. Takes seconds, so not for the
+-    window's own thread. Raises NeedsHelper, or GpuError with the reason when it may work later."""
+-    agent = guest.Agent(dom)
+-    system = agent.system()
+-    if not system:
+-        raise GpuError("The VM's guest agent does not answer. It does once the VM's system runs, if it is installed there.")
+-    if (agent.helper_version(system[0]) or (0, 0, 0)) < NEEDS:
+-        raise NeedsHelper("The VM needs the current helper to send its main screen.")
+-    near = [a for a in reachable(addresses) if ":" not in a]
+-    if not near:
+-        raise GpuError("The VM has no network address yet.")
+-    for address in near[:3]:
+-        token = secrets.token_hex(24)
+-        mine = looking_from(address)
+-        with socket.create_server((mine, 0)) as door:       # only on the address that faces this VM, and only for these seconds
+-            try:
+-                agent.write(f"VMVNC1 {mine} {door.getsockname()[1]} {token}\n".encode(), ASK[system[0]])
+-            except Exception as e:                          # libvirt's error: the helper is there, but does not run
+-                raise GpuError(f"The helper in the VM is not ready. {e}") from e
+-            s = wait_for_call(door, addresses, token, time.monotonic() + 9)
+-        if not s:
+-            log.info("The VM did not call from %s", address)
+-            continue
+-        if picture_comes(s):
+-            return s
+-        s.close()
+-        raise GpuError("The VM's main screen shows nothing now.")
+-    raise GpuError("The VM could not reach this computer over the network. If this computer has a firewall, it may keep the VM out.")
+-
+-
+-def set_up(dom):
+-    """Put the current helper into a running VM, or renew it. The same for Windows and Linux."""
+-    agent = guest.Agent(dom)
+-    system = agent.system()
+-    if not system:
+-        raise GpuError("The guest agent does not answer in this VM. Install it there, or put the helper in from its disc under Direct Access.")
+-    if (agent.helper_version(system[0]) or (0, 0, 0)) < NEEDS:
+-        guest.agent_put(agent, system[0], {})
+diff --git a/virtmenu/picture.py b/virtmenu/picture.py
+index 918362c..b1c49bb 100644
+--- a/virtmenu/picture.py
++++ b/virtmenu/picture.py
+@@ -16,6 +16,7 @@ from .bootlog_pages import F_NAMES
+ from .debug import log
+ from .displays import FIT, Beside
+ from .glass import Glass, Head
++from . import link as links
+ from .link import LinkMemory
+ from .picture_memory import HEADS, KEY, MAIN, MONITOR, Memory
+ from .scancodes import SCANCODES
+@@ -64,7 +65,7 @@ class PicturePane(Beside):
+     def __init__(self, on_end, path, size=0, sound=None, helper=None, link=None, talk=True, boot=None):
+         super().__init__(on_end)
+         self.path, self.bytes, self.stats_at = path, size, time.monotonic()
+-        self.link = LinkMemory(*link) if link else None      # for a VM that cannot use the shared memory
++        self.link = links.shared(*link) if link else None      # for a VM that cannot use the shared memory
+         self.main = Head(0, Memory(path, size))
+         self.heads, self.division = [self.main], None
+         self.simulated = frozenset()            # the numbers of the monitors, from 0, that are not on a real card
+@@ -275,7 +276,7 @@ class PicturePane(Beside):
+     def _follow_heads(self):
+         """The further monitors: parts of the shared memory, or connections of their own."""
+         if self.link:
+-            self.link.want_all(self.memory is self.link)
++            self.link.want_all(self.memory is self.link, self)
+         if self.memory is self.link:
+             now = {k: h for k, h in dict(self.link.heads).items() if h.sock}
+             have = {h.index: h for h in self.heads[1:]}
+@@ -538,5 +539,5 @@ class PicturePane(Beside):
+         self.area._focus_out()
+         self._keep([self.main])
+         if self.link:
+-            self.link.close()
++            self.link.close(self)
+         self.looking.shutdown(wait=False)
+diff --git a/virtmenu/picture_memory.py b/virtmenu/picture_memory.py
+index fe3c7e2..391348d 100644
+--- a/virtmenu/picture_memory.py
++++ b/virtmenu/picture_memory.py
+@@ -2,7 +2,9 @@
+ import ctypes
+ import mmap
+ import os
++import re
+ import struct
++import threading
+ 
+ MAGIC, HOST_MAGIC = b"VMPIC01\0", b"VMHOST1\0"
+ GUEST, ADAPTER, HOST, IN_TAIL, CURSOR = 64, 128, 256, 320, 384
+@@ -11,6 +13,12 @@ HOST_BEAT, READING, IN_HEAD = HOST + 8, HOST + 12, HOST + 16
+ SPLIT, HEADS, CAN_ALL, CAN_MAIN = 512, 8, 1, 2
+ MOVE_TO, MOVE_BY, BUTTON, WHEEL, KEY, MONITOR, MAIN = 1, 2, 3, 4, 5, 6, 8
+ 
++# The names of graphics cards that are only simulated
++VIRTUAL = re.compile(r"qxl|virtio|bochs|cirrus|vbox|vmwgfx|vmware|simpledrm|efidrm|vesadrm|hyperv|hyper-v|vkms|evdi|red hat|"
++                     r"microsoft basic|remote display|parsec|virtual", re.I)
++
++_sending = threading.Lock()                     # two views of one VM may both write to its ring
++
+ 
+ class Memory:
+     """The shared memory. Everything the VM wrote is checked before use, because a VM is not trusted."""
+@@ -137,8 +145,9 @@ class Memory:
+         """Put a key press or a movement of the mouse into the ring that the helper in the VM reads. The entry is written first and the counter
+         after it, so that the helper never sees an entry that is only half there. When the ring is full, the VM does not read, and old clicks
+         would only do harm later."""
+-        head = self.u32(IN_HEAD)
+-        if (head - self.u32(IN_TAIL)) & 0xffffffff >= INPUTS:
+-            return                              # the VM is not listening
+-        struct.pack_into("<Iiii", self.map, INPUT + head % INPUTS * 16, kind, a, b, c)
+-        self.put(IN_HEAD, head + 1)
++        with _sending:
++            head = self.u32(IN_HEAD)
++            if (head - self.u32(IN_TAIL)) & 0xffffffff >= INPUTS:
++                return                          # the VM is not listening
++            struct.pack_into("<Iiii", self.map, INPUT + head % INPUTS * 16, kind, a, b, c)
++            self.put(IN_HEAD, head + 1)
+diff --git a/virtmenu/rdp_inside.py b/virtmenu/rdp_inside.py
+index d72016b..438bcdd 100644
+--- a/virtmenu/rdp_inside.py
++++ b/virtmenu/rdp_inside.py
+@@ -1,9 +1,11 @@
+ """Remote Desktop comes from the system in the VM, not from QEMU. This turns it on in there, through the guest agent."""
++import json
+ import re
++import socket
++import subprocess
+ 
+ from .gpu import GpuError
+ from .guest import Agent
+-from .main_screen import looking_from, reachable
+ from .winssh import SHELL, accounts
+ 
+ WINDOWS = r"""
+@@ -86,6 +88,30 @@ echo NOBODY
+ """
+ 
+ 
++def way_to(address):
++    """How this computer reaches an address: "near" (directly), "far" (through a router) or "self" (it is an address of this computer)."""
++    r = subprocess.run(["ip", "-j", "route", "get", address], capture_output=True, text=True)
++    try:
++        found = json.loads(r.stdout)[0]
++    except (ValueError, IndexError):
++        return "far"
++    return "self" if found.get("type") == "local" else "far" if found.get("gateway") else "near"
++
++
++def reachable(addresses):
++    """A VM's addresses, best first. A VM also reports those of its own inner networks, such as Docker's, which lead nowhere from here. The
++    first address in the list could be one of them, and then nothing ever answered."""
++    ways = {a: way_to(a) for a in addresses}
++    return [a for a in addresses if ways[a] == "near"] + [a for a in addresses if ways[a] == "far"]
++
++
++def looking_from(address):
++    """Which of this computer's addresses the VM sees."""
++    with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM) as s:
++        s.connect((address, 9))                 # sends nothing
++        return s.getsockname()[0]
++
++
+ def why_closed(dom):
+     """Why Ubuntu ended Remote Desktop or refused it, or "" when that is not known. GNOME closes the connection without giving a reason while the
+     screen is locked, so the VM is asked. Windows signs in by itself over RDP, locked or not, so there is nothing to explain there."""
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index f343a71..40ecc1a 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -6,7 +6,7 @@ import time
+ 
+ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+ 
+-from . import core, debug, displays, gpu, keep_secret, main_screen, rdp_inside
++from . import card_vnc, core, debug, displays, gpu, keep_secret, rdp_inside
+ from .displays import Pane
+ from .ui import Form, Page, button, label, menu_button, row
+ 
+@@ -355,14 +355,21 @@ class VmDesk(Gtk.Box):
+                          ("Edit XML", lambda: self.app.pick_view(self, "xml")),
+                          ("Turn displays on or off…", lambda: self.app.go(f"virtual|{self.uri}|{self.uuid}"))])
+ 
+-    main, seeking = None, False                 # a connection that brings the main screen over VNC and is not shown yet; whether one is being made
++    door = main = None                          # the VNC server for the main screen; and the connection to the VM that waits for a display
++    seeking = False                             # whether such a connection is being made
+ 
+     def drop_main(self):
+-        """Close a connection to the main screen that no display has taken over."""
++        """Let go of the connection that waited for a display."""
+         if self.main:
+             self.main.close()
+             self.main = None
+ 
++    def shut_door(self):
++        """End the VNC server for the main screen, because the VM is off."""
++        if self.door:
++            self.door.close()
++            self.door = None
++
+     def forget(self):
+         """A VM that starts again is looked at afresh."""
+         self.picked = self.app.cfg.get("chosen_views", {}).get(self.uuid)      # the view that the person chose, which then stays, also at the next start
+@@ -371,7 +378,8 @@ class VmDesk(Gtk.Box):
+         self.main_aside = False                 # the VM's own main screen is the simulated one, see PicturePane.main_aside()
+         self.known = {}                         # what Identify says about each screen, kept from Direct Access when that is closed
+         self.drop_main()
+-        self.vnc_why, self.vnc_helper, self.vnc_waits = "", False, 5        # why the main screen is not there, whether a new helper would help, and seconds to the next try
++        self.shut_door()
++        self.vnc_why, self.vnc_waits = "", 5    # why the main screen is not there, and seconds to the next try
+         self.rdp = self.trying_rdp = None       # (login, password) when Remote Desktop answers and may open by itself
+         self.why = self.reason = self.inside_vm = ""
+ 
+@@ -680,6 +688,9 @@ class Screens:
+         key = (node, v["state"] in ("running", "paused"), v["state"])
+         before, self.last_state = self.last_state, key
+         if not key[1] and v["state"] != "starting":
++            if f"{uri}|{v['uuid']}" in self.desks:
++                self.desks[f"{uri}|{v['uuid']}"].drop_main()
++                self.desks[f"{uri}|{v['uuid']}"].shut_door()
+             for n in [n for n in self.panes if n.endswith(f"|{uri}|{v['uuid']}")]:
+                 if self.full and self.visible_view() is self.panes[n]:
+                     self.toggle_fullscreen()
+@@ -708,6 +719,8 @@ class Screens:
+             desk.pick(kind)
+         asked = desk.asked == (desk.picked, v["state"])
+         from_inside = on and self.sends_main(uri, uuid)         # then VNC works without the simulated screen, too
++        if from_inside and "vnc" in types:
++            self.main_door(uri, uuid)           # so that any other VNC viewer finds it, too
+         if desk.picked in (*SERVERS, "console") and not (desk.picked == "vnc" and from_inside) and desk.picked not in (types if on else later) and not asked:
+             desk.picked = None                  # it is off now. When it is on again, it is the choice again
+         kind = kind if kind == "terminal" else desk.picked or self.first_view(uri, uuid, desk, cards, ready, on, types)
+@@ -883,30 +896,47 @@ class Screens:
+     # -- the main screen over VNC ----------------------------------------
+ 
+     def sends_main(self, uri, uuid):
+-        """Whether this VM's main screen has to come from inside it. That is so for a VM with its own graphics card on this computer. Without one,
+-        the simulated screen is the main screen, and QEMU's own VNC shows it."""
+-        return self.hosts[uri].local and bool(self.vm_gpus(uri, uuid))
++        """Whether VNC shows this VM's main screen from the pictures of its helper. That is so for a VM on this computer with its own graphics card and
++        Direct Access. Without a card, the simulated screen is the main screen, and QEMU's own VNC server shows it."""
++        return uri == gpu.URI and bool(self.vm_gpus(uri, uuid)) and bool((self.gpu_plans().get(uuid) or {}).get("window"))
++
++    def main_door(self, uri, uuid):
++        """The VNC server for the main screen of a running VM, or None. It is an ordinary one on an address of this computer, open to any viewer. It
++        stays open as long as the VM runs, and does nothing until somebody connects."""
++        desk, v = self.desk_of(uri, uuid), self.vm(uri, uuid)
++        if not desk.door and v and v["state"] in ("running", "paused") and self.sends_main(uri, uuid):
++            plan = self.gpu_plans()[uuid]
++            path, window = gpu.P(gpu.frame_path(plan)), plan["window"]
++            try:
++                if os.path.basename(path) in self.hosts[uri].dom(uuid).XMLDesc(0):     # not when Direct Access was set up after the VM started
++                    desk.door = card_vnc.Door(path, window["mib"] << 20, gpu.link_end(window), card_vnc.letters(), card_vnc.PORT + (window.get("link") or 0))
++                    debug.log.info("The main screen of %s is on VNC port %d of this computer", v["name"], desk.door.port)
++            except (OSError, core.libvirt.libvirtError) as e:
++                debug.log.warning("No VNC server for the main screen: %s", e)
++        return desk.door
+ 
+     def open_main(self, uri, uuid, on_end, mode, simulated, spice):
+-        """VNC for a VM with a graphics card: the main screen when the VM has called, until then the simulated one, if there is one. That one shows
+-        the start of the VM, when nothing inside it can send a picture yet. simulated: its entry among the VM's screens, or None. spice: the
+-        number of the SPICE screen, which carries the sound, or None."""
++        """VNC for a VM with a graphics card: the main screen when the helper sends it, until then the simulated one, if there is one. That one
++        shows the start of the VM, when nothing inside it can send a picture yet. simulated: its entry among the VM's screens, or None. spice:
++        the number of the SPICE screen, which carries the sound, or None."""
+         desk, dom, node = self.desks[f"{uri}|{uuid}"], self.hosts[uri].dom(uuid), f"vncview|{uri}|{uuid}"
+         beside = dict(sound=lambda: dom.openGraphicsFD(spice, 1)) if spice is not None else {}
+-        if desk.main:
+-            line, desk.main, began = desk.main, None, time.monotonic()
++        if desk.main and desk.door:
++            began = time.monotonic()
++            GLib.timeout_add_seconds(3, desk.drop_main)          # until the display has its own connection to the VM
+ 
+             def lost(message=""):
+                 """The VM shuts down or starts again, or its helper was renewed. Go back to the simulated screen and look out for the main one."""
+                 debug.log.info("The main screen over VNC ended: %s", message)
+                 desk.vnc_waits = 5 if time.monotonic() - began > 20 else min(60, desk.vnc_waits * 2)
+                 v, view = self.vm(uri, uuid), self.panes.get(node)
++                desk.drop_main()
+                 if view and v and v["state"] in ("running", "paused"):
+                     view.start()
+                     self.vnc_note(uri, uuid, desk)
+                 else:
+                     on_end(message)
+-            pane = displays.VncPane(lost, mode, get_fd=line.detach, **beside)
++            pane = displays.VncPane(lost, mode, host="127.0.0.1", port=desk.door.port, **beside)
+             pane.main = True
+             return pane
+         if simulated:
+@@ -919,8 +949,8 @@ class Screens:
+         return pane
+ 
+     def seek_main(self, uri, uuid, desk):
+-        """Ask the VM for its main screen, and again after a while when it can't send it yet. It ends when the display is closed."""
+-        node, host = f"vncview|{uri}|{uuid}", self.hosts[uri]
++        """See whether the main screen comes, and again after a while when it does not yet. It ends when the display is closed."""
++        node, door = f"vncview|{uri}|{uuid}", self.main_door(uri, uuid)
+ 
+         def there():
+             """The display that waits for this, or None when it is gone or has the main screen already."""
+@@ -928,53 +958,43 @@ class Screens:
+             return view if view and view.pane and not getattr(view.pane, "main", False) and v and v["state"] == "running" else None
+         if desk.seeking or not there():
+             return
++        if not door:
++            desk.vnc_why = "It can come after the next start of the VM, because Direct Access was set up after this one."
++            self.vnc_note(uri, uuid, desk)
++            return
+         desk.seeking = True
+ 
+-        def got(line):
++        def got(source):
+             desk.seeking = False
+             view = there()
+-            if not view:                        # meanwhile somebody closed it
+-                line.close()
++            if not view or desk.door is not door:                   # meanwhile somebody closed it
++                source.close()
+                 return
+             debug.log.info("The main screen comes over VNC")
+             desk.drop_main()
+-            desk.main, desk.vnc_why, desk.vnc_helper = line, "", False
++            desk.main, desk.vnc_why = source, ""
+             view.start()
+             self.vnc_note(uri, uuid, desk)
+ 
+         def failed(e):
+             desk.seeking = False
+-            desk.vnc_why, desk.vnc_helper = str(e), isinstance(e, main_screen.NeedsHelper)
+             debug.log.info("No main screen over VNC: %s", e)
++            desk.vnc_why = str(e)
+             view = there()
+             if not view:
+                 return
+             if not isinstance(view.pane, displays.VncPane):
+                 view.pane.note.set_text(desk.vnc_why)
+             self.vnc_note(uri, uuid, desk)
+-            if not desk.vnc_helper:             # that one waits for a button
+-                GLib.timeout_add_seconds(desk.vnc_waits, lambda: self.seek_main(uri, uuid, desk) and False)
+-                desk.vnc_waits = min(60, desk.vnc_waits * 2)
+-        self.bg(lambda: main_screen.connect(host.dom(uuid), host.addresses(uuid)), got, failed=failed)
++            GLib.timeout_add_seconds(desk.vnc_waits, lambda: self.seek_main(uri, uuid, desk) and False)
++            desk.vnc_waits = min(10, desk.vnc_waits * 2)
++        self.bg(door.look, got, failed=failed)
+ 
+     def vnc_note(self, uri, uuid, desk):
+         """Bring the line with the screen up to date, if VNC shows."""
+         if desk.kind == "vnc":
+             self.desk_note(uri, uuid, desk, "vnc", self.vm_gpus(uri, uuid), bool(self.gpu_plans().get(uuid, {}).get("window")))
+ 
+-    def vnc_inside(self, uri, uuid):
+-        """Put the helper into the VM that sends its main screen, after asking. The same for every VM."""
+-        desk, name = self.desks[f"{uri}|{uuid}"], self.vm(uri, uuid)["name"]
+-        if not self.ask(f"Let {name} send its main screen over VNC?", "Virt Menu puts its current helper into the VM. It is the same one that Direct Access and All Shot use. "
+-                        "Nothing in the VM listens on the network for this: the helper calls Virt Menu when you open VNC. The VM goes on running.", "Set it up"):
+-            return
+-
+-        def done(_r):
+-            desk.vnc_why, desk.vnc_helper, desk.vnc_waits = "", False, 5
+-            self.vnc_note(uri, uuid, desk)
+-            GLib.timeout_add_seconds(3, lambda: self.seek_main(uri, uuid, desk) and False)      # the helper is just starting
+-        self.bg(lambda: main_screen.set_up(self.hosts[uri].dom(uuid)), done, "Setting up VNC in the VM")
+-
+     def open_picture(self, uri, uuid, on_end):
+         """Open Direct Access. The sound comes through SPICE when the VM has it, because the picture carries none."""
+         from .picture import PicturePane
+diff --git a/virtmenu/virtual_screen.py b/virtmenu/virtual_screen.py
+index 7b16106..b23bad0 100644
+--- a/virtmenu/virtual_screen.py
++++ b/virtmenu/virtual_screen.py
+@@ -14,6 +14,7 @@ from gi.repository import GLib, Gtk
+ from . import compare, core, card_reset, gpu, guest, identify, keep_secret, patient, rdp_inside
+ from .debug import log
+ from .details import system_of
++from .picture_memory import VIRTUAL
+ from .screens import SERVERS
+ from .ui import Options, Page, button, label, pretty, row
+ 
+@@ -22,8 +23,6 @@ KEPT = f"{{{NS}}}screen"
+ ET.register_namespace("virtmenu", NS)
+ ON, SOUND, OFF = "on", "sound", "off"
+ AGENT = "org.qemu.guest_agent.0"
+-VIRTUAL = re.compile(r"qxl|virtio|bochs|cirrus|vbox|vmwgfx|vmware|simpledrm|efidrm|vesadrm|hyperv|hyper-v|vkms|evdi|red hat|"
+-                     r"microsoft basic|remote display|parsec|virtual", re.I)
+ 
+ 
+ # ------------------------------------------------------------- the definition
+@@ -387,10 +386,12 @@ class VirtualScreenPages:
+         line("RDP", "The VM's main screen. " + (("Signs in by itself when it answers." if saved.get("remember") else "Opens after you type the password.") if saved else
+              "Comes from the system in the VM, so it works once that has started."), look("rdp"), button("Turn on in the VM…", lambda: self.rdp_inside(uri, uuid)),
+              *([button("Turn off in the VM…", lambda: self.rdp_inside(uri, uuid, False))] if saved else []))
++        door = self.main_door(uri, uuid) if "vnc" in there else None
+         for kind in SERVERS:
+             on = kind in there
+             what = ("Also carries sound, copy and paste, and lent USB devices." if kind == "spice" else
+-                    "The VM's main screen once its system runs, the virtual screen until then." + (f" The virtual one is on port {port} of this computer, which other computers can't reach." if port else "")) if on else "Off."
++                    (f"The VM's main screen once its system runs, the virtual screen until then. Any VNC viewer on this computer can open them: the main one at 127.0.0.1::{door.port}, the virtual one at 127.0.0.1::{port}."
++                     if door and port else "The virtual screen." + (f" Any VNC viewer on this computer can open it at 127.0.0.1::{port}." if port else ""))) if on else "Off."
+             line(kind.upper(), what, *([look(kind)] if on else []),
+                  button("Turn off…" if on else "Turn on…", lambda k=kind, on=on: self.turn_server(uri, uuid, k, not on, cards)))
+         p.add_row(box)
+@@ -638,8 +639,6 @@ class VirtualScreenPages:
+         elif kind == "vnc" and self.sends_main(uri, uuid):
+             if over_vnc:
+                 desk.say("")
+-            elif desk.vnc_helper:
+-                desk.say("VNC can show the VM's main screen. It needs Virt Menu's current helper in the VM for that.", [("Set it up…", lambda: self.vnc_inside(uri, uuid))])
+             else:
+                 desk.say(f"This is the virtual screen. The VM's main screen takes its place as soon as the VM sends it. {desk.vnc_why}".strip() if now == ON else "")
+         elif kind in SERVERS and not ready:

@@ -1,0 +1,563 @@
+diff --git a/README.md b/README.md
+index 386c316..f73855e 100644
+--- a/README.md
++++ b/README.md
+@@ -412,6 +412,7 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   row or column. It passes over gaps and over whatever is off. There is always a free row and column around what is there, and more come while you hold a screen at
+   the edge. The squares shrink so that all of them stay in the window, as far as the names stay readable. Beyond that, the grid scrolls. Point at a square to see its
+   whole name. The grid is under **All VMs**, **Mouse and keyboard for all**.
++- A VM is shown with its title, also when it joins with Deskflow or Barrier, and the grid follows when you change the title. Copies of a VM, which have the same name and certificate, get a square each. A VM that joined with the helper and with Deskflow counts once.
+ - To remove a VM or computer, click it in the grid, then click **Remove** below the grid. The Delete key and a right click on it do the same. It asks first. A VM itself is not deleted.
+ - To add a VM or computer, drag the empty computer below the grid into a free square. Its setup opens: choose a VM, or allow a computer with Deskflow or Barrier.
+   The square stays in the grid until that is done. Click it to go on with the setup or to remove it.
+diff --git a/tests/test_share.py b/tests/test_share.py
+index a1a000f..a5e81b5 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -312,6 +312,16 @@ def test_the_pointer_passes_over_a_vm_that_is_off(agent):
+     assert agent.inside is None and agent.capture.released[0] == "right"
+ 
+ 
++def test_the_pointer_crosses_a_vm_that_joined_twice_only_once(agent):
++    agent.config["vms"]["a"]["vm"] = "b"        # as if a were the Deskflow in the VM b, whose helper is here too
++    agent.on_entered("right", 0.5)
++    assert agent.inside.uuid == "b"
++    agent.leave()
++    agent.guests["b"].on = False                # without the helper, Deskflow has to do
++    agent.on_entered("right", 0.5)
++    assert agent.inside.uuid == "a"
++
++
+ def test_what_is_dragged_and_a_game_stay_in_the_vm(agent):
+     agent.on_entered("right", 0.5)
+     agent.on_click(0x110, True)
+diff --git a/tests/test_share_foreign.py b/tests/test_share_foreign.py
+index 6d592bd..8a15dc1 100644
+--- a/tests/test_share_foreign.py
++++ b/tests/test_share_foreign.py
+@@ -258,7 +258,77 @@ def test_a_computer_keeps_its_place_when_tls_is_turned_on():
+     from virtmenu.share_others_pages import replaced
+     old, new = share.PLAIN + "192.168.1.9:desk", "other:" + "A" * 64 + ":desk"
+     vms = {old: {"name": "desk"}, share.PLAIN + "192.168.1.8:office": {"name": "office"}, "other:B:desk": {"name": "desk"}}
+-    assert replaced(vms, new, "desk") == [old] and replaced(vms, new, "desk", {old: [1, 1]}) == [] and replaced(vms, old, "desk") == []
++    assert replaced(vms, new, "52:01", "192.168.1.9") == [old] and replaced(vms, new, "", "192.168.1.9", {old: [1, 1]}) == []
++    assert replaced(vms, old, "", "192.168.1.9") == []
++    assert replaced(vms, new, "52:01", "192.168.1.7") == [], "another one with the same name, whose square must not go"
++    vms[old]["mac"] = "52:01"
++    assert replaced(vms, new, "52:01", "192.168.1.7") == [old], "the same network card with another address"
++    assert replaced(vms, new, "52:02", "192.168.1.9") == [], "another card that got the address"
++
++
++def copy_joins(others, mac, address):
++    """Two copies of one VM: they give the same name and have the same certificate, which "first" stands for."""
++    client, guest = join(others)
++    guest.mac, guest.address = mac, address
++    guest.name, guest.first, guest.mark = "win11", "other:AB:win11", "AB"
++    others.met(guest)
++    return client, guest
++
++
++def test_two_copies_of_a_vm_do_not_push_each_other_out(others):
++    vms = others.agent.config["vms"]
++    vms["other:AB:win11"] = {"name": "win11", "spot": [1, 0], "address": ""}
++    _a, one = copy_joins(others, "52:54:00:00:00:01", "192.168.4.97")
++    _b, two = copy_joins(others, "52:54:00:00:00:02", "192.168.4.107")
++    assert one.uuid == "other:AB:win11" and one.sock and two.uuid is None and two.key == "other:AB:win11@52:54:00:00:00:02"
++    assert [w["key"] for w in others.status()["waiting"]] == [two.key] and share_foreign.own_name(two.key) == "win11"
++    vms[two.key] = {"name": "win11 (2)", "spot": [2, 0], "address": ""}
++    others.look()
++    assert two.uuid == two.key and one.sock and set(others.status()["here"]) == {one.key, two.key}
++    _c, again = copy_joins(others, "52:54:00:00:00:02", "192.168.4.108")
++    assert again.uuid == two.uuid and two.sock is None and one.sock, "the same copy with a new connection and another address"
++    one.close("off")
++    again.close("off")
++    _d, late = copy_joins(others, "52:54:00:00:00:02", "192.168.4.107")
++    assert late.uuid == "other:AB:win11@52:54:00:00:00:02", "also when the first one is off"
++
++
++def test_a_laptop_that_changes_its_network_card_is_no_copy_for_long(others):
++    others.agent.config["vms"]["other:AB:win11"] = {"name": "win11", "spot": [1, 0], "address": ""}
++    _a, wifi = copy_joins(others, "aa:01", "192.168.4.5")
++    _b, cable = copy_joins(others, "aa:02", "192.168.4.6")
++    assert cable.uuid is None
++    wifi.close("it says nothing")
++    others.look()
++    assert cable.uuid == "other:AB:win11"
++
++
++def test_whose_network_card_it_is(tmp_path):
++    table = tmp_path / "arp"
++    table.write_text("IP address       HW type     Flags       HW address            Mask     Device\n"
++                     "192.168.4.97     0x1         0x2         52:54:00:AA:00:01     *        br0\n"
++                     "192.168.4.98     0x1         0x0         00:00:00:00:00:00     *        br0\n")
++    assert share_foreign.card_of("192.168.4.97", str(table)) == "52:54:00:aa:00:01"
++    assert share_foreign.card_of("192.168.4.98", str(table)) == share_foreign.card_of("192.168.4.9", str(table)) == ""
++
++
++def test_equal_names_and_a_vm_that_joined_twice():
++    from virtmenu.share_others_pages import recognise
++    vms = {"other:A:win11": {"name": "win11", "spot": [1, 0], "address": ""}, "other:B:win11": {"name": "win11", "spot": [2, 0], "address": ""},
++           "u1": {"name": "win11", "spot": [-1, 0], "address": "10.213.77.3"}}
++    share.tell_apart(vms)
++    assert [v["name"] for v in vms.values()] == ["win11 (2)", "win11 (3)", "win11"], "our own VM keeps its name"
++    owners = {"52:01": ("u1", "win11"), "52:02": ("u2", "windows11")}
++    here = {"other:A:win11": {"mac": "52:01"}, "other:B:win11": {"mac": "52:02"}}
++    config = {"vms": vms}
++    assert recognise(config, here, owners) and not recognise(config, here, owners)
++    assert [v["name"] for v in vms.values()] == ["win11 (2)", "windows11", "win11"] and vms["other:A:win11"]["vm"] == "u1"
++    share.call(config, {"u2": "Gaming PC", "u1": "Gaming PC"})
++    assert [v["name"] for v in vms.values()] == ["Gaming PC (2)", "Gaming PC (3)", "Gaming PC"], "two VMs may have one title"
++    share.call(config, {"u1": "win11", "u2": "Office"})
++    assert [v["name"] for v in vms.values()] == ["win11 (2)", "Office", "win11"], "the numbers go when they are not needed"
++    assert share.doubles(vms, {"other:A:win11", "other:B:win11", "u1"}) == {"other:A:win11"}
++    assert share.doubles(vms, {"other:A:win11", "other:B:win11"}) == set(), "without the helper, Deskflow has to do"
+ 
+ 
+ def test_the_key_file_is_private(others):
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 0197d07..f34f6f6 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -531,6 +531,16 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+             self.message(f"{name} did not start.", "\n\n".join(filter(None, (usb.why_not_started(str(e)), str(e)))))
+         self.bg(look, free, failed=failed)
+ 
++    titles_told = None                          # {uuid: title} as the grid of the mouse sharing knows them
++
++    def tell_titles(self, uri):
++        """The grid of the mouse sharing shows the VMs' titles. They can also change outside this window, for example in virt-manager, so they are
++        compared with every look at the computer. The settings are only read when one is different."""
++        now = {v["uuid"]: v["name"] for v in self.data[uri]["vms"]} if uri == gpu.URI and isinstance(self.data[uri], dict) else None
++        if now and now != self.titles_told:
++            self.titles_told = now
++            share.titled(now)
++
+     naming = None                               # while the person edits a title in a list: {connection: news that waits until then}
+ 
+     def do_set_focus(self, widget):
+@@ -563,6 +573,7 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+                 if v.get("crashed") and was.get(v["uuid"]) is False:
+                     GLib.idle_add(self.message, f"{v['name']} crashed.", "QEMU, the program that runs the VM, broke down. Advice on the VM's page says what is known about it.")
+             before, self.data[uri] = self.vm_list(uri), result
++            self.tell_titles(uri)
+             self.rebuild_tree()
+             kind, *args = self.current.split("|")
+             if kind in VM_NODES and args[0] == uri and not self.vm(*args[:2]):
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index e6f9d8a..0893308 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -4,6 +4,7 @@ The pointer leaves Ubuntu at an edge of the screen and comes out on the monitor
+ runs in the background and does this, also without Virt Menu's window. helper/share.c in the VM is the other end. The computer
+ alone keeps track of where the pointer is, so a VM that hangs or cheats can never keep it.
+ """
++import copy
+ import json
+ import os
+ import re
+@@ -79,6 +80,7 @@ def load():
+     """{"text": share copied text, "asked": counts up when the person wants to be asked again, "vms": {uuid: {"name", "spot", "address"}},
+     "others": let Deskflow and Barrier in, "port": where they call, "unasked": the person does not want Ubuntu's question,
+     "empty": {"empty:...": {"name", "spot", "for"}}}.
++    Those with Deskflow or Barrier can have two things more: "mac", the network card they call from, and "vm", the VM on this computer that has this card.
+     Computers with Deskflow or Barrier are among the VMs, with "other:" in front of what they are known by, and no address. "other:plain:" is one that the person let in without encryption.
+     A spot is where it is in the grid, seen from this computer: [right, down]. Up to 1.10.0 there was a "side" instead.
+     The empty ones are squares that the person put into the grid and did not set up yet. "for" is the VM that was chosen for one, or "". They are kept
+@@ -91,6 +93,9 @@ def load():
+         spot = v.get("spot") if "spot" in v else SIDES.get(v.get("side"))
+         if in_grid(spot):
+             good[u] = {"name": str(v.get("name") or "?"), "address": v["address"], "spot": free_spot(good, spot)}
++            if u.startswith("other:"):
++                good[u].update({k: v[k] for k in ("mac", "vm") if isinstance(v.get(k), str) and v[k]})
++    tell_apart(good)
+     kept, empty = data.get("empty"), {}
+     for i, v in kept.items() if isinstance(kept, dict) else ():
+         if i.startswith(EMPTY) and isinstance(v, dict) and in_grid(v.get("spot")):
+@@ -99,6 +104,23 @@ def load():
+             "port": port if type(port := data.get("port")) is int and 1024 <= port <= 65535 else OTHERS_PORT, "vms": good, "empty": empty}
+ 
+ 
++def tell_apart(vms):
++    """Give every screen a name of its own. Every Windows can call itself the same, so a second "win11" becomes "win11 (2)". Our own VMs come first
++    and keep their names, because the person knows them by those."""
++    used = set()
++    for _u, v in sorted(vms.items(), key=lambda i: i[0].startswith("other:")):
++        name, n = v["name"], 2
++        while v["name"] in used:
++            v["name"], n = f"{name} ({n})", n + 1
++        used.add(v["name"])
++
++
++def doubles(vms, here):
++    """The squares that lead to a screen that is in the grid already: a VM with our helper that runs Deskflow or Barrier as well. The helper is the
++    better way, so the pointer passes over the other square. here: the ids that are connected now. Without the helper, the other way has to do."""
++    return {u for u, v in vms.items() if u in here and v.get("vm") in here}
++
++
+ def wanted(config):
+     """Whether the program in the background has something to do."""
+     return config["others"] or any(not u.startswith("other:") for u in config["vms"])
+@@ -125,14 +147,29 @@ def add_empty(config, spot):
+     return i
+ 
+ 
+-def renamed(uuid, name):
+-    """A VM is called something else now. The grid shows it, if the VM is in there."""
++def titled(names):
++    """Call everything in the grid that belongs to a VM by the VM's title: the VM itself, its Deskflow or Barrier, and the square that waits for it.
++    names: {uuid: title}. The title is only for the eye. What tells them apart is the uuid, so two VMs may have the same title, and get numbers."""
+     config = load()
+-    if uuid in config["vms"]:
+-        config["vms"][uuid]["name"] = name
++    before = copy.deepcopy(config)
++    call(config, names)
++    if config != before:
+         save(config)
+ 
+ 
++def call(config, names):
++    """The same for settings that are being changed already."""
++    for kind, of in (("vms", "vm"), ("empty", "for")):
++        for u, v in config.get(kind, {}).items():
++            v["name"] = names.get(v.get(of) or u, v["name"])
++    tell_apart(config["vms"])
++
++
++def renamed(uuid, name):
++    """A VM is called something else now. The grid shows it, if the VM is in there."""
++    titled({uuid: name})
++
++
+ # ------------------------------------------------ the grid
+ 
+ def in_grid(spot):
+diff --git a/virtmenu/share_agent.py b/virtmenu/share_agent.py
+index 2b55939..b5326d9 100644
+--- a/virtmenu/share_agent.py
++++ b/virtmenu/share_agent.py
+@@ -214,8 +214,12 @@ class Agent:
+         return True
+ 
+     def spots(self):
+-        """What is where in the grid now. Whatever is off or hangs is not there, so the pointer passes over it."""
+-        return {share.HERE: share.HERE, **{tuple(self.config["vms"][u]["spot"]): g for u, g in self.guests.items() if u in self.config["vms"] and g.alive()}}
++        """What is where in the grid now. Whatever is off or hangs is not there, so the pointer passes over it. A VM that is in the grid twice counts
++        once, or the pointer would cross the same screen twice and never come to what stands behind it."""
++        vms = self.config["vms"]
++        here = {u: g for u, g in self.guests.items() if u in vms and g.alive()}
++        twice = share.doubles(vms, here)
++        return {share.HERE: share.HERE, **{tuple(vms[u]["spot"]): g for u, g in here.items() if u not in twice}}
+ 
+     def lost(self, guest):
+         """A connection ended. It may be an old one that was replaced already, so the VM is only forgotten when it is really its present one."""
+diff --git a/virtmenu/share_foreign.py b/virtmenu/share_foreign.py
+index 47be117..d056ef4 100644
+--- a/virtmenu/share_foreign.py
++++ b/virtmenu/share_foreign.py
+@@ -6,6 +6,8 @@ numbers, the highest byte first. Off until the person turns it on, because it op
+ - A computer outside is known again by its certificate, which comes with the encryption.
+ - One outside that does not encrypt can wait, too. The page says what that means, and the person allows it by itself. It is known by its
+   address and name, so with another address it waits again. It has to be in a home network.
++- Copies of a VM have the same name and the same certificate. While one of them is here, a second one is told apart by its network card, which every
++  copy has for itself. It waits to be allowed like any other.
+ - A VM on a network that ends inside this computer may do without, because nobody else can listen there.
+ """
+ import hashlib
+@@ -88,6 +90,25 @@ def ends_here(card, base="/sys/class/net"):
+         return False
+ 
+ 
++def card_of(peer, table="/proc/net/arp"):
++    """The hardware address of the network card that this address belongs to, or "" when it is not in one of our own networks. This computer has
++    just spoken with it, so the kernel knows it."""
++    try:
++        with open(table, encoding="ascii") as f:
++            for line in f.read().splitlines()[1:]:
++                part = line.split()
++                if len(part) > 3 and part[0] == peer and part[3] != "00:00:00:00:00:00":
++                    return part[3].lower()
++    except (OSError, ValueError):
++        pass
++    return ""
++
++
++def own_name(key):
++    """The name that the computer behind this id gave itself, which may not be the one in the grid."""
++    return key.removeprefix(share.PLAIN).removeprefix("other:").partition(":")[2].partition("@")[0]
++
++
+ def inside(peer, there):
+     """Whether this address belongs to a VM here, or to this computer. there: networks()"""
+     return any(ends and ipaddress.ip_address(peer) in net for _n, _a, net, ends in there)
+@@ -129,7 +150,8 @@ class Foreign(share.Line):
+         """others: the list that this one belongs to. address: where it calls from. trusted_way: it comes over a network inside this computer,
+         where nobody can listen in, so it may do without encryption. home: it is at least in a home network (near)."""
+         self.others, self.address, self.trusted_way, self.home = others, address, trusted_way, home
+-        self.name = self.key = self.tls = self.size = self.mark = None
++        self.name = self.key = self.first = self.tls = self.size = self.mark = None
++        self.mac = card_of(address)
+         self.corner, self.greeted, self.asked, self.turn, self.clip, self.born = (0, 0), False, False, 0, None, time.monotonic()
+         self.pressed, self.clicked = {}, set()
+         super().__init__(sock)
+@@ -138,7 +160,8 @@ class Foreign(share.Line):
+     rest = (0, 0)
+ 
+     def label(self):
+-        return self.name or self.address
++        """What the log calls it: as in the grid, once it is there. The names that computers give themselves are often the same."""
++        return self.others.agent.config["vms"].get(self.uuid, {}).get("name") or self.name or self.address
+ 
+     # -- getting to know each other
+ 
+@@ -262,7 +285,7 @@ class Foreign(share.Line):
+             else:
+                 self.others.sent_away(self.address, f"{name} has no certificate to be known by. Update its Barrier to 2.4 or newer, or use Deskflow.")
+                 raise ValueError("it has no certificate")
+-            self.mark, self.key = mark, f"{share.PLAIN if self.plain_outside() else 'other:'}{mark or self.address}:{name}"
++            self.mark, self.first = mark, f"{share.PLAIN if self.plain_outside() else 'other:'}{mark or self.address}:{name}"
+             self.name = name
+             self.others.met(self)
+             return
+@@ -275,7 +298,7 @@ class Foreign(share.Line):
+             self.write(message(b"CIAK"))
+             if first:
+                 self.write(message(b"CROP") + message(b"DSOP", "I", 0))
+-                log.info("Sharing the mouse: %s has %d x %d", self.name, w, h)
++                log.info("Sharing the mouse: %s has %d x %d", self.label(), w, h)
+             self.others.agent.changed()
+         elif code == b"DCLP" and self.asked:
+             self._clipboard(body)
+@@ -414,6 +437,7 @@ class Others:
+                 guest.close("it says nothing")
+             else:
+                 guest.beat()
++        self.look()
+ 
+     def _open(self):
+         """Open the port for other computers. When that fails, the page shows why, in words that say what to do, and tick() tries again later."""
+@@ -447,7 +471,8 @@ class Others:
+         return True
+ 
+     def met(self, guest):
+-        """It said its name."""
++        """It said its name. The same computer may still be here with an old connection, which is then dead."""
++        guest.key = self.key_for(guest)
+         for other in [g for g in self.guests if g is not guest and g.key == guest.key]:
+             other.close("it called again")
+         self.away.pop(guest.address, None)
+@@ -455,10 +480,22 @@ class Others:
+         self.look()
+         self.agent.changed()
+ 
++    def key_for(self, guest):
++        """What this computer is known by: its certificate and name, as long as nobody else here has the same. When another one has, it is a copy, and
++        its network card goes into the id as well. Without that, the two would push each other out again and again, and share one square. The
++        first one keeps the short id, so nothing changes for whoever has no copies."""
++        who = guest.mac or guest.address
++        copy = f"{guest.first}@{who}"
++        taken = any(g is not guest and g.key == guest.first and (g.mac or g.address) != who for g in self.guests)
++        return copy if taken or copy in self.agent.config["vms"] else guest.first
++
+     def look(self):
+-        """Let in those that the person has allowed by now."""
+-        for guest in self.guests:
+-            if guest.uuid is None and guest.key and guest.key in self.agent.config["vms"]:
++        """Let in those that the person has allowed by now. A copy may meanwhile be the only one that is here, and then it is simply that computer:
++        for example a laptop that went from Wi-Fi to a cable, while its old connection had not ended yet."""
++        for guest in list(self.guests):
++            if guest.uuid is None and guest.key:
++                guest.key = self.key_for(guest)
++            if guest.uuid is None and guest.key and guest.key in self.agent.config["vms"] and guest.key not in self.agent.guests:
+                 self.agent.guests[guest.key] = guest
+                 guest.allow(guest.key)
+ 
+@@ -474,8 +511,9 @@ class Others:
+ 
+     def status(self):
+         return {"open": bool(self.door), "trouble": self.trouble, "away": dict(self.away),
+-                "waiting": [{"key": g.key, "name": g.name, "address": g.address, "mark": g.mark, "plain": g.plain_outside()}
+-                            for g in self.guests if g.uuid is None and g.key]}
++                "waiting": [{"key": g.key, "name": g.name, "address": g.address, "mac": g.mac, "mark": g.mark, "plain": g.plain_outside()}
++                            for g in self.guests if g.uuid is None and g.key],
++                "here": {g.uuid: {"address": g.address, "mac": g.mac} for g in self.guests if g.uuid}}
+ 
+     def close(self):
+         """Say goodbye to all and close the port."""
+diff --git a/virtmenu/share_grid.py b/virtmenu/share_grid.py
+index 50677fb..e7399a9 100644
+--- a/virtmenu/share_grid.py
++++ b/virtmenu/share_grid.py
+@@ -218,6 +218,8 @@ class Grid(Gtk.DrawingArea):
+     def _state(self, uuid):
+         if uuid.startswith(share.EMPTY):
+             return "click to set up"
++        if uuid in share.doubles(self.vms, self.sizes):
++            return "twice"
+         size = self.sizes.get(uuid)
+         return "has the mouse" if uuid == self.inside else "not in line" if uuid in share.out_of_reach(self.real()) else f"{size[0]}×{size[1]}" if size else "offline"
+ 
+@@ -248,8 +250,9 @@ class Grid(Gtk.DrawingArea):
+         return -self.room["left"] <= spot[0] <= self.room["right"] and -self.room["top"] <= spot[1] <= self.room["bottom"]
+ 
+     def real(self):
+-        """Everything but the empty squares, which the pointer passes over."""
+-        return {u: v for u, v in self.vms.items() if not u.startswith(share.EMPTY)}
++        """Everything but what the pointer passes over: the empty squares, and a second square of a VM that is there already."""
++        twice = share.doubles(self.vms, self.sizes)
++        return {u: v for u, v in self.vms.items() if not u.startswith(share.EMPTY) and u not in twice}
+ 
+     def carry(self, x, y, held):
+         """The empty computer is dragged over the grid, or next to it. x, y: the pointer, seen from the grid's corner. held: where it holds the
+diff --git a/virtmenu/share_others_pages.py b/virtmenu/share_others_pages.py
+index 30437b8..27ea846 100644
+--- a/virtmenu/share_others_pages.py
++++ b/virtmenu/share_others_pages.py
+@@ -3,6 +3,7 @@ the page that sets up an empty square of the grid."""
+ from gi.repository import GLib
+ 
+ from . import __version__, gpu, share, share_foreign
++from .debug import log
+ from .share_grid import Grid
+ from .ui import Form, Page, button, label, row
+ 
+@@ -27,10 +28,35 @@ def addresses(networks):
+     return out + [f"{address}  for VMs on {card}" for card, address, _net, ends in networks if ends and card not in ("lo", gpu.LINK_BRIDGE)]
+ 
+ 
+-def replaced(vms, key, name, here=()):
+-    """The entries without encryption that this computer had before: with TLS turned on, or with another address, it comes as a new one. One that
+-    is connected now (here) is another computer with the same name."""
+-    return [u for u in vms if u != key and u not in here and u.startswith(share.PLAIN) and vms[u]["name"] == name]
++def replaced(vms, key, mac, address, here=()):
++    """The entries without encryption that this computer had before: with TLS turned on, or with another address, it comes as a new one. It is the
++    same computer when it calls from the same network card, or from the same address if the card was not written down yet. The name alone says
++    nothing, because two Windows VMs often have the same, and allowing one must not throw out the other. here: what is connected now."""
++    def same(u):
++        return vms[u]["mac"] == mac if vms[u].get("mac") else u.removeprefix(share.PLAIN).partition(":")[0] == address
++    return [u for u in vms if u != key and u not in here and u.startswith(share.PLAIN) and share_foreign.own_name(u) == share_foreign.own_name(key) and same(u)]
++
++
++def cards_in(root):
++    """The hardware addresses of a VM's network cards."""
++    return {mac.get("address", "").lower() for mac in root.findall("devices/interface/mac")}
++
++
++def recognise(config, here, owners):
++    """Write down which VM on this computer is behind a connection, and call it by the VM's title, which the person knows.
++    here: {id: {"mac"}} of what is connected. owners: {hardware address: (uuid, name) of the VM}. Returns whether something changed."""
++    before = {u: dict(v) for u, v in config["vms"].items()}
++    for u, now in here.items():
++        if u not in config["vms"] or not now.get("mac"):
++            continue
++        entry = config["vms"][u]
++        entry["mac"] = now["mac"]
++        if now["mac"] in owners:
++            entry["vm"] = owners[now["mac"]][0]
++        elif owners:                            # it was a VM's card once, and is not any more
++            entry.pop("vm", None)
++    share.call(config, dict(owners.values()))
++    return config["vms"] != before
+ 
+ 
+ def square_for(empty, square=""):
+@@ -45,7 +71,8 @@ def summary(status, config):
+     others = status.get("others") or {}
+     return (config["others"], config["port"], bool(status), status.get("state"), others.get("trouble"), tuple(sorted((others.get("away") or {}).items())),
+             tuple(sorted((w["key"], w["name"], w["address"]) for w in others.get("waiting", ()))),
+-            tuple(sorted((u, v["name"], u in (status.get("vms") or {})) for u, v in config["vms"].items())))
++            tuple(sorted((u, now.get("mac", "")) for u, now in (others.get("here") or {}).items())),
++            tuple(sorted((u, v["name"], v.get("vm", ""), u in (status.get("vms") or {})) for u, v in config["vms"].items())))
+ 
+ 
+ class ShareOthersPages:
+@@ -113,6 +140,8 @@ class ShareOthersPages:
+         while the person reads."""
+         config, status = share.load(), share.running()
+         others = status.get("others") or {}
++        if recognise(config, others.get("here") or {}, self.card_owners(others)):
++            share.save(config)
+         p = Page("Mouse and keyboard", "One mouse and keyboard for this computer, its VMs, and other computers.")
+         shown = summary(status, config)
+         self.every(1, lambda: summary(share.running(), share.load()) == shown or bool(self.go(self.current)))
+@@ -120,6 +149,7 @@ class ShareOthersPages:
+             self.state_rows(p, status)
+         if config["others"]:                    # whoever asks to join comes first, or nobody would see it below the grid
+             self.waiting_rows(p, others)
++        self.twice_rows(p, config, status)
+         self.grid_rows(p, chosen)
+         self.text_row(p, config)
+         p.heading("Deskflow and Barrier")
+@@ -143,6 +173,26 @@ class ShareOthersPages:
+         p.add_row(row(button("Change the port", lambda: self.others_port(f["port"])), button("Turn off Deskflow and Barrier", self.others_off)))
+         return p
+ 
++    def card_owners(self, others):
++        """{hardware address: (uuid, name)} for the network cards of all VMs here. Read only when a computer with Deskflow or Barrier is there."""
++        if not others.get("here") and not others.get("waiting"):
++            return {}
++        out = {}
++        for uuid, name, *_ in self.vm_list(gpu.URI) or ():
++            try:
++                out.update(dict.fromkeys(cards_in(self.hosts[gpu.URI].xml(uuid)), (uuid, name)))
++            except Exception as e:              # libvirt's own kind of error: a VM that was deleted a moment ago
++                log.info("Sharing the mouse: no network cards of %s: %s", name, e)
++        return out
++
++    def twice_rows(self, p, config, status):
++        """A VM that has our helper and runs Deskflow too has two squares. Nothing is wrong with that, but one of them does nothing."""
++        for u in sorted(share.doubles(config["vms"], status.get("vms") or {})):
++            helper = config["vms"][config["vms"][u]["vm"]]["name"]
++            p.add_row(label(f"!  {config['vms'][u]['name']} is the same screen as {helper}. It joined twice: with Virt Menu's helper and with Deskflow or Barrier. "
++                            "The pointer uses the helper and passes over the other square. You can quit Deskflow or Barrier in that VM and remove this square.", "caution"))
++            p.add_row(row(button(f"Remove {config['vms'][u]['name']}", lambda u=u: self.remove_screen(u))))
++
+     def how_rows(self, p):
+         """What to do on the other computer, with the address and the fingerprint of this one."""
+         p.heading("How to connect one")
+@@ -221,29 +271,36 @@ class ShareOthersPages:
+     def waiting_rows(self, p, others, square=""):
+         """Computers that knocked and were not let in yet. The person decides, and the fingerprint shows whether it is really the one that they
+         mean. square: the empty square that the allowed one gets."""
++        owners, sharing = self.card_owners(others), share.running().get("vms") or {}
+         for w in others.get("waiting", ()):
++            uuid, vm = owners.get(w.get("mac"), ("", ""))
++            if uuid in sharing:                 # letting it in would only give the same screen a second square
++                p.add_row(label(f"{vm} asks to join with Deskflow or Barrier, but it is in the grid already through Virt Menu's helper. You can quit Deskflow or Barrier in that VM.", "dim-label"))
++                continue
++            w = dict(w, shown=f"{w['name']} (your VM {vm})" if vm and vm != w["name"] else w["name"])
+             if w.get("plain"):
+-                known = any(u.startswith("other:") and not u.startswith(share.PLAIN) and v["name"] == w["name"] for u, v in share.load()["vms"].items())
+-                p.add_row(label(f"{w['name']} at {w['address']} would like to join, but TLS is turned off there, so it does not encrypt.\n"
++                known = any(not u.startswith(share.PLAIN) and share_foreign.own_name(u) == w["name"] for u in share.load()["vms"] if u.startswith("other:"))
++                p.add_row(label(f"{w['shown']} at {w['address']} would like to join, but TLS is turned off there, so it does not encrypt.\n"
+                                 "If you allow it, others in your network could read what you type and copy there, passwords too. "
+                                 "It is safer to turn on TLS in its Deskflow or Barrier." +
+                                 ("\nA computer with this name encrypted before. Allow it only if you turned TLS off there yourself." if known else ""), "caution"))
+-                p.add_row(row(button("Allow without encryption", lambda w=w: self.allow_other(w["key"], w["name"], square))))
++                p.add_row(row(button("Allow without encryption", lambda w=w: self.allow_other(w, square, owners))))
+                 continue
+-            p.add_row(label(f"{w['name']} at {w['address']} would like to join." + (f"\nIts fingerprint: {share_foreign.in_pairs(w['mark'])}" if w["mark"] else "\nNot encrypted, but it is a VM on this computer.")))
+-            p.add_row(row(button("Allow", lambda w=w: self.allow_other(w["key"], w["name"], square), "suggested-action")))
++            p.add_row(label(f"{w['shown']} at {w['address']} would like to join." + (f"\nIts fingerprint: {share_foreign.in_pairs(w['mark'])}" if w["mark"] else "\nNot encrypted, but it is a VM on this computer.")))
++            p.add_row(row(button("Allow", lambda w=w: self.allow_other(w, square, owners), "suggested-action")))
+         if others.get("away"):
+             p.add_row(label("Could not join:\n" + "\n".join(f"{address}: {why}" for address, why in others["away"].items()), "caution"))
+ 
+-    def allow_other(self, key, name, square=""):
+-        """Let this computer in from now on. It gets the empty square that waits for it, or the place that it had before under another
++    def allow_other(self, w, square="", owners=()):
++        """w: the one that waits, as the program in the background tells it. owners: card_owners(). Let this computer in from now on. It gets the empty square that waits for it, or the place that it had before under another
+         key, or a free one. The person can change that."""
+-        config, spot = share.load(), None
+-        for old in replaced(config["vms"], key, name, share.running().get("vms") or {}):
++        config, spot, key = share.load(), None, w["key"]
++        for old in replaced(config["vms"], key, w.get("mac"), w["address"], share.running().get("vms") or {}):
+             spot = config["vms"].pop(old)["spot"]
+         if (square or not spot) and (square := square_for(config["empty"], square)):
+             spot = config["empty"].pop(square)["spot"]
+-        share.place(config, key, name, "", spot)
++        share.place(config, key, w["name"], "", spot)
++        recognise(config, {key: w}, dict(owners))
+         share.save(config)
+         share.keep_running(__version__)
+         self.go("others")

@@ -1,0 +1,551 @@
+diff --git a/README.md b/README.md
+index 62bcc63..2ba47a1 100644
+--- a/README.md
++++ b/README.md
+@@ -344,7 +344,8 @@ It has no paid signature, so Windows may warn about it.
+   The helper in the VM has to be 2.5.0 or newer: press **Add Deskflow** below its screen once.
+   **More > Identify** (in full screen: **Identify** in the bar at the top) puts a label on each screen for five seconds: the VM's name, the number
+   of the screen, its monitor, graphics card and resolution. The monitor's name needs helper 2.6.1.
+-  **Next VM** in the same bar, or Ctrl+F11, goes to the next running VM and stays in full screen, in the order of your list and round again.
++  **Next VM** in the same bar goes to the next running VM, in the order of your list and round again. So do the Pause key, a click with the wheel, and
++  Ctrl+F11, in full screen and in the window. Another key, and a tick box that gives the wheel's click back to the VMs: **This computer > Virt Menu itself > Next VM**.
+   VMs that have no screen to show, for example because their displays are off, are passed over.
+   **Screenshot** in the same bar (in the window: **More > Take a screenshot**) saves what you see as a file in your Pictures folder, without the bar,
+   and copies it, so that you can paste it. It works with every display.
+diff --git a/tests/test_flip.py b/tests/test_flip.py
+new file mode 100644
+index 0000000..c25f3fd
+--- /dev/null
++++ b/tests/test_flip.py
+@@ -0,0 +1,58 @@
++"""The key and the click that go to the next VM."""
++import types
++
++import pytest
++
++gi = pytest.importorskip("gi")
++gi.require_version("Gtk", "3.0")
++gi.require_version("Gdk", "3.0")
++from gi.repository import Gdk  # noqa: E402
++
++flip = pytest.importorskip("virtmenu.flip")
++CTRL, SHIFT, CAPS = Gdk.ModifierType.CONTROL_MASK, Gdk.ModifierType.SHIFT_MASK, Gdk.ModifierType.LOCK_MASK
++
++
++def test_the_key_is_pause_until_another_one_is_chosen():
++    for cfg in ({}, {"next_key": None}, {"next_key": "nonsense"}, {"next_key": {"code": "x"}}):
++        assert flip.ways(cfg) == "Pause" and flip.is_key(cfg, 127, 0) and not flip.is_key(cfg, 126, 0)
++    cfg = {"next_key": {"code": 68, "mods": 2, "name": "F10"}}
++    assert flip.ways(cfg) == "Ctrl+F10" and flip.is_key(cfg, 76, CTRL) and not flip.is_key(cfg, 127, 0)
++
++
++def test_other_modifiers_make_it_another_key():
++    assert not flip.is_key({}, 127, CTRL) and flip.is_key({}, 127, CAPS)        # Caps Lock is no modifier of a shortcut
++    cfg = {"next_key": {"code": 68, "mods": 2, "name": "F10"}}
++    assert not flip.is_key(cfg, 76, 0) and not flip.is_key(cfg, 76, CTRL | SHIFT)
++
++
++def window(wheel=True, locked=False, showing=True):
++    """Just enough of the main window: a VM's screen of 800 x 600 at 100, 50."""
++    view = types.SimpleNamespace(pane=types.SimpleNamespace(locked=locked), get_allocation=lambda: types.SimpleNamespace(width=800, height=600))
++    w = types.SimpleNamespace(cfg={"next_wheel": wheel}, showing_screen=lambda: showing, visible_view=lambda: view)
++    w.translate_coordinates = lambda _view, x, y: (x - 100, y - 50)
++    w.counts = lambda x, y: flip.Flip.wheel_counts(w, x, y)
++    return w
++
++
++def test_the_wheel_counts_only_on_a_vms_screen():
++    assert window().counts(500, 300)
++    assert not window().counts(50, 300) and not window().counts(500, 700)       # beside it, on the lists
++    assert not window(showing=False).counts(500, 300)                           # a page, where it pastes into fields
++
++
++def test_the_tick_box_and_a_game_give_the_wheel_to_the_vm():
++    assert not window(wheel=False).counts(500, 300) and not window(locked=True).counts(500, 300)
++
++
++def test_a_held_key_counts_once(monkeypatch):
++    went, clock = [], [100.0]
++    monkeypatch.setattr(flip.time, "monotonic", lambda: clock[0])
++    w = types.SimpleNamespace(cfg={}, next_seen=-10.0, get_focus=lambda: None, next_vm=went.append)
++    ev = types.SimpleNamespace(hardware_keycode=127, state=0)
++    for _ in range(30):
++        assert flip.Flip.next_key(w, ev)
++        clock[0] += .1
++    assert len(went) == 1
++    assert flip.Flip.next_key_up(w, ev) and not flip.Flip.next_key_up(w, ev)    # the second time it was not ours
++    flip.Flip.next_key(w, ev)
++    assert len(went) == 2                                                       # pressed again at once
+diff --git a/tests/test_identify.py b/tests/test_identify.py
+index d4b946f..714b651 100644
+--- a/tests/test_identify.py
++++ b/tests/test_identify.py
+@@ -1,6 +1,8 @@
+ """What the labels of Identify say, and that a monitor's name gets here from every helper, old or new."""
+ from types import SimpleNamespace as Thing
+ 
++import pytest
++
+ from virtmenu.identify import card_name, of_other, of_picture, screen_lines
+ from virtmenu.picture_memory import ADAPTER, Memory
+ 
+@@ -170,3 +172,24 @@ def test_the_bar_comes_when_the_mouse_is_thrown_up_to_the_monitor_above():
+     assert not went((0, 900), (0, 500), True) and went((0, 500), (0, 500), False)           # very fast
+     t.gone, t.rise = False, 0
+     assert not went((0, 500), (0, 500), False)                                              # another program's window came in front
++
++
++def test_clicks_go_through_a_label():
++    """GTK once put the whole label back as the area for clicks when it showed it. So this looks at what the X server has in the end."""
++    gi = pytest.importorskip("gi")
++    gi.require_version("Gtk", "3.0")
++    from gi.repository import Gtk
++    if not Gtk.init_check([])[0]:
++        pytest.skip("needs a display")
++    from Xlib import display
++    from Xlib.ext import shape  # noqa: F401  adds the questions about shapes to Xlib's windows
++    from virtmenu import identify
++    w = Gtk.Window()
++    lab = identify.Label(w, "vm", ["a line"], lambda: (0, 0, 800, 600))
++    for _ in range(200):
++        while Gtk.events_pending():
++            Gtk.main_iteration()
++    x = display.Display()
++    assert not x.create_resource_object("window", lab.get_window().get_xid()).shape_get_rectangles(2).rectangles      # 2: the area for input
++    lab.destroy()
++    w.destroy()
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 601c0b7..ea9c308 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -22,6 +22,7 @@ from .details import DetailPages  # noqa: E402
+ from .draft import DraftPages  # noqa: E402
+ from .driver_pages import DriverPages  # noqa: E402
+ from .firmware_pages import FirmwarePages  # noqa: E402
++from .flip import FIXED, Flip  # noqa: E402
+ from .gpu_pages import GpuPages  # noqa: E402
+ from .host_pages import HostPages  # noqa: E402
+ from .later import LaterPages  # noqa: E402
+@@ -85,7 +86,7 @@ def f11_counts(now, did, seen, left, full):
+     return full or now - left > 1
+ 
+ 
+-class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Screens):
++class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+     def __init__(self):
+@@ -111,6 +112,7 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+         self.connect("destroy", self._quit)
+         self.connect("key-press-event", self._key)
+         self.connect("key-release-event", self._key_up)
++        self.watch_wheel()
+         self.connect("window-state-event", self.window_changed)
+         full_screen.watch(self)                 # the shared mouse stays here while a VM fills a monitor
+         self.connect("notify::is-active", self.redraw_soon)
+@@ -213,16 +215,19 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+         self.fit_side()                         # once the window is there, it may be too small for that
+ 
+     def _key(self, w, ev):
+-        """The keys of the whole window. While a VM's screen has the keyboard, they belong to the VM, except F11, which leads out of full screen."""
++        """The keys of the whole window. While a VM's screen has the keyboard, they belong to the VM, except F11, which leads out of full screen,
++        and the key for the next VM."""
+         if self.typist.key(ev):                 # Ctrl+V, while nothing in the VM takes copied text
+             return True
+-        if ev.keyval == Gdk.KEY_F11 and ev.state & Gdk.ModifierType.CONTROL_MASK and self.full:
++        if self.next_key(ev):                   # the person's own key for the next VM, see flip.py
++            return True
++        if ev.keyval == Gdk.KEY_F11 and ev.state & Gdk.ModifierType.CONTROL_MASK:
+             # Not Ctrl+. for this, because Ubuntu's own programs open their emoji picker with that, and the VM would never get it. As with F11
+             # alone, a key that stays down counts once, or the VMs would race past.
+             now, before = time.monotonic(), self.f11_at
+             self.f11_at = now
+             if now - before > 0.8:
+-                self.next_vm()
++                self.next_vm(FIXED)
+             return True
+         if ev.state & Gdk.ModifierType.CONTROL_MASK and not (self.showing_screen() and self.typing_in_vm()):
+             step = {"plus": 1, "equal": 1, "KP_Add": 1, "minus": -1, "KP_Subtract": -1, "0": 0, "KP_0": 0}.get(Gdk.keyval_name(ev.keyval))
+@@ -259,7 +264,7 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+         """F11 was let go, so the next press is a new one, however soon it comes."""
+         if ev.keyval == Gdk.KEY_F11:
+             self.f11_at = self.f11_seen = -10.0
+-        return self.typist.key_up(ev)
++        return self.next_key_up(ev) or self.typist.key_up(ev)
+ 
+     parting = False                             # the window is about to close, see part()
+ 
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index 623f339..e63a6d0 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -107,7 +107,8 @@ CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~
+ DELETED = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "virtmenu", "deleted")
+ DEFAULTS = dict(advice=True, advice_on_screen=False, connections=["qemu:///system"], remotes=[], firmware="uefi", screens="both",
+                 cpu="host-passthrough", disk_format="qcow2", interval=2, confirm=True,
+-                scaling="fit", lists_at="far", ai_model="normal", text_size=2, list_chars=40, window=None, display="console", bridge_offered=False)
++                scaling="fit", lists_at="far", ai_model="normal", text_size=2, list_chars=40, window=None, display="console", bridge_offered=False,
++                next_key=None, next_wheel=True)    # the ways to the next VM, see flip.py. None: the Pause key
+ 
+ 
+ def load_config():
+diff --git a/virtmenu/displays.py b/virtmenu/displays.py
+index 7d2c9e5..e8cb3ea 100644
+--- a/virtmenu/displays.py
++++ b/virtmenu/displays.py
+@@ -671,6 +671,8 @@ class RdpPane(EmbedPane):
+         self.wanted = tuple(screen) if screen else None     # not self.screen: that is the widget with the picture, see Pane
+         self.own_size = self.wanted if self.mode == FIT else None
+         self.placed = None                      # the size that we gave FreeRDP's window last
++        from .flip import RdpWatch              # here, because flip.py needs parts that are loaded after this file
++        self.watch = RdpWatch(self)
+         GLib.timeout_add(300, self._follow)
+         self.args = dict(host=host, port=port, user=user, password=password, domain=domain, trust=trust)
+ 
+diff --git a/virtmenu/flip.py b/virtmenu/flip.py
+new file mode 100644
+index 0000000..86d66ba
+--- /dev/null
++++ b/virtmenu/flip.py
+@@ -0,0 +1,213 @@
++"""One key and one click that go to the next running VM's screen, in the window and in full screen: the Pause key, and a click with the wheel.
++
++Why these two: the Pause key is on nearly every keyboard, and hardly any program uses it. The wheel is under the finger already. Turning it
++stays what it was. The click is taken from the VMs, where it opens links in new tabs and pastes in Linux, so a tick box gives it back to them.
++The Pause key works either way. Ctrl+F11 is fixed and stays, as a way that no setting can take away.
++
++FreeRDP is a program of its own that draws into our window and gets its events straight from the X server, so GTK never hears of them. RdpWatch
++asks the X server instead."""
++import time
++
++import gi
++
++gi.require_version("Gtk", "3.0")
++from gi.repository import GLib, Gtk  # noqa: E402
++
++from . import displays, share_options  # noqa: E402
++from .debug import log  # noqa: E402
++from .share_options_pages import GTK_MODIFIERS, KeyField, note  # noqa: E402
++from .ui import Form, Page, button, row  # noqa: E402
++
++PAUSE = {"code": 119, "mods": 0, "what": 0, "name": "Pause"}     # code: the kernel's number of the key, the same with every keyboard layout
++X_KEYCODES = 8                                  # what X adds to that number
++WHEEL = 2                                       # the number of the button under the wheel, in GTK and in X
++FIXED = "Ctrl+F11"
++GENERIC = 35                                    # the type of all events of X's newer extensions, which say in evtype what they are
++HELD = .8                                       # seconds. A key that stays down repeats itself faster than this
++
++
++def key_of(cfg):
++    """The chosen key, in the way of share_options.checked_keys(). A setting that cannot be read counts as the usual key."""
++    return share_options.checked_keys(cfg.get("next_key")) or PAUSE
++
++
++def ways(cfg):
++    """The shortest way to say how to get to the next VM, for the bar and the labels of full screen."""
++    return share_options.shown(key_of(cfg))
++
++
++def is_key(cfg, code, mods):
++    """Whether this is the chosen key. code: the X server's number of the key. mods: the modifiers that are down, as X and GTK count them. They
++    have to be exactly the chosen ones, so that the VM still gets, for example, the Windows key with Pause."""
++    key = key_of(cfg)
++    want = {role for role, bit, _c, _w in share_options.MODIFIERS if key["mods"] & bit}
++    return code == key["code"] + X_KEYCODES and {role for role, bit in GTK_MODIFIERS.items() if mods & bit} == want
++
++
++class Flip:
++    """The part of the main window that notices the key and the click. What then happens is next_vm() in screens.py."""
++    next_seen = -10.0                           # when the key last came, also as a repeated one
++
++    def watch_wheel(self):
++        """Look at each press of the wheel before the VM's screen gets it.
++
++        A gesture on the window in the capture phase is asked first, whatever kind of display lies below, so Direct Access, VNC and SPICE need
++        nothing of their own. Once it claims the press, neither the press nor the release reaches the VM, and no button can stay held there."""
++        g = self.wheel = Gtk.GestureMultiPress(widget=self, button=WHEEL)
++        g.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
++        g.connect("begin", self._wheel_down)
++        g.connect("end", self._wheel_up)
++
++    wheel_ours = False                          # whether the press that is going on belongs to us
++
++    def _wheel_down(self, g, seq):
++        """Take the press, or leave it alone where it means something else."""
++        there, x, y = g.get_point(seq)
++        self.wheel_ours = there and self.wheel_counts(x, y)
++        if self.wheel_ours:
++            g.set_state(Gtk.EventSequenceState.CLAIMED)
++
++    def wheel_counts(self, x, y):
++        """Whether a click at this place of the window goes to the next VM. Only on a VM's screen: on the pages it pastes into fields, and in a text console, too. A game
++        that has locked the mouse to itself uses every button, so there it stays the game's.
++
++        The place decides and not the widget that GTK names: a part without an X window of its own, such as the dark screen while a display
++        connects, is reported as whatever lies around it."""
++        if not self.cfg["next_wheel"] or not self.showing_screen():
++            return False
++        view = self.visible_view()
++        if isinstance(view.pane, displays.SerialPane) or getattr(view.pane, "locked", False):
++            return False
++        at, a = self.translate_coordinates(view, round(x), round(y)), view.get_allocation()
++        return bool(at) and 0 <= at[0] < a.width and 0 <= at[1] < a.height
++
++    def _wheel_up(self, _g, _seq):
++        """Go when the button comes up again. The whole click is over then, and nothing of it is left for the next VM."""
++        ours, self.wheel_ours = self.wheel_ours, False
++        if ours:
++            GLib.idle_add(lambda: self.next_vm("the wheel") and False)     # after GTK is done with the event, whose widget may go away now
++
++    def next_key(self, ev):
++        """A key went down: whether it was ours. One that stays down counts once, or the VMs would race past."""
++        if not is_key(self.cfg, ev.hardware_keycode, ev.state):
++            return False
++        w = self.get_focus()
++        if w is not None and not self.typing_in_vm() and (isinstance(w, (Gtk.Editable, Gtk.TextView)) or w.get_ancestor(KeyField)):
++            return False                        # the person types, or is choosing this very key
++        now, before = time.monotonic(), self.next_seen
++        self.next_seen = now
++        if now - before > HELD:
++            self.next_vm("the key")
++        return True
++
++    def next_key_up(self, ev):
++        """It was let go, so the next press is a new one. The VM never saw it go down, and need not see it come up."""
++        if ev.hardware_keycode != key_of(self.cfg)["code"] + X_KEYCODES or self.next_seen < 0:
++            return False
++        self.next_seen = -10.0
++        return True
++
++    def page_next(self):
++        """The settings for all this."""
++        p = Page("Next VM", "One key or one click goes to the screen of the next running VM, in the window and in full screen, and from the last one to the first "
++                 f"again. {FIXED} always does that, too.")
++        f, c = p.add_row(Form()), self.cfg
++        field = KeyField(key_of(c))
++        f.fields["next_key"] = lambda: field.get() or PAUSE
++        f._add("next_key", "Key", field, "The VMs don't get this key any more. Only over Remote Desktop they still see it.")
++        f.check("next_wheel", "Clicking the wheel goes to the next VM", c["next_wheel"], "Turning the wheel scrolls as always. The key works with and without this.")
++        note(f, "next_wheel", "The VMs then don't get this click. There it opens links in a new tab, closes tabs and pastes in Linux. In a game that has locked the "
++             "mouse it stays the game's.")
++
++        def save():
++            c.update(f.answers())
++            self.save()
++            self.say(f"Saved. {ways(c)} goes to the next VM" + (", and so does a click with the wheel" if c["next_wheel"] else ""))
++
++        def usual():
++            c.update(next_key=dict(PAUSE), next_wheel=True)
++            self.save()
++            self.go("next")
++        p.add_row(row(button("Save", save, "suggested-action"), button("Pause and the wheel, as at first", usual)))
++        return p
++
++
++class RdpWatch:
++    """The same key and click while FreeRDP shows a VM.
++
++    The click: we ask the X server to give every press of the wheel in our area to us. Such a request from an outer window goes before the windows
++    inside it, so FreeRDP never sees it, see take(). The key: FreeRDP takes the whole keyboard for itself, so all we can do is ask which keys are down. The VM gets
++    this key as well."""
++
++    def __init__(self, pane):
++        """pane: the display, whose connection to the X server is there already."""
++        self.pane, self.taken, self.pressed, self.down, self.failed = pane, False, True, False, False
++        self.fixed = True                       # like pressed: the key may still be down from coming here
++        GLib.timeout_add(40, self.again)
++
++    def again(self):
++        """One look, and the next one as long as the display is there."""
++        if self.pane.ended:
++            return False
++        try:
++            self.look()
++        except Exception:                       # the X server takes nothing while windows come and go. The next look can work
++            if not self.failed:
++                log.exception("The next VM with Remote Desktop")
++            self.failed = True
++        return True
++
++    def look(self):
++        """Whether the key or the click came since the last look."""
++        pane, app = self.pane, self.pane.get_toplevel()
++        win = pane.area.get_window()
++        if not pane.x or not win or not pane.area.get_mapped() or not isinstance(app, Flip):
++            self.pressed = self.fixed = True
++            self.down = False
++            return
++        self.take(win, app.cfg["next_wheel"])
++        from Xlib import X
++        went = False
++        while pane.x.pending_events():
++            e = pane.x.next_event()
++            what, button_ = (e.evtype, e.data.detail) if e.type == GENERIC and e.evtype in (X.ButtonPress, X.ButtonRelease) else (e.type, getattr(e, "detail", 0))
++            if what in (X.ButtonPress, X.ButtonRelease) and button_ == WHEEL:       # both kinds of event use the same two numbers
++                went = went or self.down and what == X.ButtonRelease
++                self.down = what == X.ButtonPress
++        code, before = key_of(app.cfg)["code"] + X_KEYCODES, self.pressed
++        self.pressed = bool(pane.x.query_keymap()[code // 8] >> code % 8 & 1)
++        # GTK sees the key itself while our own window has the keyboard. Then it must not count twice.
++        new = self.pressed and not before and pane.has_keyboard() and is_key(app.cfg, code, pane.x.screen().root.query_pointer().mask)
++        # In full screen, the bar at the top looks for Ctrl+F11 itself, because it has to tell it from F11 alone, see FullScreenTab.check().
++        was, self.fixed = self.fixed, pane.key_down("F11") and (pane.key_down("Control_L") or pane.key_down("Control_R"))
++        fixed = self.fixed and not was and not app.full and pane.has_keyboard()
++        if went or new or fixed:
++            app.next_vm("the wheel" if went else "the key" if new else FIXED)
++
++    def take(self, win, on):
++        """Ask for the wheel, or give it back, when the setting changed.
++
++        X has two layers here: the one pointer on the screen, and the mice that move it. FreeRDP listens to the mice themselves, so asking for the
++        pointer's button alone would not keep the click from it. So this asks each mouse, and the pointer as well for an older FreeRDP."""
++        if on == self.taken:
++            return
++        self.taken = on                         # before the rest: should that fail, the key still has to work
++        from Xlib import X
++        from Xlib.ext import xinput
++        d = self.pane.x
++        ours = d.create_resource_object("window", win.get_xid())
++        if on:
++            ours.grab_button(WHEEL, X.AnyModifier, False, X.ButtonPressMask | X.ButtonReleaseMask, X.GrabModeAsync, X.GrabModeAsync, X.NONE, X.NONE)
++        else:
++            ours.ungrab_button(WHEEL, X.AnyModifier)
++        if d.has_extension("XInputExtension"):
++            d.xinput_query_version()            # the X server wants to hear first which version we speak
++            for mouse in d.xinput_query_device(xinput.AllDevices).devices:
++                if mouse.use != xinput.SlavePointer:
++                    continue
++                if on:
++                    xinput.passive_grab_device(ours, mouse.deviceid, X.CurrentTime, WHEEL, xinput.GrabtypeButton, xinput.GrabModeAsync, xinput.GrabModeAsync,
++                                               False, xinput.ButtonPressMask | xinput.ButtonReleaseMask, [xinput.AnyModifier])
++                else:
++                    xinput.passive_ungrab_device(ours, mouse.deviceid, WHEEL, xinput.GrabtypeButton, [xinput.AnyModifier])
++        d.sync()
+diff --git a/virtmenu/identify.py b/virtmenu/identify.py
+index 2995a5c..61a7506 100644
+--- a/virtmenu/identify.py
++++ b/virtmenu/identify.py
+@@ -103,7 +103,9 @@ class Label(Gtk.Window):
+                 break
+         self.set_size_request(*self.size)
+         self.connect("draw", self._draw)
+-        self.connect("realize", lambda w: w.get_window().input_shape_combine_region(cairo.Region(), 0, 0))     # an empty area takes no clicks
++        # An empty area takes no clicks. GTK has to know it, not only the X window: when the window shows, GTK sets the area to what it knows, and
++        # the label then caught every click in the middle of the screen as long as it was there.
++        self.input_shape_combine_region(cairo.Region())
+         self.follow()
+         self.show()
+ 
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index c4b5f1b..018e855 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -25,7 +25,7 @@ LIST_NODES = ("vm", "screen", "view", "clone", "move", "made", "manage")
+ SHOW_NODES = (*LIST_NODES, "virtual", "picture", "share", "terminal", "bootlog", "power", "performance", "vmrdp")
+ SET_NODES = ("facts", "hw", "group", "more", "add", "gpu", "inside", "vmdrivers", "snapshots", "wrong", "vmdebug", *IN_LIST)
+ VM_NODES = (*SHOW_NODES, *SET_NODES, "own")
+-PC_NODES = ("home", "host", "drivers", "pools", "pool", "newpool", "poolxml", "problems", "connections", "prefs", "layout", "debug", "sources", "program", "awake", "images")
++PC_NODES = ("home", "host", "drivers", "pools", "pool", "newpool", "poolxml", "problems", "connections", "prefs", "layout", "debug", "sources", "program", "awake", "images", "next")
+ BASIC = ("overview", "cpu", "memory", "firmware", "boot")
+ GPU_MENU = [("gpu-auto", "Automatic setup"), ("gpu-single", "Single GPU"), ("gpu-multi", "Multiple GPUs"), ("gpu-custom", "Choose hardware"),
+             ("gpu-groups", "Devices and IOMMU groups"), ("gpu-board", "Your motherboard"), ("gpu-status", "Check this computer"), ("gpu-files", "Driver settings"),
+@@ -364,7 +364,7 @@ class Menu:
+             yield "drivers", None, "Windows drivers", "application-x-firmware-symbolic"
+             yield "problems", None, "Problems found" + (f"  ({len(self.problems)})" if self.problems else ""), "dialog-warning-symbolic"
+         yield "program", None, "Virt Menu itself", "help-about-symbolic"
+-        for key, text, icon in (("home", "Start here", "go-home-symbolic"), ("layout", "Layout", "view-dual-symbolic"), ("prefs", "Preferences", "preferences-system-symbolic"), ("connections", "Connections", "network-server-symbolic"),
++        for key, text, icon in (("home", "Start here", "go-home-symbolic"), ("layout", "Layout", "view-dual-symbolic"), ("prefs", "Preferences", "preferences-system-symbolic"), ("next", "Next VM", "go-next-symbolic"), ("connections", "Connections", "network-server-symbolic"),
+                                 ("debug", "Debug report", "dialog-question-symbolic"), ("sources", "Sources", "accessories-dictionary-symbolic")):
+             yield key, "program", text, icon
+ 
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index fcb102a..983658c 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -7,7 +7,7 @@ import time
+ import cairo
+ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+ 
+-from . import card_vnc, core, debug, displays, gpu, keep_secret, rdp_inside
++from . import card_vnc, core, debug, displays, flip, gpu, keep_secret, rdp_inside
+ from .displays import Pane
+ from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
+ from .usb_panel import UsbPanel
+@@ -672,7 +672,7 @@ class FullScreenTab(Gtk.Window):
+         self.keys = button("Ctrl+Alt+Delete", lambda: self.view.pane and self.view.pane.send(displays.KEYS["Ctrl+Alt+Delete"]))
+         self.middle = Gtk.Box(spacing=10)
+         for b in (button("Back to normal window (F11)", app.normal_window, "suggested-action"),
+-                  button("Next VM (Ctrl+F11)", app.next_vm),
++                  button(f"Next VM ({flip.ways(app.cfg)})", app.next_vm),
+                   self.keys,
+                   button("Identify", lambda: self.app.identify(self.view)),         # "More" is not to be seen in full screen
+                   button("Screenshot", lambda: self.view.screenshot())):            # for every display. What can't be read from the VM is copied from the window
+@@ -834,7 +834,7 @@ class FullScreenTab(Gtk.Window):
+             return
+         if self.f11():
+             ctrl = self.view.pane.key_down("Control_L") or self.view.pane.key_down("Control_R")
+-            GLib.idle_add(self.app.next_vm if ctrl else self.app.normal_window)     # FreeRDP had the keyboard
++            GLib.idle_add(*((self.app.next_vm, flip.FIXED) if ctrl else (self.app.normal_window,)))     # FreeRDP had the keyboard
+             return
+         locked = getattr(self.view.pane, "locked", False)
+         if locked and self.was_locked is False:     # from now on the pointer cannot come up here
+@@ -1082,24 +1082,29 @@ class Screens:
+ 
+     flipped = -10.0                             # when next_vm() was last asked for
+ 
+-    def next_vm(self):
+-        """Put the next running VM on the screen and stay in full screen, in the order of the lists and from the last one to the first again.
++    def next_vm(self, asked="the button"):
++        """Put the next running VM on the screen, in the order of the lists and from the last one to the first again. Full screen stays full screen, and
++        the window stays a window. asked: what the person used, for the log.
+ 
+         Not every running VM has a display that can open by itself: SPICE and VNC may be off, or Remote Desktop waits for a password. Such a VM
+-        has only a page to show, which belongs in the normal window, so it is passed over and named."""
++        has only a page to show. In full screen there is no room for a page, and in the window a click with the wheel leads on only from a screen. So
++        it is passed over and named."""
+         now = time.monotonic()
+         # With RDP, both the window and the bar can see the same press of the key, see FullScreenTab.f11(). It must not count twice.
+-        if not self.full or now - self.flipped < 0.3:
++        if now - self.flipped < 0.3:
+             return
+         self.flipped = now
+-        old, here = self.full.view, self.current
++        old, here = self.full.view if self.full else self.visible_view(), self.current
++        old = old if isinstance(old, ScreenView) else None      # in the window, a page can be open. The way then starts from the VM that it is about
++        at = tuple((old.node if old else here).split("|")[1:3])
++        debug.log.info("Next VM, asked for by %s, from %s", asked, here)
+         vms = [((uri, v["uuid"]), v["state"]) for uri in self.hosts if isinstance(self.data.get(uri), dict) for v in self.data[uri]["vms"]]
+-        if getattr(old.pane, "locked", False):
++        if old and getattr(old.pane, "locked", False):
+             old.pane.lock(False)                # or the mouse would stay with the VM that is no longer shown
+         self.unlabel()
+         passed = []
+-        for uri, uuid in after(vms, tuple(old.node.split("|")[1:3])):
+-            self.go(f"screen|{uri}|{uuid}")
++        for uri, uuid in after(vms, at):
++            self.go(f"{'own' if self.inside else 'screen'}|{uri}|{uuid}")       # own: the menu shows one VM alone, and then this one
+             view = self.visible_view()
+             if isinstance(view, ScreenView) and view is not old:
+                 break
+@@ -1113,6 +1118,12 @@ class Screens:
+     def after_flip(self, view, old, vms, passed):
+         """The second half of next_vm(). view: what shows now, None when nothing was tried. passed: the names of the VMs that were passed over."""
+         skipped = [f"No screen to show: {', '.join(passed)}"] if passed else []
++        if not self.full:                       # the window shows which VM it is, so one line below is enough
++            none = view is None or view is old
++            self.say(". ".join((["No other VM to show"] if none else [f"Now on the screen: {self.vm(*view.node.split('|')[1:3])['name']}"]) + skipped))
++            if not none and view.pane:
++                view.pane.grab()                # the keys go to the VM that shows, as after a click on it
++            return
+         if view is None or view is old:
+             if view:
+                 self.dress_full(view)
+@@ -1122,7 +1133,7 @@ class Screens:
+         self.dress_full(view)
+         on = [name for name, state in vms if state == "running"]
+         name = tuple(view.node.split("|")[1:3])
+-        lines = [f"VM {on.index(name) + 1} of {len(on)}", "Ctrl+F11: next VM", "F11: back to the window", *skipped]
++        lines = [f"VM {on.index(name) + 1} of {len(on)}", f"{flip.ways(self.cfg)}: next VM", "F11: back to the window", *skipped]
+         # Its display may only now be opening, and needs a moment before a label can lie on it.
+         GLib.timeout_add(400, lambda: self.full and self.full.view is view and self.show_note(view, lines) and False)
+ 

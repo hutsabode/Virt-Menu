@@ -1,0 +1,597 @@
+diff --git a/README.md b/README.md
+index 78d4555..330759d 100644
+--- a/README.md
++++ b/README.md
+@@ -345,7 +345,9 @@ It has no paid signature, so Windows may warn about it.
+   **More > Identify** (in full screen: **Identify** in the bar at the top) puts a label on each screen for five seconds: the VM's name, the number
+   of the screen, its monitor, graphics card and resolution. The monitor's name needs helper 2.6.1.
+   **Next VM** in the same bar goes to the next running VM, in the order of your list and round again. So do the Pause key, a click with the wheel, and
+-  Ctrl+F11, in full screen and in the window. Another key, and a tick box that gives the wheel's click back to the VMs: **This computer > Virt Menu itself > Next VM**.
++  Ctrl+F11, in full screen and in the window. Another key, and a tick box that gives the wheel's click back to the VMs: **Computer > Virt Menu itself > Next VM**. After the last VM comes this computer itself: Virt Menu gets out of the way, and the same key on the
++  desktop leads back to the first VM. For that, the key and Ctrl+F11 are shortcuts of GNOME while Virt Menu runs and isn't in front. A tick box on the same page
++  leaves this computer out.
+   VMs that have no screen to show, for example because their displays are off, are passed over.
+   **Screenshot** in the same bar (in the window: **More > Take a screenshot**) saves what you see as a file in your Pictures folder, without the bar,
+   and copies it, so that you can paste it. It works with every display.
+diff --git a/tests/test_here.py b/tests/test_here.py
+new file mode 100644
+index 0000000..8bc8686
+--- /dev/null
++++ b/tests/test_here.py
+@@ -0,0 +1,62 @@
++"""This computer as a stop on the way of Next VM, and the desktop's shortcuts for the way back."""
++import os
++import types
++
++import pytest
++
++gi = pytest.importorskip("gi")
++gi.require_version("Gtk", "3.0")
++here = pytest.importorskip("virtmenu.here")
++
++
++def window(on=True, extra=()):
++    """Just enough of the main window: two VMs of one connection, of which the second is off, and one connection that does not answer."""
++    vms = [{"uuid": "a", "name": "A", "state": "running"}, {"uuid": "b", "name": "B", "state": "shut off"}]
++    w = types.SimpleNamespace(hosts={"x": 1, "y": 1}, data={"x": {"vms": vms}, "y": "no answer"}, cfg={"next_here": on}, extra_stops=lambda: list(extra))
++    w.vm = lambda uri, uuid: uri == "x" and next((v for v in vms if v["uuid"] == uuid), None)
++    return w
++
++
++def test_this_computer_comes_after_the_vms_and_before_the_others():
++    other = ("mesh|0|n", "Office", True)
++    pages = [page for page, _name, _on in here.Here.stops(window(extra=[other]))]
++    assert pages == ["screen|x|a", "screen|x|b", "here", "mesh|0|n"]
++    assert "here" not in [page for page, _name, _on in here.Here.stops(window(on=False))]
++
++
++def test_every_page_of_a_vm_belongs_to_its_screen():
++    w = window()
++    for node in ("screen|x|a", "gpuview|x|a", "hw|x|a|cpu", "own|x|a"):
++        assert here.Here.stop_of(w, node) == "screen|x|a"
++    for node in ("vms|x", "here", "mesh|0|n", "remote|1"):
++        assert here.Here.stop_of(w, node) == node
++
++
++def test_two_ways_of_writing_a_shortcut():
++    if not here.Gtk.init_check([])[0]:
++        pytest.skip("needs a display, whose keyboard says what <Primary> is")
++    assert here.same("<Primary>F11", "<Control>F11") and not here.same("<Primary>F11", "F11") and not here.same("", "")
++
++
++def test_the_persons_own_shortcuts_stay(monkeypatch):
++    if os.environ.get("GSETTINGS_BACKEND") != "memory":
++        pytest.skip("only with settings that are not the person's real ones: GSETTINGS_BACKEND=memory")
++    if not here.Gtk.init_check([])[0]:
++        pytest.skip("needs a display")
++    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "ubuntu:GNOME")
++    media = here.settings(here.MEDIA)
++    if not media:
++        pytest.skip("needs GNOME's settings")
++    mine = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/"
++    media.set_strv("custom-keybindings", [mine, here.OWN.format(0)])            # the second one is left from a crash
++    own = here.settings(here.MEDIA + ".custom-keybinding", mine)
++    own.set_string("name", "Mine")
++    own.set_string("binding", "<Control>F11")
++    s = here.Shortcuts()
++    assert media.get_strv("custom-keybindings") == [mine]
++    assert s.taken_by("<Primary>F11") == "Mine" and s.taken_by("Pause") == ""
++    s.put(["Pause", "F10"])
++    assert media.get_strv("custom-keybindings") == [mine, here.OWN.format(0), here.OWN.format(1)]
++    assert s.taken_by("Pause") == ""                                            # our own do not count
++    s.put([])
++    assert media.get_strv("custom-keybindings") == [mine] and own.get_string("binding") == "<Control>F11"
+diff --git a/tests/test_identify.py b/tests/test_identify.py
+index 714b651..87b0e6a 100644
+--- a/tests/test_identify.py
++++ b/tests/test_identify.py
+@@ -79,11 +79,12 @@ def test_the_note_of_full_screen_always_names_a_way_out():
+ 
+ def test_next_vm_goes_round_in_list_order():
+     from virtmenu.screens import after
+-    vms = [(("x", "a"), "running"), (("x", "b"), "shut off"), (("x", "c"), "running"), (("y", "d"), "running"), (("y", "e"), "paused")]
+-    assert after(vms, ("x", "c")) == [("y", "d"), ("x", "a")]                             # to the end, then from the beginning, without itself
+-    assert after(vms, ("x", "a")) == [("x", "c"), ("y", "d")]
+-    assert after(vms, ("My desktop",)) == [("x", "a"), ("x", "c"), ("y", "d")]            # a remote desktop is not one of them
+-    assert after(vms[:2], ("x", "a")) == []
++    stops = [("a", "A", True), ("b", "B", False), ("c", "C", True), ("d", "D", True), ("e", "E", False)]
++    order = lambda now, of=stops: [page for page, _name in after(of, now)]          # noqa: E731
++    assert order("c") == ["d", "a"]                             # to the end, then from the beginning, without itself
++    assert order("a") == ["c", "d"] and order("b") == ["c", "d", "a"]
++    assert order("My desktop") == ["a", "c", "d"]               # a remote desktop is not one of them
++    assert order("a", stops[:2]) == []
+ 
+ 
+ def test_the_helpers_log_is_repeated_only_once():
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index ea9c308..2133c78 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -23,6 +23,7 @@ from .draft import DraftPages  # noqa: E402
+ from .driver_pages import DriverPages  # noqa: E402
+ from .firmware_pages import FirmwarePages  # noqa: E402
+ from .flip import FIXED, Flip  # noqa: E402
++from .here import Here  # noqa: E402
+ from .gpu_pages import GpuPages  # noqa: E402
+ from .host_pages import HostPages  # noqa: E402
+ from .later import LaterPages  # noqa: E402
+@@ -86,7 +87,7 @@ def f11_counts(now, did, seen, left, full):
+     return full or now - left > 1
+ 
+ 
+-class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, Screens):
++class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, Here, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+     def __init__(self):
+@@ -113,6 +114,7 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+         self.connect("key-press-event", self._key)
+         self.connect("key-release-event", self._key_up)
+         self.watch_wheel()
++        self.start_here()
+         self.connect("window-state-event", self.window_changed)
+         full_screen.watch(self)                 # the shared mouse stays here while a VM fills a monitor
+         self.connect("notify::is-active", self.redraw_soon)
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index e63a6d0..5b0f5a3 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -108,7 +108,8 @@ DELETED = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~
+ DEFAULTS = dict(advice=True, advice_on_screen=False, connections=["qemu:///system"], remotes=[], firmware="uefi", screens="both",
+                 cpu="host-passthrough", disk_format="qcow2", interval=2, confirm=True,
+                 scaling="fit", lists_at="far", ai_model="normal", text_size=2, list_chars=40, window=None, display="console", bridge_offered=False,
+-                next_key=None, next_wheel=True)    # the ways to the next VM, see flip.py. None: the Pause key
++                next_key=None, next_wheel=True,     # the ways to the next VM, see flip.py. None: the Pause key
++                next_here=True)                  # whether this computer is a stop on that way, see here.py
+ 
+ 
+ def load_config():
+diff --git a/virtmenu/flip.py b/virtmenu/flip.py
+index 86d66ba..3d87323 100644
+--- a/virtmenu/flip.py
++++ b/virtmenu/flip.py
+@@ -109,6 +109,7 @@ class Flip:
+ 
+     def page_next(self):
+         """The settings for all this."""
++        from . import here                      # here.py needs this file first
+         p = Page("Next VM", "One key or one click goes to the screen of the next running VM, in the window and in full screen, and from the last one to the first "
+                  f"again. {FIXED} always does that, too.")
+         f, c = p.add_row(Form()), self.cfg
+@@ -118,6 +119,8 @@ class Flip:
+         f.check("next_wheel", "Clicking the wheel goes to the next VM", c["next_wheel"], "Turning the wheel scrolls as always. The key works with and without this.")
+         note(f, "next_wheel", "The VMs then don't get this click. There it opens links in a new tab, closes tabs and pastes in Linux. In a game that has locked the "
+              "mouse it stays the game's.")
++        f.check("next_here", f"This computer ({here.computer()}) is one of the stops", c["next_here"], "It comes after the last VM and shows the desktop. Virt Menu gets out of the way for that.")
++        note(f, "next_here", self.way_back_words())
+ 
+         def save():
+             c.update(f.answers())
+@@ -125,12 +128,20 @@ class Flip:
+             self.say(f"Saved. {ways(c)} goes to the next VM" + (", and so does a click with the wheel" if c["next_wheel"] else ""))
+ 
+         def usual():
+-            c.update(next_key=dict(PAUSE), next_wheel=True)
++            c.update(next_key=dict(PAUSE), next_wheel=True, next_here=True)
+             self.save()
+             self.go("next")
+         p.add_row(row(button("Save", save, "suggested-action"), button("Pause and the wheel, as at first", usual)))
+         return p
+ 
++    def way_back_words(self):
++        """What to know about this computer as a stop: how to get back from it, on this desktop."""
++        if not self.shortcuts.media:
++            return "This desktop doesn't let Virt Menu listen for the key there. To come back, click Virt Menu in the dock or the taskbar."
++        taken = [f"{Gtk.accelerator_get_label(*Gtk.accelerator_parse(k))} already does something else on this desktop ({other}), so it stays with that."
++                 for k, other in self.wanted_shortcuts() if other]
++        return " ".join([f"While Virt Menu runs but isn't in front, the key and {FIXED} work on the whole desktop, so other programs don't get them then.", *taken])
++
+ 
+ class RdpWatch:
+     """The same key and click while FreeRDP shows a VM.
+@@ -176,11 +187,13 @@ class RdpWatch:
+                 self.down = what == X.ButtonPress
+         code, before = key_of(app.cfg)["code"] + X_KEYCODES, self.pressed
+         self.pressed = bool(pane.x.query_keymap()[code // 8] >> code % 8 & 1)
+-        # GTK sees the key itself while our own window has the keyboard. Then it must not count twice.
+-        new = self.pressed and not before and pane.has_keyboard() and is_key(app.cfg, code, pane.x.screen().root.query_pointer().mask)
++        # FreeRDP can take the keyboard while the X server still says that it belongs to our own window. GTK then hears nothing of the key. So this
++        # looks whenever Virt Menu is in front. When GTK did see the same press, next_vm() counts it only once.
++        front = app.is_active() or pane.has_keyboard()
++        new = self.pressed and not before and front and is_key(app.cfg, code, pane.x.screen().root.query_pointer().mask)
+         # In full screen, the bar at the top looks for Ctrl+F11 itself, because it has to tell it from F11 alone, see FullScreenTab.check().
+         was, self.fixed = self.fixed, pane.key_down("F11") and (pane.key_down("Control_L") or pane.key_down("Control_R"))
+-        fixed = self.fixed and not was and not app.full and pane.has_keyboard()
++        fixed = self.fixed and not was and not app.full and front
+         if went or new or fixed:
+             app.next_vm("the wheel" if went else "the key" if new else FIXED)
+ 
+diff --git a/virtmenu/full_screen.py b/virtmenu/full_screen.py
+index d244e71..3d8d280 100644
+--- a/virtmenu/full_screen.py
++++ b/virtmenu/full_screen.py
+@@ -21,7 +21,8 @@ def watch(window):
+         # The event about a new state comes before the window knows it itself. A move to another monitor comes as a configure-event without one.
+         state = e.new_window_state if e is not None and e.type == Gdk.EventType.WINDOW_STATE else window.get_window() and window.get_window().get_state()
+         monitors = []
+-        if state and state & Gdk.WindowState.FULLSCREEN:
++        # A window that is out of the way, see here.py, keeps the state of full screen, but fills nothing.
++        if state and state & Gdk.WindowState.FULLSCREEN and not state & Gdk.WindowState.ICONIFIED:
+             area = window.get_display().get_monitor_at_window(window.get_window()).get_geometry()
+             monitors = [[area.width, area.height, area.x, area.y]]
+         if monitors != said[0]:
+diff --git a/virtmenu/here.py b/virtmenu/here.py
+new file mode 100644
+index 0000000..04b28fa
+--- /dev/null
++++ b/virtmenu/here.py
+@@ -0,0 +1,243 @@
++"""This computer as one more stop on the way through the VMs: VM, VM, this computer, and the first VM again.
++
++Its screen is the real desktop and not a picture of it. A picture would show Virt Menu, which shows the picture, and so on without an end. So at this
++computer's turn, Virt Menu's window gets out of the way.
++
++The way back needs the key while Virt Menu is not in front. With Wayland no program sees the keys of another one, so only the desktop can listen for
++it. GNOME takes a shortcut of its own for that, which calls this window over D-Bus. Three rules keep that from being a nuisance:
++- The shortcuts are there only while Virt Menu runs and is not in front. In front it sees the key itself, and with it how long it stays down.
++- A key that already does something on this desktop is left alone, and the page Next VM says so.
++- What a crash left behind is taken away at the next start.
++The wheel is not taken on the desktop: there it belongs to the programs."""
++import os
++import socket
++
++import gi
++
++gi.require_version("Gtk", "3.0")
++from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
++
++from . import flip, identify, share_options  # noqa: E402
++from .debug import log  # noqa: E402
++
++HERE = "here"                                   # stands for this computer among the pages of the other stops
++NAME, PATH = "org.virtmenu.Window", "/org/virtmenu/Window"
++INTERFACE = f"<node><interface name='{NAME}'><method name='Next'/></interface></node>"
++MEDIA = "org.gnome.settings-daemon.plugins.media-keys"
++OWN = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/virtmenu-next-{}/"
++OTHERS = ("org.gnome.desktop.wm.keybindings", "org.gnome.shell.keybindings", "org.gnome.mutter.keybindings", "org.gnome.mutter.wayland.keybindings", MEDIA)
++# busctl is part of systemd and answers in a few milliseconds, where a second Virt Menu would take a second to start. Nothing is started when the
++# window is gone.
++COMMAND = f"busctl --user --auto-start=no call {NAME} {PATH} {NAME} Next"
++LOOK = 400                                      # milliseconds between two looks at whether Virt Menu is in front
++
++
++def computer():
++    """The name of this computer, as its lists and labels have it."""
++    return socket.gethostname().split(".")[0]
++
++
++def accelerator(key):
++    """A key from the settings in GNOME's way of writing it, such as "<Primary>F10". Empty when this keyboard has no name for it."""
++    _ok, keyval, *_rest = Gdk.Keymap.get_for_display(Gdk.Display.get_default()).translate_keyboard_state(key["code"] + flip.X_KEYCODES, 0, 0)
++    mods = 0
++    for role, bit, _c, _w in share_options.MODIFIERS:
++        mods |= int(flip.GTK_MODIFIERS[role]) if key["mods"] & bit else 0
++    return Gtk.accelerator_name(keyval, Gdk.ModifierType(mods)) if keyval else ""
++
++
++def same(a, b):
++    """Whether two ways of writing a shortcut mean the same one. "<Primary>" and "<Control>" do, for example."""
++    a, b = Gtk.accelerator_parse(a), Gtk.accelerator_parse(b)
++    return bool(a.accelerator_key) and tuple(a) == tuple(b)
++
++
++def settings(schema, path=None):
++    """GNOME's settings of this kind, or None on a desktop that does not have them. Asking for a missing one would end the whole program."""
++    source = Gio.SettingsSchemaSource.get_default()
++    if not source or not source.lookup(schema, True):
++        return None
++    return Gio.Settings.new_with_path(schema, path) if path else Gio.Settings.new(schema)
++
++
++class Shortcuts:
++    """The key and Ctrl+F11 as shortcuts of the desktop, while they are needed."""
++
++    def __init__(self):
++        self.there = False
++        # The settings can be there without the desktop that follows them, because other desktops use parts of GNOME.
++        self.media = settings(MEDIA) if "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":") else None
++        self.put([])                            # a crash may have left them
++
++    def own(self, path):
++        return path.startswith(OWN.split("{")[0])
++
++    def taken_by(self, key):
++        """What this shortcut does on the desktop already, in the desktop's own words. Empty when it is free."""
++        for schema in OTHERS:
++            s = settings(schema)
++            for name in s.list_keys() if s else ():
++                value = s.get_value(name)
++                if value.get_type_string() in ("as", "s") and name != "custom-keybindings" and any(same(k, key) for k in (value.unpack() if value.get_type_string() == "as" else [value.unpack()])):
++                    return name.replace("-", " ")
++        for path in self.media.get_strv("custom-keybindings") if self.media else ():
++            s = settings(MEDIA + ".custom-keybinding", path)
++            if not self.own(path) and s and same(s.get_string("binding"), key):
++                return s.get_string("name")
++        return ""
++
++    def put(self, keys):
++        """Have these shortcuts and no others. Each gets a place of its own in GNOME's list, which keeps the person's own ones as they are."""
++        self.there = bool(keys)
++        if not self.media:
++            return
++        old = self.media.get_strv("custom-keybindings")
++        paths = [OWN.format(i) for i in range(len(keys))]
++        for path, key in zip(paths, keys, strict=True):
++            s = settings(MEDIA + ".custom-keybinding", path)
++            s.set_string("name", "Virt Menu: next screen")
++            s.set_string("command", COMMAND)
++            s.set_string("binding", key)
++        new = [p for p in old if not self.own(p)] + paths
++        if new != old:
++            self.media.set_strv("custom-keybindings", new)
++        for path in set(old) - set(new):        # nothing of a shortcut stays behind once it is off the list
++            s = settings(MEDIA + ".custom-keybinding", path)
++            for name in ("name", "command", "binding"):
++                s.reset(name)
++        Gio.Settings.sync()                     # or the end of the program could come before it is written
++
++
++class Here:
++    """The part of the main window that goes to this computer's screen and comes back from it."""
++    shortcuts = bus_name = None
++
++    def start_here(self):
++        """Listen for the shortcut's call, and put it on the desktop whenever Virt Menu is not in front."""
++        self.shortcuts = Shortcuts()
++
++        def called(_bus, _who, _path, _interface, _method, _args, answer):
++            answer.return_value(None)
++            GLib.idle_add(lambda: self.from_desktop() and False)
++
++        def got(bus, _name):
++            bus.register_object(PATH, Gio.DBusNodeInfo.new_for_xml(INTERFACE).interfaces[0], called, None, None)
++        # A second Virt Menu does not get the name, and the shortcut then goes on calling the first one.
++        self.bus_name = Gio.bus_own_name(Gio.BusType.SESSION, NAME, Gio.BusNameOwnerFlags.DO_NOT_QUEUE, got, None, None)
++        self.looking = GLib.timeout_add(LOOK, self.look_front)
++        self.connect("destroy", self.stop_here)
++
++    def stop_here(self, *_):
++        """The window closes. No look may follow, or it would find Virt Menu not in front and put the shortcuts back for good."""
++        GLib.source_remove(self.looking)
++        self.closed = True
++        self.shortcuts.put([])
++        Gio.bus_unown_name(self.bus_name)
++
++    def in_front(self):
++        """Whether the keys come to Virt Menu now: to one of its windows, or to FreeRDP inside of it."""
++        if any(w.is_active() for w in Gtk.Window.list_toplevels()):
++            return True
++        pane = self.visible_view().pane if self.showing_screen() else None
++        try:
++            return bool(getattr(pane, "x", None) and pane.has_keyboard())
++        except Exception:                       # the session of Remote Desktop is just closing
++            return False
++
++    def wanted_shortcuts(self):
++        """[(shortcut, what it does on this desktop already)] for the ways back."""
++        keys = [accelerator(flip.key_of(self.cfg)), "<Primary>F11", "<Primary><Super>F11"]
++        return [(k, self.shortcuts.taken_by(k)) for i, k in enumerate(keys) if k and not any(same(k, other) for other in keys[:i])]
++
++    def look_front(self):
++        """Virt Menu came to the front or left it: take the shortcuts off the desktop, or put them there."""
++        if self.closed:                         # to_desktop() asks for a look of its own, which can come late
++            return False
++        try:
++            want = self.cfg["next_here"] and not self.in_front()
++            if want != self.shortcuts.there:
++                self.shortcuts.put([k for k, other in self.wanted_shortcuts() if not other] if want else [])
++        except Exception:                       # the next look can work. GLib would end the timer
++            if not self.look_failed:
++                log.exception("The shortcuts for the way back from the desktop")
++            self.look_failed = True
++        return True
++
++    look_failed = closed = False
++
++    def stops(self):
++        """Every stop on the way of Next VM, in its order: [(page that shows its screen, name, whether it is on)]. The VMs come first, as in the lists, then
++        this computer, then what extra_stops() has. One that is off is passed by, but it keeps its place, so that the way can begin at its page."""
++        vms = [(f"screen|{uri}|{v['uuid']}", v["name"], v["state"] == "running") for uri in self.hosts if isinstance(self.data.get(uri), dict) for v in self.data[uri]["vms"]]
++        return [*vms, *([(HERE, computer(), True)] if self.cfg["next_here"] else []), *self.extra_stops()]
++
++    def extra_stops(self):
++        """Stops of other kinds, in the same form. go() has to open their pages, and the page has to be a ScreenView with the same node."""
++        return []
++
++    def stop_of(self, node):
++        """The stop that a page or a display belongs to. Everything of a VM counts as its screen, whatever kind of page or display it is."""
++        vm = node.split("|")[1:3]
++        return "|".join(["screen", *vm]) if len(vm) == 2 and self.vm(*vm) else node
++
++    def to_desktop(self):
++        """This computer's turn. The window goes out of the way with everything that belongs to it, and stays in full screen if it was."""
++        log.info("Next is this computer")
++        area = self.get_display().get_monitor_at_window(self.get_window()).get_geometry()
++        if self.full:
++            self.full.away()                    # the bar is a window of its own, and would stay
++        self.iconify()
++        self.look_front()
++        GLib.timeout_add(LOOK // 2, lambda: self.look_front() and False)     # the desktop needs a moment to take the keyboard away from here
++        ways = [k for k, other in self.wanted_shortcuts() if not other] if self.shortcuts.media else []
++        way = f"{flip.ways(self.cfg)}: next VM" if ways and same(ways[0], accelerator(flip.key_of(self.cfg))) else f"{flip.FIXED}: next VM" if ways else "Virt Menu is in the dock"
++        self.unlabel()
++        self.labels = [identify.Label(self, computer(), ["This computer", way], lambda: (area.x, area.y, area.width, area.height))]
++        self.labels_clock = GLib.timeout_add(2500, self.desktop_label_over)
++
++    def desktop_label_over(self):
++        self.labels_clock = None
++        self.unlabel()
++        return False
++
++    def from_desktop(self):
++        """The shortcut was pressed on the desktop: on to the first VM, and the window comes back."""
++        if self.in_front():                     # it came to the front in the same moment
++            self.next_vm("the desktop's shortcut")
++        else:
++            self.next_vm("the desktop's shortcut", HERE)
++
++    def close_overview(self):
++        """Close GNOME's overview, if it is open. Other desktops have nobody by this name, and then nothing happens: the answer is not waited for, so that
++        a desktop that is slow or missing cannot hold up the window."""
++        try:
++            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
++            bus.call("org.gnome.Shell", "/org/gnome/Shell", "org.freedesktop.DBus.Properties", "Set",
++                     GLib.Variant("(ssv)", ("org.gnome.Shell", "OverviewActive", GLib.Variant("b", False))),
++                     None, Gio.DBusCallFlags.NO_AUTO_START, 1000, None, None)
++        except GLib.Error as why:               # no session bus at all
++            log.info("The desktop's overview could not be closed: %s", why)
++
++    def come_back(self, tries=6):
++        """Bring the window to the front. GNOME gives the keyboard only to a window that can say that the person asked for it after they last did
++        something elsewhere, so it needs the time of right now.
++
++        While GNOME shows its overview (the Super key, or the pointer in the top left corner), it leaves every window where it is, so the overview is
++        closed first. That takes a moment, so this looks again a little later. tries: how often it still may, so that a desktop that refuses is not
++        asked for ever."""
++        self.close_overview()
++        gdk = self.get_window()
++        self.deiconify()
++        try:
++            gi.require_version("GdkX11", "3.0")
++            from gi.repository import GdkX11
++            self.present_with_time(GdkX11.x11_get_server_time(gdk))
++        except (ImportError, ValueError, TypeError):    # not a window of the X server
++            self.present()
++
++        def there():
++            if not self.closed and tries and (self.get_window().get_state() & Gdk.WindowState.ICONIFIED or not self.in_front()):
++                log.info("The window did not come back from the desktop, so it is asked again")
++                self.come_back(tries - 1)
++            return False
++        GLib.timeout_add(250, there)
+diff --git a/virtmenu/look.py b/virtmenu/look.py
+index 282747f..7038adb 100644
+--- a/virtmenu/look.py
++++ b/virtmenu/look.py
+@@ -284,7 +284,7 @@ class Look:
+         def later():
+             self.place_timer = 0
+             w = self.get_window()
+-            if not w or not self.settled or w.get_state() & Gdk.WindowState.FULLSCREEN:
++            if not w or not self.settled or w.get_state() & (Gdk.WindowState.FULLSCREEN | Gdk.WindowState.ICONIFIED):
+                 return False
+             m = self.get_display().get_monitor_at_window(w)
+             large = bool(w.get_state() & Gdk.WindowState.MAXIMIZED)
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 983658c..be98e9b 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -9,6 +9,7 @@ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+ 
+ from . import card_vnc, core, debug, displays, flip, gpu, keep_secret, rdp_inside
+ from .displays import Pane
++from .here import HERE
+ from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
+ from .usb_panel import UsbPanel
+ from .ui import Form, Page, button, label, menu_button, row
+@@ -573,12 +574,12 @@ class VmDesk(Gtk.Box):
+             old.destroy()
+ 
+ 
+-def after(vms, now):
+-    """The other running VMs in the order to go through them: from the one after this one to the end of the list, and then from its beginning.
+-    vms: [((connection, uuid), state)] as the lists have them. now: the VM on the screen, or something that is no VM, such as a remote desktop."""
+-    names = [name for name, _state in vms]
+-    i = names.index(now) + 1 if now in names else 0
+-    return [name for name, state in vms[i:] + vms[:i] if state == "running" and name != now]
++def after(stops, now):
++    """The other stops that are on, in the order to go through them: from the one after this one to the end of the list, and then from its beginning.
++    stops: see Here.stops(). now: the page of the stop that shows, or of something that is no stop, such as a remote desktop. Gives [(page, name)]."""
++    pages = [page for page, _name, _on in stops]
++    i = pages.index(now) + 1 if now in pages else 0
++    return [(page, name) for page, name, on in stops[i:] + stops[:i] if on and page != now]
+ 
+ 
+ def way_out(locked, old_helper):
+@@ -1082,9 +1083,10 @@ class Screens:
+ 
+     flipped = -10.0                             # when next_vm() was last asked for
+ 
+-    def next_vm(self, asked="the button"):
++    def next_vm(self, asked="the button", at=None):
+         """Put the next running VM on the screen, in the order of the lists and from the last one to the first again. Full screen stays full screen, and
+         the window stays a window. asked: what the person used, for the log.
++        at: where the way goes on from, when that is not the screen that shows. This computer is one of the stops, too, see here.py.
+ 
+         Not every running VM has a display that can open by itself: SPICE and VNC may be off, or Remote Desktop waits for a password. Such a VM
+         has only a page to show. In full screen there is no room for a page, and in the window a click with the wheel leads on only from a screen. So
+@@ -1096,44 +1098,51 @@ class Screens:
+         self.flipped = now
+         old, here = self.full.view if self.full else self.visible_view(), self.current
+         old = old if isinstance(old, ScreenView) else None      # in the window, a page can be open. The way then starts from the VM that it is about
+-        at = tuple((old.node if old else here).split("|")[1:3])
+-        debug.log.info("Next VM, asked for by %s, from %s", asked, here)
+-        vms = [((uri, v["uuid"]), v["state"]) for uri in self.hosts if isinstance(self.data.get(uri), dict) for v in self.data[uri]["vms"]]
++        at, back = at or self.stop_of(old.node if old else here), at == HERE
++        debug.log.info("Next VM, asked for by %s, from %s", asked, at)
++        stops = self.stops()
+         if old and getattr(old.pane, "locked", False):
+             old.pane.lock(False)                # or the mouse would stay with the VM that is no longer shown
+         self.unlabel()
+         passed = []
+-        for uri, uuid in after(vms, at):
+-            self.go(f"{'own' if self.inside else 'screen'}|{uri}|{uuid}")       # own: the menu shows one VM alone, and then this one
++        for page, name in after(stops, at):
++            if page == HERE:
++                if passed:
++                    self.go(here)               # so that the window shows this again when the person brings it back by hand
++                self.to_desktop()
++                return
++            self.go(page.replace("screen|", "own|", 1) if self.inside else page)        # own: the menu shows one VM alone, and then this one
+             view = self.visible_view()
+-            if isinstance(view, ScreenView) and view is not old:
++            if isinstance(view, ScreenView) and (back or view is not old):      # from the desktop, the VM that the window still shows can be the next one
+                 break
+-            passed.append(self.vm(uri, uuid)["name"])
++            passed.append(name)
+         else:
+             if passed:
+                 self.go(here)                   # back to where the person was
+-            view = old if passed else None
+-        self.after_flip(view, old, vms, passed)
+-
+-    def after_flip(self, view, old, vms, passed):
+-        """The second half of next_vm(). view: what shows now, None when nothing was tried. passed: the names of the VMs that were passed over."""
++            view = old if passed and not back else None
++        if back:
++            self.come_back()
++        self.after_flip(view, old, stops, passed, back)
++
++    def after_flip(self, view, old, stops, passed, back):
++        """The second half of next_vm(). view: what shows now, None when nothing was tried. passed: the names of the VMs that were passed over.
++        back: whether the way began on the desktop, so that the same VM as before is a new one, too."""
+         skipped = [f"No screen to show: {', '.join(passed)}"] if passed else []
+         if not self.full:                       # the window shows which VM it is, so one line below is enough
+-            none = view is None or view is old
+-            self.say(". ".join((["No other VM to show"] if none else [f"Now on the screen: {self.vm(*view.node.split('|')[1:3])['name']}"]) + skipped))
++            none = view is None or view is old and not back
++            self.say(". ".join((["No other VM to show"] if none else [f"Now on the screen: {view.title}"]) + skipped))
+             if not none and view.pane:
+                 view.pane.grab()                # the keys go to the VM that shows, as after a click on it
+             return
+-        if view is None or view is old:
++        if view is None or view is old and not back:
+             if view:
+                 self.dress_full(view)
+             self.show_note(old, ["No other VM to show"] + (skipped or ["Only VMs that are running take part"]))
+             return
+         self.full.follow(view)                  # the same bar, so that Next VM stays under the pointer
+         self.dress_full(view)
+-        on = [name for name, state in vms if state == "running"]
+-        name = tuple(view.node.split("|")[1:3])
+-        lines = [f"VM {on.index(name) + 1} of {len(on)}", f"{flip.ways(self.cfg)}: next VM", "F11: back to the window", *skipped]
++        on = [page for page, _name, on in stops if on]
++        lines = [f"{on.index(self.stop_of(view.node)) + 1} of {len(on)}", f"{flip.ways(self.cfg)}: next VM", "F11: back to the window", *skipped]
+         # Its display may only now be opening, and needs a moment before a label can lie on it.
+         GLib.timeout_add(400, lambda: self.full and self.full.view is view and self.show_note(view, lines) and False)
+ 

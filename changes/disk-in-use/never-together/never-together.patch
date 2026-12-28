@@ -1,0 +1,1724 @@
+diff -ruN a/README.md b/README.md
+--- a/README.md	2026-12-27 23:44:51.147465014 +0000
++++ b/README.md	2026-12-27 23:55:18.646129133 +0000
+@@ -309,14 +309,17 @@
+ - **While a backup runs**, its disks can be read, but not changed, through a port that only this computer reaches. As with the VMs' VNC, there is no password, so another person who is signed in on this computer could read them in that time.
+ - **Without Virt Menu:** each disk is an ordinary qcow2 image, and `vm.xml` is libvirt's definition. In a terminal: `virtmenu-backup help`.
+ 
+-## One disk in two VMs
++## One disk or card in two VMs
+ 
+-Two VMs can have the same hard disk, for example one installation that you start with one graphics card or with another. They take turns: only one can be on at a time.
++Several VMs can have the same disk, drive, graphics card or USB device in their settings, for example one installation that you start with one card or with another. They take turns.
++**Two VMs that have something in common never run at the same time.** That would destroy the files on a disk, so there is no way around it, also not for a disk that is marked as shareable.
+ 
+-- **When you start one while the other is on**, Virt Menu names that VM and the disk before it starts anything. You can shut the other one down and start this one, give this one a copy of the disk,
+-  or start it anyway. For an image file, QEMU then refuses. **For a real drive, such as an SSD that you passed to a VM as a disk, nothing refuses.** Both VMs write to it, and that destroys the files on it.
+-- It also asks when the other VM is saved, or is off and its disk builds on this one, because both would be damaged without a word.
+-- If the disk is held by something that is no VM in the list, it names the program. **Find out which program…** needs your password.
++- **When you start the second one**, Virt Menu names the first one and what both have. You can shut the first one down and start this one, give this one a copy of the disk, or start it without a USB device or card.
++- **The same goes for a drive that this computer itself is using**: mounted, as swap, or in an open RAID, LVM or encrypted volume. If only folders of yours are on it, **Unmount it and start** frees it.
++- **It counts for every start**: also with the computer, from virsh and virt-manager, and when a saved VM or a snapshot goes on. libvirt asks Virt Menu's hook each time. Plugging a disk or device into a VM
++  that runs is refused in Virt Menu, too. The one gap: if you plug a real drive in with **virsh attach-disk** or virt-manager, libvirt asks nobody.
++- What nobody writes to can be in several VMs at once, such as a CD, a disk that is read only in all of them, or a common base image.
++- Virt Menu asks, but leaves it to you, when the other VM is saved, or is off and its disk builds on this one. Both could be damaged later.
+ - **Disks**, in the hardware of a VM, says at each hard disk whether another VM uses it, too. **Give this VM a copy…** makes a full copy, which this VM uses from then on. Both can then be on at once. If their
+   network cards had the same address, this VM gets a new one. Snapshots stay with the old file.
+ 
+diff -ruN a/tests/test_card_held.py b/tests/test_card_held.py
+--- a/tests/test_card_held.py	2026-12-25 14:41:20.000000000 +0000
++++ b/tests/test_card_held.py	2026-12-27 23:58:44.649187909 +0000
+@@ -77,6 +77,7 @@
+     def start():
+         raise core.libvirt.libvirtError("x")
+     h = host({})
++    h.refuse_shared = lambda *_: None          # tested in test_disk_use.py
+     h.held = lambda e, uuid: core.CardHeld("words", [CARD]) if uuid else None
+     with pytest.raises(core.CardHeld, match="words"):
+         h.begin(start, UUID)
+@@ -109,7 +110,8 @@
+         gpu.let_go(["../x"])
+ 
+ 
+-def test_starting_once_without_the_card():
++def test_starting_once_without_the_card(monkeypatch):
++    monkeypatch.setattr(core.Host, "refuse_shared", lambda *_: None)          # tested in test_disk_use.py
+     h = host({}, vm_xml(CARD, SOUND, OTHER, more="<video><model type='none'/></video>"))
+     h.start_once(UUID, 0, [CARD])
+     d = h.made[0].find("devices")
+diff -ruN a/tests/test_disk_use.py b/tests/test_disk_use.py
+--- a/tests/test_disk_use.py	2026-12-27 23:41:20.494067952 +0000
++++ b/tests/test_disk_use.py	2026-12-28 00:04:31.110654319 +0000
+@@ -23,8 +23,11 @@
+ 
+ class Dom:
+     def __init__(self, name, *disks, state="off", nics=""):
++        """nics: any other hardware, too."""
+         self.name, self.UUIDString, self.isActive = lambda: name, lambda: "id-" + name, lambda: state == "runs"
+         self.hasManagedSaveImage, self.snapshotNum = lambda _f: state == "saved", lambda _f: 0
++        self.managedSaveGetXMLDesc = lambda _f: self.XMLDesc(0)
++        self.metadata = lambda *_: ""
+         self.XMLDesc = lambda _f: f"<domain><name>{name}</name><devices>{''.join(disks)}{nics}</devices></domain>"
+ 
+ 
+@@ -42,7 +45,7 @@
+ 
+ 
+ def look(*doms, **kw):
+-    return [(u.how, u.name, u.what, u.stops) for u in disk_use.look(host(*doms, **kw), doms[0].UUIDString())]
++    return [(u.how, u.name, u.what) for u in disk_use.look(host(*doms, **kw), doms[0].UUIDString())]
+ 
+ 
+ @pytest.fixture
+@@ -52,7 +55,7 @@
+ 
+ 
+ def test_the_same_hard_disk_in_a_vm_that_runs(img):
+-    assert look(Dom("amdgpu", disk(img)), Dom("nvidia", disk(img), state="runs"), Dom("other", disk(img + "2"), state="runs")) == [("runs", "nvidia", "hard disk", True)]
++    assert look(Dom("amdgpu", disk(img)), Dom("nvidia", disk(img), state="runs"), Dom("other", disk(img + "2"), state="runs")) == [("runs", "nvidia", "hard disk")]
+     # off, they take turns, and nobody is asked anything
+     assert look(Dom("amdgpu", disk(img)), Dom("nvidia", disk(img))) == []
+ 
+@@ -67,18 +70,18 @@
+ def test_a_cd_in_two_vms_is_fine_and_a_floppy_is_not(img):
+     ro = "<readonly/>"
+     assert look(Dom("a", disk(img, ro, "cdrom")), Dom("b", disk(img, ro, "cdrom"), state="runs")) == []
+-    assert look(Dom("a", disk(img, "", "floppy")), Dom("b", disk(img, "", "floppy"), state="runs")) == [("runs", "b", "floppy disk", True)]
++    assert look(Dom("a", disk(img, "", "floppy")), Dom("b", disk(img, "", "floppy"), state="runs")) == [("runs", "b", "floppy disk")]
+ 
+ 
+ def test_one_builds_on_the_disk_of_the_other(img):
+     top = img + ".top"
+     # seen in the running VM's definition, and in both directions
+-    assert look(Dom("a", disk(img)), Dom("b", disk(top, under(img)), state="runs")) == [("runs", "b", "hard disk", True)]
+-    assert look(Dom("a", disk(top)), Dom("b", disk(img), state="runs"), volumes={top: img}) == [("runs", "b", "base image", True)]
++    assert look(Dom("a", disk(img)), Dom("b", disk(top, under(img)), state="runs")) == [("runs", "b", "hard disk")]
++    assert look(Dom("a", disk(top)), Dom("b", disk(img), state="runs"), volumes={top: img}) == [("runs", "b", "base image")]
+     # both build on one image and only read it
+     assert look(Dom("a", disk(top)), Dom("b", disk(img + ".2", under(img)), state="runs"), volumes={top: img}) == []
+     # off: nothing but this question would protect b
+-    assert look(Dom("a", disk(img)), Dom("b", disk(top)), volumes={top: img}) == [("based", "b", "hard disk", False)]
++    assert look(Dom("a", disk(img)), Dom("b", disk(top)), volumes={top: img}) == [("based", "b", "hard disk")]
+ 
+ 
+ def test_images_that_name_each_other_come_to_an_end():
+@@ -86,24 +89,178 @@
+ 
+ 
+ def test_a_saved_vm_would_go_on_with_another_disk(img):
+-    assert look(Dom("a", disk(img)), Dom("b", disk(img), state="saved")) == [("saved", "b", "hard disk", False)]
++    assert look(Dom("a", disk(img)), Dom("b", disk(img), state="saved")) == [("saved", "b", "hard disk")]
+ 
+ 
+-def test_what_nothing_else_protects(img):
++def test_no_mark_and_no_kind_of_disk_is_an_exception(img):
++    """A boot drive was lost this way. There must be no way around the refusal, also not for disks that are marked as shareable."""
+     drive, share = "/dev/null-drive", "<shareable/>"
+-    assert look(Dom("a", disk(drive, kind="block")), Dom("b", disk(drive, kind="block"), state="runs")) == [("runs", "b", "hard disk", False)]
+-    assert look(Dom("a", disk(img, share)), Dom("b", disk(img, share), state="runs")) == [("runs", "b", "hard disk", False)]
+-    assert look(Dom("a", disk(img, share)), Dom("b", disk(img), state="runs")) == [("runs", "b", "hard disk", True)]
++    assert look(Dom("a", disk(drive, kind="block")), Dom("b", disk(drive, kind="block"), state="runs")) == [("runs", "b", "hard disk")]
++    assert look(Dom("a", disk(img, share)), Dom("b", disk(img, share), state="runs")) == [("runs", "b", "hard disk")]
+ 
+ 
+-def test_a_partition_is_in_the_way_of_its_drive(monkeypatch):
+-    monkeypatch.setattr(disk_use, "key", lambda p: ("drive", {"/dev/sda": os.makedev(8, 0), "/dev/sda1": os.makedev(8, 1), "/dev/sda2": os.makedev(8, 2)}[p]))
+-    monkeypatch.setattr(disk_use.os.path, "realpath", lambda p: {"8:0": "/sys/b/sda", "8:1": "/sys/b/sda/sda1", "8:2": "/sys/b/sda/sda2"}[p.rsplit("/", 1)[1]])
+-    monkeypatch.setattr(disk_use.os.path, "exists", lambda p: p.endswith(("sda1/partition", "sda2/partition")))
+-    assert disk_use.same(disk_use.keys("/dev/sda1"), disk_use.keys("/dev/sda"))
+-    # Two partitions of one drive must not count as the same
+-    a, b = ({"path": p, "writes": True, "shared": False, "drive": True, "bases": [], "what": "hard disk"} for p in ("/dev/sda1", "/dev/sda2"))
+-    assert disk_use.clash("/dev/sda1", "hard disk", True, a, "b", "id", "runs", [b], True) is None
++@pytest.fixture
++def pc(tmp_path, monkeypatch):
++    """A computer in a folder: sda with two partitions, an LVM volume dm-0 on sda2, the USB drive sdb, a USB mouse twice, and two cards in one IOMMU group."""
++    def put(path, text=""):
++        f = tmp_path / path
++        f.parent.mkdir(parents=True, exist_ok=True)
++        f.write_text(text)
++
++    def link(path, to):
++        f = tmp_path / path
++        f.parent.mkdir(parents=True, exist_ok=True)
++        f.symlink_to(tmp_path / to)
++    ata, usb = "sys/devices/pci0000:00/0000:00:17.0/ata1/block/sda", "sys/devices/pci0000:00/0000:00:14.0/usb1"
++    places = {"sda": (8, 0, ata), "sda1": (8, 1, ata + "/sda1"), "sda2": (8, 2, ata + "/sda2"), "sdb": (8, 16, usb + "/1-3/1-3:1.0/host6/block/sdb"), "dm-0": (252, 0, "sys/devices/virtual/block/dm-0")}
++    for name, (major, minor, at) in places.items():
++        put(f"{at}/dev", f"{major}:{minor}\n")
++        link(f"{at}/subsystem", "sys/class/block-real/block")
++        link(f"sys/dev/block/{major}:{minor}", at)
++        link(f"sys/class/block/{name}", at)
++    (tmp_path / "sys/class/block-real/block").mkdir(parents=True)
++    for part in ("sda1", "sda2"):
++        put(f"{ata}/{part}/partition", "1")
++    for d in (ata, places["sdb"][2]):
++        put(d + "/device/x")
++    link("sys/devices/virtual/block/dm-0/slaves/sda2", ata + "/sda2")
++    link(ata + "/sda2/holders/dm-0", "sys/devices/virtual/block/dm-0")
++    for port, dev, model in (("1-3", 5, "0781"), ("1-4", 6, "046d"), ("1-5", 7, "046d")):
++        for k, v in dict(busnum="1", devnum=str(dev), idVendor=model, idProduct="0001").items():
++            put(f"{usb}/{port}/{k}", v)
++        link(f"sys/bus/usb/devices/{port}", f"{usb}/{port}")
++    (tmp_path / "sys/kernel/iommu_groups/12").mkdir(parents=True)
++    for a in ("0000:01:00.0", "0000:01:00.1"):
++        link(f"sys/bus/pci/devices/{a}/iommu_group", "sys/kernel/iommu_groups/12")
++    monkeypatch.setattr(gpu, "ROOT", str(tmp_path))
++    real, known = disk_use.key, {"/dev/" + n: ("drive", os.makedev(*x[:2])) for n, x in places.items()}
++    monkeypatch.setattr(disk_use, "key", lambda p: known.get(p) or real(p))
++    monkeypatch.setattr(disk_use, "ubuntus", lambda *_: [])
++    return tmp_path
++
++
++def drive(name):
++    return disk("/dev/" + name, kind="block")
++
++
++def pci(slot, function=0):
++    return f"<hostdev type='pci'><source><address domain='0x0000' bus='0x{slot[:2]}' slot='0x{slot[3:]}' function='0x{function}'/></source></hostdev>"
++
++
++def usb_dev(vendor, dev=0):
++    at = f"<address bus='1' device='{dev}'/>" if dev else ""
++    return f"<hostdev type='usb'><source><vendor id='0x{vendor}'/><product id='0x0001'/>{at}</source></hostdev>"
++
++
++@pytest.mark.parametrize("mine, theirs, clash", [
++    (drive("sda"), drive("sda"), True), (drive("sda1"), drive("sda"), True), (drive("sda"), drive("sda1"), True), (drive("sda1"), drive("sda2"), False),
++    (drive("dm-0"), drive("sda"), True), (drive("sda2"), drive("dm-0"), True), (drive("dm-0"), drive("sda1"), False), (drive("sda"), drive("sdb"), False),
++    # one VM has the drive, the other one what it hangs on
++    (drive("sda1"), pci("00:17"), True), (pci("00:17"), drive("sda1"), True), (pci("00:17"), drive("sdb"), False),
++    (drive("sdb"), usb_dev("0781", 5), True), (usb_dev("0781"), drive("sdb"), True), (usb_dev("0781"), pci("00:14"), True), (pci("00:14"), usb_dev("0781", 5), True),
++    (pci("01:00"), pci("01:00"), True), (pci("01:00"), pci("01:00", 1), True), (pci("01:00"), pci("02:00"), False),       # the group goes to a VM together
++    (usb_dev("0781"), usb_dev("0781", 5), True), (usb_dev("0781"), usb_dev("046d", 6), False),
++    (usb_dev("046d"), usb_dev("046d", 6), False), (usb_dev("046d"), usb_dev("046d", 6) + usb_dev("046d", 7), True),     # two equal mice: one is left, or none
++    (usb_dev("9999"), usb_dev("9999"), False)])                                                                         # it isn't plugged in
++def test_what_two_running_vms_can_not_share(pc, mine, theirs, clash):
++    assert bool(look(Dom("a", nics=mine), Dom("b", nics=theirs, state="runs"))) is clash
++    assert not look(Dom("a", nics=mine), Dom("b", nics=theirs))         # off, both may have it in their settings
++
++
++def test_a_drive_that_this_computer_uses(tmp_path, monkeypatch):
++    from virtmenu import usb
++    says = dict(names=["sda", "sda1"], mounted=[], deep=False, swap=False)
++    monkeypatch.setattr(usb, "drives_in", lambda *_: says)
++    run = lambda: [(u.how, disk_use.can_unmount(u)) for u in disk_use.look(host(Dom("a", drive("sda"))), "id-a")]
++    assert run() == []
++    says["mounted"] = [("sda1", "/media/me/Data")]
++    assert run() == [("host", True)]
++    says["mounted"] = [("sda1", "/")]
++    assert run() == [("host", False)]
++    says.update(mounted=[], swap=True, deep=True)
++    assert run() == [("host", False)]
++    title, text = disk_use.words("A", disk_use.look(host(Dom("a", drive("sda"))), "id-a"))
++    assert "can't start while Ubuntu uses its drive" in title and "as swap" in text and "destroy" in text
++    # A volume that is only open is no use of the drive. The hook closes it, and refuses when it can't be closed
++    says.update(swap=False)
++    assert run() == []
++    held = [True]
++    monkeypatch.setattr(disk_use, "claimed", lambda _p: held[0])
++    monkeypatch.setattr(disk_use, "close_idle", lambda _n: None)
++    assert [u.how for u in disk_use.ubuntus("/dev/sda", "hard disk", True)] == ["host"]
++    monkeypatch.setattr(disk_use, "close_idle", lambda _n: held.__setitem__(0, False))
++    assert disk_use.ubuntus("/dev/sda", "hard disk", True) == []
++
++
++def test_idle_volumes_are_closed_from_the_top(tmp_path, monkeypatch):
++    monkeypatch.setattr(gpu, "ROOT", str(tmp_path))
++    block = tmp_path / "sys/class/block"
++    for p in ("sda/sda1", "sda1/holders/dm-0", "dm-0/holders/dm-1", "dm-1/holders", "dm-0/dm", "dm-1/dm"):
++        (block / p).mkdir(parents=True)
++    (block / "sda/sda1/partition").touch()
++    (block / "dm-0/dm/name").write_text("pve-pool\n")
++    (block / "dm-1/dm/name").write_text("pve-root\n")
++    ran = []
++    monkeypatch.setattr(gpu, "run", lambda *c: ran.append(c) or (0, ""))
++    monkeypatch.setattr(gpu, "log", lambda _t: None)
++    disk_use.close_idle("sda")
++    assert ran == [("dmsetup", "remove", "pve-root"), ("dmsetup", "remove", "pve-pool")]
++
++
++def test_the_hook_refuses_what_has_something_in_common(tmp_path, monkeypatch, img):
++    monkeypatch.setattr(gpu, "ROOT", str(tmp_path))
++    monkeypatch.setattr(gpu, "load_plans", dict)
++    alive = []
++    monkeypatch.setattr(gpu, "qemu_processes", lambda: [(1, u, "", set()) for u in alive])
++    dom = lambda name, path: ET.fromstring(f"<domain><name>{name}</name><uuid>id-{name}</uuid><devices>{disk(path)}<graphics type='vnc' passwd='secret'/></devices></domain>")
++    disk_use.gate(dom("a", img))
++    note = tmp_path / "run/virtmenu-starts/id-a.json"
++    assert "secret" not in note.read_text() and note.stat().st_mode & 0o777 == 0o600
++    # a is still on its way: no QEMU, no list, only its note
++    with pytest.raises(gpu.GpuError, match="a is running and has b's hard disk, studio.qcow2"):
++        disk_use.gate(dom("b", img))
++    disk_use.gate(dom("c", img + "2"))
++    disk_use.gate(dom("a", img))                # its own note does not keep it from starting
++    # A note that a crash left counts for nothing
++    note.write_text(note.read_text().replace(f'"pid": {os.getpid()}', '"pid": 999999999'))
++    os.utime(note, (1, 1))
++    disk_use.gate(dom("b", img))
++    disk_use.passed("id-b", off=True)
++    # what libvirt writes about a VM that runs counts more than the note: it got the disk while it ran
++    alive.append("id-c")
++    (tmp_path / "run/libvirt/qemu").mkdir(parents=True)
++    (tmp_path / "run/libvirt/qemu/c.xml").write_text("<domstatus state='running'>" + ET.tostring(dom("c", img), encoding="unicode") + "</domstatus>")
++    with pytest.raises(gpu.GpuError, match="c is running"):
++        disk_use.gate(dom("b", img))
++    alive.clear()
++    disk_use.passed("id-c", off=True)
++    disk_use.gate(dom("b", img))
++
++
++def test_the_hook_ends_before_anything_changes(monkeypatch):
++    done = []
++
++    def no(_root):
++        raise gpu.GpuError("no")
++    monkeypatch.setattr(disk_use, "gate", no)
++    monkeypatch.setattr(gpu, "hand_over", lambda *_: done.append(1))
++    with pytest.raises(gpu.GpuError):
++        gpu.hook(["a", "prepare", "begin", "-"], "<domain><uuid>x</uuid></domain>")
++    assert not done
++
++
++def test_every_start_and_plug_in_asks(img):
++    h = host(Dom("a", disk(img)), Dom("b", disk(img), state="runs"), Dom("c", state="runs"))
++    started = []
++    with pytest.raises(core.DiskHeld):
++        h.begin(lambda: started.append(1), "id-a")
++    assert not started
++    h.begin(lambda: started.append(1), "id-a", ET.fromstring("<domain><devices/></domain>"))       # without what is in common
++    assert started
++    with pytest.raises(core.DiskHeld):
++        h.refuse_plugging("id-c", disk(img))
++    h.refuse_plugging("id-c", disk(img + "2"))
++    h.refuse_plugging("id-a", disk(img))        # off: it only comes into the settings
+ 
+ 
+ def test_the_backup_helper_is_no_vm_of_the_person(img):
+@@ -133,7 +290,7 @@
+     p = subprocess.Popen([sys.executable, "-c", "import sys; f = open(sys.argv[1]); print(1, flush=True); input()", img], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+     try:
+         p.stdout.readline()
+-        assert [pid for pid, _n in disk_use.programs(img)] == [p.pid]
++        assert [pid for pid, _n, _vm in disk_use.programs(img)] == [p.pid]
+     finally:
+         p.communicate(b"\n")
+     # without the right to see open files, the command lines tell
+@@ -141,13 +298,13 @@
+                       ("8", ["/usr/bin/qemu-img", "convert", img + ".bak", "x"]), ("9", ["vi", img])):
+         (tmp_path / "proc" / pid).mkdir(parents=True)
+         (tmp_path / "proc" / pid / "cmdline").write_text("\0".join(args))
+-    assert disk_use.programs(img, str(tmp_path / "proc")) == [(7, "the VM old (process 7)")]
++    assert disk_use.programs(img, str(tmp_path / "proc")) == [(7, "the VM old (process 7)", True)]
+ 
+ 
+ def test_begin_names_the_vm_that_has_the_disk(img):
+     h = host(Dom("amdgpu", disk(img)), Dom("nvidia", disk(img), state="runs"))
+     e = h.disk_held(QEMU % img, "id-amdgpu")
+-    assert isinstance(e, core.DiskHeld) and "nvidia is running and uses amdgpu's hard disk, studio.qcow2." in str(e) and img in str(e)
++    assert isinstance(e, core.DiskHeld) and "nvidia is running and has amdgpu's hard disk, studio.qcow2." in str(e) and e.uses[0].path == img
+     assert h.disk_held("some other error", "id-amdgpu") is None
+     # nobody to be seen: it still says which disk it is
+     e = host(Dom("amdgpu", disk(img))).disk_held(QEMU % img, "id-amdgpu")
+@@ -156,13 +313,18 @@
+ 
+ 
+ def test_the_words_say_what_happens():
+-    def said(how, stops, path="/i/a.qcow2"):
+-        return disk_use.words("A", [disk_use.Use(path, "hard disk", how, "u", "B", stops)])
+-    assert said("runs", True)[0] == "Shut down B and start A?" and "can't start before B is off" in said("runs", True)[1] and "destroys" not in said("runs", True)[1]
+-    title, text, go = said("runs", False, "/dev/sda")
+-    assert "destroys the files" in text and "/dev/sda" in text and go == "Start anyway, both write"
+-    assert "saved" in said("saved", False)[0] and "destroy" in said("saved", False)[1]
+-    assert "builds on" in said("based", False)[0]
++    said = lambda how: disk_use.words("A", [disk_use.Use("/i/a.qcow2", "hard disk", how, "u", "B")])
++    assert said("runs")[0] == "Shut down B and start A?" and disk_use.NEVER in said("runs")[1]
++    assert "saved" in said("saved")[0] and "destroy" in said("saved")[1] and "builds on" in said("based")[0]
++
++
++def test_many_vms_on_one_image_take_one_line():
++    """And the one that runs comes first, because that is what has to go off."""
++    use = lambda how, name: disk_use.Use("/i/a.qcow2", "hard disk", how, name, name)
++    said = disk_use.plain([use("based", "B"), use("based", "C"), use("based", "D"), use("saved", "E"), use("runs", "F")], "A")
++    assert said == ["F is running and has A's hard disk, a.qcow2.", "B, C and D are off, and their disks build on A's hard disk, a.qcow2.",
++                    "E is saved, and will go on where it was. It uses A's hard disk, a.qcow2, too."]
++    assert disk_use.words("A", [use("based", n) for n in "BCD"])[0] == "Start A although 3 VMs build on its disk?"
+ 
+ 
+ class Vol:
+diff -ruN a/tests/test_gpu.py b/tests/test_gpu.py
+--- a/tests/test_gpu.py	2026-12-27 17:35:57.000000000 +0000
++++ b/tests/test_gpu.py	2026-12-27 23:59:01.296375461 +0000
+@@ -217,7 +217,7 @@
+     k.put("proc/self/mountinfo", "22 1 252:0 / / rw - ext4 /dev/mapper/root rw")
+     whole, errors, warnings = gpu.review(plan(["0000:01:00.0"]))
+     assert "0000:02:00.0" in whole and not errors               # it is the person's decision, after a plain warning
+-    assert any("nvme0n1" in w and "freezes" in w and isinstance(w, gpu.Risk) for w in warnings) and any("ACS" in w for w in warnings)
++    assert any("nvme0n1" in w and "freeze" in w and isinstance(w, gpu.Risk) for w in warnings) and any("ACS" in w for w in warnings)
+ 
+ 
+ @pytest.mark.parametrize("cpu,table,fixable", [
+@@ -353,10 +353,11 @@
+     plans[UUID2] = {**plans[UUID], "uuid": UUID2}
+     k.put(gpu.PLANS[1:], json.dumps(plans))
+     monkeypatch.setattr(gpu, "qemu_processes", lambda: [(7, UUID, "win11", set())])
+-    with pytest.raises(gpu.GpuError, match="Another running VM is using this hardware: win11"):
++    with pytest.raises(gpu.GpuError, match="win11 is running and has .*RTX 4090"):
+         fire("prepare", "begin", DOM.replace(UUID, UUID2))
+     # The same note without its VM is left over from a crash. The card goes back to Ubuntu and then to the VM that starts.
+     monkeypatch.setattr(gpu, "qemu_processes", lambda: [])
++    os.unlink(gpu.P(f"/run/virtmenu-starts/{UUID}.json"))      # counts as starting for as long as its hook, this process, works
+     fire("prepare", "begin", DOM.replace(UUID, UUID2))
+     assert not os.path.exists(gpu.state_path(UUID)) and os.path.exists(gpu.state_path(UUID2)) and k.drivers()["0000:01:00.0"] == "vfio-pci"
+ 
+diff -ruN a/tests/test_net_change.py b/tests/test_net_change.py
+--- a/tests/test_net_change.py	2026-12-25 14:07:50.000000000 +0000
++++ b/tests/test_net_change.py	2026-12-27 23:56:03.619942080 +0000
+@@ -53,15 +53,6 @@
+     assert net_change.problem(dict(good, address="", gateway="")) and not net_change.problem(dict(good, method="auto", address="", gateway=""))
+ 
+ 
+-def test_what_two_vms_can_not_share():
+-    vm = lambda *d: ET.fromstring("<domain><devices>" + "".join(d) + "</devices></domain>")
+-    card = "<hostdev type='pci'><source><address domain='0x0000' bus='0x%s' slot='0x00' function='0x%s'/></source></hostdev>"
+-    disk = "<disk type='file' device='%s'><source file='/x/%s'/>%s</disk>"
+-    a, b = (core.only_for_one(vm(*x)) for x in ((card % ("01", 0), disk % ("disk", "a.qcow2", "")), (card % ("01", 1), disk % ("cdrom", "a.iso", "<readonly/>"))))
+-    assert list(a.values()) == ["card 0000:01:00", "disk /x/a.qcow2"] and set(a) & set(b) == {("pci", 0, 1, 0)}
+-    assert not core.only_for_one(vm(disk % ("disk", "a", "<shareable/>")))
+-
+-
+ CARD, OWN, PORT = "eno2", "11111111-2222-3333-4444-555555555555", "99999999-2222-3333-4444-555555555555"
+ 
+ 
+diff -ruN a/tests/test_put_cd.py b/tests/test_put_cd.py
+--- a/tests/test_put_cd.py	2026-12-25 13:25:25.000000000 +0000
++++ b/tests/test_put_cd.py	2026-12-27 23:58:44.648886411 +0000
+@@ -34,7 +34,7 @@
+ def test_a_new_drive_for_an_image_and_for_a_real_cd(path, kind, key):
+     given = []
+     dom = types.SimpleNamespace(isActive=lambda: True, attachDeviceFlags=lambda xml, _f: given.append(ET.fromstring(xml)))
+-    host = types.SimpleNamespace(xml=lambda _u: ET.fromstring("<domain><devices/></domain>"), dom=lambda _u: dom)
++    host = types.SimpleNamespace(xml=lambda _u: ET.fromstring("<domain><devices/></domain>"), dom=lambda _u: dom, refuse_plugging=lambda *_: None)
+     core.Host.new_usb_drive(host, "u", path)
+     assert given[0].get("type") == kind and given[0].find("source").attrib == {key: path} and given[0].find("target").get("bus") == "usb"
+     assert given[0].find("target").get("removable") == "on"       # or QEMU would not let the disc be changed
+@@ -46,7 +46,7 @@
+     done = []
+     dom = types.SimpleNamespace(isActive=lambda: on, attachDeviceFlags=lambda xml, _f: done.append(("attach", xml)), updateDeviceFlags=lambda xml, _f: done.append(("update", xml)))
+     root = f"<domain><devices><disk type='file' device='cdrom'><source file='/a.iso'/><target dev='sdb' bus='usb' {removable}/></disk></devices></domain>"
+-    host = types.SimpleNamespace(xml=lambda _u: ET.fromstring(root), dom=lambda _u: dom, unplug_stick=lambda *_: done.append(("unplug", "")))
++    host = types.SimpleNamespace(xml=lambda _u: ET.fromstring(root), dom=lambda _u: dom, refuse_plugging=lambda *_: None, unplug_stick=lambda *_: done.append(("unplug", "")))
+     core.Host.change_media(host, "u", "sdb", "/b.iso")
+     assert [what for what, _xml in done] == (["unplug", "attach"] if plugged else ["update"]) and "/b.iso" in done[-1][1]
+     assert not plugged or 'removable="on"' in done[-1][1]
+@@ -64,7 +64,7 @@
+     done = []
+     dom = types.SimpleNamespace(isActive=lambda: False, updateDeviceFlags=lambda *_: done.append("update"))
+     root = f"<domain><devices><disk type='file' device='cdrom'><source file='/a.iso'/><target dev='sdb' bus='{bus}' removable='on'/></disk></devices></domain>"
+-    host = types.SimpleNamespace(xml=lambda _u: ET.fromstring(root), dom=lambda _u: dom, unplug_stick=lambda *_: done.append("unplug"))
++    host = types.SimpleNamespace(xml=lambda _u: ET.fromstring(root), dom=lambda _u: dom, refuse_plugging=lambda *_: None, unplug_stick=lambda *_: done.append("unplug"))
+     core.Host.change_media(host, "u", "sdb", "")
+     assert done == ["unplug" if unplugged else "update"]
+ 
+diff -ruN a/tests/test_room.py b/tests/test_room.py
+--- a/tests/test_room.py	2026-12-25 01:57:15.000000000 +0000
++++ b/tests/test_room.py	2026-12-27 23:58:44.649484273 +0000
+@@ -59,6 +59,7 @@
+ def test_the_saved_definition_is_not_touched():
+     h, made = core.Host("qemu:///system"), []
+     h.dom = h.keep_boot = lambda _x: None
++    h.refuse_shared = lambda *_: None          # tested in test_disk_use.py
+     h.xml = lambda _u: ET.fromstring("<domain><name>w</name><memory unit='GiB'>32</memory><currentMemory unit='KiB'>99</currentMemory></domain>")
+     h.open = lambda: type("C", (), {"createXML": staticmethod(lambda x, _f: made.append(ET.fromstring(x)))})
+     h.start_smaller("u", 4096)
+diff -ruN a/tests/test_usb.py b/tests/test_usb.py
+--- a/tests/test_usb.py	2026-12-27 17:31:42.000000000 +0000
++++ b/tests/test_usb.py	2026-12-27 23:58:44.650690800 +0000
+@@ -41,7 +41,7 @@
+ def test_what_is_plugged_in(computer):
+     (receiver, stick) = computer[0]()
+     assert (receiver["name"], receiver["kinds"], receiver["bus"], receiver["dev"]) == ("Logitech USB Receiver", ["keyboard", "mouse"], 1, 7)
+-    assert stick["name"] == "SanDisk Ultra" and stick["drives"] == dict(names=["sdb", "sdb1"], mounted=[("sdb1", "/media/me/MY PHOTOS")], deep=False)
++    assert stick["name"] == "SanDisk Ultra" and stick["drives"] == dict(names=["sdb", "sdb1"], mounted=[("sdb1", "/media/me/MY PHOTOS")], deep=False, swap=False)
+ 
+ 
+ def test_an_open_encrypted_drive_is_not_ejected(computer):
+@@ -142,9 +142,9 @@
+ STICK = dict(D, name="Stick", kinds=["storage"])
+ 
+ 
+-@pytest.mark.parametrize("folder, whole", [("/media/me/x", "Start with it anyway"), ("/", "")])
+-def test_a_vm_can_start_with_or_without_a_drive_that_is_in_use(monkeypatch, folder, whole):
+-    """Both ways are offered, except for the drive that Ubuntu runs from, which no VM can have."""
++@pytest.mark.parametrize("folder", ["/media/me/x", "/"])
++def test_a_vm_does_not_start_with_a_drive_that_is_in_use(monkeypatch, folder):
++    """It can only start without it, whatever is open on the drive. Nothing is torn out of the hands of a program."""
+     class Host:
+         local = True
+ 
+@@ -158,8 +158,8 @@
+     monkeypatch.setattr(usb, "eject", lambda _d, force=False: tried.append(force))
+     held = usb.before_start(Host(), "me")
+     _question, why, bare, other = usb.start_question("win11", held)
+-    assert held[0]["ids"] == ("84ef", "0011") and folder in why and (bare, other) == ("Start without it", whole)
+-    assert bool(usb.before_start(Host(), "me", True)) != bool(whole) and tried == ([False, True] if whole else [])
++    assert held[0]["ids"] == ("84ef", "0011") and folder in why and (bare, other) == ("Start without it", "")
++    assert True not in tried
+ 
+ 
+ def test_a_vm_with_its_disk_file_on_the_drive_is_named(tmp_path):
+diff -ruN a/tests/test_vital.py b/tests/test_vital.py
+--- a/tests/test_vital.py	2026-12-27 17:35:57.000000000 +0000
++++ b/tests/test_vital.py	2026-12-27 23:58:44.650210342 +0000
+@@ -122,7 +122,7 @@
+     k.add(NVME, "144d:a80a", 0x0108, 9, "nvme")
+     disk(k, NVME, "nvme0n1", "/")
+     x = find([NVME])["disk"]
+-    assert x.grave and "freezes" in x.text and "nvme0n1" in x.text
++    assert x.grave and "never starts" in x.text and "nvme0n1" in x.text
+     assert "Careful" in vital.words([x]) and "a disk" in vital.headline([x]) and vital.words([]) == vital.headline([]) == ""
+ 
+ 
+diff -ruN a/virtmenu/app.py b/virtmenu/app.py
+--- a/virtmenu/app.py	2026-12-27 23:42:35.246602641 +0000
++++ b/virtmenu/app.py	2026-12-27 23:56:03.606630534 +0000
+@@ -571,7 +571,7 @@
+                 emptying.start()
+                 emptying.join(8)                # an answer that is on its way can take longer
+             return h.port_conflict(uuid), room.look(h, uuid), uuid not in self.cfg.get("no_boot_text", []) and h.lacks_boot(h.dom(uuid)), direct and h.lacks_line(h.dom(uuid)), usb.before_start(h, uuid), \
+-                [u for u in core._try(lambda: disk_use.look(h, uuid), []) if u.how != "based" or uuid not in self.cfg.get("builds_ok", [])]
++                [u for u in disk_use.look(h, uuid, h.start_with(uuid, without) if without else None) if u.how != "based" or uuid not in self.cfg.get("builds_ok", [])]
+ 
+         def again():
+             """The same start from its beginning, once another VM is off or the copy of a disk is there. It still leaves out what the person chose to leave out."""
+@@ -579,24 +579,25 @@
+                 self.leave_out = {**self.leave_out, uuid: without}
+             self.launch(uri, uuid, then)
+ 
+-        tried = []                              # what the person knew about disks in use, and wanted to try anyway
+-
+         def free(got):
+             found, short, silent, slow, held, uses = got
+-            less, no_usb, grab = 0, [], False
+-            if uses:                            # another VM has a disk of this one. First, because memory and USB devices come free as well when that one shuts down
+-                if not self.ask_disks(uri, uuid, uses, again):
++            uses = [u for u in uses if not (u.how == "host" and u.ids in [d["ids"] for d in held])]     # the question about held says more: what has the drive open
++            less, no_usb = 0, []
++            bare = ()                           # USB devices that it starts without, because another VM has them
++            if uses:                            # another VM has a disk or hardware of this one. First, because memory comes free as well when that one shuts down
++                said = self.ask_disks(uri, uuid, uses, again)
++                if not said:
+                     cancelled()
+                     return
+-                tried.extend(uses)
++                bare = said if isinstance(said, list) else ()
+             if held:                            # a USB drive that the VM gets has open files in Ubuntu. The person decides, and the VM can start either way
+-                question, why, bare, whole = usb.start_question(name, held)
+-                said = self.ask(question, why, bare, other=whole)
+-                if not said:
++                question, why, yes, _none = usb.start_question(name, held)
++                if not self.ask(question, why, yes):
+                     cancelled()
+                     return
+-                grab, no_usb = said == "other", [] if said == "other" else [d["ids"] for d in held]
+-                debug.log.info("USB drives in use at the start of %s: %s", name, "taken anyway" if grab else "left out")
++                no_usb = [d["ids"] for d in held]
++                debug.log.info("USB drives in use at the start of %s: left out", name)
++            no_usb += bare
+             if found and not self.ask(f"Give {name} another VNC port?", f"Port {found[0]} is used by something else right now, so {name} could not start. "
+                                       f"Port {found[1]} is free.", f"Use {found[1]} and start"):
+                 cancelled()
+@@ -618,7 +619,7 @@
+             if keep == "other":
+                 self.cfg.setdefault("no_boot_text", []).append(uuid)        # asked once
+                 self.save()
+-            self.bg(lambda: (grab and usb.before_start(h, uuid, True), found and h.define(core.set_vnc(h.xml(uuid), found[1])), keep is True and h.keep_boot(h.dom(uuid)), slow and h.give_line(h.dom(uuid)), h.start_once(uuid, less, without, no_usb) if less or without or no_usb else h.power(uuid, "start")), started, f"Starting {name}", failed)
++            self.bg(lambda: (found and h.define(core.set_vnc(h.xml(uuid), found[1])), keep is True and h.keep_boot(h.dom(uuid)), slow and h.give_line(h.dom(uuid)), h.start_once(uuid, less, without, no_usb) if less or without or no_usb else h.power(uuid, "start")), started, f"Starting {name}", failed)
+         self.launched = {**self.launched, uuid: float("inf")}
+         self.take(uri, copy.deepcopy(self.data[uri]))
+ 
+@@ -639,13 +640,10 @@
+                 if self.ask(f"{name} did not start. Free the card and try again?", str(e), "End it and start" if e.pids else "Free the card and start", danger=bool(e.pids)):
+                     self.root_steps("Freeing the card", [(["let-go", ",".join(e.addrs), *map(str, e.pids)], None)], lambda _out: self.launch(uri, uuid, then))
+                 return
+-            if isinstance(e, core.DiskHeld) and not tried:
++            if isinstance(e, core.DiskHeld):    # somebody took it between the look and the start
+                 if self.ask_disks(uri, uuid, e.uses, again):
+                     again()
+                 return
+-            if isinstance(e, core.DiskHeld):    # the person tried it anyway. In the words of the question before, with the titles of the VMs
+-                self.message(f"{name} did not start.", "\n".join(disk_use.plain(self.with_titles(uri, e.uses), name)) + f"\n\nOnly one can use it at a time. The file is {e.uses[0].path}.")
+-                return
+             self.message(f"{name} did not start.", "\n\n".join(filter(None, (usb.why_not_started(str(e)), str(e)))))
+         self.bg(look, free, failed=failed)
+ 
+diff -ruN a/virtmenu/builder.py b/virtmenu/builder.py
+--- a/virtmenu/builder.py	2026-12-27 23:27:18.000000000 +0000
++++ b/virtmenu/builder.py	2026-12-27 23:54:46.692171669 +0000
+@@ -605,7 +605,7 @@
+         elif win and not fresh and not self._cut_off(dom):
+             return                              # it ended while nobody watched
+         else:
+-            dom.create()
++            self.host.begin(dom.create, self.spec["uuid"])
+         self.spec["installing"] = True
+         save(self.spec)
+         if win and started:
+diff -ruN a/virtmenu/core.py b/virtmenu/core.py
+--- a/virtmenu/core.py	2026-12-27 23:40:05.175451533 +0000
++++ b/virtmenu/core.py	2026-12-27 23:54:46.694738002 +0000
+@@ -38,7 +38,8 @@
+ 
+ 
+ class DiskHeld(HostError):
+-    """A VM did not start because one of its disks is in use. The window can offer more than words then."""
++    """A VM did not start, or did not get a device, because another running VM or this computer has it: a disk or any other hardware. The window can offer ways on then,
++    but no way around it, see disk_use.py."""
+     def __init__(self, text, uses):
+         """uses: [disk_use.Use], never empty."""
+         super().__init__(text)
+@@ -77,21 +78,6 @@
+     return STATES.get(state, "?")
+ 
+ 
+-def only_for_one(root):
+-    """{key: name} of what a VM has that no other VM can use at the same time."""
+-    out = {}
+-    for h in root.findall("devices/hostdev[@type='pci']/source/address"):
+-        at = tuple(int(h.get(k) or "0", 16) for k in ("domain", "bus", "slot"))
+-        out[("pci", *at)] = "card %04x:%02x:%02x" % at
+-    for d in root.findall("devices/disk"):
+-        src = d.find("source")
+-        if d.get("device", "disk") == "disk" and src is not None and d.find("readonly") is None and d.find("shareable") is None:
+-            at = src.get("file") or src.get("dev") or "/".join(filter(None, (src.get("pool"), src.get("volume"))))
+-            if at:
+-                out[("disk", at)] = f"disk {at}"
+-    return out
+-
+-
+ def now_and_later(dom):
+     """The flags for a change that counts for the definition of a VM, and also at once when the VM runs."""
+     return libvirt.VIR_DOMAIN_AFFECT_CONFIG | (libvirt.VIR_DOMAIN_AFFECT_LIVE if dom.isActive() else 0)
+@@ -377,9 +363,15 @@
+ 
+     def boot_clashes(self):
+         """[(VM, VM, what both need)] of the VMs that start with the computer but can't run together."""
+-        need = [(d.name(), only_for_one(ET.fromstring(d.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE)))) for d in self.open().listAllDomains() if d.isPersistent() and d.autostart()]
+-        need.sort(key=lambda x: x[0].lower())
+-        return [(a, b, what) for i, (a, x) in enumerate(need) for b, y in need[i + 1:] if (what := next((x[k] for k in x if k in y), None))]
++        c, out = self.open(), []
++        vms = [(d, ET.fromstring(d.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))) for d in c.listAllDomains() if d.isPersistent() and d.autostart()]
++        vms.sort(key=lambda x: x[0].name().lower())
++        for i, (a, x) in enumerate(vms):
++            for b, y in vms[i + 1:]:            # as if the second one ran already
++                as_on = (b.name(), b.UUIDString(), "runs", disk_use.disks(y, c), disk_use.hardware(y, self.local))
++                if u := next((u for u in disk_use.find(x, a.UUIDString(), c, [as_on], self.local) if u.how == "runs"), None):
++                    out.append((a.name(), b.name(), f"{'the image' if u.what == 'base image' else 'the ' + u.what} {u.path}"))
++        return out
+ 
+     def dom(self, uuid):
+         return self.open().lookupByUUIDString(uuid)
+@@ -480,15 +472,39 @@
+         if not path:
+             return None
+         dom = self.dom(uuid)
+-        uses = [u for u in _try(lambda: disk_use.look(self, uuid), []) if u.how in ("runs", "program")]
++        uses = [u for u in _try(lambda: disk_use.look(self, uuid), []) if u.firm]
+         if not uses:                            # it let go in the meantime, or it can't be seen from here
+             what = next((d["what"] for d in disk_use.disks(self.xml(uuid), self.open()) if d["path"] == path), "base image")
+             found = disk_use.programs(path) if self.local else []
+-            uses = [disk_use.Use(path, what, "program", name=" and ".join(n for _p, n in found), pids=tuple(p for p, _n in found))]
+-        return DiskHeld("\n".join(disk_use.plain(uses, dom.name())) + f"\n\nOnly one can use it at a time. The file is {path}.", uses)
++            uses = [disk_use.Use(path, what, "program", name=" and ".join(x[1] for x in found), pids=tuple(x[0] for x in found))]
++        return self.told(uses, dom)
+ 
+-    def begin(self, start, uuid=""):
+-        """Run a function that starts a VM, and put the errors that a person can do something about into plain words."""
++    @staticmethod
++    def told(uses, dom):
++        """The DiskHeld for what disk_use.look() found."""
++        return DiskHeld("\n".join([*disk_use.plain(uses, _try(lambda: dom.metadata(libvirt.VIR_DOMAIN_METADATA_TITLE, None), "") or dom.name()), "", disk_use.NEVER]), uses)
++
++    def refuse_shared(self, uuid, root=None):
++        """Raise DiskHeld when the VM that is about to start has something in common with one that runs, or with this computer. There is no way around this, on purpose: see the top of
++        disk_use.py. root: what it starts with, when that is not its definition."""
++        if uses := [u for u in disk_use.look(self, uuid, root) if u.firm]:
++            raise self.told(uses, self.dom(uuid))
++
++    def refuse_plugging(self, uuid, element):
++        """The same for a device that a running VM is about to get. element: its XML. No hook hears of this, so it has to be asked here."""
++        d, conn = self.dom(uuid), self.open()
++        if not d.isActive():
++            return
++        root = ET.fromstring(f"<domain><devices>{element}</devices></domain>")
++        others = [o for x in conn.listAllDomains(libvirt.VIR_CONNECT_LIST_DOMAINS_ACTIVE) if (o := _try(lambda x=x: disk_use.other(x, uuid, conn, self.local)))]
++        if uses := [u for u in disk_use.find(root, uuid, conn, others, self.local) if u.firm]:
++            raise self.told(uses, d)
++
++    def begin(self, start, uuid="", root=None):
++        """Run a function that starts a VM, and put the errors that a person can do something about into plain words. Every start goes through here, because this also refuses the ones
++        that must not be. root: what the VM starts with, when that is not its definition."""
++        if uuid:
++            self.refuse_shared(uuid, root)
+         try:
+             return start()
+         except libvirt.libvirtError as e:
+@@ -551,6 +567,17 @@
+         """Start a VM differently for this one time. libvirt keeps the saved definition beside the one that runs, and goes back to it when the VM is off.
+         mib: this much memory. without: leave out the cards that have these PCI addresses, whole, because the sound part is of no use alone.
+         no_usb: leave out the USB devices of these models, (vendor, product)."""
++        root = self.start_with(uuid, without, no_usb)
++        for tag in ("memory", "currentMemory") if mib else ():
++            e = root.find(tag)
++            if e is None:
++                e = ET.SubElement(root, tag)
++            e.set("unit", "MiB")
++            e.text = str(mib)
++        self.begin(lambda: self.open().createXML(ET.tostring(root, encoding="unicode"), 0), uuid, root)
++
++    def start_with(self, uuid, without=(), no_usb=()):
++        """The definition without the hardware that is left out this time, see start_once()."""
+         root = self.xml(uuid)
+         for h in root.findall("devices/hostdev[@type='usb']"):
+             if gpu.usb_model(h) in no_usb:
+@@ -567,13 +594,7 @@
+                 ET.SubElement(ET.SubElement(devs, "video"), "model", type="vga")
+             if devs.find("graphics") is None:
+                 ET.SubElement(devs, "graphics", type="vnc", port="-1", autoport="yes", listen="127.0.0.1")
+-        for tag in ("memory", "currentMemory") if mib else ():
+-            e = root.find(tag)
+-            if e is None:
+-                e = ET.SubElement(root, tag)
+-            e.set("unit", "MiB")
+-            e.text = str(mib)
+-        self.begin(lambda: self.open().createXML(ET.tostring(root, encoding="unicode"), 0), uuid)
++        return root
+ 
+     def storage(self, uuid):
+         """The VM's virtual disks: [dict(path, size, full, kind, changed, keep)]. keep says why a disk must stay, '' when it can be deleted. Discs are not listed."""
+@@ -795,6 +816,7 @@
+         # Without "removable", QEMU refuses to change or take out the disc while the VM runs.
+         ET.SubElement(disk, "target", dev=dev, bus="usb", removable="on")
+         ET.SubElement(disk, "readonly")
++        self.refuse_plugging(uuid, ET.tostring(disk, encoding="unicode"))
+         d.attachDeviceFlags(ET.tostring(disk, encoding="unicode"), flags)
+ 
+     def graphics(self, uuid):
+@@ -1075,13 +1097,13 @@
+             if xml:
+                 dom = self.define(xml)
+                 if not a["customize"] and method != "manual":
+-                    dom.create()
++                    self.begin(dom.create, dom.UUIDString())
+             elif a["customize"] or method in ("manual", "import"):
+                 xml = self.virt("virt-install", *args, "--print-xml",
+                                 *(["1"] if "--import" not in args else []))
+                 dom = self.define(_first_stage(xml))
+                 if not a["customize"]:
+-                    dom.create()
++                    self.begin(dom.create, dom.UUIDString())
+             else:
+                 self.virt("virt-install", *args)
+                 dom = c.lookupByName(name)
+@@ -1099,6 +1121,8 @@
+     def add_device(self, uuid, flag, value, live):
+         args = [uuid, "--add-device", f"--{flag}", value]
+         if live and self.dom(uuid).isActive():
++            if flag in ("disk", "hostdev", "serial", "parallel"):
++                self.refuse_plugging(uuid, self.virt("virt-xml", "--build-xml", f"--{flag}", value))
+             args.append("--update")
+         return self.virt("virt-xml", *args)
+ 
+@@ -1167,10 +1191,13 @@
+         else:
+             disk.set("type", "file")
+         text = ET.tostring(disk, encoding="unicode")
++        if path and not stuck:
++            self.refuse_plugging(uuid, text)
+         if stuck:
+             try:
++                self.refuse_plugging(uuid, text)
+                 d.attachDeviceFlags(text, flags)
+-            except libvirt.libvirtError:        # for example a file that can't be read. The VM gets its old disc back
++            except (libvirt.libvirtError, DiskHeld):    # for example a file that can't be read. The VM gets its old disc back
+                 d.attachDeviceFlags(before, flags)
+                 raise
+         else:
+@@ -1258,6 +1285,7 @@
+         ET.SubElement(disk, "driver", name="qemu", type=discs.image_format(path) if self.local else "raw")
+         ET.SubElement(disk, "source", {"dev" if disk.get("type") == "block" else "file": path})
+         ET.SubElement(disk, "target", dev=self._next_target(uuid, "sd"), bus="usb", removable="on")
++        self.refuse_plugging(uuid, ET.tostring(disk, encoding="unicode"))
+         d.attachDeviceFlags(ET.tostring(disk, encoding="unicode"), now_and_later(d))
+ 
+     def unplug_stick(self, uuid, target):
+diff -ruN a/virtmenu/devices.py b/virtmenu/devices.py
+--- a/virtmenu/devices.py	2026-12-27 23:40:05.179208298 +0000
++++ b/virtmenu/devices.py	2026-12-27 23:54:46.695621445 +0000
+@@ -15,7 +15,7 @@
+     "disk": [("Connection", "target/@bus", DISK_BUS), ("Cache", "driver/@cache", CACHE),
+              ("Discard (TRIM)", "driver/@discard", [("", "Default"), "unmap", "ignore"]),
+              ("I/O method", "driver/@io", [("", "Default"), "native", "threads", "io_uring"]),
+-             ("Read only", "readonly/?", None), ("Let several VMs write to it at the same time", "shareable/?", None),
++             ("Read only", "readonly/?", None),
+              ("Serial number", "serial/#", "")],
+     "interface": [("Card model", "model/@type", NIC_MODELS), ("MAC address", "mac/@address", ""),
+                   ("Cable", "link/@state", [("", "Connected"), ("down", "Unplugged")])],
+@@ -37,10 +37,6 @@
+     "memballoon": [("Model", "@model", ["virtio", "none"])],
+ }
+ 
+-# What a tick means, where its name can't say it
+-HINTS = {"shareable/?": "Only for file systems made for this, such as GFS2 or OCFS2, and only for raw disks. With any other, such as NTFS or ext4, two VMs that run at the same time "
+-                        "destroy the files on it."}
+-
+ # What is added on a page of its own, where it is also changed and removed. Add hardware names it, because people look for it there, and leads to that
+ # page. label: (the page, the text of the button to it, what is there)
+ ELSEWHERE = {
+diff -ruN a/virtmenu/disk_pages.py b/virtmenu/disk_pages.py
+--- a/virtmenu/disk_pages.py	2026-12-27 23:43:32.054433577 +0000
++++ b/virtmenu/disk_pages.py	2026-12-27 23:55:18.643763052 +0000
+@@ -1,14 +1,16 @@
+-"""The questions about a disk that two VMs have: before a start, before a disk is given to a second VM, and for a copy of its own. What is found out, and
+-the words for it, are in disk_use.py. Here is only what the person sees and chooses. Every question has a way to go on all the same."""
++"""The questions about disks and hardware that two VMs have in common: before a start, before a disk is given to a second VM, and for a copy of its own. What is found out, and
++the words for it, are in disk_use.py. Here is only what the person sees and chooses.
++
++While another VM that runs, or this computer, has the thing, there is no button to start anyway, and there must never be one: see the top of disk_use.py."""
+ import os
+ 
+ from gi.repository import Gtk
+ 
+-from . import core, debug, disk_use, gpu, in_vm
++from . import core, debug, disk_use, gpu, in_vm, usb
+ from .cards import ask_card
+ from .ui import button, label, row
+ 
+-GO, COPY, ANYWAY, ALWAYS, WHO = range(1, 6)     # the answers of the question before a start
++GO, COPY, ANYWAY, ALWAYS, WHO, AGAIN, UNMOUNT, BARE = range(1, 9)     # the answers of the question before a start
+ 
+ 
+ class DiskPages:
+@@ -21,50 +23,65 @@
+         return uses
+ 
+     def ask_disks(self, uri, uuid, uses, again):
+-        """Before a VM starts, or after QEMU refused it: its disks are in use. True: start it all the same. Otherwise this has done what the person chose, and
+-        calls again() when the way is free. uses: from disk_use.look(), never empty."""
++        """Before a VM starts, or after it was refused: something of it is in use. True: go on with the start, which is only possible when nobody who runs has it. A list: go on without
++        these USB devices. False: not now. Then this has done what the person chose, and calls again() when the way is free. uses: from disk_use.look(), never empty."""
+         me = self.vm(uri, uuid)["name"]
+         self.with_titles(uri, uses)
+-        title, text, anyway = disk_use.words(me, uses)
+-        running = {u.uuid: u.name for u in uses if u.how == "runs"}
++        title, text = disk_use.words(me, uses)
++        firm, here = [u for u in uses if u.firm], [u for u in uses if u.how == "host"]
++        running = {} if here else {u.uuid: u.name for u in uses if u.how == "runs"}
+         both = {u.path for u in uses if u.how in ("runs", "based") and u.what == "hard disk"}
+         mine = in_vm.SHOWN_IN in running        # this window is on a monitor of the VM that has to go off
+         if mine:
+             text = f"You are looking at this window on a monitor of {running[in_vm.SHOWN_IN]}. It goes away when that VM shuts down.\n\n{text}"
+         # A copy is only offered for one hard disk that is a file. For more, the page Disks has the same button at each of them
+-        can_copy = len(both) == 1 and not next(iter(both)).startswith("/dev/") and not mine
++        # When something else is in common as well, a copy of the disk would not help
++        can_copy = len(both) == 1 and all(u.path in both for u in firm) and not next(iter(both)).startswith("/dev/") and not mine
+         dlg = ask_card(title, self)
+         dlg.get_content_area().add(label(text + (f"\n\nTo have both on at once, give {me} a copy of the disk." if can_copy and running else "")))
+         dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+         if can_copy:
+             dlg.add_button("Give it a copy…", COPY)
+-        if not running and any(u.how == "based" for u in uses):
+-            dlg.add_button("Start, and don't ask again", ALWAYS)
+-        if uri == gpu.URI and all(u.how == "program" and not u.pids for u in uses):
++        if firm and all(u.what == "USB device" and u.ids[0] for u in firm):
++            dlg.add_button("Start without it", BARE)
++        if uri == gpu.URI and firm and all(u.how == "program" and not u.pids for u in firm):
+             dlg.add_button("Find out which program…", WHO)
+-        b = dlg.add_button(anyway, ANYWAY)
+-        if any(not u.stops for u in uses):
+-            b.get_style_context().add_class("destructive-action")
++        if firm and all(u.how == "program" for u in firm):
++            dlg.add_button("Try again", AGAIN)
++        if here and all(map(disk_use.can_unmount, here)):
++            dlg.add_button("Unmount it and start", UNMOUNT).get_style_context().add_class("suggested-action")
++        if not firm:                            # nobody who runs has it, so here the person decides
++            if any(u.how == "based" for u in uses):
++                dlg.add_button("Start, and don't ask again", ALWAYS)
++            dlg.add_button("Start anyway", ANYWAY).get_style_context().add_class("destructive-action")
+         if running:
+             dlg.add_button("Shut down and start", GO).get_style_context().add_class("suggested-action")
+         # Enter never does what can destroy something, and never shuts down the VM that shows this window
+         dlg.set_default_response(GO if running and not mine else Gtk.ResponseType.CANCEL)
+         said = dlg.run()
+         dlg.destroy()
+-        debug.log.info("Disks in use at the start of %s: %s Chosen: %s", me, " ".join(disk_use.plain(uses, me)),
+-                       {GO: "shut down first", COPY: "a copy", ANYWAY: "start anyway", ALWAYS: "start, don't ask again", WHO: "find out which program"}.get(said, "nothing"))
++        debug.log.info("In use at the start of %s: %s Chosen: %s", me, " ".join(disk_use.plain(uses, me)),
++                       {GO: "shut down first", COPY: "a copy", ANYWAY: "start anyway", ALWAYS: "start, don't ask again", WHO: "find out which program", AGAIN: "try again",
++                        UNMOUNT: "unmount it", BARE: "start without it"}.get(said, "nothing"))
+         if said == ALWAYS:
+             self.cfg["builds_ok"] = [*self.cfg.get("builds_ok", []), uuid]
+             self.save()
+         elif said == COPY:
+             self.ask_copy(uri, uuid, next(iter(both)), again)
+         elif said == WHO:
+-            self.root_steps("Looking for the program", [(["disk-users", u.path], None) for u in uses[:1]],
+-                            lambda out: self.message(f"{os.path.basename(uses[0].path)} is open in", f"{out.strip()}\n\nWhen that has ended, start {me} again.", Gtk.MessageType.INFO))
++            self.root_steps("Looking for the program", [(["disk-users", u.path], None) for u in firm[:1]],
++                            lambda out: self.message(f"{os.path.basename(firm[0].path)} is open in", f"{out.strip()}\n\nWhen that has ended, start {me} again.", Gtk.MessageType.INFO))
+         elif said == GO and mine:               # this program ends with that VM, so the window on the computer itself does the rest
+             self.far.start_after(uuid, list(running))
+         elif said == GO:
+             self.start_after(uri, me, list(running.items()), again)
++        elif said == AGAIN:
++            again()
++        elif said == UNMOUNT:
++            # What still has files open keeps its folder, and then the start asks again and says so
++            self.bg(lambda: [usb.eject(u.drives) for u in here], lambda _r: again(), f"Unmounting {' and '.join(f for u in here for _p, f in u.drives['mounted'])}")
++        elif said == BARE:
++            return sorted({u.ids for u in firm})
+         return said in (ANYWAY, ALWAYS)
+ 
+     def ask_copy(self, uri, uuid, path, then=None):
+@@ -89,8 +106,11 @@
+                     "may want to change in one of them.")
+             if facts["snapshots"]:
+                 text += f"\n\nThe snapshots of {me} are in the old file. They don't come along, and {me} can't go back to them any more."
++            if facts["saved"]:                  # it goes on with the disk that it had when it was saved
++                text += f"\n\n{me} is saved, and its saved state only fits the old disk. So the copy discards that state: {me} starts fresh, and work that was open in it is lost. To keep it, press " \
++                        f"Cancel, start {me} and shut it down normally first."
+             text += "\n\nLeave the VMs that use this disk off until the copy is done." + (f" {names} must shut down first, because a copy of a disk that changes meanwhile is damaged. Save your work there." if on else "")
+-            if not self.ask(f"Give {me} a copy of the disk?", text, "Shut down and copy" if on else "Copy"):
++            if not self.ask(f"Give {me} a copy of the disk?", text, "Shut down and copy" if on else "Discard the state and copy" if facts["saved"] else "Copy", danger=facts["saved"]):
+                 return
+ 
+             def copied(new):
+diff -ruN a/virtmenu/disk_use.py b/virtmenu/disk_use.py
+--- a/virtmenu/disk_use.py	2026-12-27 23:41:20.493697624 +0000
++++ b/virtmenu/disk_use.py	2026-12-28 00:04:31.110115605 +0000
+@@ -1,23 +1,37 @@
+-"""Who has a VM's disks: another VM, also through an image that builds on them, or a program that is no VM in the list.
++"""Two VMs that have something in common may take turns, but never run at the same time. This finds out what is in common, and who has it now.
+ 
+-Two running systems that write to one ordinary disk destroy its contents. Whether anything stops that depends on what the disk is (all of this was tried
+-with QEMU 8.2 and libvirt 10.0):
++THIS IS A FIRM REFUSAL, AND THAT IS ON PURPOSE. Everywhere else Virt Menu only warns and lets the person decide. Here it does not: the owner of this program lost the boot drive of a computer because two systems wrote to it at once, and decided on December 27, 2026 that there must be no way around this check, for disks
++and for every other piece of hardware. The same goes for a real drive that this computer itself is using. So please don't add an "anyway" button, a setting or an
++exception for disks marked as shareable. What stays allowed: the same thing in the settings of several VMs, because they take turns, and what nobody writes to,
++such as a CD or a common base image.
+ 
+-- An image file: QEMU puts a lock on it and refuses the second VM. That is safe, but its words name no VM, and the person can't tell a hard disk from a CD.
+-- A raw image that is marked as shared between VMs: QEMU lets both have it. That is what the mark is for, and only few file systems can stand it.
++Why it can't be left to QEMU and libvirt (all of this was tried with QEMU 8.2 and libvirt 10.0):
++
++- An image file: QEMU puts a lock on it and refuses the second VM. But its words name no VM, and the person can't tell a hard disk from a CD.
++- A raw image that is marked as shared between VMs: QEMU lets both have it.
+ - A real drive: libvirt gives each VM a /dev of its own, so each QEMU puts its lock on another device node and none sees the other's. Both VMs start.
+-- A saved VM, or one that is off and builds on the image: nothing has the file open, so nothing refuses. The damage shows when that VM goes on.
++- A drive in one VM, and the controller or the USB device that it hangs on in another: these look like different things to both of them.
++
++It is checked in two places. Host.begin() asks libvirt, for every start from this program, and can offer ways on. The hook, see gate(), is run by libvirt itself before every
++start, also by virsh, virt-manager and at boot, and can only refuse.
+ 
+-So look() runs before every start. It only finds out and words() only tells. The person decides, and every start can be tried anyway."""
++A saved VM, or one that is off and builds on the image, does not run. There the person is warned and decides, see words()."""
++import contextlib
+ import dataclasses
++import fcntl
++import glob
++import json
+ import os
+ import re
+ import stat
++import subprocess
++import time
+ import xml.etree.ElementTree as ET
+ 
+ import libvirt
+ 
+ from . import gpu
++from .distro import HOST
+ 
+ LOCKED = re.compile(r"Failed to get (?:shared )?\"[\w ]+\" lock\s+Is another process using the image \[(.+?)\]\?", re.S)     # QEMU's words
+ KINDS = {"cdrom": "CD", "floppy": "floppy disk"}
+@@ -25,14 +39,21 @@
+ 
+ @dataclasses.dataclass
+ class Use:
+-    """One file or drive of the VM that somebody else has."""
+-    path: str
+-    what: str                                   # "hard disk", "CD", "floppy disk", "USB stick", or "base image": the one that a hard disk builds on
+-    how: str                                    # "runs": a VM that is on. "saved": one that will go on where it was. "based": one that is off and builds on it. "program"
++    """One thing of the VM that somebody else has."""
++    path: str                                   # the file or drive, or the address of the hardware
++    what: str                                   # "hard disk", "CD", "floppy disk", "USB stick", "USB device", "PCI device", or "base image": the one that a hard disk builds on
++    how: str                                    # "runs": a VM that is on. "host": this computer itself. "program". These three keep the VM from starting, always.
++    #                                             "saved": a VM that will go on where it was. "based": one that is off and builds on it. There the person decides
+     uuid: str = ""                              # of the other VM
+     name: str = ""
+-    stops: bool = True                          # whether QEMU refuses the start because of it. If not, nothing protects the disk
+     pids: tuple = ()                            # of the programs, as far as their command lines say it
++    ids: tuple = ()                             # (vendor, product) of a USB device, so that the VM can start without it
++    drives: dict | None = None                  # for "host": what usb.drives_in() says
++    planned: bool = False                       # for "host": behind a PCI device that goes to the VM
++
++    @property
++    def firm(self):
++        return self.how in ("runs", "host", "program")
+ 
+ 
+ def _try(fn, default=None):
+@@ -43,32 +64,56 @@
+         return default
+ 
+ 
++def _text(path):
++    """What is in a file of /sys, or "" when it is not there."""
++    return _try(lambda: open(path, encoding="ascii", errors="replace").read().strip(), "")          # noqa: SIM115  closed as soon as it was read
++
++
+ def key(path):
+     """What stays the same however a file or drive is called: /dev/sda and /dev/disk/by-id/… are one drive. A file that can't be looked at, or one on another
+     computer, is known by its path only."""
+     try:
+         st = os.stat(path)
+     except OSError:
+-        return os.path.realpath(path)
+-    return ("drive", st.st_rdev) if stat.S_ISBLK(st.st_mode) else (st.st_dev, st.st_ino)
++        return "path", os.path.realpath(path)
++    return ("drive", st.st_rdev) if stat.S_ISBLK(st.st_mode) else ("device", st.st_rdev) if stat.S_ISCHR(st.st_mode) else ("file", st.st_dev, st.st_ino)
+ 
+ 
+ def keys(path, local=True):
+-    """[key()], and for a partition after that the key of its whole drive, see same()."""
++    """[key()], and after that the keys of everything that this drive is a part of or is made of, see same(): the drive of a partition, the drives below an LVM volume or a RAID,
++    the USB device and the controller that they hang on."""
+     if not local:                               # a file of the same name here is another one
+-        return [path]
++        return [("path", path)]
+     k = key(path)
+-    if k[0] == "drive" and not isinstance(k, str):
+-        at = os.path.realpath(f"/sys/dev/block/{os.major(k[1])}:{os.minor(k[1])}")
+-        if os.path.exists(at + "/partition"):
+-            return [k, key("/dev/" + os.path.basename(os.path.dirname(at)))]
+-    return [k]
++    return [k, *above(f"/sys/dev/block/{os.major(k[1])}:{os.minor(k[1])}")] if k[0] == "drive" else [k]
++
++
++def above(place):
++    """The keys of everything that a device in /sys hangs on: [key]."""
++    out, todo, seen = [], [os.path.realpath(gpu.P(place))], set()
++    while todo:
++        at = todo.pop()
++        if at in seen or not os.path.isdir(at):
++            continue
++        seen.add(at)
++        todo += [os.path.realpath(x) for x in glob.glob(at + "/slaves/*")]     # what an LVM volume, a RAID or an encrypted drive is made of
++        while at.startswith(gpu.P("/sys/devices/")):
++            name, bus, dev, number = os.path.basename(at), _text(at + "/busnum"), _text(at + "/devnum"), _text(at + "/dev")
++            if bus and dev:
++                out.append(("usb", int(bus), int(dev)))
++            elif gpu.ADDR_RE.match(name):
++                out.append(("pci", name))
++            elif os.path.exists(at + "/subsystem") and os.path.basename(os.path.realpath(at + "/subsystem")) == "block" and ":" in number:
++                out.append(("drive", os.makedev(*map(int, number.split(":")))))
++                todo += [os.path.realpath(x) for x in glob.glob(at + "/slaves/*")]
++            at = os.path.dirname(at)
++    return list(dict.fromkeys(out))
+ 
+ 
+ def same(a, b):
+-    """Whether two results of keys() are one file or drive, or a drive and a partition on it: who writes to the drive writes to the partition. Two partitions of
+-    one drive have the drive in common, but nothing that both write to."""
+-    return a[0] in b or b[0] in a
++    """Whether two results of keys() are one thing, or one is a part of the other: who writes to the drive writes to the partition. Two partitions of one drive have the drive in
++    common, but nothing that both write to. PCI devices of one IOMMU group only go to a VM together, so there the group counts."""
++    return a[0] in b or b[0] in a or any(k[0] == "group" and k in b for k in a)
+ 
+ 
+ def source(el):
+@@ -83,7 +128,7 @@
+     for d in root.findall("devices/disk"):
+         path, src = source(d), d.find("source")
+         if not path and src is not None and src.get("pool"):
+-            path = _try(lambda src=src: conn.storagePoolLookupByName(src.get("pool")).storageVolLookupByName(src.get("volume")).path(), "")
++            path = _try(lambda src=src: conn.storagePoolLookupByName(src.get("pool")).storageVolLookupByName(src.get("volume")).path(), "") if conn else in_pool(src)
+         if not path:                            # an empty drive, or a disk on the network
+             continue
+         kind, bus = d.get("device", "disk"), d.find("target").get("bus") if d.find("target") is not None else ""
+@@ -91,17 +136,36 @@
+         while at is not None and source(at):    # libvirt writes this down for a VM that runs
+             bases.append(source(at))
+             at = at.find("backingStore")
++        form = d.find("driver").get("type", "raw") if d.find("driver") is not None else "raw"
+         out.append(dict(path=path, what=KINDS.get(kind) or ("USB stick" if bus == "usb" else "hard disk"), writes=kind != "cdrom" and d.find("readonly") is None,
+-                        shared=d.find("shareable") is not None, drive=d.get("type") == "block" or path.startswith("/dev/"), bases=bases or below(conn, path)))
++                        drive=d.get("type") == "block" or path.startswith("/dev/"), bases=bases or below(conn, path, form)))
+         # While libvirt copies a disk to another file, the VM writes to that one, too
+         if d.find("mirror") is not None and source(d.find("mirror")):
+             out.append(dict(out[-1], path=source(d.find("mirror")), bases=[]))
+     return out
+ 
+ 
+-def below(conn, path):
+-    """The images that this image builds on, the nearest first, as libvirt reads them from the files. It may read what belongs to root."""
++def in_pool(src, folders=("/run/libvirt/storage", "/etc/libvirt/storage")):
++    """The path of a volume that is named by its pool, for the hook, which must not ask libvirt."""
++    for f in folders:
++        root = _try(lambda f=f: ET.parse(gpu.P(f"{f}/{src.get('pool')}.xml")).getroot())
++        at = root.findtext(".//target/path") if root is not None else ""
++        if at:
++            return f"{at}/{src.get('volume')}"
++    return ""
++
++
++def below(conn, path, form="qcow2"):
++    """The images that this image builds on, the nearest first, as libvirt reads them from the files. It may read what belongs to root. Without a connection, in the hook,
++    qemu-img reads them. form: the kind of the image as its VM knows it. It is never guessed, because a VM can write anything to the beginning of a raw disk."""
+     out = []
++    if conn is None:
++        if form in ("raw", "") or path.startswith("/dev/"):
++            return out
++        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
++            p = subprocess.run(["qemu-img", "info", "-U", "--backing-chain", "-f", form, "--output=json", path], capture_output=True, text=True, timeout=20)
++            out = [x["filename"] for x in json.loads(p.stdout or "[]")[1:]]
++        return out
+     while len(out) < 50:                        # two images that name each other would never end
+         vol = _try(lambda path=path: conn.storageVolLookupByPath(path))
+         text = _try(vol.XMLDesc) if vol is not None else None
+@@ -112,47 +176,186 @@
+     return out
+ 
+ 
+-def look(h, uuid):
+-    """[Use] of what this VM needs at its start, and somebody else has. h: core.Host. Only looks, and changes nothing."""
++# -- other hardware ----------------------------------------------------------
++
++def hardware(root, local=True):
++    """[dict(path, what, ids, places)] of everything in a definition that only one VM can have, besides disks. places: for each device that this can mean, its keys(). There are several
++    when the settings only name a model of USB device, and two of that model are plugged in. None: it isn't plugged in, so nobody has it."""
++    out = []
++    for h in [*root.findall("devices/hostdev"), *root.findall("devices/interface[@type='hostdev']")]:
++        kind = h.get("type") if h.tag == "hostdev" else h.find("source/address").get("type", "pci") if h.find("source/address") is not None else ""
++        a = h.find("source/address")
++        if kind in ("pci", "hostdev") and a is not None:
++            addr = "%04x:%02x:%02x.%x" % tuple(int(a.get(k, "0"), 0) for k in ("domain", "bus", "slot", "function"))
++            group = os.path.basename(os.path.realpath(gpu.P(f"/sys/bus/pci/devices/{addr}/iommu_group"))) if local else ""
++            out.append(dict(path=addr, what="PCI device", ids=(), places=[[("pci", addr), *([("group", group)] if group.isdigit() else [])]]))
++        elif kind == "usb":
++            v, p = (e.get("id", "")[2:].lower() if (e := h.find("source/" + t)) is not None else "" for t in ("vendor", "product"))
++            at = (int(a.get("bus") or 0), int(a.get("device") or 0)) if a is not None else (0, 0)
++            # On another computer nobody can look, so there the model alone decides
++            places = usb_places(v, p, *at) if local else [[("usb", *at) if at[1] else ("model", v, p), ("model", v, p)]]
++            out.append(dict(path=f"{v}:{p}" if v else "%d-%d" % at, what="USB device", ids=(v, p), places=places))
++        elif kind == "mdev" and a is not None:
++            out.append(dict(path=a.get("uuid", ""), what="part of a graphics card", ids=(), places=[[("mdev", a.get("uuid", "").lower())]]))
++        elif kind == "scsi" and a is not None and h.find("source/adapter") is not None:
++            place = f"{h.find('source/adapter').get('name', '')[len('scsi_host'):]}:{a.get('bus', '0')}:{a.get('target', '0')}:{a.get('unit', '0')}"
++            found = glob.glob(gpu.P(f"/sys/class/scsi_device/{place}/device/block/*")) if local else []
++            out.append(dict(path="SCSI " + place, what="hard disk", ids=(), places=[[("scsi", place), *(k for f in found for k in above(f[len(gpu.ROOT):]))]]))
++    # A real serial or parallel port, and this computer's TPM. A port that libvirt makes up, or a file, is no hardware
++    for d in [x.find("source") for t in ("serial", "parallel", "console") for x in root.findall(f"devices/{t}[@type='dev']")] + root.findall("devices/tpm/backend[@type='passthrough']/device"):
++        if d is not None and d.get("path"):
++            what = "TPM" if "tpm" in d.get("path") else "port"
++            if d.get("path") not in [x["path"] for x in out]:                   # libvirt writes the first serial port down twice, as a console, too
++                out.append(dict(path=d.get("path"), what=what, ids=(), places=[keys(d.get("path"), local)]))
++    return out
++
++
++def usb_places(vendor, product, bus, dev):
++    """keys() of every USB device that is plugged in and fits: the address decides, because two devices can be the same model."""
++    out = []
++    for at in glob.glob(gpu.P("/sys/bus/usb/devices/*")):
++        v, p, b, d = (_text(f"{at}/{n}") for n in ("idVendor", "idProduct", "busnum", "devnum"))
++        if b and d and ((int(b), int(d)) == (bus, dev) if dev else (v, p) == (vendor, product)):
++            out.append(above(at[len(gpu.ROOT):]) or [("usb", int(b), int(d))])
++    return out
++
++
++# -- who has it ----------------------------------------------------------------
++
++def look(h, uuid, root=None):
++    """[Use] of what this VM needs at its start, and somebody else has. h: core.Host. root: what it starts with, when that is not its definition. Only looks, and changes nothing."""
+     conn, dom = h.open(), h.dom(uuid)
+     if dom.isActive():
+         return []
+-    mine, out = disks(h.xml(uuid), conn), []
+-    others = [o for d in conn.listAllDomains() if (o := _try(lambda d=d: other(d, uuid, conn)))]
+-    for disk in mine:
++    return find(definition(h, uuid) if root is None else root, uuid, conn, [o for d in conn.listAllDomains() if (o := _try(lambda d=d: other(d, uuid, conn, h.local)))], h.local)
++
++
++def definition(h, uuid):
++    """What the VM starts with. One that was saved goes on with the hardware that it had then, whatever its settings say by now."""
++    return _try(lambda: ET.fromstring(h.dom(uuid).managedSaveGetXMLDesc(0))) if h.dom(uuid).hasManagedSaveImage(0) else h.xml(uuid)
++
++
++def find(root, uuid, conn, others, local):
++    """look(), for whoever knows the other VMs already. others: [(name, uuid, how, disks, hardware)]. uuid: the VM that is to start, or "" """
++    out = []
++    for disk in disks(root, conn):
+         # Reading what another one writes to goes wrong just as well, so the images below count, too
+         for path, what, writes in [(disk["path"], disk["what"], disk["writes"]), *((b, "base image", False) for b in disk["bases"])]:
+-            found = [u for name, u_id, how, theirs in others if (u := clash(path, what, writes, disk, name, u_id, how, theirs, h.local))]
+-            if not found and h.local and not disk["drive"] and is_locked(path, writes):
+-                found = [Use(path, what, "program", name=" and ".join(n for _p, n in who), pids=tuple(p for p, _n in who)) for who in [programs(path)]]
++            found = [u for o in others if (u := clash(path, what, writes, o, local))]
++            if not any(u.firm for u in found) and local and (disk["drive"] or is_locked(path, writes)):
++                who = [x for x in programs(path) if x[2] or not disk["drive"]]      # a drive that a program reads is not in the way. Its lock is what counts for a file
++                if who or not disk["drive"]:
++                    found = [Use(path, what, "program", name=" and ".join(x[1] for x in who), pids=tuple(x[0] for x in who))]
++            if local and writes and disk["drive"] and not any(u.firm for u in found):
++                found += ubuntus(path, what, conn is None)
+             out += found
++    for x in hardware(root, local):
++        out += device_clash(x, others, local)
++        if local and not any(u.path == x["path"] and u.firm for u in out):
++            out += behind(x, conn is None)
+     return out
+ 
+ 
+-def other(dom, uuid, conn):
+-    """(name, uuid, how, its disks) of another VM. how: like Use.how, before it is known whether its disks have to do with this VM at all."""
++def device_clash(x, others, local):
++    """[Use] for a device that is no disk. The VM can have it as long as one that fits is left."""
++    has = [(o, [k for k in x["places"] if any(same(k, t) for t in taken(o, local))]) for o in others if o[2] == "runs"]
++    if not x["places"] or any(all(k not in theirs for _o, theirs in has) for k in x["places"]):
++        return []
++    return [Use(x["path"], x["what"], "runs", o[1], o[0], ids=x["ids"]) for o, theirs in has if theirs]
++
++
++def taken(o, local):
++    """keys() of everything that a running VM has and that a device could be: its hardware, and the drives that it uses as disks. How a device is written in the VM that runs has an
++    address, so it means one device only. Without one, all that fit count as taken."""
++    return [k for x in o[4] for k in x["places"]] + [keys(d["path"], local) for d in o[3] if d["drive"]]
++
++
++def other(dom, uuid, conn, local=True):
++    """(name, uuid, how, its disks, its hardware) of another VM. how: like Use.how, before it is known whether it has anything to do with this VM at all."""
+     from . import core                          # not at the top: core needs this file
+     if dom.UUIDString() == uuid or dom.name().startswith(core.OWN_HELPERS):     # the helper of a backup is no VM of the person. is_locked() sees its lock
+         return None
+     on = bool(dom.isActive())
+     how = "runs" if on else "saved" if dom.hasManagedSaveImage(0) else "based"
+-    return dom.name(), dom.UUIDString(), how, disks(ET.fromstring(dom.XMLDesc(0 if on else libvirt.VIR_DOMAIN_XML_INACTIVE)), conn)
++    text = dom.managedSaveGetXMLDesc(0) if how == "saved" else dom.XMLDesc(0 if on else libvirt.VIR_DOMAIN_XML_INACTIVE)
++    root = ET.fromstring(text)
++    return dom.name(), dom.UUIDString(), how, disks(root, conn), hardware(root, local) if on else []
+ 
+ 
+-def clash(path, what, writes, disk, name, uuid, how, theirs, local):
+-    """The Use when another VM's disks and this file get in each other's way, else None. Two that only read never do."""
++def clash(path, what, writes, o, local):
++    """The Use when another VM and this file or drive get in each other's way, else None. Two that only read never do. Nor does it matter that a disk is marked as
++    shareable: see the top of this file."""
++    name, uuid, how, theirs, _hardware = o
+     here = keys(path, local)
++    if how == "runs" and here[0][0] == "drive" and any(same(here, k) for x in o[4] for k in x["places"]):
++        return Use(path, what, how, uuid, name)         # that VM has the whole controller or USB device that this drive hangs on
+     for t in theirs:
+         direct, base = same(here, keys(t["path"], local)), any(same(here, keys(b, local)) for b in t["bases"])
+         if not (direct and (writes or t["writes"]) or base and writes):
+             continue
+         if how == "based" and not base or how == "saved" and not writes:
+             continue                            # off, and with the same disk: they take turns, which is fine. Reading does a saved VM no harm
+-        stops = how == "runs" and not disk["drive"] and not (direct and disk["shared"] and t["shared"])
+-        return Use(path, what, how, uuid, name, stops)
++        return Use(path, what, how, uuid, name)
+     return None
+ 
+ 
++# -- this computer itself --------------------------------------------------------
++
++def ubuntus(path, what, hook=False):
++    """[Use] when this computer itself uses this drive or a partition on it: something on it is mounted or is swap, directly or in a RAID, an LVM or an encrypted volume.
++
++    A volume that is only open, with nothing in it in use, is another matter: Linux opens the LVM of a system on a drive by itself, for example that of a Proxmox that only runs as a VM.
++    Nobody needs it here. But it must be closed before the VM gets the drive, because Linux could still write its own old notes about the volume. That takes root, so the hook does it."""
++    from . import usb                           # not at the top: it needs core
++    name = os.path.basename(os.path.realpath(path))
++    drives = usb.drives_in(gpu.P("/sys/class/block/" + name), gpu.P("/sys/class/block"), "/proc/self/mounts", "/proc/swaps")
++    if not (drives["mounted"] or drives["swap"]) and not (hook and claimed(path) and not close_idle(name) and claimed(path)):
++        return []
++    return [Use(path, what, "host", drives=drives)]
++
++
++def close_idle(name):
++    """Close the volumes on top of this drive and its partitions that nobody uses, the topmost first. The kernel refuses that for every volume that is in use. Nothing in them changes,
++    and Linux opens them again when it needs them. Returns None."""
++    for part in [name, *(os.path.basename(os.path.dirname(x)) for x in glob.glob(gpu.P(f"/sys/class/block/{name}/*/partition")))]:
++        for h in map(os.path.basename, glob.glob(gpu.P(f"/sys/class/block/{part}/holders/*"))):
++            close_idle(h)
++            mapped = _text(gpu.P(f"/sys/class/block/{h}/dm/name"))
++            if mapped or h.startswith("md"):
++                code, out = gpu.run(*(["dmsetup", "remove", mapped] if mapped else ["mdadm", "--stop", "/dev/" + h]))
++                gpu.log(f"{mapped or h} on {part} is still in use here: {out}" if code else f"Closed {mapped or h} on {part}, which nobody used here, because the drive goes to a VM.")
++
++
++def claimed(path):
++    """Whether the kernel keeps this drive for somebody. It knows every use, also those that no list shows, such as ZFS and the second drive of a Btrfs. Only root may ask."""
++    try:
++        os.close(os.open(path, os.O_RDONLY | os.O_EXCL | os.O_NONBLOCK))
++    except OSError as e:
++        return e.errno == 16                    # EBUSY
++    return False
++
++
++def behind(x, hook=False):
++    """[Use] for the drives that hang on a PCI or USB device that goes to the VM, when this computer uses them."""
++    own, out = [k[0] for k in x["places"] or ()], []
++    if len(own) != 1 or own[0][0] not in ("pci", "usb"):        # of two equal USB devices, nobody knows which one libvirt takes
++        return out
++    for at in glob.glob(gpu.P("/sys/class/block/*")):
++        if os.path.exists(at + "/partition") or own[0] not in above(at[len(gpu.ROOT):]) or not os.path.exists(at + "/device"):
++            continue
++        for u in ubuntus("/dev/" + os.path.basename(at), "hard disk", hook):
++            out.append(dataclasses.replace(u, path=x["path"], what=x["what"], ids=x["ids"], planned=own[0][0] == "pci"))
++    return out[:1]
++
++
++def can_unmount(use):
++    """Whether this computer could let go of the drive: only folders of the person are on it, nothing that the system needs."""
++    return bool(use.how == "host" and use.drives["mounted"] and not use.drives["swap"] and not any(f in KEEP or f.startswith("/boot") for _p, f in use.drives["mounted"]))
++
++
++KEEP = ("/", "/usr", "/var", "/home")           # what a running system can't do without
++
++
+ def is_locked(path, writes, locks="/proc/locks"):
+     """Whether a program has QEMU's lock on this file, so that the start would be refused. Everybody may read that list, but it does not say who it is.
+ 
+@@ -173,10 +376,10 @@
+ 
+ 
+ def programs(path, proc="/proc"):
+-    """[(process number, name)] of the programs that have this file. As root it finds every one by its open files. Without root it can only go by the
+-    command lines, where QEMU and qemu-img name their images."""
++    """[(process number, name, whether it is a VM)] of the programs that have this file or drive. As root it finds every one by its open files. Without root it can only go by the
++    command lines, where QEMU and qemu-img name their images. The VMs that libvirt knows were looked at before, so a VM here is one that nobody has in a list."""
+     from . import core
+-    here, out = key(path), []
++    here, out = keys(path), []
+     for pid in sorted((p for p in os.listdir(proc) if p.isdigit() and int(p) != os.getpid()), key=int):
+         try:
+             with open(f"{proc}/{pid}/cmdline", encoding="utf-8", errors="replace") as f:
+@@ -184,12 +387,14 @@
+         except OSError:                         # it ended this moment
+             continue
+         tool = os.path.basename(args[0])
+-        opened = any(_try(lambda fd=fd: key(f"{proc}/{pid}/fd/{fd}")) == here for fd in _try(lambda: os.listdir(f"{proc}/{pid}/fd"), []))
+-        # The path must end there: disk.qcow2 is not disk.qcow2.old
+-        named = tool.startswith("qemu") and any(re.search(re.escape(path) + r"(?=[\",]|$)", a) for a in args[1:])
++        opened = any((k := _try(lambda fd=fd: key(f"{proc}/{pid}/fd/{fd}"))) and k[0] != "path" and k == here[0] for fd in _try(lambda: os.listdir(f"{proc}/{pid}/fd"), []))
++        # "filename":"/a.img" as libvirt writes it, file=/a.img as people do, and the plain path of qemu-img
++        images = [f for a in args[1:] for f in ([a] if a.startswith("/") else re.findall(r'"filename":"(/[^"]+)"|(?:file|filename)=(/[^,]+)', a))] if tool.startswith("qemu") else []
++        named = any(same(here, keys(f)) for f in dict.fromkeys(f if isinstance(f, str) else f[0] or f[1] for f in images))
+         if opened or named:
+             vm = re.sub(r"^guest=|,.*", "", args[args.index("-name") + 1]) if "-name" in args[:-1] else ""
+-            out.append((int(pid), f"a backup that Virt Menu makes (process {pid})" if vm.startswith(core.OWN_HELPERS) else f"the VM {vm} (process {pid})" if vm else f"{tool or 'a program'} (process {pid})"))
++            out.append((int(pid), f"a backup that Virt Menu makes (process {pid})" if vm.startswith(core.OWN_HELPERS) else f"the VM {vm} (process {pid})" if vm else f"{tool or 'a program'} (process {pid})",
++                        tool.startswith("qemu-system") and not vm.startswith("guestfs-")))
+     return out
+ 
+ 
+@@ -200,44 +405,114 @@
+ 
+ 
+ def plain(uses, me):
+-    """What is in the way, a sentence for each: [str]. me: the name of the VM that is to start."""
+-    out = []
++    """What is in the way, a sentence for each: [str]. me: the name of the VM that is to start. What keeps it from starting comes first. VMs that are off or saved and have the same thing share
++    a sentence, because dozens of them can build on one image."""
++    out, devs = [], gpu.scan() if any(u.what == "PCI device" for u in uses) else {}
++    alike = {}                      # {(how, path): [name]}
+     for u in uses:
+-        file = os.path.basename(u.path) if not u.path.startswith("/dev/") else u.path
++        if not u.firm and u.name not in alike.setdefault((u.how, u.path), []):
++            alike[u.how, u.path].append(u.name)
++    for u in sorted(uses, key=lambda u: not u.firm):
++        names = alike.get((u.how, u.path), [u.name])
++        who, many = " and ".join([", ".join(names[:-1]), names[-1]] if len(names) > 1 else names), len(names) > 1
++        file = os.path.basename(u.path) if u.path.startswith("/") and not u.path.startswith("/dev/") else u.path
++        if u.what == "PCI device" and u.path in devs:
++            file = devs[u.path].name
+         its = f"{me}'s {u.what}, {file}" if u.what != "base image" else f"{file}, the image that {me}'s hard disk builds on"
+-        out.append({"runs": f"{u.name} is running and uses {its}.",
+-                    "saved": f"{u.name} is saved, and will go on where it was. It uses {its}, too.",
+-                    "based": f"{u.name} is off, and its disk builds on {its}.",
++        folders = [f for _p, f in u.drives["mounted"]] if u.drives else []
++        out.append({"runs": f"{u.name} is running and has {its}.",
++                    "saved": f"{who} {'are saved, and will go on where they were. They use' if many else 'is saved, and will go on where it was. It uses'} {its}, too.",
++                    "based": f"{who} {'are off, and their disks build' if many else 'is off, and its disk builds'} on {its}.",
++                    "host": f"{HOST} itself is using {its}" + (f", as {' and '.join(folders)}." if folders else ", as swap." if u.drives and u.drives["swap"] else ", as a part of a combined, encrypted or other special volume."),
+                     "program": f"{u.name[:1].upper() + u.name[1:] if u.name else 'A program that is not in the list of running VMs'} {'use' if len(u.pids) > 1 else 'uses'} {its}."}[u.how])
+     return list(dict.fromkeys(out))
+ 
+ 
++NEVER = "Two systems that have the same disk or hardware at the same time can destroy everything on it, so Virt Menu never lets them run together."
++
++
+ def words(me, uses):
+-    """(question, explanation, the button for going on all the same). uses: what look() found, never empty."""
+-    running, text = [u for u in uses if u.how == "runs"], "\n".join(plain(uses, me)) + "\n\n"
+-    names = " and ".join(dict.fromkeys(u.name for u in running))
+-    if any(not u.stops and u.how == "runs" for u in uses):
+-        text += (f"Nothing stops both VMs from writing to it at the same time. That destroys the files on it, unless its file system is made for this, such as GFS2 or OCFS2. "
+-                 f"Ordinary ones, such as NTFS, ext4 and Btrfs, are not.\n\n{me} can start safely once {names} is off.")
+-        return f"Shut down {names} and start {me}?", text, "Start anyway, both write"
+-    if running:
+-        text += f"Only one of them can use it at a time, so {me} can't start before {names} is off. Save your work in {names} first. {me} starts as soon as it is off."
+-        return f"Shut down {names} and start {me}?", text, "Try it anyway"
++    """(question, explanation). uses: what look() found, never empty. What keeps the VM from starting comes before what the person may decide."""
++    firm = [u for u in uses if u.firm]
++    text = "\n".join(plain(firm or uses, me)) + "\n\n"
++    names = " and ".join(dict.fromkeys(u.name for u in uses if u.how == "runs"))
++    if any(u.how == "host" for u in firm):
++        return f"{me} can't start while {HOST} uses its drive", text + "If both wrote to it, that would destroy the files on it, so Virt Menu never lets that happen."
++    if names:
++        return f"Shut down {names} and start {me}?", text + f"{NEVER} They can take turns. Save your work in {names} first. {me} starts as soon as it is off."
++    if firm:
++        return (f"{me}'s {uses[0].what if uses[0].what != 'base image' else 'hard disk'} is in use", text + f"{me} can't start while that is so. It can be a VM that is left over from an "
++                "earlier run or that another program started, or a tool that copies or reads the disk." + ("" if any(u.pids for u in uses) else " Finding out which one needs your password."))
+     saved = [u for u in uses if u.how == "saved"]
++    names = list(dict.fromkeys(u.name for u in saved or uses))
++    many = len(names) > 1           # their names are in the first lines. Here they would make the question hard to read
++    who = f"{len(names)} VMs" if many else names[0]
+     if saved:
+-        who = " and ".join(dict.fromkeys(u.name for u in saved))
+-        text += (f"{who} remembers what was on the disk. If {me} changes it, {who} goes on with a wrong picture of it, and that can destroy files on it.\n\n"
+-                 f"To be safe, start {who} and shut it down normally first, or discard its saved state.")
+-        return f"Start {me} although {who} is saved?", text, "Start anyway"
+-    based = [u for u in uses if u.how == "based"]
+-    if based:
+-        who = " and ".join(dict.fromkeys(u.name for u in based))
+-        text += (f"The disk of {who} holds only what is different from that image. As soon as {me} writes to the image, the two no longer fit together, and {who} may lose its files "
+-                 "or not start any more.")
+-        return f"Start {me} although {who} builds on its disk?", text, "Start anyway"
+-    text += (f"{me} can't start while that is so. It can be a VM that is left over from an earlier run or that another program started, or a tool that copies or reads the disk."
+-             + ("" if any(u.pids for u in uses) else " Finding out which one needs your password."))
+-    return f"{me}'s {uses[0].what if uses[0].what != 'base image' else 'hard disk'} is in use", text, "Try it anyway"
++        return f"Start {me} although {who} {'are' if many else 'is'} saved?", text + (
++            f"A saved VM remembers what was on the disk. If {me} changes it, {'those VMs go' if many else f'{who} goes'} on with a wrong picture of it, and that can destroy files on it.\n\n"
++            f"To be safe, start {'each of them' if many else who} and shut it down normally first, or discard {'their saved states' if many else 'its saved state'}.")
++    return f"Start {me} although {who} {'build' if many else 'builds'} on its disk?", text + (
++        f"{'Their disks hold' if many else f'The disk of {who} holds'} only what is different from that image. As soon as {me} writes to the image, the two no longer fit together, and "
++        f"{'those VMs' if many else who} may lose {'their' if many else 'its'} files or not start any more.")
++
++
++# -- the hook: every start, whoever asks for it -------------------------------------
++
++CLAIMS = "/run/virtmenu-starts"              # a folder of its own, because everything in gpu.RUN_DIR is about hardware that was handed over
++
++
++def gate(root):
++    """Before libvirt starts a VM: raise GpuError when it has something in common with one that runs, or with this computer. Runs as root, in libvirt's hook, so this also stops virsh,
++    virt-manager, the start with the computer, and restoring. A hook must not ask libvirt, which waits for it. So it reads what libvirt keeps about its running VMs in /run.
++
++    A VM that is starting right now is in no list yet. So each one leaves a note with what it needs before it goes on, and only one at a time gets past the lock."""
++    from . import core
++    me, uuid = root.findtext("title") or root.findtext("name", ""), root.findtext("uuid", "")
++    if root.findtext("name", "").startswith(core.OWN_HELPERS):          # a backup, which only reads
++        return
++    os.makedirs(gpu.P(CLAIMS), mode=0o700, exist_ok=True)
++    with open(gpu.P(CLAIMS + "/lock"), "w", encoding="ascii") as lock:
++        fcntl.flock(lock, fcntl.LOCK_EX)
++        plans = gpu.load_plans().get(uuid) or {}
++        # Behind a card or controller that Virt Menu hands over, close_disks() unmounts what the person uses, and refuses where it can't
++        uses = [u for u in find(root, uuid, None, running(uuid), True) if u.firm and not (u.planned and u.path in plans.get("devices", ()) and can_unmount(u))]
++        if uses:
++            raise gpu.GpuError(" ".join([*plain(uses, me), NEVER if any(u.how == "runs" for u in uses) else "Both together would destroy the files on it, so the VM does not start."]))
++        slim = ET.fromstring(ET.tostring(root))
++        for tag in ("graphics", "secret"):      # no passwords in a note
++            for el in slim.findall(f"devices/{tag}"):
++                slim.find("devices").remove(el)
++        note = {"pid": os.getpid(), "xml": ET.tostring(slim, encoding="unicode")}
++        with open(gpu.P(f"{CLAIMS}/{uuid}.json"), "w", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as f:
++            json.dump(note, f)
++
++
++def passed(uuid, off=False):
++    """The hook of this VM is done, and QEMU comes next. off: it did not start, or it has stopped."""
++    with contextlib.suppress(OSError):
++        (os.unlink if off else os.utime)(gpu.P(f"{CLAIMS}/{uuid}.json"))
++
++
++def running(but, now=None):
++    """[(name, uuid, "runs", disks, hardware)] of all VMs that run or are starting, for gate(). but: the uuid of the one that wants to start."""
++    from . import core
++    alive, roots = {u for _pid, u, _n, _c in gpu.qemu_processes() if u}, {}
++    for path in glob.glob(gpu.P(CLAIMS + "/*.json")):
++        with contextlib.suppress(OSError, ValueError, ET.ParseError):
++            with open(path, encoding="utf-8") as f:
++                note = json.load(f)
++            uuid = os.path.basename(path)[:-len(".json")]
++            # Its hook still works, or has just ended and QEMU comes in a moment, or QEMU is there. Any other note was left by a computer that crashed
++            if uuid in alive or os.path.exists(f"/proc/{note['pid']}") or (now or time.time()) - os.stat(path).st_mtime < 30:
++                roots[uuid] = ET.fromstring(note["xml"])
++    for path in glob.glob(gpu.P("/run/libvirt/qemu/*.xml")):    # newer than the note, because hardware can come and go while a VM runs
++        with contextlib.suppress(OSError, ET.ParseError):
++            root = ET.parse(path).getroot()
++            dom = root if root.tag == "domain" else root.find("domain")
++            if dom is not None and dom.findtext("uuid", "") in alive:
++                roots[dom.findtext("uuid", "")] = dom
++    return [(r.findtext("title") or r.findtext("name", ""), u, "runs", disks(r, None), hardware(r)) for u, r in roots.items()
++            if u != but and not r.findtext("name", "").startswith(core.OWN_HELPERS)]
+ 
+ 
+ def copy(h, uuid, path, name):
+@@ -264,6 +539,8 @@
+         for mac in same_cards(h, uuid, x):      # libvirt gives a card without an address a new one
+             mac[0].remove(mac[1])
+         h.define(x)
++        if h.dom(uuid).hasManagedSaveImage(0):  # it would go on with the old disk, whatever the settings say. The person agreed, see ask_copy()
++            h.dom(uuid).managedSaveRemove(0)
+     except BaseException:
+         _try(lambda: made.delete(0))
+         raise
+@@ -287,29 +564,26 @@
+     have = {v.name() for v in pool.listAllVolumes()} | {os.path.basename(path)}
+     name = next(n for n in (f"{stem}{i}{end}" for i in ("", *(f"-{x}" for x in range(1, 9999)))) if n not in have)
+     needs = vol.info()[2] + sum(b.info()[2] for p in below(h.open(), path) if (b := _try(lambda p=p: h.open().storageVolLookupByPath(p))) is not None)
+-    return dict(name=name, needs=needs, free=pool.info()[3], snapshots=h.dom(uuid).snapshotNum(0))
++    return dict(name=name, needs=needs, free=pool.info()[3], snapshots=h.dom(uuid).snapshotNum(0), saved=bool(h.dom(uuid).hasManagedSaveImage(0)))
+ 
+ 
+ def sharers(h, uuid, path):
+     """{uuid: name} of the other VMs that use this file or drive, or build on it, whether they are on or off."""
+     conn, here, out = h.open(), keys(path, h.local), {}
+     for d in conn.listAllDomains():
+-        o = _try(lambda d=d: other(d, uuid, conn))
++        o = _try(lambda d=d: other(d, uuid, conn, h.local))
+         if o and any(same(here, keys(p, h.local)) for t in o[3] for p in (t["path"], *t["bases"])):
+             out[o[1]] = o[0]
+     return out
+ 
+ 
+-def shared_words(path):
++def shared_words(_path=""):
+     """What it means that two VMs have one disk."""
+-    if path.startswith("/dev/"):
+-        return ("Only one of them may be on at a time. Nothing refuses the second one, because this is a real drive, and two VMs that write to it at the same time destroy the files on it. "
+-                "Virt Menu asks when you start one while the other is on. Other programs don't.")
+-    return "Only one of them can be on at a time. What one changes on the disk, the other one finds there at its next start."
++    return "They take turns: Virt Menu never lets both run at the same time. What one changes on the disk, the other one finds there at its next start."
+ 
+ 
+ def list_users(path):
+     """For virtmenu-gpu disk-users, which runs as root and so sees the open files of every program."""
+     if not os.path.isabs(path) or not os.path.exists(path):
+         raise gpu.GpuError(f"{path} is not there.")
+-    return "\n".join(f"{name[:1].upper() + name[1:]}" for _pid, name in programs(path)) or "Nothing has it open now."
++    return "\n".join(f"{name[:1].upper() + name[1:]}" for _pid, name, _vm in programs(path)) or "Nothing has it open now."
+diff -ruN a/virtmenu/gpu.py b/virtmenu/gpu.py
+--- a/virtmenu/gpu.py	2026-12-27 23:40:05.178192443 +0000
++++ b/virtmenu/gpu.py	2026-12-27 23:54:46.693803703 +0000
+@@ -2151,13 +2151,12 @@
+ 
+ def close_disks(state, uuid, addrs):
+     """Unmount what Ubuntu has open on disks that go to the VM, so that no file is damaged. Raises GpuError when something still uses one. What Ubuntu
+-    itself runs from can't be unmounted. The person agreed to lose it, so all that can be done is to write everything to the disk first."""
++    itself runs from can't be unmounted, and then the VM does not start."""
+     run("sync")
+     for a in addrs:
+         disk, places = disk_use(a)
+-        if set(places) & set(SYSTEM_PLACES):
+-            log(f"{HOST} itself runs from {disk}, and it goes to {state['vm']} as agreed. This computer will probably freeze.")
+-            continue
++        if set(places) & set(SYSTEM_PLACES):    # no way around this, on purpose: see the top of disk_use.py
++            raise GpuError(f"{HOST} itself runs from {disk}, so {state['vm']} can't have it, and does not start.")
+         for folder in sorted(places, reverse=True):             # a folder inside another one comes first
+             code, out = run("umount", folder)
+             if code:
+@@ -2250,9 +2249,24 @@
+     op = tuple(argv[1:3])
+     if op not in (("prepare", "begin"), ("release", "end")):
+         return
+-    from . import card_reset
++    from . import card_reset, disk_use
+     root = ET.fromstring(xml)
+     uuid = root.findtext("uuid", "")
++    if op == ("release", "end"):
++        disk_use.passed(uuid, off=True)
++    else:
++        disk_use.gate(root)                     # first of all, before anything changes. It raises GpuError, and then libvirt does not start the VM
++    try:
++        hand_over(op, xml, root, uuid, card_reset)
++    except BaseException:
++        disk_use.passed(uuid, off=True)
++        raise
++    if op == ("prepare", "begin"):
++        disk_use.passed(uuid)
++
++
++def hand_over(op, xml, root, uuid, card_reset):
++    """The rest of the hook: the hardware goes to the VM and comes back, with everything that belongs to it."""
+     owned = [a for a in map(_hostdev_addr, root.findall("devices/hostdev")) if a]
+     if op == ("prepare", "begin"):
+         from . import bootlog, sound
+diff -ruN a/virtmenu/problems_more.json b/virtmenu/problems_more.json
+--- a/virtmenu/problems_more.json	2026-12-27 23:40:05.181435309 +0000
++++ b/virtmenu/problems_more.json	2026-12-27 23:55:18.645295631 +0000
+@@ -206,7 +206,7 @@
+    ],
+    "pattern": "Failed to get (shared )?\\\"?[\\w ]+\\\"? lock|Is another process using the image",
+    "title": "Another VM or program has this VM's disk",
+-   "why": "The file in the brackets is open elsewhere. It can be the VM's own hard disk, not only a CD. If two wrote to it at once, that would destroy what is on it, so QEMU refuses the second one.",
++   "why": "The file in the brackets is open elsewhere. It can be the VM's own hard disk, not only a CD. If two wrote to it at once, that would destroy what is on it, so the second one is never started.",
+    "fixes": [
+     {
+      "text": "Shut down the other VM with this disk. Virt Menu names it when you start this one."
+diff -ruN a/virtmenu/usb.py b/virtmenu/usb.py
+--- a/virtmenu/usb.py	2026-12-27 18:59:36.000000000 +0000
++++ b/virtmenu/usb.py	2026-12-27 23:58:44.668229691 +0000
+@@ -74,7 +74,7 @@
+ 
+ 
+ def drives_in(base, blocks="/sys/class/block", mounts="/proc/self/mounts", swaps="/proc/swaps"):
+-    """How this computer uses the drives in a USB device: dict(names, mounted=[(partition, folder)], deep).
++    """How this computer uses the drives in a USB device, or a drive that is given as its folder in /sys: dict(names, mounted=[(partition, folder)], deep, swap).
+ 
+     names: its drives and partitions, such as sdb and sdb1. deep: there is something on it that cannot simply be ejected, such as an encrypted
+     or combined drive that is open, or swap space. Those are drives of their own to the kernel, which only "holders" ties to this one."""
+@@ -95,7 +95,7 @@
+         if dev.startswith("/dev/") and real(dev) in names | on_top:
+             mounted.append((real(dev), re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), rest.split(" ")[0])))
+     swap = any(line.startswith("/dev/") and real(line.split()[0]) in names | on_top for line in gpu.read(swaps).split("\n"))
+-    return dict(names=sorted(names), mounted=mounted, deep=bool(on_top) or swap)
++    return dict(names=sorted(names), mounted=mounted, deep=bool(on_top) or swap, swap=swap)
+ 
+ 
+ def plugged_there(host):
+@@ -428,11 +428,11 @@
+         raise Held(holds(host, left))
+ 
+ 
+-def before_start(host, uuid, force=False):
++def before_start(host, uuid):
+     """Eject the drives that a VM gets as it starts. libvirt would take them from Ubuntu while files on them are open, which damages them.
+ 
+     Returns those that Ubuntu cannot let go of: [dict(ids=(vendor, product), name, why, never)]. never: Ubuntu runs from it, so that the VM can only
+-    start without it. force: take the others also when files are open."""
++    start without it. Nothing is taken by force: see disk_use.py."""
+     out = []
+     if not host.local:
+         return out
+@@ -445,7 +445,7 @@
+             out.append(dict(found, never=True, why=f"{HOST} runs from it, as {listed(ours)}."))
+             continue
+         try:
+-            let_go(host, d, force)
++            let_go(host, d, False)
+         except Held as e:
+             out.append(dict(found, why=str(e)))
+     return out
+@@ -457,8 +457,9 @@
+     why = "\n".join(f"{h['name']}: {h['why']}" for h in held)
+     if any(h["never"] for h in held):
+         return f"Start {name} without its USB drive?", f"{why}\n\n{name} can't have it while {HOST} runs from it. It stays in the VM's settings.", f"Start without {it}", ""
+-    return (f"Start {name} without its USB drive?", f"{why}\n\nWithout {it}, the VM starts as usual, and you can add {it} later below its screen. Starting with {it} anyway is like pulling {it} "
+-            f"out of {HOST}: what is not saved yet is lost, and programs that use it can crash.", f"Start without {it}", f"Start with {it} anyway")
++    # There is no "anyway" here, on purpose: a VM never starts with a drive that this computer is using, see disk_use.py
++    return (f"Start {name} without its USB drive?", f"{why}\n\nThe VM can't have {it} while {HOST} is using {it}. Without {it}, the VM starts as usual, and you can add {it} later below its screen. "
++            f"To start with {it}, close the files and programs first and press Start again.", f"Start without {it}", "")
+ 
+ 
+ def take_from_vm(host, r):
+@@ -512,13 +513,16 @@
+         clear_shells(host, uuid, r)
+         back = take_from_vm(host, r)
+         try:
++            host.refuse_plugging(uuid, element(r, True))        # the drive in it can still be in a VM that has the whole controller
+             host.dom(uuid).attachDeviceFlags(element(r, True), libvirt.VIR_DOMAIN_AFFECT_LIVE)
+-        except libvirt.libvirtError as e:
++        except (libvirt.libvirtError, *not_allowed()) as e:
+             for dom, xml in back:               # it did not come here, so the other VM should not lose it either
+                 try:
+                     dom.attachDeviceFlags(xml, libvirt.VIR_DOMAIN_AFFECT_LIVE)
+                 except libvirt.libvirtError as again:
+                     debug.log.warning("USB device not given back to %s: %s", dom.name(), again)
++            if isinstance(e, not_allowed()):
++                raise UsbError(str(e)) from e
+             if not no_ports(e) or r["twin"]:
+                 who = programs([node(r)]) if host.local else []
+                 raise UsbError(refused(e) + (f"\n{listed(who)} in {HOST} has it open." if who else "")) from e
+@@ -537,6 +541,12 @@
+     return f"{listed(who)} in {HOST} still has {r['name']} open. If it does not work in the VM, close that program, then remove the device and add it again." if who else ""
+ 
+ 
++def not_allowed():
++    """The error of Host.refuse_plugging(). core needs this file, so it can't be taken at the top."""
++    from . import core
++    return (core.DiskHeld,)
++
++
+ def node(r):
+     """The file through which programs speak to a USB device directly."""
+     return f"/dev/bus/usb/{r['bus']:03d}/{r['dev']:03d}"
+diff -ruN a/virtmenu/vital.py b/virtmenu/vital.py
+--- a/virtmenu/vital.py	2026-12-27 18:59:36.000000000 +0000
++++ b/virtmenu/vital.py	2026-12-27 23:56:03.607120783 +0000
+@@ -39,8 +39,8 @@
+         return None
+     if set(places) & set(gpu.SYSTEM_PLACES):
+         where = listed([{"swap": "its swap space"}.get(p, p) for p in places if p in gpu.SYSTEM_PLACES])
+-        return Loss("disk", f"{d.name} ({d.addr}) holds {HOST} itself: the disk {disk} is in use as {where}. When the VM starts, this computer freezes at once, files that are open "
+-                    "can be damaged, and the VM does not get to run either. Never let such a VM start together with the computer, because it would then freeze at every start.", True, d.addr)
++        return Loss("disk", f"{d.name} ({d.addr}) holds {HOST} itself: the disk {disk} is in use as {where}. The VM never starts with it, because that would destroy "
++                    "files and freeze this computer.", True, d.addr)
+     if not places:                              # ZFS spreads over disks without saying so in the list of mounts
+         return Loss("disk", f"{HOST} may be using the disk {disk} on {d.name} ({d.addr}). It is part of a combined or ZFS drive, and Virt Menu cannot see what is on it. If {HOST} needs "
+                     "it, this computer can freeze when the VM starts, and files can be damaged.", True, d.addr)
+diff -ruN a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+--- a/virtmenu/vm_pages.py	2026-12-27 23:44:51.146677804 +0000
++++ b/virtmenu/vm_pages.py	2026-12-27 23:54:46.696541507 +0000
+@@ -982,10 +982,7 @@
+             if d.tag == "graphics" and path == "@port" and d.get("autoport") == "yes":
+                 value = ""
+             if path.endswith("?"):
+-                tick = f.check(path, text, value, devices.HINTS.get(path, ""))
+-                for hint in f.rows[path][2:]:   # what a choice brings with it only shows while it is chosen
+-                    hint.set_no_show_all(not value)
+-                    tick.connect("toggled", lambda t, hint=hint: hint.set_visible(t.get_active()))
++                f.check(path, text, value)
+             elif isinstance(choices, list):
+                 f.combo(path, text, choices, value)
+             else:
+@@ -1203,7 +1200,7 @@
+                     value += ",target.type=virtio"
+                 try:
+                     h.add_device(uuid, flag, value, on)
+-                except core.HostError:
++                except core.HostError as e:
+                     if made is not None:
+                         made.delete()
+                     if not on:
+@@ -1212,13 +1209,15 @@
+                     if made is not None:
+                         h.create_volume(pool, fname, a["size"], fmt)
+                     h.add_device(uuid, flag, value, False)
+-                    return "later"
++                    return str(e) if isinstance(e, core.DiskHeld) else "later"
+                 return "now"
+ 
+             def done(when):
+                 if when == "later":
+                     self.message("Added for the next start.", "This device cannot be plugged into a running VM. Shut the VM "
+                                  "down fully and start it again.", Gtk.MessageType.INFO)
++                elif when != "now":             # why the running VM did not get it: another one has it
++                    self.message("Added for the next start only.", when, Gtk.MessageType.INFO)
+                 # On to the page where the new device is, with its settings and not its XML.
+                 self.detail_xml, group = False, kind_of({"network": "interface"}.get(flag, flag))
+                 self.go(f"group|{uri}|{uuid}|{group}" if group else f"more|{uri}|{uuid}")
+@@ -1253,7 +1252,12 @@
+         def revert(s):
+             if self.ask(f"Go back to {s.getName()}?", "Everything that changed in the VM since then is lost.", "Go back",
+                         danger=True):
+-                self.do("Restoring the snapshot", lambda: d.revertToSnapshot(s, 0), "reload")
++                def go_back():
++                    """A snapshot of a VM that was on starts the VM again, with the hardware that it had then."""
++                    x = ET.fromstring(s.getXMLDesc(0))
++                    on = x.findtext("state") in ("running", "paused") and not d.isActive()
++                    h.begin(lambda: d.revertToSnapshot(s, 0), *((uuid, x.find("domain")) if on else ()))
++                self.do("Restoring the snapshot", go_back, "reload")
+ 
+         def delete(s):
+             if self.ask(f"Delete {s.getName()}?", "The VM itself does not change.", "Delete", danger=True):

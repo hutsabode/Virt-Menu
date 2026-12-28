@@ -1,0 +1,106 @@
+diff --git a/README.md b/README.md
+index 5eb8042..c649ac9 100644
+--- a/README.md
++++ b/README.md
+@@ -276,10 +276,10 @@ It has no paid signature, so Windows may warn about it.
+ - **Mouse and keyboard:** click the picture and type. Scroll Lock locks the mouse into the VM
+   for games, and releases it.
+ - **A VM with several screens:** the window shows all of them in one picture, up to eight, placed as they stand on the VM's desktop.
+-  The arrow next to **Full screen** lets you pick one screen, and while it is full screen you can change to another one or to all of them.
+-  F11 shows all. The VM's virtual screen, which SPICE and VNC show, is one of them when the desktop in the VM uses it.
+-  The VM's main screen is always Screen 1. The same arrow makes another one the main one, where the desktop has its panel and opens new windows. That changes the display settings
+-  in the VM, which keeps them. GNOME asks there whether to keep the change.
++  The button beside **Full screen**, which says **All screens** at first, lets you pick one screen, which then fills the window. **Full screen**
++  or F11 enlarges what you see, one screen or all of them, and you can also change to another one there. The VM's virtual screen, which SPICE and VNC show, is one of them when the desktop in the VM uses it.
++  The VM's main screen is always Screen 1. The same button makes another one the main one,
++  where the desktop has its panel and opens new windows. That changes the display settings in the VM, which keeps them. GNOME asks there whether to keep the change.
+   The helper in the VM has to be 2.5.0 or newer: press **Set up again** under **Direct GPU Access** once.
+   The arrangement comes from the display settings in the VM, and follows when you change it there. In a Linux VM whose desktop is neither
+   GNOME nor KDE Plasma, the pointer hops around for a moment instead, because the helper finds out where each screen sits.
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 5581ab8..fd58949 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -32,12 +32,14 @@ class ScreenView(Gtk.Box):
+                                          ("Lend USB devices to the VM", lambda: self.pane.usb_dialog())])
+         self.usb = self.shot.get_popup().get_children()[1]
+         tb.pack_start(self.shot, False, False, 0)
+-        end = Gtk.Box()
+-        end.get_style_context().add_class("linked")
+-        end.pack_start(button("Full screen", lambda: app.toggle_fullscreen(), tip="F11"), False, False, 0)
+-        self.which = Gtk.MenuButton(tooltip_text="Which screen to see full screen, and which one is the main one", popup=Gtk.Menu(), no_show_all=True)
+-        end.pack_start(self.which, False, False, 0)
+-        tb.pack_end(end, False, False, 0)
++        tb.pack_end(button("Full screen", lambda: app.toggle_fullscreen(), tip="F11"), False, False, 0)
++        self.which = Gtk.MenuButton(tooltip_text="Which screen of the VM to see here, and which one is the main one", popup=Gtk.Menu(), no_show_all=True)
++        inner, self.which_text = Gtk.Box(spacing=6), Gtk.Label()
++        inner.pack_start(self.which_text, False, False, 0)
++        inner.pack_start(Gtk.Image.new_from_icon_name("pan-down-symbolic", Gtk.IconSize.BUTTON), False, False, 0)
++        inner.show_all()
++        self.which.add(inner)
++        tb.pack_end(self.which, False, False, 0)
+         self.pack_start(tb, False, False, 0)
+         self.slot = Gtk.Box()
+         self.pack_start(self.slot, True, True, 0)
+@@ -70,14 +72,24 @@ class ScreenView(Gtk.Box):
+         p.grab()
+ 
+     def screens(self):
+-        """[(number or None, name)] to choose from for full screen. The same for every VM, also for one that has a single screen now."""
++        """[(number or None, name)] to choose from. The same for every VM, also for one that has a single screen now."""
+         return [(None, "All screens"), *((i, f"Screen {n}" + (", main" if self.pane.chief == i + 1 else "")) for n, i in enumerate(self.pane.order(), 1))]
+ 
++    def show_only(self, i):
++        """One screen of the VM, or with None all of them in one picture. It fills the place that the picture has now, in the window or full screen."""
++        self.pane.show_only(i)
++        self.which_text.set_text(dict(self.screens()).get(i, "All screens"))
++        self.pane.grab()
++
+     def _monitors_seen(self):
+-        menu = Gtk.Menu()
+-        for i, name in self.screens():
+-            item = Gtk.MenuItem(label=name)
+-            item.connect("activate", lambda _w, i=i: self.app.toggle_fullscreen(i))
++        menu, first, names = Gtk.Menu(), None, self.screens()
++        now = self.pane.alone if self.pane.alone in dict(names) else None
++        self.which_text.set_text(dict(names)[now])
++        for i, name in names:
++            item = Gtk.RadioMenuItem.new_with_label_from_widget(first, name)
++            first = first or item
++            item.set_active(i == now)
++            item.connect("toggled", lambda w, i=i: w.get_active() and self.show_only(i))
+             menu.append(item)
+         if self.pane.monitors[0] > 1:
+             menu.append(Gtk.SeparatorMenuItem())
+@@ -282,7 +294,7 @@ class FullScreenTab(Gtk.Window):
+             b.set_mode(False)                   # looks like a button
+             first = first or b
+             b.set_active(i == pane.alone)
+-            b.connect("toggled", lambda b, i=i: b.get_active() and pane.show_only(i))
++            b.connect("toggled", lambda b, i=i: b.get_active() and self.view.show_only(i))
+             self.which.pack_start(b, False, False, 0)
+         self.box.show_all()
+         size = self.box.get_preferred_size()[1]
+@@ -350,20 +362,16 @@ class Screens:
+         w = self.get_focus()
+         return bool(w and (isinstance(w, Pane) or w.get_ancestor(Pane)))
+ 
+-    def toggle_fullscreen(self, only=None):
+-        """Full screen shows the VM's display and nothing else. only: the number of one screen of the VM. The normal window has them all."""
++    def toggle_fullscreen(self):
++        """Full screen shows the VM's display and nothing else: the screen that was picked, or all of them. The normal window then goes on with the same."""
+         view = self.visible_view()
+         if self.full:
+             self.full.close_tab()
+             self.full = None
+             if getattr(view.pane, "locked", False):
+                 view.pane.lock(False)               # or the mouse would still belong to the VM
+-            if hasattr(view.pane, "show_only"):
+-                view.pane.show_only(None)
+             self.unfullscreen()
+         elif isinstance(view, ScreenView):
+-            if hasattr(view.pane, "show_only"):
+-                view.pane.show_only(only)
+             self.fullscreen()
+             self.full = FullScreenTab(self, view)
+         for w in (self.side, self.status, self.advice):

@@ -1,0 +1,947 @@
+diff -ruN a/README.md b/README.md
+--- a/README.md	2026-12-25 12:31:16.000000000 +0000
++++ b/README.md	2026-12-25 12:56:01.181398675 +0000
+@@ -47,7 +47,8 @@
+ - When a VM needs more memory than is free, Virt Menu asks before it starts. It can start with less, for this time only. The VM's setting stays as it is.
+ - The title bar shows the version. After an update, a window that was open offers to restart as the new version.
+ - **Create a virtual machine** asks for a name and the system, and fills in the rest. The arrow at the top goes on.
+-- **Discs, floppies, sticks** puts images in, swaps them and takes them out while the VM runs.
++- **Details > Disks** has every disk, drive, floppy and USB stick of the VM on one page. You put images in, swap them and take them out while the VM runs. Drives and sticks are added at its end.
++- **More**, below a VM's screen, leads to the snapshots, a shared folder, the BIOS setup, and to clone, move or delete.
+ - **Terminal** opens a command prompt inside a running VM, also when it has no working screen. In a Linux VM with the guest agent it is a root shell.
+   It is a page of its own where you type at the prompt. In Windows, **Get a full prompt** sets up Windows' own SSH server for this computer only. Until then each
+   line runs by itself. **Bring the DOS prompt here** shows the one command that DOS needs (`ctty com1`).
+@@ -113,7 +114,7 @@
+   firmware, the chipset and the age of the hardware. What you pick yourself stays.
+ - **DOS or early Windows** has BIOS, one processor, 64 MB, a 2 GiB IDE disk, a floppy drive, Cirrus graphics, a Sound Blaster 16 and an
+   AMD PCnet network card, for which AMD made DOS and Windows 3.1 drivers. Virt Menu includes no DOS and no Windows. Use your own disks.
+-- For a set of floppies, put the images in one folder. Under **Discs, floppies, sticks** a button then puts in the next one.
++- For a set of floppies, put the images in one folder. Under **Details > Disks** a button then puts in the next one.
+ - **Copy files onto it** copies files from Ubuntu onto a floppy or stick. While the VM runs, Virt Menu takes it out for that and puts it back.
+   New floppies and sticks are files in `~/virtmenu-media`.
+ 
+@@ -246,7 +247,7 @@
+    You see every file that changes, before and after, and can edit it before you approve.
+ 
+ - **One GPU:** the desktop closes when the VM starts and returns when it shuts down.
+-  Tick a keyboard and mouse for the VM, or you cannot control it.
++  The VM then gets your keyboard and mouse, or nobody could control it. Other USB devices are chosen below the VM's screen.
+ - **Several GPUs:** Ubuntu keeps one. The others are reserved for VMs after a restart.
+ - **Your motherboard** names your board and shows where its BIOS settings are, with the maker's menu
+   names where they are known, general steps where they are not, and known problems. Each has its source.
+@@ -375,7 +376,7 @@
+ ## Mouse and keyboard
+ 
+ Use this computer's mouse and keyboard on the VM's own monitor, as if it stood next to Ubuntu's. This replaces Deskflow for VMs on this computer.
+-Open the VM's **Mouse and keyboard**, press *Set up* and drag it into place in the grid. Virt Menu puts its helper into the VM and gives the VM a card on the private
++Open the VM's **Mouse and keyboard**, press **Add Deskflow**, then **Open the grid** and drag it into place. Virt Menu puts its helper into the VM and gives the VM a card on the private
+ network, without a restart if it can. A small program (`virtmenu-share`) then runs in the background after every sign-in, also without Virt Menu's window.
+ 
+ - Ubuntu's desktop asks at every start, so after each sign-in and each update of Virt Menu. Turn on the switch in its window, then click *Share*. GNOME 50 cannot
+@@ -385,7 +386,7 @@
+ - The grid shows this computer in the middle, the VMs, and computers with Deskflow or Barrier. The pointer goes from each screen straight to the next one in its
+   row or column. It passes over gaps and over whatever is off. There is always a free row and column around what is there, and more come while you hold a screen at
+   the edge. The squares shrink so that all of them stay in the window, as far as the names stay readable. Beyond that, the grid scrolls. Point at a square to see its
+-  whole name. The same grid is under **Mouse and keyboard** in the main menu.
++  whole name. The grid is under **All VMs**, **Mouse and keyboard for all**.
+ - To add a VM or computer, drag the empty computer below the grid into a free square. Its setup opens: choose a VM, or allow a computer with Deskflow or Barrier.
+   The square stays in the grid until that is done. Click it to go on with the setup or to remove it.
+ - Copied text goes along with Windows and KDE, not with GNOME inside the VM.
+diff -ruN a/tests/test_one_home.py b/tests/test_one_home.py
+--- a/tests/test_one_home.py	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/test_one_home.py	2026-12-25 12:56:01.186435799 +0000
+@@ -0,0 +1,81 @@
++"""Every setup has one home: what a passthrough setup takes over from other pages, and that no page and no text leads to one that is gone."""
++import glob
++import os
++import re
++import types
++import xml.etree.ElementTree as ET
++
++import pytest
++
++from virtmenu import details, devices, gpu_pages, jobs, menu, virtual_screen
++
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++CARD, SECOND = "0000:01:00.0", "0000:02:00.0"
++KEYS = dict(vendor="046d", product="c52b", name="Receiver", what="keyboard and mouse", used="")
++CAMERA = dict(vendor="1111", product="2222", name="Camera", what="", used="")
++
++
++def vm(video="virtio", usb=()):
++    """A VM's definition with this emulated chip and these USB devices."""
++    own = "".join(f"<hostdev type='usb'><source><vendor id='0x{v}'/><product id='0x{p}'/></source></hostdev>" for v, p in usb)
++    return ET.fromstring(f"<domain><devices><video><model type='{video}'/></video>{own}</devices></domain>")
++
++
++@pytest.fixture
++def cards(monkeypatch):
++    """Two graphics cards and two USB devices in this computer."""
++    devs = {a: types.SimpleNamespace(addr=a, is_gpu=True) for a in (CARD, SECOND)}
++    monkeypatch.setattr(gpu_pages.gpu, "gpus", lambda d: list(d.values()))
++    monkeypatch.setattr(gpu_pages, "usb_devices", lambda: [KEYS, CAMERA])
++    return devs
++
++
++@pytest.mark.parametrize("old, video, mode, style, gone", [
++    ({}, "virtio", "switch", "auto", True), ({}, "virtio", "switch", "single", True), ({}, "virtio", "boot", "auto", False), ({}, "virtio", "switch", "custom", False),
++    ({"no_video": True}, "none", "switch", "custom", True),         # it stays away
++    ({"no_video": True}, "virtio", "switch", "custom", False),      # the person turned it on again since then
++    ({"no_video": False}, "virtio", "switch", "single", False)])
++def test_the_virtual_screen_stays_as_it_was_chosen(old, video, mode, style, gone):
++    assert gpu_pages.without_screen(old, vm(video), mode, style) is gone
++
++
++def got(*args):
++    return {(u["vendor"], u["product"]) for u in gpu_pages.usb_along(*args)}
++
++
++def test_a_vm_that_takes_the_last_card_gets_the_keyboard(cards):
++    keys = {("046d", "c52b")}
++    assert got({}, vm(), "switch", "custom", [CARD, SECOND], cards) == keys
++    assert got({}, vm(), "switch", "single", [CARD], cards) == keys
++    assert got({}, vm(), "switch", "custom", [CARD], cards) == set()            # Ubuntu keeps a card, and with it the keyboard
++    assert got({}, vm(), "boot", "multi", [CARD], cards) == set()
++
++
++def test_a_setup_made_again_keeps_the_usb_devices_that_the_vm_has(cards):
++    """Also one that is not plugged in now. A keyboard that the person took out does not come back."""
++    assert got({"mode": "switch"}, vm(usb=[("1111", "2222"), ("3333", "4444")]), "switch", "single", [CARD], cards) == {("1111", "2222"), ("3333", "4444")}
++
++
++def test_no_text_or_page_leads_to_one_that_is_gone():
++    for path in glob.glob(os.path.join(HERE, "virtmenu", "*.py")):
++        text = open(path, encoding="utf-8").read()
++        assert not re.search(r'f"(media|devxml|hardware)\|', text), path
++        assert "Discs, floppies, sticks" not in text, path
++
++
++def test_what_leads_elsewhere_leads_to_a_page():
++    """The pages that Add hardware and the AI's jobs name exist."""
++    known = set(menu.VM_NODES)
++    for node in [x[0] for x in devices.ELSEWHERE.values()] + [j[1] for j in jobs.JOBS.values()]:
++        kind, _at, *rest = node.split("|")
++        assert kind in known, node
++        assert kind != "group" or rest[0] in details.KINDS, node
++
++
++@pytest.mark.parametrize("flag, group", [("disk", "disks"), ("interface", "network"), ("hostdev", "cards"), ("sound", "look"), ("filesystem", "other"), ("tpm", "other"), ("watchdog", "")])
++def test_a_new_device_is_shown_with_its_kind(flag, group):
++    assert details.kind_of(flag) == group
++
++
++def test_the_words_for_the_virtual_screen_cover_every_state():
++    assert set(virtual_screen.WHAT) == {virtual_screen.ON, virtual_screen.SOUND, virtual_screen.OFF}
+diff -ruN a/virtmenu/ai_pages.py b/virtmenu/ai_pages.py
+--- a/virtmenu/ai_pages.py	2026-12-25 03:41:05.000000000 +0000
++++ b/virtmenu/ai_pages.py	2026-12-25 12:56:01.177734893 +0000
+@@ -139,7 +139,7 @@
+                  ("Processor", f"{cpu or 'unknown'}, {os.cpu_count()} threads"), ("Memory", f"{memory} GiB")]
+         for c in gpu.gpus(gpu.scan()):
+             lines.append(("Graphics", c.name + (", used by Ubuntu's screen" if c.displays or c.boot_vga else "")))
+-        p.heading("This computer")
++        p.heading("What it is made of")
+         grid = Gtk.Grid(row_spacing=4, column_spacing=16)
+         for i, (k, v) in enumerate(lines):
+             grid.attach(label(k if not i or lines[i - 1][0] != k else "", "dim-label"), 0, i, 1, 1)
+diff -ruN a/virtmenu/app.py b/virtmenu/app.py
+--- a/virtmenu/app.py	2026-12-25 12:31:16.000000000 +0000
++++ b/virtmenu/app.py	2026-12-25 12:56:01.170625051 +0000
+@@ -545,7 +545,7 @@
+             kind, node = "back", f"back|{args[0]}"                  # the VM was deleted in the meantime
+             args = args[:1]
+         if kind in IN_LIST:
+-            self.detail_xml = kind == "xml" or self.detail_xml and kind != "hardware"
++            self.detail_xml = kind == "xml" or self.detail_xml
+             node, from_tree = f"hw|{args[0]}|{args[1]}|{IN_LIST[kind]}", False
+         if kind == "back":
+             node, from_tree = f"vms|{args[0]}", False
+diff -ruN a/virtmenu/details.py b/virtmenu/details.py
+--- a/virtmenu/details.py	2026-12-25 03:41:05.000000000 +0000
++++ b/virtmenu/details.py	2026-12-25 12:56:01.169915507 +0000
+@@ -26,7 +26,7 @@
+          "boot": ("Boot options", "system-run-symbolic", ("os", "on_poweroff", "on_reboot", "on_crash"))}
+ 
+ # the devices by kind, as groups in the menu: key -> (title, icon, the elements that belong to it, what the page says)
+-KINDS = {"disks": ("Disks", "drive-harddisk-symbolic", ("disk",), "Every disk, and what is in each CD or DVD drive. You can change or eject a disc while the VM runs."),
++KINDS = {"disks": ("Disks", "drive-harddisk-symbolic", ("disk",), "Every disk, and what is in each CD drive, floppy drive and USB stick. You can change what is in them while the VM runs."),
+          "network": ("Network", "network-wired-symbolic", ("interface",), "Every network card, and the network that it is plugged into."),
+          "cards": ("Cards and USB", "video-display-symbolic", ("hostdev",), "Real hardware of this computer that belongs to the VM: graphics cards, their sound, and USB devices."),
+          "look": ("Display and sound", "audio-card-symbolic", ("graphics", "video", "sound"), "The emulated screen and sound card. SPICE shows that screen. So does VNC, unless the VM has a graphics card of its own: then it changes to the main screen."),
+@@ -292,7 +292,7 @@
+             old = devs[i]
+             title, xml, note, page = core.device_label(old), old, "Only this device. The whole definition is under Overview.", Page(device_name(old, h.local))
+             self.next_start_note(page, uri, uuid)
+-            page.add_row(self.device_box(uri, uuid, devs, i, xml_button=False))
++            page.add_row(self.device_box(uri, uuid, devs, i))
+             define = self.device_definer(uri, uuid, i, old)
+         return self.two_views(uri, uuid, page, xml, title, define, note)
+ 
+@@ -307,9 +307,11 @@
+         self.next_start_note(page, uri, uuid)
+         for i in mine:
+             page.heading(device_name(devs[i], h.local))
+-            page.add_row(self.device_box(uri, uuid, devs, i, xml_button=False, alone=False))
++            page.add_row(self.device_box(uri, uuid, devs, i, alone=False))
+         if not mine:
+             page.add_row(label("This VM has none.", "dim-label"))
++        if key == "disks":
++            self.disc_adders(page, uri, uuid)
+         more = {"network": ("Networks on this computer", f"nets|{uri}"), "look": ("Turn the virtual screen on or off", f"virtual|{uri}|{uuid}"),
+                 "cards": ("Hardware passthrough", f"gpu|{uri}|{uuid}") if h.local else None}.get(key)
+         page.add_row(row(button("Add hardware…", lambda: self.go(f"add|{uri}|{uuid}")), *([button(more[0], lambda: self.go(more[1]))] if more else [])))
+diff -ruN a/virtmenu/devices.py b/virtmenu/devices.py
+--- a/virtmenu/devices.py	2026-12-25 01:57:15.000000000 +0000
++++ b/virtmenu/devices.py	2026-12-25 12:56:01.170975025 +0000
+@@ -37,11 +37,18 @@
+     "memballoon": [("Model", "@model", ["virtio", "none"])],
+ }
+ 
++# What is added on a page of its own, where it is also changed and removed. Add hardware names it, because people look for it there, and leads to that
++# page. label: (the page, the text of the button to it, what is there)
++ELSEWHERE = {
++    "CD, DVD or floppy drive": ("group|{at}|disks", "Open Disks", "Drives and USB sticks from an image are added at the end of the page Disks. A CD alone needs no drive first: "
++                                "press Put in a CD below the VM's screen."),
++    "USB device of this computer": ("screen|{at}", "Open the VM's screen", "All USB devices are in the list below the VM's screen. Choose one there and press Add."),
++}
++
+ # label: (virt-xml option, [(key, label, choices or default)], hint)
+ ADD = {
+-    "Disk or CD drive": ("disk", None, ""),
++    "Disk": ("disk", None, ""),
+     "Network card": ("network", None, ""),
+-    "Host USB device": ("hostdev", "usb_device", "The VM owns the device while it runs."),
+     "Host PCI device": ("hostdev", "pci", "For graphics cards use Hardware passthrough in the menu instead. It also "
+                         "checks IOMMU groups and prepares this computer."),
+     "Screen (SPICE or VNC)": ("graphics", [("type", "Type", ["spice", "vnc"]),
+diff -ruN a/virtmenu/gpu.py b/virtmenu/gpu.py
+--- a/virtmenu/gpu.py	2026-12-25 12:16:34.000000000 +0000
++++ b/virtmenu/gpu.py	2026-12-25 12:56:01.164336928 +0000
+@@ -584,7 +584,7 @@
+         if not left and not plan.get("usb") and not any(d.cls == 0x0c03 for d in chosen if not
+                                            any(d.slot == g.slot for g in chosen_gpus)):
+             warn.append("No keyboard or mouse is selected, so you could not control the VM once "
+-                        "your desktop closes.")
++                        "your desktop closes. Add them in the list below the VM's screen.")
+     if chosen_gpus and left:
+         host = min(left, key=lambda d: (not d.integrated, d.addr))
+         lost = [d.name for d in desktop_cards(devs) if d in chosen_gpus]
+diff -ruN a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+--- a/virtmenu/gpu_pages.py	2026-12-25 12:11:25.000000000 +0000
++++ b/virtmenu/gpu_pages.py	2026-12-25 12:56:01.180404065 +0000
+@@ -14,6 +14,31 @@
+ URI = gpu.URI
+ 
+ 
++def without_screen(old, root, mode, style):
++    """Whether a passthrough setup takes the VM's virtual screen away. It is turned on and off on the page Display, Turn on or off, set up.
++
++    old: the setup that the VM has already, or {}. root: its definition. A setup that is made again keeps the screen as it is now, so a screen that
++    the person turned on again after the first setup stays. A new setup takes it away only where the VM and the desktop take turns with the card and
++    the program made the choice, because the VM could otherwise put its desktop on a screen that nobody sees."""
++    from . import virtual_screen                # not at the top: it needs details.py, which needs this module
++    if old:
++        return bool(old.get("no_video")) and (root is None or virtual_screen.state(root) != virtual_screen.ON)
++    return mode == "switch" and style != "custom"
++
++
++def usb_along(old, root, mode, style, picked, devs):
++    """The USB devices that a passthrough setup writes into the VM: [{vendor, product}]. They are chosen in the list below the VM's screen.
++
++    The VM keeps those that it has now. When it is set up for the first time and takes the desktop's card, it also gets every keyboard and mouse.
++    Otherwise nobody could use the VM after the desktop closed."""
++    out = {e[:2] for e in usb.entries(root) if e[0] and e[1]} if root is not None else set()
++    cards = [a for a in picked if a in devs and devs[a].is_gpu]
++    left = [d for d in gpu.gpus(devs) if d.addr not in cards]
++    if not old and mode == "switch" and cards and (not left or style in ("auto", "single")):
++        out |= {(u["vendor"], u["product"]) for u in usb_devices() if u["what"]}
++    return [dict(vendor=v, product=p) for v, p in sorted(out)]
++
++
+ class GpuPages:
+     """The pages for passthrough. They show and ask. The changes are made by the root tool, after the approval."""
+     def gpu_plans(self):
+@@ -93,6 +118,7 @@
+     def passthrough_page(self, style, title, intro, uuid=None, plan=None):
+         """The page that all ways of passthrough share. style: which one, it only decides what is ticked at first. uuid, plan: the VM and its
+         present setup."""
++        from . import virtual_screen            # not at the top, see without_screen()
+         p = Page(title, intro)
+         devs = gpu.scan()
+         vms = self.data[URI]["vms"] if isinstance(self.data.get(URI), dict) else []
+@@ -131,7 +157,7 @@
+         f = p.add_row(Form())
+         vm = f.combo("vm", "Virtual machine", [(v["uuid"], v["name"]) for v in vms], uuid)
+         f.rows["vm"][1].set_sensitive(uuid is None)
+-        ticks, usb_ticks = {}, {}
++        ticks = {}
+         group = None
+ 
+         def add_tick(d, box):
+@@ -175,46 +201,15 @@
+                 add_tick(d, obox)
+         p.add_row(ex)
+ 
+-        p.heading("Keyboard, mouse and other USB devices")
+-        ubox = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
+-        # What the VM has now, not what this page gave it once: devices also come and go in the list below the VM's screen.
+-        try:
+-            had = {e[:2] for e in usb.entries(self.hosts[URI].xml(uuid))} if uuid else set()
+-        except core.libvirt.libvirtError:       # the VM was deleted meanwhile
+-            had = set()
+-        for u in usb_devices():
+-            c = Gtk.CheckButton(label=f"{u['name']} ({u['vendor']}:{u['product']})" +
+-                                (f", {u['what']}" if u["what"] else ""))
+-            c.set_active((u["vendor"], u["product"]) in had or
+-                         (plan is None and mode == "switch" and style in ("auto", "single") and bool(u["what"])))
+-            c.connect("toggled", lambda *_: refresh())
+-            usb_ticks[(u["vendor"], u["product"])] = c
+-            ubox.pack_start(c, False, False, 0)
+-        if not usb_ticks:
+-            ubox.add(label("None found."))
+-
+         p.heading("Options")
+         o = p.add_row(Form())
+         when = o.combo("mode", "When", [("boot", "Reserve for the VM from the next restart"),
+                                         ("switch", "Hand over when the VM starts, take back when it stops")], mode)
+         o.rows["mode"][1].set_sensitive(style != "single")
+-        o.check("no_video", "Remove the VM's virtual screen", (plan or {}).get("no_video", mode == "switch" and style != "custom"),
+-                "The VM then only uses the real card. Keep the virtual screen until the card's driver is installed in the VM.")
+-        had_window = (plan or {}).get("window")
+         second = len(gpu.gpus(devs)) > 1
+-        show_in = o.check("window", "Show the GPU's picture in this window", bool(had_window) or (
++        show_in = o.check("window", "Show the GPU's picture in this window", bool((plan or {}).get("window")) or (
+             style == "auto" and second), "For Ubuntu and Windows VMs. Needs a second GPU for Ubuntu, and a monitor or dummy plug "
+             "on the VM's card.")
+-        res = o.combo("mib", "Largest resolution", [(f"{w}x{h}", f"{w} x {h}") for w, h in gpu.SIZES],
+-                      (had_window or {}).get("size", "2560x1440"))
+-        try:
+-            why, never = gpu.needs_link(self.hosts[URI].dom(f["vm"]).XMLDesc(0)), gpu.no_link(self.hosts[URI].dom(f["vm"]).XMLDesc(0))
+-        except core.libvirt.libvirtError:
+-            why = never = ""
+-        o.check("private", "Use the private network for the picture", bool((had_window or {}).get("link") if had_window else why) and not never,
+-                never or (why + " Without the private network, the picture shows only on the card's own monitor." if why else
+-                 "This VM does not need it: its picture uses memory that it shares with this window.") +
+-                f" The network is called {gpu.LINK_NET}, ends inside this computer, and is shared by all VMs, the helper and All Shot.")
+         o.check("hide_kvm", "Hide the virtual machine from the graphics driver", (plan or {}).get("hide_kvm", False),
+                 "Only for old NVIDIA drivers that stop with error 43.")
+         first_gpu = next((d.addr for d in gpu.gpus(devs) if d.addr in picked), None)
+@@ -222,23 +217,55 @@
+         rom_file = o.path("rom", "Video BIOS file", rom.get(first_gpu, ""),
+                           "Usually not needed. Try it if a single GPU shows a black screen.")
+ 
++        # What has a home on another page is only told here, with the way to that page, so that nobody has to look for a setting in two places.
++        p.heading("What goes with it")
++        along = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8))
++
+         p.heading("Check")
+         verdict = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
+ 
++        def kept():
++            """What the chosen VM has now of the things that are chosen on other pages: (its setup or {}, its definition or None)."""
++            try:
++                return self.gpu_plans().get(f["vm"]) or {}, self.hosts[URI].xml(f["vm"])
++            except core.libvirt.libvirtError:   # the VM was deleted meanwhile
++                return {}, None
++
+         def draft():
++            """The answers on this page, together with what the VM has already from the other pages."""
++            old, root = kept()
++            picked_now = [a for a, c in ticks.items() if c.get_active()]
+             window = {}
+             if o["window"]:
+-                w, h = map(int, o["mib"].split("x"))
+-                window = {"window": {"mib": gpu.frame_mib(w, h), "size": o["mib"], "private": o["private"]}}
+-            return dict(**window, uuid=f["vm"], vm=vm.get_active_text(), mode=o["mode"], no_video=o["no_video"], hide_kvm=o["hide_kvm"],
+-                        devices=[a for a, c in ticks.items() if c.get_active() and devs[a].addr],
+-                        usb=[dict(vendor=v, product=q) for (v, q), c in usb_ticks.items() if c.get_active()])
++                size = (old.get("window") or {}).get("size", "2560x1440")
++                # Whether the picture needs the private network is asked when the setup starts. A VM that was set up without it stays so.
++                window = {"window": {"mib": gpu.frame_mib(*map(int, size.split("x"))), "size": size, "private": bool((old.get("window") or {}).get("link"))}}
++            return dict(**window, uuid=f["vm"], vm=vm.get_active_text(), mode=o["mode"], no_video=without_screen(old, root, o["mode"], style), hide_kvm=o["hide_kvm"],
++                        devices=picked_now, usb=usb_along(old, root, o["mode"], style, picked_now, devs))
++
++        def tell_along(d):
++            """The lines under "What goes with it", for the chosen VM."""
++            at = f"{URI}|{d['uuid']}"
++            _old, root = kept()
++            names = {(u["vendor"], u["product"]): u["name"] for u in usb_devices()}
++            has = ", ".join(names.get((u["vendor"], u["product"]), f"{u['vendor']}:{u['product']}") for u in d["usb"])
++            screen = "goes away, because the VM uses the real card" if d["no_video"] else virtual_screen.WHAT[virtual_screen.state(root)] if root is not None else "unknown"
++            lines = [(f"USB devices: {has or 'none'}.", "Choose USB devices", f"screen|{at}", "The list is below the VM's screen"),
++                     (f"Virtual screen: {screen}.", "Turn it on or off", f"virtual|{at}", "Display, Turn on or off, set up")]
++            if o["window"]:
++                lines.append((f"Largest resolution of the picture: {d['window']['size'].replace('x', ' x ')}.", "Direct Access", f"picture|{at}",
++                              "The resolution, and the private network where the picture needs it"))
++            clear(along)
++            for text, name, node, tip in lines:
++                along.pack_start(row(button(name, lambda node=node: self.go(node), tip=tip), label(text), spacing=14), False, False, 0)
++            along.show_all()
+ 
+         def refresh(*_):
+             d = draft()
++            tell_along(d)
+             clear(verdict)
+             problems, warnings = [], []
+-            if not d["devices"] and not d["usb"]:
++            if not d["devices"]:
+                 problems = ["Tick at least one device."]
+             else:
+                 _all, problems, warnings = gpu.review(d, devs)
+@@ -260,6 +287,18 @@
+ 
+         def start():
+             d = draft()
++            if o["window"] and not d["window"]["private"] and not (kept()[0].get("window")):
++                # Some VMs can send the picture only through the private network, which is never made without asking.
++                try:
++                    xml = self.hosts[URI].dom(d["uuid"]).XMLDesc(0)
++                except core.libvirt.libvirtError as e:
++                    self.message("This cannot be set up.", str(e))
++                    return
++                if (why := gpu.needs_link(xml)) and not gpu.no_link(xml):
++                    answer = self.ask_private(d["vm"], why)
++                    if not answer:
++                        return
++                    d["window"]["private"] = answer is True
+             _all, _e, warnings = gpu.review(d, devs)
+             path = o["rom"]
+             card = next((a for a in d["devices"] if devs[a].is_gpu), None)
+@@ -302,7 +341,6 @@
+         vm.connect("changed", refresh)
+         when.connect("changed", refresh)
+         show_in.connect("toggled", refresh)
+-        res.connect("changed", refresh)
+         p.after_show = [refresh]
+         return p
+ 
+diff -ruN a/virtmenu/host_pages.py b/virtmenu/host_pages.py
+--- a/virtmenu/host_pages.py	2026-12-25 02:15:25.000000000 +0000
++++ b/virtmenu/host_pages.py	2026-12-25 12:56:01.177645539 +0000
+@@ -13,7 +13,7 @@
+ class HostPages:
+     """The pages that are about a computer and not about one VM."""
+     def page_home(self):
+-        """The first page for someone new: the three things most people come for, and what this computer is made of."""
++        """The first page for someone new: the things most people come for."""
+         p = Page("Virt Menu", "Pick something in the menu. Right-click a VM there to run, suspend, clone, move or delete it. A running VM's screen opens right here and "
+                  "resizes with this window.")
+         uri = next(iter(self.hosts), None)
+@@ -23,7 +23,8 @@
+             p.add_row(button("Set up GPU passthrough automatically", lambda: self.go("gpu-auto"))
+                       ).set_halign(Gtk.Align.START)
+         p.add_row(button("Connect to a remote desktop", lambda: self.go("newremote"))).set_halign(Gtk.Align.START)
+-        self.computer_rows(p)
++        if uri:
++            p.add_row(button("See what this computer has", lambda: self.go(f"host|{uri}"))).set_halign(Gtk.Align.START)
+         return p
+ 
+     # -- connections -----------------------------------------------------
+@@ -116,10 +117,14 @@
+             n, v = c.getInfo(), c.getVersion()
+             hv = f"{v // 1000000}.{v // 1000 % 1000}.{v % 1000}"
+             caps = ET.fromstring(c.getCapabilities())
+-            return (f"Computer name: {c.getHostname()}\nHypervisor: {c.getType()} {hv}\n"
+-                    f"Processor: {caps.findtext('host/cpu/model') or n[0]}, {n[2]} threads\n"
+-                    f"Memory: {core.human(n[1] * 2 ** 20)}")
++            own = f"Computer name: {c.getHostname()}\nHypervisor: {c.getType()} {hv}"
++            # libvirt knows less about the processor than this computer itself, so for this one the rows below tell it.
++            return own if h.local else own + (f"\nProcessor: {caps.findtext('host/cpu/model') or n[0]}, {n[2]} threads\n"
++                                              f"Memory: {core.human(n[1] * 2 ** 20)}")
+         self.bg(load, info.set_text, failed=lambda e: info.set_text(str(e)))
++        if h.local:
++            self.computer_rows(p)
++        p.heading("How busy it is")
+         g = p.add_row(Graphs(["Processor", "Memory"]))
+         sample = host_sampler(h)
+         self.every(self.cfg["interval"], lambda: self.sample_into(g, sample))
+diff -ruN a/virtmenu/jobs.py b/virtmenu/jobs.py
+--- a/virtmenu/jobs.py	2026-12-25 03:17:57.000000000 +0000
++++ b/virtmenu/jobs.py	2026-12-25 12:56:01.179304047 +0000
+@@ -21,14 +21,16 @@
+                 "This page turns the VM's screens on or off. For RDP, the system in the VM has to allow it, too.", False),
+     "picture": ("show the picture of the VM's graphics card in this window (Direct GPU Access)", "picture|{at}", "This page sets up the picture of the VM's card in this window.", True),
+     "share": ("use this computer's mouse and keyboard on the VM's own monitor, or the pointer does not go there", "share|{at}",
+-              "This page sets up the mouse and keyboard for the VM and shows where its screen stands in the grid.", True),
++              "This page sets up the mouse and keyboard for the VM. Open the grid from there to say where its screen stands.", True),
+     "inside": ("run Virt Menu or other VMs inside this VM", "inside|{at}", "This page prepares the VM for running VMs of its own, and says what it still lacks.", True),
+-    "cards": ("give the VM a graphics card, USB device or other real hardware, or take it away", "gpu|{at}", "Here you choose the real hardware that the VM gets.", True),
++    "cards": ("give the VM a graphics card or other real hardware inside this computer, or take it away", "gpu|{at}", "Here you choose the real hardware that the VM gets.", True),
++    "usb": ("give the VM a USB device that is plugged into this computer, such as a webcam or headset, or take it away", "screen|{at}",
++            "Choose the device in the list below the VM's screen, then press Add or Remove.", True),
+     "bad-sound": ("the VM makes sound, but it sounds bad or strange in any way: it crackles, rattles, stutters, is distorted or lags", "wrong|{at}|sound",
+                   "Let Virt Menu listen while the VM plays something. Then choose a VM whose sound is good, and press Compare.", False),
+     "sound": ("the VM has no sound at all, or choose how its sound is played", "group|{at}|look", "The VM's sound is on this page, with the way it reaches you.", False),
+     "disks": ("the VM's disks, their type or size", "group|{at}|disks", "These are the VM's disks.", False),
+-    "discs": ("put in or take out a CD, ISO file, floppy or USB stick", "media|{at}", "Here you put discs, floppies and sticks in and take them out.", False),
++    "discs": ("put in or take out a CD, ISO file, floppy or USB stick", "group|{at}|disks", "Here you put discs, floppies and sticks in and take them out. For a CD, the button Put in a CD below the VM's screen is quicker.", False),
+     "network": ("the VM's network card, or it has no internet", "group|{at}|network", "This is the VM's network card, with the network it is plugged into.", False),
+     "boot-order": ("which disk or disc the VM starts from first, or its firmware", "hw|{at}|boot", "Here you choose what the VM starts from.", False),
+     "drivers": ("Windows drivers from Fedora (VirtIO)", "vmdrivers|{at}", "This page shows the Windows drivers that the VM has.", False),
+diff -ruN a/virtmenu/media_pages.py b/virtmenu/media_pages.py
+--- a/virtmenu/media_pages.py	2026-12-25 12:31:16.000000000 +0000
++++ b/virtmenu/media_pages.py	2026-12-25 12:56:01.166206881 +0000
+@@ -1,15 +1,26 @@
+-"""The page with a VM's discs, floppies and USB sticks, which can be put in, swapped and taken out while the VM runs."""
++"""A VM's discs, floppies and USB sticks, which can be put in, swapped and taken out while the VM runs: the button Put in a CD, and the parts of the
++page Details, Disks that are about them."""
+ import glob
+ import os
+ 
+ from gi.repository import GLib, Gtk
+ 
+-from . import drivers, media
++from . import media
+ from .names import PUT_CD
+-from .ui import Page, button, label, row
++from .ui import button, label, row
+ 
+-KINDS = {"cdrom": ("CD/DVD drive", "disc", "media-optical-symbolic"), "floppy": ("Floppy drive", "floppy", "media-floppy-symbolic"),
+-         "stick": ("USB stick", "stick", "media-removable-symbolic")}
++# kind from Host.media(): (what goes into it, icon)
++KINDS = {"cdrom": ("disc", "media-optical-symbolic"), "floppy": ("floppy", "media-floppy-symbolic"), "stick": ("stick", "media-removable-symbolic")}
++
++
++class Rows(Gtk.Box):
++    """Rows below each other, filled like a page with add_row(), for a part of a page."""
++    def __init__(self):
++        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
++
++    def add_row(self, w):
++        self.pack_start(w, False, False, 0)
++        return w
+ 
+ 
+ def short(path, most=24):
+@@ -84,18 +95,12 @@
+         self.with_access(uri, [path], lambda: self.do("Putting in the CD", lambda: h.put_disc(uuid, path), lambda _r: self.say(
+             f"{'The CD' if path in real else short(path, 60)} is in {name}" + (". It is there when you start the VM" if v["state"] == "shut off" else ""))))
+ 
+-    def page_media(self, uri, uuid):
+-        """The drives with what is in them, and ways to add more. Discs, floppies and sticks can change while the VM runs. A new drive cannot, so
+-        those buttons wait until it is off."""
+-        h, on = self.hosts[uri], self.vm(uri, uuid)["state"] != "shut off"
+-        here = f"media|{uri}|{uuid}"
+-        p = Page("Discs, floppies and USB sticks", "Put them in, swap them and take them out, also while the VM runs.")
++    def disc_adders(self, p, uri, uuid):
++        """The end of the page Details, Disks: ways to add sticks and drives. Discs, floppies and sticks can change while the VM runs. A new drive
++        cannot, so those buttons wait until it is off."""
++        h, on, here = self.hosts[uri], self.vm(uri, uuid)["state"] != "shut off", self.current
+         found = h.media(uuid)
+         again = lambda _r=None: self.go(here) if self.current == here else None
+-        for m in found:
+-            self.medium_box(p, h, uri, uuid, m, on, again)
+-        if not found:
+-            p.add_row(label("This VM has no drive for discs or floppies yet, and no USB stick.", "dim-label"))
+ 
+         def plug(path):
+             self.with_access(uri, [path], lambda: self.do("Plugging it in", lambda: h.plug_stick(uuid, path), again))
+@@ -103,7 +108,7 @@
+         def existing():
+             for path in self.pick_files("Image of a USB stick", media.FOLDER)[:1]:
+                 plug(path)
+-        p.heading("Add")
++        p.heading("Add drives, floppies and USB sticks")
+         add = [button("Plug in a stick from an image…", existing)] if h.local else []
+         if h.local:
+             size = Gtk.ComboBoxText()
+@@ -112,8 +117,6 @@
+             size.set_active_id("512")
+             add += [button("Plug in a new, empty stick of", lambda: self.bg(
+                 lambda: media.make_stick(media.new_name(media.FOLDER, "stick"), size.get_active_id()), plug, "Making a USB stick")), size]
+-        if h.local and drivers.disc() and not any(m.get("path") == drivers.disc() for m in found):
+-            add.append(button("Put in the driver disc", lambda: self.do("Putting in the driver disc", lambda: h.insert_disc(uuid, drivers.disc()), again)))
+         p.add_row(row(*add)) if add else None
+         drives = [button("Add a CD/DVD drive", lambda: self.do("Adding a drive", lambda: h.add_drive(uuid, "cdrom"), again))]
+         if sum(m["kind"] == "floppy" for m in found) < 2:
+@@ -123,14 +126,15 @@
+         p.add_row(row(*drives))
+         p.add_row(label(("Shut the VM down to add a drive. " if on else "") + "Sticks and floppies that Virt Menu makes are files in "
+                         f"{media.FOLDER.replace(os.path.expanduser('~'), '~')}. DOS and Windows 3.1 can't read USB sticks, so use floppies there.", "dim-label"))
+-        return p
+ 
+-    def medium_box(self, p, h, uri, uuid, m, on, again):
+-        """One drive or stick: what is in it, and what can be done with it."""
+-        name, what, icon = KINDS[m["kind"]]
++    def medium_box(self, uri, uuid, m):
++        """One drive or stick of a VM on this computer: what is in it, and what can be done with it. It is a part of its box in Details, Disks.
++        m: from Host.media()."""
++        h, on, here, p = self.hosts[uri], self.vm(uri, uuid)["state"] != "shut off", self.current, Rows()
++        again = lambda _r=None: self.go(here) if self.current == here else None
++        what, icon = KINDS[m["kind"]]
+         path = m["path"]
+-        stick, local = m["kind"] == "stick", h.local
+-        p.heading(name + (f" {m['target'][-1].upper()}:" if m["kind"] == "floppy" else ""))
++        stick = m["kind"] == "stick"
+         head = [Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.LARGE_TOOLBAR), label(path or "Empty.", *([] if path else ["dim-label"]))]
+         p.add_row(row(*head))
+         inside = label("", "dim-label")
+@@ -150,20 +154,20 @@
+             if files:
+                 self.do("Copying files", lambda: h.while_out(uuid, m, lambda: media.copy_in(path, files)), again)
+         acts = []
+-        if local and not stick:
++        if not stick:
+             acts.append(button("Put in another…" if path else "Put one in…", other))
+             if m["kind"] == "floppy":
+                 acts.append(button("Put in a new, empty one", lambda: self.bg(
+                     lambda: media.make_floppy(media.new_name(media.FOLDER, "floppy")), put, "Making a floppy")))
+         if path:
+-            if local and m["kind"] != "cdrom":
++            if m["kind"] != "cdrom":
+                 b = button("Copy files onto it…", copy)
+                 b.set_tooltip_text("Virt Menu takes it out, copies the files and puts it back." if on else "")
+                 acts.append(b)
+             acts.append(button("Unplug it" if stick else "Take it out", out))
+         p.add_row(row(*acts)) if acts else None
+-        if not (local and path and os.path.isfile(path)):
+-            return
++        if not (path and os.path.isfile(path)):
++            return p
+         if not stick:
+             self.set_row(p, path, put)
+         if m["kind"] != "cdrom":
+@@ -173,6 +177,7 @@
+                 inside.set_text("" if names is None else "It holds nothing yet." if not names else
+                                 "It holds " + ", ".join(names[:12]) + (f" and {len(names) - 12} more." if len(names) > 12 else "."))
+             self.bg(lambda: media.listing(path), shown, failed=lambda e: None)
++        return p
+ 
+     @staticmethod
+     def set_row(p, path, put):
+diff -ruN a/virtmenu/menu.py b/virtmenu/menu.py
+--- a/virtmenu/menu.py	2026-12-25 12:11:34.000000000 +0000
++++ b/virtmenu/menu.py	2026-12-25 12:56:01.178881981 +0000
+@@ -20,17 +20,17 @@
+ GAP = 6                     # the panel around the buttons and the lists of the menu, in pixels
+ OFF_ICON = "media-playback-stop-symbolic"
+ # Pages that are part of a VM's hardware list, and what they are called there.
+-IN_LIST = {"overview": "overview", "cpu": "cpu", "memory": "memory", "boot": "boot", "hardware": "overview", "xml": "overview"}
++IN_LIST = {"overview": "overview", "cpu": "cpu", "memory": "memory", "boot": "boot", "xml": "overview"}
+ LIST_NODES = ("vm", "screen", "view", "clone", "move", "made", "manage")        # these open beside the list of VMs, too
+ SHOW_NODES = (*LIST_NODES, "virtual", "picture", "share", "terminal", "bootlog", "power", "performance", "vmrdp")
+-SET_NODES = ("facts", "hw", "group", "more", "add", "devxml", "gpu", "inside", "vmdrivers", "media", "snapshots", "wrong", "vmdebug", *IN_LIST)
++SET_NODES = ("facts", "hw", "group", "more", "add", "gpu", "inside", "vmdrivers", "snapshots", "wrong", "vmdebug", *IN_LIST)
+ VM_NODES = (*SHOW_NODES, *SET_NODES, "own")
+ PC_NODES = ("home", "host", "drivers", "pools", "pool", "newpool", "poolxml", "problems", "connections", "prefs", "layout", "debug", "sources", "program", "awake", "images", "reserve")
+ BASIC = ("overview", "cpu", "memory", "boot")
+ GPU_MENU = [("gpu-auto", "Automatic setup"), ("gpu-single", "Single GPU"), ("gpu-multi", "Multiple GPUs"), ("gpu-custom", "Choose hardware"),
+             ("gpu-groups", "Devices and IOMMU groups"), ("gpu-board", "Your motherboard"), ("gpu-status", "Check this computer"), ("gpu-files", "Driver settings"),
+             ("gpu-undo", "Undo passthrough")]
+-GROUPS = {"basics": "Its name, processor, memory and how it starts.", "pass": "Real hardware of this computer that the VM gets, and what goes with that.", "tools": "Discs, copies of its state, and help."}
++GROUPS = {"basics": "Its name, processor, memory and how it starts.", "pass": "Real hardware of this computer that the VM gets, and what goes with that.", "tools": "Copies of its state, and help."}
+ 
+ 
+ def area_of(node):
+@@ -338,7 +338,7 @@
+                           ([(f"gpu|{at}", "Hardware passthrough", "video-display-symbolic"), (f"inside|{at}", "VMs inside this VM", "computer-symbolic")] if local else []) +
+                           [(f"vmdrivers|{at}", "Windows drivers", "application-x-firmware-symbolic")])
+         yield from branch("tools", "Tools", "applications-utilities-symbolic",
+-                          [(f"media|{at}", "Discs, floppies, sticks", "media-floppy-symbolic"), (f"snapshots|{at}", "Snapshots", "document-open-recent-symbolic"),
++                          [(f"snapshots|{at}", "Snapshots", "document-open-recent-symbolic"),
+                            (f"wrong|{at}", "Find what's wrong", "edit-find-symbolic"), (f"vmdebug|{at}", "Debug report", "dialog-question-symbolic")])
+ 
+     def rows_net(self):
+@@ -571,8 +571,8 @@
+         """The row that stands for a page. A page without one of its own belongs to the nearest."""
+         kind, *args = (node or "home").split("|")
+         at = "|".join(args[:2])
+-        near = [node, {"picture": f"virtual|{at}", "devxml": f"facts|{at}", "netxml": f"net|{at}", "poolxml": f"pool|{at}", "reserve": "gpu-status", "awake": "gpu-status",
+-                       "images": "gpu-status", "square": "others"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
++        near = [node, {"picture": f"virtual|{at}", "add": f"add|{at}", "netxml": f"net|{at}", "poolxml": f"pool|{at}", "reserve": "gpu-status", "awake": "gpu-status",
++                       "images": "gpu-status", "square": "others", "others": "others"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
+         return next((self.nodes[n] for n in near if n in self.nodes), None)
+ 
+     def up_from(self, node):
+diff -ruN a/virtmenu/screens.py b/virtmenu/screens.py
+--- a/virtmenu/screens.py	2026-12-25 12:31:16.000000000 +0000
++++ b/virtmenu/screens.py	2026-12-25 12:56:01.179551765 +0000
+@@ -451,7 +451,11 @@
+         # The way by hand, for when one of the two buttons fails. Both discs are here for every VM, also while no display is open.
+         discs = [(DRIVER_DISC, lambda: self.app.driver_disc(self.uri, self.uuid)), (HELPER_DISC, lambda: self.app.helper_disc(self.uri, self.uuid)),
+                  None] if self.uri == gpu.URI else []
+-        fill(self.more, [*items, *([None] if items else []), *discs,
++        # Everyday things whose pages are deep in Details or behind a right click. These only lead there.
++        at = f"{self.uri}|{self.uuid}"
++        daily = [("Snapshots", lambda: self.app.go(f"snapshots|{at}")), ("Share a folder with the VM", lambda: self.app.go(f"add|{at}|Shared folder")),
++                 ("Start into BIOS setup", lambda: self.app.start_into_bios(self.uri, self.uuid)), ("Clone, move or delete", lambda: self.app.go(f"manage|{at}")), None]
++        fill(self.more, [*items, *([None] if items else []), *daily, *discs,
+                          ("Edit XML", lambda: self.app.pick_view(self, "xml")),
+                          ("Turn displays on or off…", lambda: self.app.go(f"virtual|{self.uri}|{self.uuid}"))])
+ 
+diff -ruN a/virtmenu/share_others_pages.py b/virtmenu/share_others_pages.py
+--- a/virtmenu/share_others_pages.py	2026-12-25 12:11:34.000000000 +0000
++++ b/virtmenu/share_others_pages.py	2026-12-25 12:56:01.178686614 +0000
+@@ -105,8 +105,8 @@
+         f.check("text", "Share copied text", config["text"], hint=TEXT_HINT).connect("toggled", switch, "text")
+         f.check("unasked", "Start without Ubuntu's question", config["unasked"], hint=ASK_HINT).connect("toggled", switch, "unasked")
+ 
+-    def page_others(self):
+-        """The grid of all screens on top, then Deskflow and Barrier, which only some people need.
++    def page_others(self, chosen=None):
++        """The grid of all screens on top, then Deskflow and Barrier, which only some people need. chosen: the VM whose page led here. It is marked.
+ 
+         The page looks at the status once a second and opens again only when something on it changed. Otherwise it would jump back to the top
+         while the person reads."""
+@@ -114,12 +114,12 @@
+         others = status.get("others") or {}
+         p = Page("Mouse and keyboard", "One mouse and keyboard for this computer, its VMs, and other computers.")
+         shown = summary(status, config)
+-        self.every(1, lambda: summary(share.running(), share.load()) == shown or bool(self.go("others")))
++        self.every(1, lambda: summary(share.running(), share.load()) == shown or bool(self.go(self.current)))
+         if share.wanted(config):
+             self.state_rows(p, status)
+         if config["others"]:                    # whoever asks to join comes first, or nobody would see it below the grid
+             self.waiting_rows(p, others)
+-        self.grid_rows(p)
++        self.grid_rows(p, chosen)
+         self.text_row(p, config)
+         p.heading("Deskflow and Barrier")
+         p.add_row(label("Computers and VMs without Virt Menu's helper can join with Deskflow, Barrier or Input Leap on them. Virt Menu takes the place of the server."))
+diff -ruN a/virtmenu/share_pages.py b/virtmenu/share_pages.py
+--- a/virtmenu/share_pages.py	2026-12-25 12:11:25.000000000 +0000
++++ b/virtmenu/share_pages.py	2026-12-25 12:56:01.181549794 +0000
+@@ -14,7 +14,7 @@
+        "it goes back, or on to the next screen in the grid.\n"
+        "•  Scroll Lock keeps the mouse in the VM, for games. Press it again to let go.\n"
+        "•  Super+Shift+Escape always brings the mouse back to Ubuntu. If a VM hangs, it comes back by itself after about three seconds.\n"
+-       "•  Ubuntu asks at every start if Virt Menu may do this. Turn on the switch in that window, then click Share. Tick Start without Ubuntu's question, and it does not ask.\n"
++       "•  Ubuntu asks at every start if Virt Menu may do this. Turn on the switch in that window, then click Share. On the page with the grid, tick Start without Ubuntu's question, and it does not ask.\n"
+        "•  Quit Deskflow, Input Leap or Synergy on both sides, so that two programs don't fight over the mouse.")
+ 
+ 
+@@ -43,7 +43,7 @@
+ class SharePages:
+     """The mouse and keyboard of one VM. It writes the settings, and share_agent.py acts on them."""
+     def page_share(self, uri, uuid):
+-        """Shows whether the VM has the mouse connection, how it goes at the moment, and the grid with the places of all screens. Setting up needs
++        """Shows whether the VM has the mouse connection and how it goes at the moment. The places of all screens are on the page Mouse and keyboard for all. Setting up needs
+         root, for the VM's extra network card and the helper in its disk, so it asks first."""
+         v = self.vm(uri, uuid)
+         p = Page("Mouse and keyboard", "Use this computer's mouse and keyboard on the VM's own monitor, as if it stood next to Ubuntu's. Virt Menu's own helper does the work of Deskflow.")
+@@ -76,12 +76,13 @@
+             self.every(1, look)
+         elif mine:
+             p.add_row(label(f"!  {name} lost the network card that brings it the mouse. Click {ADD_HELPER}.", "caution"))
+-        if mine:
+-            self.grid_rows(p, uuid)
++        # One grid holds the screens of all VMs and computers, so it has one page. Its node names this VM, which is then marked in the grid.
++        p.add_row(row(button("Open the grid", lambda: self.go(f"others|{uuid}")), label(
++            f"Drag {name} there to where its monitor stands. The switch for copied text and the setup for Deskflow and Barrier are there, too." if mine else
++            "All VMs and computers are there. If this VM runs the program Deskflow or Barrier itself, set it up there."), spacing=14))
+         root = ET.fromstring(xml)
+         if virtual_screen.state(root) == virtual_screen.ON and self.vm_gpus(uri, uuid):
+             p.add_row(label(virtual_screen.two_monitors(root), "caution"))
+-        self.text_row(p, config)
+ 
+         def save():
+             now = share.load()
+@@ -106,7 +107,6 @@
+                 p.add_row(label("The VM still has the network card for this. All Shot and the picture of the VM's graphics card can use it too.", "dim-label"))
+                 p.add_row(row(button("Take the card out", lambda: self.root_steps(
+                     "Taking the card out", [(["share-off", uuid], None)], lambda _out: self.go(f"share|{uri}|{uuid}")))))
+-        p.add_row(row(button("This VM runs the program Deskflow or Barrier itself", lambda: self.go("others"))))
+         p.heading("Using it")
+         p.add_row(label(HOW))
+         return p
+diff -ruN a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+--- a/virtmenu/vm_pages.py	2026-12-25 03:41:05.000000000 +0000
++++ b/virtmenu/vm_pages.py	2026-12-25 12:56:01.176477116 +0000
+@@ -12,7 +12,7 @@
+ from . import assistant as ai
+ from . import bootlog, bridge, builder, core, debug, devices, discs, drivers, gpu, made, networks, possible, room, share, sound, virtual_screen
+ from .advice import better, from_records, tip
+-from .details import device_keys, mib, put_part, system_of, take_part, thread_count
++from .details import device_keys, kind_of, mib, put_part, system_of, take_part, thread_count
+ from .draft import OVERVIEW, Draft, driver_tick
+ from .gpu_pages import UsbPicker
+ from .graphs import VM_GRAPHS, Graphs, vm_sampler
+@@ -801,8 +801,9 @@
+                     h.rename(uuid, a["name"])
+             self.do("Saving", work, "reload")
+         p.add_row(row(button("Save", save, "suggested-action")))
+-        p.add_row(self.autostart_check(bool(d.autostart()), lambda val: d.setAutostart(int(val)),
+-                                       "Start this VM with the computer"))
++        # The tick boxes for this are in the list of all VMs, where one sees at once which VMs start together.
++        p.add_row(row(button("Change it under All VMs", lambda: self.go(f"vms|{uri}")),
++                      label("This VM starts with the computer." if d.autostart() else "This VM does not start with the computer."), spacing=14))
+         p.heading("Details")
+         lab = p.add_row(label("\n".join(info)))
+         lab.set_selectable(True)
+@@ -963,27 +964,7 @@
+ 
+     # -- hardware --------------------------------------------------------
+ 
+-    def page_hardware(self, uri, uuid):
+-        """All devices in one table, with the chosen one below."""
+-        h = self.hosts[uri]
+-        devs = h.xml(uuid).find("devices")
+-        p = Page("Hardware")
+-        self.next_start_note(p, uri, uuid)
+-        hidden = ("emulator",)
+-        rows = [((core.device_label(d),), i) for i, d in enumerate(devs) if d.tag not in hidden]
+-        slot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+-        table = Table(["Device"], rows, on_select=lambda i: i is not None and show(i), height=250)
+-        p.add_row(beside(table, button("Add hardware", lambda: self.go(f"add|{uri}|{uuid}"), "suggested-action")))
+-        p.add_row(slot)
+-
+-        def show(i):
+-            clear(slot)
+-            slot.pack_start(label(core.device_label(devs[i]), "section"), False, False, 0)
+-            slot.pack_start(self.device_box(uri, uuid, devs, i), False, False, 0)
+-            slot.show_all()
+-        return p
+-
+-    def device_box(self, uri, uuid, devs, i, xml_button=True, alone=True):
++    def device_box(self, uri, uuid, devs, i, alone=True):
+         """The settings of one device, with buttons to save and to remove it. alone: nothing else is on the page, so there is room for more."""
+         h, d = self.hosts[uri], devs[i]
+         slot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+@@ -991,6 +972,13 @@
+         slot.pack_start(f, False, False, 0)
+         nic = self.nic_rows(f, uri, d) if d.tag == "interface" else None
+         media = d.tag == "disk" and d.get("device") in ("cdrom", "floppy")
++        # On this computer, a drive or a stick shows what is in it, with buttons to change that at once. The files of another computer can't be
++        # shown here, so there the path is typed.
++        medium = next((m for m in h.media(uuid) if m["target"] == d.find("target").get("dev")), None) if h.local and d.tag == "disk" else None
++        if medium:
++            slot.pack_start(self.medium_box(uri, uuid, medium), False, False, 0)
++            slot.reorder_child(f, -1)
++            media = False
+         if media:
+             src = d.find("source")
+             f.path("media", "Disc or image", next(iter(src.attrib.values()), "") if src is not None else "",
+@@ -1045,7 +1033,8 @@
+                 self.do("Removing", lambda: h.remove_device(uuid, i, True), lambda _r: self.go(f"hw|{uri}|{uuid}|overview" if alone else self.current))
+ 
+         save_b = button("Save", lambda: save(i, f, paths, nic, media), "suggested-action")
+-        rm = button("Remove", lambda: remove(i), "destructive-action")
++        # A stick has its own way out, which waits until the VM has let go of it.
++        rm = [] if medium and medium["kind"] == "stick" else [button("Remove the drive" if medium else "Remove", lambda: remove(i), "destructive-action")]
+         acts = [save_b] if paths or nic or media else []
+         if d.tag in ("sound", "audio"):
+             slot.pack_end(self.sound_box(uri, uuid, h.xml(uuid)), False, False, 0)
+@@ -1067,21 +1056,9 @@
+             self.network_panel = networks.NetworkPanel(self, uri, now, use)
+             below.pack_start(self.network_panel, False, False, 0)
+             GLib.idle_add(lambda: slot.pack_start(below, False, False, 0) or below.show_all() or False)
+-        slot.pack_start(row(*acts, *([button("Edit XML", lambda: self.go(f"devxml|{uri}|{uuid}|{i}"))] if xml_button else []), rm), False, False, 0)
++        slot.pack_start(row(*acts, *rm), False, False, 0)
+         return slot
+ 
+-    def page_devxml(self, uri, uuid, index):
+-        """The XML of one device alone. index: its place among the devices. When it is gone by now, the table of all devices is shown."""
+-        h, i = self.hosts[uri], int(index)
+-        devs = list(h.xml(uuid).find("devices"))
+-        back = f"hardware|{uri}|{uuid}"
+-        if i >= len(devs):
+-            return self.page_hardware(uri, uuid)
+-        old = devs[i]
+-        return self.xml_editor(ET.tostring(old, encoding="unicode"), self.device_definer(uri, uuid, i, old), [
+-            (f"This is only one device: {core.device_label(old)}. libvirt checks it before it is saved.", "dim-label"),
+-            *self.next_start_text(uri, uuid)], back)
+-
+     def device_definer(self, uri, uuid, i, old):
+         """A function that saves an edited device as number i, if the list is still the same."""
+         h = self.hosts[uri]
+@@ -1117,27 +1094,34 @@
+                 devices.set_nic_source(el, kind, name)
+         return store
+ 
+-    def page_add(self, uri, uuid):
+-        """Add a device. The fields follow the chosen kind."""
++    def page_add(self, uri, uuid, first="Disk"):
++        """Add a device. The fields follow the chosen kind. first: the kind that is chosen when the page opens."""
+         h = self.hosts[uri]
+         best = possible.disk_type_for(h.xml(uuid), drivers.seen().get(uuid) if h.local else None)
+         p = Page("Add hardware")
+         top = p.add_row(Form())
+-        kind = top.combo("kind", "Type", list(devices.ADD))
++        kind = top.combo("kind", "Type", [*list(devices.ADD)[:1], *devices.ELSEWHERE, *list(devices.ADD)[1:]], first)
+         slot = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12))
+         on = self.vm(uri, uuid)["state"] != "shut off"
+         state = {}
+ 
+         def show(*_):
+             clear(slot)
++            elsewhere = devices.ELSEWHERE.get(top["kind"])
++            add_it.set_visible(not elsewhere)
++            if elsewhere:
++                node, text, why = elsewhere
++                slot.pack_start(label(why), False, False, 0)
++                slot.pack_start(row(button(text, lambda: self.go(node.format(at=f"{uri}|{uuid}")), "suggested-action")), False, False, 0)
++                slot.show_all()
++                return
+             flag, spec, hint = devices.ADD[top["kind"]]
+             f = state["form"] = Form()
+             if hint:
+                 slot.pack_start(label(hint, "dim-label"), False, False, 0)
+             slot.pack_start(f, False, False, 0)
+             if flag == "disk":
+-                dev = f.combo("device", "Kind", [("disk", "Disk"), ("cdrom", "CD/DVD drive"), ("floppy", "Floppy drive"),
+-                                                 ("lun", "Physical disk (LUN)")])
++                dev = f.combo("device", "Kind", [("disk", "Disk"), ("lun", "Physical disk (LUN)")])
+                 src = f.combo("source", "Storage", [("new", "Create a new disk"), ("path", "Use an existing image or device")])
+                 f.combo("pool", "Pool", [q["name"] for q in self.data[uri]["pools"] if q["active"]] or [("", "Default")])
+                 f.spin("size", "Size (GiB)", 20, 1, 65536)
+@@ -1152,9 +1136,7 @@
+                     new = real and f["source"] == "new"
+                     f.show_rows(new, "pool", "size")
+                     f.show_rows(not new, "path")
+-                    f.show_rows(f["device"] != "floppy", "bus")
+-                dev.connect("changed", lambda *_: (f.rows["bus"][1].set_active_id("sata" if f["device"] == "cdrom" else
+-                                                   "scsi" if f["device"] == "lun" else best), swap()))
++                dev.connect("changed", lambda *_: (f.rows["bus"][1].set_active_id("scsi" if f["device"] == "lun" else best), swap()))
+                 src.connect("changed", swap)
+                 state["after"] = swap
+             elif flag == "network":
+@@ -1183,12 +1165,12 @@
+ 
+         def add():
+             flag, spec, _ = devices.ADD[top["kind"]]
+-            a = state["form"].answers()
++            a = state["form"].answers()         # read here, because GTK belongs to this thread
+ 
+             def work():
+                 made = None
+                 if flag == "disk":
+-                    o = dict(device=a["device"], bus="fdc" if a["device"] == "floppy" else a["bus"])
++                    o = dict(device=a["device"], bus=a["bus"])
+                     if a["device"] == "disk" and a["source"] == "new":
+                         pool = a["pool"] or h.pool_for_new_disks().name()
+                         fmt = self.cfg["disk_format"]
+@@ -1199,7 +1181,7 @@
+                         o["vol"] = f"{pool}/{fname}"
+                     elif a["path"]:
+                         o["path"] = a["path"]
+-                    elif a["device"] in ("disk", "lun"):
++                    else:
+                         raise core.HostError("Choose the image or device first.")
+                     value = core.opts(o)
+                 elif flag == "network":
+@@ -1207,7 +1189,7 @@
+                 elif isinstance(spec, str):
+                     if not a["dev"]:
+                         raise core.HostError("Choose a device first.")
+-                    value = a["dev"].replace("0x", "") if spec == "usb_device" else a["dev"]
++                    value = a["dev"]
+                 else:
+                     if flag == "graphics" and a["type"] in {g.get("type") for g in h.xml(uuid).findall("devices/graphics")}:
+                         raise core.HostError(f"This VM has a {a['type'].upper()} screen already. QEMU allows one of each kind, and does not start a VM with two. "
+@@ -1238,11 +1220,14 @@
+                 if when == "later":
+                     self.message("Added for the next start.", "This device cannot be plugged into a running VM. Shut the VM "
+                                  "down fully and start it again.", Gtk.MessageType.INFO)
+-                self.go(f"hardware|{uri}|{uuid}")
++                # On to the page where the new device is, with its settings and not its XML.
++                self.detail_xml, group = False, kind_of({"network": "interface"}.get(flag, flag))
++                self.go(f"group|{uri}|{uuid}|{group}" if group else f"more|{uri}|{uuid}")
+             self.do("Adding hardware", work, done)
+         kind.connect("changed", show)
+         p.after_show = [show]
+-        p.add_row(row(button("Add", add, "suggested-action")))
++        add_it = button("Add", add, "suggested-action")
++        p.add_row(row(add_it))
+         return p
+ 
+     # -- snapshots -------------------------------------------------------

@@ -1,0 +1,314 @@
+{
+ "about": "Known error lines and what to do about them. One regular expression per problem, ignoring case.",
+ "problems": [
+  {
+   "id": "no-iommu",
+   "log": [
+    "libvirt",
+    "qemu"
+   ],
+   "pattern": "host doesn't support passthrough|IOMMU is not (enabled|present)|no IOMMU found|VFIO_IOMMU.*No such device",
+   "title": "The IOMMU is off",
+   "why": "Without it no device can be given to a VM. It is a setting in the BIOS.",
+   "fixes": [
+    {
+     "text": "Turn it on in the BIOS. The steps for your motherboard are listed.",
+     "go": "gpu-board"
+    },
+    {
+     "text": "Look at what else is missing.",
+     "go": "gpu-status"
+    }
+   ],
+   "sample": "unsupported configuration: host doesn't support passthrough of host PCI devices",
+   "sources": [
+    {
+     "title": "Linux kernel: VFIO",
+     "url": "https://docs.kernel.org/driver-api/vfio.html"
+    }
+   ]
+  },
+  {
+   "id": "in-use",
+   "log": [
+    "libvirt",
+    "qemu"
+   ],
+   "pattern": "(?P<addr>[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.\\d) is in use by|PCI device .* is in use|Device or resource busy.*vfio|vfio.*Device or resource busy",
+   "title": "Another VM or program uses the card",
+   "why": "A graphics card can only be in one VM that runs.",
+   "fixes": [
+    {
+     "text": "Shut down the other VM that has this card, then start this one."
+    },
+    {
+     "text": "Give this VM another card.",
+     "go": "gpu"
+    }
+   ],
+   "sample": "Requested operation is not valid: PCI device 0000:01:00.0 is in use by driver QEMU, domain win11",
+   "sources": [
+    {
+     "title": "libvirt: PCI passthrough of host devices",
+     "url": "https://libvirt.org/formatdomain.html"
+    }
+   ]
+  },
+  {
+   "id": "reset",
+   "log": [
+    "kernel"
+   ],
+   "pattern": "vfio-pci (?P<addr>[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.\\d).*(not ready \\d+ms after|timed out waiting for pending|reset recovery)",
+   "title": "The card did not wake up after it was reset",
+   "why": "The VM that used it before left the card in a bad state. Some cards cannot start a second time without help.",
+   "fixes": [
+    {
+     "text": "Turn the computer fully off and on again, then start the VM."
+    },
+    {
+     "text": "Always shut the VM down from inside, never with Force off."
+    },
+    {
+     "text": "Look at the known problems of your hardware.",
+     "go": "gpu-board"
+    }
+   ],
+   "sample": "vfio-pci 0000:04:00.0: not ready 1023ms after FLR; waiting",
+   "sources": []
+  },
+  {
+   "id": "iommu-fault",
+   "log": [
+    "kernel"
+   ],
+   "pattern": "(DMAR|AMD-Vi).*(IO_PAGE_FAULT|DMA (Read|Write).*fault)",
+   "title": "A device used memory that is not its own",
+   "why": "A single line at the start of a VM is harmless. Many of them point to the card or its slot.",
+   "fixes": [
+    {
+     "text": "If the VM works, ignore it."
+    },
+    {
+     "text": "If it does not, look for a newer BIOS and at your motherboard's known problems.",
+     "go": "gpu-board"
+    }
+   ],
+   "sample": "AMD-Vi: Event logged [IO_PAGE_FAULT device=04:00.0 domain=0x0010 address=0x0 flags=0x0000]",
+   "sources": []
+  },
+  {
+   "id": "aer",
+   "log": [
+    "kernel"
+   ],
+   "pattern": "(pcieport|vfio-pci|nvidia|amdgpu) .*AER: .*(Uncorrected|Uncorrectable|Fatal)",
+   "title": "The connection to a card has errors",
+   "why": "The slot, the card or a riser cable does not transfer cleanly.",
+   "fixes": [
+    {
+     "text": "Push the card firmly into its slot, and leave out a riser cable."
+    },
+    {
+     "text": "Set the slot to a lower PCIe generation in the BIOS.",
+     "go": "gpu-board"
+    }
+   ],
+   "sample": "pcieport 0000:00:01.1: AER: Uncorrected (Fatal) error message received from 0000:01:00.0",
+   "sources": []
+  },
+  {
+   "id": "oom",
+   "log": [
+    "kernel"
+   ],
+   "pattern": "Out of memory: Killed process \\d+ \\(qemu",
+   "title": "Ubuntu ran out of memory and stopped the VM",
+   "why": "The VM and Ubuntu together needed more than the computer has.",
+   "fixes": [
+    {
+     "text": "Give the VM less memory.",
+     "go": "hardware"
+    },
+    {
+     "text": "Close big programs in Ubuntu before starting it."
+    }
+   ],
+   "sample": "Out of memory: Killed process 4321 (qemu-system-x86) total-vm:35000000kB",
+   "sources": []
+  },
+  {
+   "id": "memory",
+   "log": [
+    "libvirt",
+    "qemu"
+   ],
+   "pattern": "cannot set up guest memory|Cannot allocate memory|unable to map backing store",
+   "title": "There is not enough free memory for the VM",
+   "why": "With a passed-through device, all of the VM's memory is taken at the start.",
+   "fixes": [
+    {
+     "text": "Close other programs or VMs and start it again."
+    },
+    {
+     "text": "Give the VM less memory.",
+     "go": "hardware"
+    }
+   ],
+   "sample": "qemu-system-x86_64: cannot set up guest memory 'pc.ram': Cannot allocate memory",
+   "sources": []
+  },
+  {
+   "id": "network-off",
+   "log": [
+    "libvirt",
+    "qemu"
+   ],
+   "pattern": "network '[^']+' is not active",
+   "title": "The VM's virtual network is off",
+   "why": "The VM is connected to it, so it cannot start.",
+   "fixes": [
+    {
+     "text": "Start the network under Virtual networks and let it start by itself.",
+     "go": "nets"
+    },
+    {
+     "text": "Connect the VM to another network.",
+     "go": "hardware"
+    }
+   ],
+   "sample": "Requested operation is not valid: network 'default' is not active",
+   "sources": []
+  },
+  {
+   "id": "bridge",
+   "log": [
+    "libvirt",
+    "qemu"
+   ],
+   "pattern": "Cannot get interface MTU|(failed to|Unable to) .*bridge.*No such device|Cannot find device",
+   "title": "The network bridge is missing",
+   "why": "The VM is connected to a bridge that this computer does not have now.",
+   "fixes": [
+    {
+     "text": "Create the bridge again, or connect the VM to another network.",
+     "go": "hardware"
+    }
+   ],
+   "sample": "Cannot get interface MTU on 'br0': No such device",
+   "sources": []
+  },
+  {
+   "id": "disk-lock",
+   "log": [
+    "libvirt",
+    "qemu"
+   ],
+   "pattern": "Failed to get (shared )?\\\"?[\\w ]+\\\"? lock|Is another process using the image",
+   "title": "Another VM or program has this VM's disk",
+   "why": "The file in the brackets is open elsewhere. It can be the VM's own hard disk, not only a CD. If two wrote to it at once, that would destroy what is on it, so the second one is never started.",
+   "fixes": [
+    {
+     "text": "Shut down the other VM with this disk. Virt Menu names it when you start this one."
+    },
+    {
+     "text": "To have both on at once, give one of them a copy: open Disks in its hardware and press Give this VM a copy."
+    }
+   ],
+   "sample": "Failed to get \"write\" lock. Is another process using the image [/var/lib/libvirt/images/a.qcow2]?",
+   "sources": []
+  },
+  {
+   "id": "no-file",
+   "log": [
+    "libvirt",
+    "qemu"
+   ],
+   "pattern": "Cannot access storage file|Could not open '[^']+': No such file",
+   "title": "A disk or disc of the VM is gone",
+   "why": "The file was moved, renamed or deleted, or its drive is not connected.",
+   "fixes": [
+    {
+     "text": "Put the file back, or take it out of the VM's hardware.",
+     "go": "hardware"
+    }
+   ],
+   "sample": "Cannot access storage file '/home/user/win11.iso': No such file or directory",
+   "sources": []
+  },
+  {
+   "id": "denied",
+   "log": [
+    "libvirt",
+    "qemu"
+   ],
+   "pattern": "Could not open '[^']+': Permission denied|apparmor=\\\"DENIED\\\".*libvirt",
+   "title": "The VM may not read one of its files",
+   "why": "Files in a home folder are often closed to VMs.",
+   "fixes": [
+    {
+     "text": "Move the file to /var/lib/libvirt/images and choose it again.",
+     "go": "hardware"
+    }
+   ],
+   "sample": "qemu-system-x86_64: Could not open '/home/user/win11.iso': Permission denied",
+   "sources": []
+  },
+  {
+   "id": "no-kvm",
+   "log": [
+    "libvirt",
+    "qemu"
+   ],
+   "pattern": "Could not access KVM kernel module|KVM is not available|failed to initialize kvm",
+   "title": "The processor's help for VMs is off",
+   "why": "It is called SVM or VT-x and is a setting in the BIOS.",
+   "fixes": [
+    {
+     "text": "Turn it on in the BIOS. The steps for your motherboard are listed.",
+     "go": "gpu-board"
+    }
+   ],
+   "sample": "Could not access KVM kernel module: No such file or directory",
+   "sources": []
+  },
+  {
+   "id": "nvidia-busy",
+   "log": [
+    "kernel",
+    "libvirt"
+   ],
+   "pattern": "NVRM: Attempting to remove device (?P<addr>[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.\\d).*non-zero usage count",
+   "title": "Ubuntu still uses the NVIDIA card",
+   "why": "A program or the desktop has it open, so it cannot move to the VM.",
+   "fixes": [
+    {
+     "text": "Close programs that use the card, such as games or video editors."
+    },
+    {
+     "text": "Reserve the card for VMs from the start of the computer.",
+     "go": "gpu"
+    }
+   ],
+   "sample": "NVRM: Attempting to remove device 0000:01:00.0 with non-zero usage count!",
+   "sources": []
+  },
+  {
+   "id": "sata-iommu",
+   "log": [
+    "libvirt",
+    "qemu"
+   ],
+   "pattern": "ahci: PRDT length for NCQ command|ide_dma_cb: Assertion",
+   "title": "The VM's SATA disk crashes with a virtual IOMMU",
+   "why": "QEMU's simulated SATA controller reads wrong memory when the VM has a virtual IOMMU, and QEMU stops.",
+   "fixes": [
+    {
+     "text": "Shut the VM down, open VMs inside this VM and move its disks to VirtIO."
+    }
+   ],
+   "sample": "qemu-system-x86_64: hw/ide/core.c:934: ide_dma_cb: Assertion `prep_size >= 0 && prep_size <= n * 512' failed.",
+   "sources": []
+  }
+ ]
+}

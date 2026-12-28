@@ -1,0 +1,22 @@
+exec(open("/root/t/head.py").read())
+keys=[k for k,*_ in p.items()]; print(keys,flush=True)
+ok("allshot is listed once",[k for k in keys if "allshot" in k]==["net:allshot"])
+a.width=0; places=set()
+for k in keys:
+    p.pick(k); spin(4,lambda:btn("Edit…") is not None); spin(.3); r=btn("Remove"); x=r.get_allocation(); places.add((x.x,x.y))
+    want=k in ("net:allshot","net:default","br0","dev:handy"); ok(f"Remove on {k}: {'on' if want else 'off'}",r.get_sensitive()==want)
+ok("always in the same place",len(places)==1,places)
+p.pick("net:allshot"); spin(.3)
+vir=lambda c: sh("virsh -c qemu:///system "+c)
+def vm(name,*nics):
+    open("/run/v.xml","w").write(f"<domain type='qemu'><name>{name}</name><memory>65536</memory><os><type arch='x86_64' machine='q35'>hvm</type></os><devices>"+"".join(f"<interface type='network'><mac address='{m}'/><source network='{n}'/></interface>" for m,n in nics)+"<interface type='bridge'><source bridge='br0'/></interface></devices></domain>"); return vir("define /run/v.xml")
+vm("vm-off",("52:54:00:61:73:02","allshot")); vm("vm-both",("52:54:00:61:73:03","allshot")); print(vm("vm-on",("52:54:00:61:73:04","allshot")),vir("start vm-on"),subprocess.run("virsh -c qemu:///system start vm-on",shell=True,capture_output=True,text=True).stderr)
+save("net:allshot","allshot",ipv4="10.213.90.1/24"); ok("allshot edited","10.213.90.1" in vir("net-dumpxml allshot"),seen[-2:])
+p.pick("net:allshot"); spin(1.5); sh("import -window root /root/t/allshot.png")
+def remove(k,gone):
+    seen.clear(); p.pick(k); spin(5,lambda:btn("Remove") is not None); btn("Remove").clicked(); spin(20,gone); spin(1.5); print("   asked:",seen[:1],flush=True); return gone()
+ok("allshot removed, its VMs named",remove("net:allshot",lambda:"allshot" not in vir("net-list --all --name")) and all(v in str(seen[0]) for v in ("vm-off","vm-both","vm-on")) and not any("allshot" in k for k,*_ in p.items()))
+ok("a network without VMs: said so",remove("net:default",lambda:"default" not in vir("net-list --all --name")) and "No VM uses it." in str(seen[0]))
+ok("handy removed",remove("dev:handy",lambda:not os.path.isdir("/sys/class/net/handy")))
+remove("br0",lambda:not os.path.isdir("/sys/class/net/br0")); ok("br0 removed, own connection named",not os.path.isdir("/sys/class/net/br0") and "own connection" in str(seen[0]) and "vm-off" in str(seen[0]) and bridge.default_route()[0]=="eno1",seen)
+ok("no errors",not wrong); os._exit(0)

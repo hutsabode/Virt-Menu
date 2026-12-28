@@ -1,0 +1,409 @@
+diff --git a/README.md b/README.md
+index 618d3da..9a9f2ef 100644
+--- a/README.md
++++ b/README.md
+@@ -381,6 +381,8 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+ - Ubuntu's desktop asks at every start, so after each sign-in and each update of Virt Menu. Turn on the switch in its window, then click *Share*. GNOME 50 cannot
+   remember the answer. Tick *Start without Ubuntu's question*, and Virt Menu takes the mouse from GNOME directly. That changes no setting of Ubuntu. If GNOME does
+   not offer it, for example after an upgrade, the question comes back.
++- While Virt Menu shows a VM in full screen, the edges of that monitor stay closed, and the keyboard stays with the VM. Leave with F11, or go over another monitor.
++- The corners of your screens stay closed as well, about 90 pixels from each end. The buttons of a large window are there.
+ - *Scroll Lock* keeps the mouse in the VM for games. *Super+Shift+Escape* always brings it back. A VM that hangs loses it after about three seconds.
+ - The grid shows this computer in the middle, the VMs, and computers with Deskflow or Barrier. The pointer goes from each screen straight to the next one in its
+   row or column. It passes over gaps and over whatever is off. There is always a free row and column around what is there, and more come while you hold a screen at
+diff --git a/tests/test_look.py b/tests/test_look.py
+index 4c2065b..ee9592b 100644
+--- a/tests/test_look.py
++++ b/tests/test_look.py
+@@ -48,3 +48,5 @@ def test_the_window_comes_back_where_it_was():
+     x, y, w, h = look.place(two[:1], [2000, 50, 1200, 800])                # that monitor is gone
+     assert 0 <= x and x + w <= 1920 and y >= 27 and y + h <= 1080
+     assert look.place([(0, 0, 1024, 700)], None)[2:] == (942, 644)
++    big = look.place([(0, 32, 1920, 1048), (1920, 32, 1920, 1048)], [1920, 32, 1920, 1027])
++    assert big[2:] == (1500, 950) and big[0] > 1920, "as large as the monitor without being maximized: the usual size, on that monitor"
+diff --git a/tests/test_share.py b/tests/test_share.py
+index 01efa90..d10f15c 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -24,7 +24,7 @@ def test_nothing_is_chosen_at_first_and_a_damaged_file_does_no_harm(home):
+     empty = {"text": True, "asked": 0, "others": False, "port": 24800, "unasked": False, "vms": {}, "empty": {}}
+     assert share.load() == empty
+     for text in ("", "[]", '{"vms": 3}', '{"vms": {"a": {"side": "up", "address": "10.213.77.2"}, "b": {"side": "left", "address": "1.2.3.4"}}}'):
+-        share._write(share.config_path(), text)
++        share.write(share.config_path(), text)
+         assert share.load() == empty
+ 
+ 
+@@ -41,13 +41,13 @@ def test_a_new_one_gets_a_free_spot_and_keeps_it(home):
+ 
+ def test_the_sides_of_1_10_become_spots(home):
+     old = {"a": {"name": "A", "side": "left", "address": "10.213.77.2"}, "other:F:b": {"name": "B", "side": "top", "address": ""}}
+-    share._write(share.config_path(), json.dumps({"text": True, "vms": old}))
++    share.write(share.config_path(), json.dumps({"text": True, "vms": old}))
+     assert {u: v["spot"] for u, v in share.load()["vms"].items()} == {"a": [-1, 0], "other:F:b": [0, -1]}
+ 
+ 
+ @pytest.mark.parametrize("spot", [[0, 0], [99, 0], [1], "ab", [1.5, 0], [True, 0], None])
+ def test_a_spot_that_is_none_is_ignored(home, spot):
+-    share._write(share.config_path(), json.dumps({"vms": {"a": {"name": "A", "spot": spot, "address": "10.213.77.2"}}}))
++    share.write(share.config_path(), json.dumps({"vms": {"a": {"name": "A", "spot": spot, "address": "10.213.77.2"}}}))
+     assert share.load()["vms"] == {}
+ 
+ 
+@@ -227,8 +227,8 @@ def agent(home, monkeypatch):
+         def release(self, side=None, along=0.0):
+             self.released = side, along
+ 
+-        def use(self, sides):
+-            self.sides = set(sides)
++        def use(self, sides, full=()):
++            self.sides, self.full = set(sides), set(full)
+     monkeypatch.setattr(share_agent.Gdk.Display, "get_default", staticmethod(lambda: None))
+     a = share_agent.Agent(lambda: None)
+     a.capture, a.state = Capture(), "ready"
+@@ -285,6 +285,25 @@ def test_without_the_question_and_with_it_when_the_desktop_has_no_other_way(agen
+     assert type(made[-1]).__name__ == "Asks" and agent.state == "refused"       # a no stays a no
+ 
+ 
++def test_the_edges_of_a_monitor_in_full_screen_stay_closed(home, monkeypatch):
++    left, right = (1920, 1080, 0, 0), (1920, 1080, 1920, 0)
++    outer = share.edge([left, right], "right")[0]
++    top = share.edge([left, right], "top")[0]
++    assert share.still_open(outer, "right", [left, right], {right}) == [] and share.still_open(outer, "right", [left, right], {left}) == outer
++    assert share.still_open(top, "top", [left, right], {left}) == [top[1]] and share.still_open(top, "top", [left, right], set()) == top
++    assert share.still_open(top, "top", [left, right], {(2560, 1440, 0, 0)}) == [], "not known where it is"
++    assert share.still_open(outer, "right", [left, right], set(), 90) == [(3840, 90, 3840, 989)], "the corners stay closed"
++    assert share.still_open(top, "top", [left, right], set(), 90)[1] == (2010, 0, 3749, 0)
++    assert share.still_open([(0, 0, 0, 99)], "left", [(100, 100, 0, 0)], set(), 90) == [(0, 16, 0, 83)], "most of a small edge stays open"
++    from virtmenu import full_screen
++    assert share.filled() == set()
++    full_screen.say([list(left)])
++    real, asked = open, []
++    monkeypatch.setattr("builtins.open", lambda p, *a, **k: (asked.append(p), real(os.devnull, "rb"))[1] if str(p).startswith("/proc/") else real(p, *a, **k))
++    assert share.filled() == set() and asked, "a killed Virt Menu does not count"
++    monkeypatch.undo()
++
++
+ def test_the_pointer_passes_over_a_vm_that_is_off(agent):
+     agent.guests["a"].on = False
+     agent.changed()
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 14c8922..1722061 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -13,7 +13,7 @@ gi.require_version("Gtk", "3.0")
+ gi.require_version("Gdk", "3.0")
+ from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+ 
+-from . import __version__, copying, core, debug, gpu, patient, room, share, usb, watch  # noqa: E402
++from . import __version__, copying, core, debug, full_screen, gpu, patient, room, share, usb, watch  # noqa: E402
+ from .advice import AdvicePages, AdvicePanel  # noqa: E402
+ from .ai_pages import AiPages  # noqa: E402
+ from .bootlog_pages import BootPages  # noqa: E402
+@@ -96,6 +96,7 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+         self.connect("key-press-event", self._key)
+         self.connect("key-release-event", self._key_up)
+         self.connect("window-state-event", self.window_changed)
++        full_screen.watch(self)                 # the shared mouse stays here while a VM fills a monitor
+         self.connect("notify::is-active", self.redraw_soon)
+         self.show_all()
+         self.rebuild_tree()
+diff --git a/virtmenu/full_screen.py b/virtmenu/full_screen.py
+new file mode 100644
+index 0000000..d244e71
+--- /dev/null
++++ b/virtmenu/full_screen.py
+@@ -0,0 +1,45 @@
++"""Tells the program that shares the mouse which monitors Virt Menu's window fills.
++
++That program hands over the mouse and the keyboard as soon as the pointer pushes against an edge of the screens. In full screen the VM's own edges
++are there, and the pointer runs into them all the time: at a scroll bar, or at the button that closes a window. The keyboard went along then, so F11
++and Alt+Tab reached another computer while the VM still filled this screen, and there seemed to be no way out."""
++import json
++import os
++
++from gi.repository import Gdk
++
++from . import share
++from .debug import log
++
++
++def watch(window):
++    """Keep the file about full screen right for as long as this window is there. The desktop's own word counts, not what the program asked for,
++    because the desktop can turn full screen on and off by itself."""
++    said = [None]
++
++    def look(_w, e=None):
++        # The event about a new state comes before the window knows it itself. A move to another monitor comes as a configure-event without one.
++        state = e.new_window_state if e is not None and e.type == Gdk.EventType.WINDOW_STATE else window.get_window() and window.get_window().get_state()
++        monitors = []
++        if state and state & Gdk.WindowState.FULLSCREEN:
++            area = window.get_display().get_monitor_at_window(window.get_window()).get_geometry()
++            monitors = [[area.width, area.height, area.x, area.y]]
++        if monitors != said[0]:
++            said[0] = monitors
++            say(monitors)
++        return False
++    window.connect("window-state-event", look)
++    window.connect("configure-event", look)
++    window.connect("destroy", lambda _w: say([]))
++
++
++def say(monitors):
++    """Write them down, or remove the file when there are none. Failing here must not stop the window."""
++    path = share.full_path()
++    try:
++        if monitors:
++            share.write(path, json.dumps({"pid": os.getpid(), "monitors": monitors}) + "\n")
++        elif share.read(path).get("pid") == os.getpid():        # not the one of a second Virt Menu
++            os.unlink(path)
++    except OSError as e:
++        log.warning("Full screen could not be told to the program that shares the mouse: %s", e)
+diff --git a/virtmenu/look.py b/virtmenu/look.py
+index c8faf46..a080295 100644
+--- a/virtmenu/look.py
++++ b/virtmenu/look.py
+@@ -159,6 +159,9 @@ def place(area, saved, factor=1.0):
+     for ax, ay, aw, ah in area:
+         if saved and ax <= saved[0] + saved[2] // 2 < ax + aw and ay <= saved[1] + 20 < ay + ah:
+             w, h = min(saved[2], aw), min(saved[3], ah)
++            if w >= aw * 0.95 and h >= ah * 0.95:
++                area = [(ax, ay, aw, ah)]       # It fills the monitor without being maximized. Making a maximized window smaller again would then
++                break                           # show no difference, so it gets the usual size, on the same monitor
+             return min(max(saved[0], ax), ax + aw - w), min(max(saved[1], ay), ay + ah - h), w, h
+     ax, ay, aw, ah = area[0]
+     w, h = min(int(1500 * factor), int(aw * 0.92)), min(int(950 * factor), int(ah * 0.92))
+@@ -200,6 +203,9 @@ class Look:
+         x, y, w, h = place(areas, at, self.scale)
+         self.set_default_size(w, h)
+         self.move(x, y)
++        # The shadow around the window is known only once the window is made. Without this second move GTK would leave it out, and the window would
++        # come a bit further right and down at every start.
++        self.connect("realize", lambda *_: self.move(x, y))
+         if saved.get("maximized"):
+             self.maximize()
+         self.connect("configure-event", self.moved)
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index 36c041a..ac8edd1 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -49,11 +49,16 @@ def status_path():
+     return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or config_dir(), "virtmenu-share.json")
+ 
+ 
++def full_path():
++    """Where Virt Menu's window says which monitor it fills, see full_screen.py."""
++    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or config_dir(), "virtmenu-full-screen.json")
++
++
+ def autostart_path():
+     return os.path.join(config_dir(), "autostart", "virtmenu-share.desktop")
+ 
+ 
+-def _read(path):
++def read(path):
+     """A settings file as a dictionary. A missing or damaged one counts as empty, because the program must start all the same."""
+     try:
+         with open(path, encoding="utf-8") as f:
+@@ -63,7 +68,7 @@ def _read(path):
+         return {}
+ 
+ 
+-def _write(path, text):
++def write(path, text):
+     os.makedirs(os.path.dirname(path), exist_ok=True)
+     with open(path + ".new", "w", encoding="utf-8") as f:
+         f.write(text)
+@@ -78,7 +83,7 @@ def load():
+     A spot is where it is in the grid, seen from this computer: [right, down]. Up to 1.10.0 there was a "side" instead.
+     The empty ones are squares that the person put into the grid and did not set up yet. "for" is the VM that was chosen for one, or "". They are kept
+     apart from the VMs, so that the program in the background never takes one for a screen."""
+-    data = _read(config_path())
++    data = read(config_path())
+     vms, good = data.get("vms"), {}
+     for u, v in vms.items() if isinstance(vms, dict) else ():
+         if not isinstance(v, dict) or not (v.get("address") == "" if u.startswith("other:") else re.fullmatch(r"10\.213\.7[79]\.\d{1,3}", str(v.get("address")))):
+@@ -100,7 +105,7 @@ def wanted(config):
+ 
+ 
+ def save(config):
+-    _write(config_path(), json.dumps(config, indent=1) + "\n")
++    write(config_path(), json.dumps(config, indent=1) + "\n")
+ 
+ 
+ def place(config, uuid, name, address, spot=None):
+@@ -179,7 +184,7 @@ def address_in(xml):
+ 
+ def running():
+     """What the background program last said, or {} when it does not run."""
+-    status = _read(status_path())
++    status = read(status_path())
+     try:
+         with open(f"/proc/{int(status['pid'])}/cmdline", "rb") as f:
+             return status if b"virtmenu-share" in f.read() else {}
+@@ -187,15 +192,26 @@ def running():
+         return {}
+ 
+ 
++def filled():
++    """The monitors that Virt Menu's window fills: {(width, height, x, y)}. Nothing when that Virt Menu is gone, also if it was killed and could not
++    clean up, or the edges would stay closed for ever."""
++    said = read(full_path())
++    try:
++        with open(f"/proc/{int(said['pid'])}/cmdline", "rb") as f:
++            return {tuple(int(n) for n in m) for m in said["monitors"]} if b"virtmenu" in f.read() else set()
++    except (KeyError, TypeError, ValueError, OSError):
++        return set()
++
++
+ def say(status):
+-    _write(status_path(), json.dumps(status) + "\n")
++    write(status_path(), json.dumps(status) + "\n")
+ 
+ 
+ def keep_running(version=""):
+     """Have the background program run now and after every sign-in while a VM is chosen, and not otherwise."""
+     needed, now = wanted(load()), running()
+     if needed:
+-        _write(autostart_path(), "[Desktop Entry]\nType=Application\nName=Virt Menu: mouse and keyboard for VMs\nIcon=virtmenu\n"
++        write(autostart_path(), "[Desktop Entry]\nType=Application\nName=Virt Menu: mouse and keyboard for VMs\nIcon=virtmenu\n"
+                                  f"Exec={AGENT}\nTryExec={AGENT}\nNoDisplay=true\n")
+     elif os.path.exists(autostart_path()):
+         os.unlink(autostart_path())
+@@ -229,6 +245,22 @@ def edge(zones, side):
+     return parts, (min(p[n] for p in parts), max(p[n + 2] for p in parts) + 1)
+ 
+ 
++CORNER = 90                                     # pixels of the desktop: GNOME's top bar and the title bar of a window below it
++
++
++def still_open(parts, side, zones, full, corner=0):
++    """The parts of an edge, without those of monitors that a VM fills. zones: all monitors. full: the filled ones. If one of those is not among the
++    monitors, for example because the desktop counts in larger pixels, nobody knows where it is, and then no part is open.
++    corner: how much of each end stays closed as well. The buttons of a large window are there, and the desktop's own menus. Whoever reaches for
++    them pushes the pointer against the edge, and would lose mouse and keyboard to the next computer without wanting to."""
++    if not full <= {tuple(z) for z in zones}:
++        return []
++    shut = {edge([z], side)[0][0] for z in full}
++    # On a very small monitor the corners give way, so that two thirds of the edge stay open
++    cut = [(p, min(corner, (p[2] - p[0] + p[3] - p[1]) // 6)) for p in parts if p not in shut]
++    return [(a, b + c, x, y - c) if a == x else (a + c, b, x - c, y) for (a, b, x, y), c in cut]
++
++
+ class Pointer:
+     """The pointer on the screens of a VM. Positions are in its pixels."""
+ 
+diff --git a/virtmenu/share_agent.py b/virtmenu/share_agent.py
+index e13062c..2b55939 100644
+--- a/virtmenu/share_agent.py
++++ b/virtmenu/share_agent.py
+@@ -234,7 +234,7 @@ class Agent:
+             self.state, self.capture = "starting" if direct else "asking", (Direct if direct else Capture)(self.heard)
+             self.capture.start()
+         if self.capture:
+-            self.capture.use(here)
++            self.capture.use(here, share.filled())
+         status = {"pid": os.getpid(), "version": __version__, "state": self.state, "trouble": self.trouble, "locked": self.locked,
+                   "inside": self.inside.uuid if self.inside else None,
+                   "others": self.others.status() if self.config["others"] else {},
+diff --git a/virtmenu/share_input.py b/virtmenu/share_input.py
+index 2d8f56b..f1cf70a 100644
+--- a/virtmenu/share_input.py
++++ b/virtmenu/share_input.py
+@@ -10,7 +10,7 @@ import secrets
+ from gi.repository import Gio, GLib
+ 
+ from .debug import log
+-from .share import edge
++from .share import CORNER, edge, still_open
+ from .share_keys import Keys
+ 
+ NAME, PATH, INPUT = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.InputCapture"
+@@ -58,6 +58,9 @@ class Capture:
+         self.me = self.bus.get_unique_name()[1:].replace(".", "_")
+         self.session = self.ei = self.activation = None
+         self.zones, self.ways, self.sides, self.barriers, self.watches, self.asking = [], {}, set(), {}, [], False
++        # GNOME takes a part of an edge. That is not known of other desktops, and one that refuses would leave no way out at all, so they get whole edges
++        self.corner = CORNER if "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "") else 0
++        self.full, self.sent = set(), None      # monitors in full screen, and what the edges were worked out from the last time
+         self.rest = [0.0, 0.0]
+         self.stopping = self.armed = self.setting = False
+         try:
+@@ -158,13 +161,17 @@ class Capture:
+             self.zones, self.zone_set = list(results["zones"]), results["zone_set"]
+             self._set_ways()
+ 
+-    def use(self, sides):
+-        """The sides on which a VM waits now."""
+-        if set(sides) != self.sides:
+-            self.sides = set(sides)
++    def use(self, sides, full=()):
++        """The sides on which a VM waits now. full: the monitors that a VM fills, whose edges stay closed."""
++        if set(sides) != self.sides or set(full) != self.full:
++            self.sides, self.full = set(sides), set(full)
+             if self.session and self.zones and self.activation is None:
+                 self._set_ways()
+ 
++    def _basis(self):
++        """What the edges depend on. When it is not what was sent last, they have to be sent anew."""
++        return self.zone_set, frozenset(self.sides), frozenset(self.full)
++
+     def _set_ways(self):
+         """Tell the desktop the edges. It takes new ones only while it does not watch the old ones."""
+         if self.setting:                        # _ways_set looks again
+@@ -179,10 +186,10 @@ class Capture:
+     def _send_ways(self):
+         """Tell the desktop which edges to watch. One side can consist of several pieces, when the monitors are not equally high. The numbers of
+         the pieces are ours, so that we know the side again later."""
+-        self.ways, barriers, self.barriers, self.sent = {}, [], {}, self.zone_set
++        self.ways, barriers, self.barriers, self.sent = {}, [], {}, self._basis()
+         for side in sorted(self.sides):
+             parts, self.ways[side] = edge(self.zones, side)
+-            for part in parts:
++            for part in still_open(parts, side, self.zones, self.full, self.corner):
+                 n = len(barriers) + 1
+                 self.barriers[n] = side
+                 barriers.append({"barrier_id": GLib.Variant("u", n), "position": GLib.Variant("(iiii)", part)})
+@@ -194,7 +201,7 @@ class Capture:
+         self.setting = False
+         if failed := results.get("failed_barriers"):
+             log.warning("Sharing the mouse: the desktop did not take the edges %s", [self.barriers.get(n) for n in failed])
+-        if set(self.ways) != self.sides or self.sent != self.zone_set:
++        if self.sent != self._basis():
+             self._set_ways()
+         elif not code and len(failed or ()) < len(self.barriers):
+             self.armed = True
+@@ -231,7 +238,7 @@ class Capture:
+             line = part[1 - n] + {"left": 2, "top": 2, "right": -3, "bottom": -3}[side]
+             options["cursor_position"] = GLib.Variant("(dd)", (line, at) if n else (at, line))
+         self._command("Release", options=options)
+-        if set(self.ways) != self.sides:
++        if self.sent != self._basis():
+             self._set_ways()
+ 
+     def _deactivated(self, _options):
+@@ -364,10 +371,10 @@ class Direct(Capture):
+     def _send_ways(self):
+         """Tell Mutter the edges, one at a time. It gives each piece a number of its own, so those are kept to know the side again. An edge that it
+         does not take is left out, like the portal does it."""
+-        self.ways, self.barriers, parts, self.sent = {}, {}, [], self.zone_set
++        self.ways, self.barriers, parts, self.sent = {}, {}, [], self._basis()
+         for side in sorted(self.sides):
+             pieces, self.ways[side] = edge(self.zones, side)
+-            parts += [(side, piece) for piece in pieces]
++            parts += [(side, piece) for piece in still_open(pieces, side, self.zones, self.full, self.corner)]
+ 
+         def add(*_):
+             if not parts:
+diff --git a/virtmenu/share_pages.py b/virtmenu/share_pages.py
+index b793594..8220936 100644
+--- a/virtmenu/share_pages.py
++++ b/virtmenu/share_pages.py
+@@ -13,6 +13,7 @@ from .ui import Page, button, label, row  # noqa: E402
+ HOW = ("•  Push the pointer against the edge of Ubuntu's screens where the VM is in the grid. It comes out on the VM's monitor, and the keyboard goes with it. From there "
+        "it goes back, or on to the next screen in the grid.\n"
+        "•  Scroll Lock keeps the mouse in the VM, for games. Press it again to let go.\n"
++       "•  While a VM fills a monitor, the edges of that monitor stay closed, so that F11 and all other keys stay with the VM. Press F11 to go to another screen, or go over another monitor. The corners of the screens always stay closed, so that you can reach the buttons of a large window.\n"
+        "•  Super+Shift+Escape always brings the mouse back to Ubuntu. If a VM hangs, it comes back by itself after about three seconds.\n"
+        "•  Ubuntu asks at every start if Virt Menu may do this. Turn on the switch in that window, then click Share. Tick Start without Ubuntu's question, and it does not ask.\n"
+        "•  Quit Deskflow, Input Leap or Synergy on both sides, so that two programs don't fight over the mouse.")

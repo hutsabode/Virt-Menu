@@ -1,0 +1,29 @@
+#!/bin/sh
+# Runs from udev inside the boot image: gives one PCI device to vfio-pci.
+# Only shell built-ins are used, because little else exists that early.
+if [ "$1" = spare ]; then
+    # Is there a GPU besides the listed ones? After hardware was swapped there may
+    # not be, and then Ubuntu needs what is left for its own screen.
+    shift
+    for d in /sys/bus/pci/devices/*; do
+        read -r class < "$d/class"
+        case $class in 0x03*) ;; *) continue ;; esac
+        case " $* " in *" ${d##*/} "*) ;; *) exit 0 ;; esac
+    done
+    exit 1
+fi
+a=$1
+p=/sys/bus/pci/devices/$a
+# Some cards do not wake up from the deep sleep that Linux puts them into while no VM uses them.
+stay_awake() {
+    [ -e "/sys/bus/pci/drivers/vfio-pci/$a" ] && [ -e "$p/power/control" ] && echo on > "$p/power/control"
+}
+if [ -e "/sys/bus/pci/drivers/vfio-pci/$a" ]; then stay_awake; exit 0; fi
+read -r class < "$p/class"
+case $class in
+    0x03*) ;;   # never pull a GPU from a driver that already runs it
+    *) [ -e "$p/driver/unbind" ] && echo "$a" > "$p/driver/unbind" ;;
+esac
+echo "$a" > /sys/bus/pci/drivers_probe
+stay_awake
+exit 0

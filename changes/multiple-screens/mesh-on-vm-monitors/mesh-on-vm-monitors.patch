@@ -1,0 +1,424 @@
+diff --git a/README.md b/README.md
+index 0c9570a..a233eca 100644
+--- a/README.md
++++ b/README.md
+@@ -433,8 +433,8 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   follows the mouse from one to the other. *F11* ends it, and so does the bar at the middle of each upper edge. This computer's own monitors stand as in its display settings, and follow when those
+   change. You can drag them here, too: the display settings then change to match, and GNOME asks whether to keep that. Monitors at a card that a VM has wait beside the grid until you drag them to their place once. They appear while that VM runs with the helper, and stay on the page afterwards. With
+   helper 2.9.0, Virt Menu knows them by their serial number, so one with cables to both counts once. Another VM's screen gets to such a monitor through the VM that has the card, which could see
+-  it. You are asked before the first time. RDP doesn't work here yet, nor does MeshCentral on a
+-  monitor at a VM's card.
++  it. You are asked before the first time. A MeshCentral computer can go there, too. Its keys then go by their place on
++  the keyboard. RDP doesn't work on this page yet.
+ - The mouse on all monitors: a VM's monitor that was put in place there is reached like one of this computer's. Push the mouse over the edge where it stands, and it goes on at the same height,
+   with the keyboard, and on to the next VM's monitor or back. This works without full screen, and while the arranged screens show. The VM must be in the grid under *All VMs*, *Input*. The delay and
+   double tap chosen there don't count between these monitors. *Super+Shift+Escape* always brings the mouse back. A tick box on the page turns it off.
+diff --git a/tests/test_lend_mesh.py b/tests/test_lend_mesh.py
+new file mode 100644
+index 0000000..cbc8d60
+--- /dev/null
++++ b/tests/test_lend_mesh.py
+@@ -0,0 +1,96 @@
++"""A MeshCentral computer on a monitor that a VM lends."""
++import ctypes
++
++import pytest
++from gi.repository import GdkPixbuf
++from test_lend import room, until  # noqa: F401
++
++from virtmenu import lend_mesh, wall
++from virtmenu.picture_memory import BUTTON, KEY, MOVE_TO, WHEEL
++
++
++class Link:
++    """What mesh.Screen would do."""
++    made = []
++
++    def __init__(self, _server, _node, heard, quality, pause):
++        self.heard, self.did = heard, []
++        Link.made.append(self)
++
++    def __getattr__(self, name):
++        return lambda *a, **k: self.did.append((name, *a, *k.values()))
++
++
++@pytest.fixture
++def link(monkeypatch):
++    monkeypatch.setattr(lend_mesh.mesh, "Screen", Link)
++    return lambda: Link.made[-1]
++
++
++def jpeg(w, h, colour):
++    pix = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, w, h)
++    pix.fill(colour)
++    return bytes(pix.save_to_bufferv("jpeg", ["quality"], ["100"])[1])
++
++
++def pixel(state, x, y):
++    _n, w, _h, at = state
++    return tuple(ctypes.string_at(at + (y * w + x) * 4, 3))
++
++
++def test_the_tiles_become_a_picture(link):
++    said = []
++    s = lend_mesh.FromMesh(None, "n", say=said.append)
++    assert s.state(1) is None
++    link().heard("size", (64, 32))
++    assert s.state(1) is None                   # nothing has been painted yet, and a black screen would look broken
++    link().heard("tile", (32, 0, jpeg(32, 32, 0xff0000ff)))
++    b, g, r = pixel(s.state(2), 40, 10)
++    assert r > 240 and g < 15 and b < 15
++    link().heard("copy", (32, 0, 0, 0, 32, 32))
++    assert pixel(s.state(2.01), 1, 1)[2] > 240 and s.state(2.01)[0] == 1     # painted, but not told again so soon
++    assert s.state(3)[0] == 2
++    link().heard("tile", (0, 0, b"no picture"))
++    link().heard("size", (16, 16))
++    link().heard("tile", (0, 0, jpeg(16, 16, 0x00ff00ff)))
++    assert s.state(4)[1:3] == (16, 16)
++    link().heard("say", "Somebody has to agree.")
++    assert said == ["Somebody has to agree."]
++    link().heard("lost", "This computer has stopped answering.")
++    with pytest.raises(OSError, match="stopped"):
++        s.state(5)
++
++
++def test_mouse_and_keys_and_nothing_stays_down(link):
++    s = lend_mesh.FromMesh(None, "n")
++    link().heard("size", (100, 50))
++    s.send(MOVE_TO, 500, 20, 1)
++    s.send(BUTTON, 1, 1, 0)
++    s.send(WHEEL, -120, 0, 0)
++    s.send(KEY | 30 << 16, 0x1e, 1, 0)          # A
++    s.send(KEY | 30 << 16, 0x1e, 0, 0)
++    s.send(KEY | 105 << 16, 0x4b, 1, 1)         # Left, still down when it ends
++    assert link().did[1:] == [("mouse", 99, 20), ("mouse", 99, 20, 1, True), ("mouse", 99, 20, -120), ("key", 65, True, False), ("key", 65, False, False), ("key", 37, True, True)]
++    s.close()
++    assert link().did[-3:] == [("key", 37, False, True), ("mouse", 99, 20, 1, False), ("close",)]
++    shape, pixels = s.pointer()
++    assert len(pixels()) == shape[6] * shape[7] * 4 and shape[2:4] == (99, 20)
++
++
++def test_it_goes_to_the_vm(link, room):  # noqa: F811
++    vm, why = room.helper(), []
++    loan = room.guest().lend(0, lambda: lend_mesh.FromMesh(None, "n"), why.append)
++    until(lambda: loan.source)
++    link().heard("size", (64, 32))
++    link().heard("tile", (0, 0, jpeg(64, 32, 0x0000ffff)))
++    until(lambda: loan.pictures)
++    assert vm.size == (64, 32) and vm.picture[0] > 240
++    link().heard("end", "It is off.")
++    until(lambda: why)
++    assert why == ["It is off."]
++
++
++def test_the_plan_lends_a_monitor_for_it():
++    p = wall.Piece("k", "Dell", (0, 0), (1920, 1080), "", "u", 1)
++    source = wall.mesh_source("1", "node//x")
++    assert wall.plan([p], {"k": source}) == ([], [("u", 1, source)])
+diff --git a/virtmenu/lend.py b/virtmenu/lend.py
+index 8622c9f..02c08dd 100644
+--- a/virtmenu/lend.py
++++ b/virtmenu/lend.py
+@@ -9,6 +9,7 @@ to the VM that is shown. Nothing inside the lending VM is closed or moved, so gi
+     Loan        one monitor that is lent: a thread that sends what is new
+     FromHelper  a picture that comes from another VM's helper, the shortest way there is
+     FromVnc     a picture that comes from any VNC server: QEMU's for a simulated screen, or the hidden screen of a second Virt Menu
++    FromMesh    a picture that comes from a MeshCentral computer, see lend_mesh.py
+ 
+ A VM is not trusted. It can only call from its own address, which libvirt fixes, everything it says is checked, and its keys only go where a loan leads.
+ """
+diff --git a/virtmenu/lend_mesh.py b/virtmenu/lend_mesh.py
+new file mode 100644
+index 0000000..c0fead3
+--- /dev/null
++++ b/virtmenu/lend_mesh.py
+@@ -0,0 +1,174 @@
++"""A MeshCentral computer as a picture for a monitor that a VM lends, see lend.py. It stands beside FromHelper and FromVnc there and has the same methods.
++
++mesh.Screen talks with the other computer, in a thread of its own, and that thread also paints the small JPEG tiles into one picture here. The loan's thread looks at
++that picture and sends the VM what is new. The keys go over by their place on the keyboard, as key numbers of Windows, because the VM says which key was pressed and not
++which letter it makes. So letters follow the other computer's keyboard layout."""
++import ctypes
++import threading
++
++import cairo
++import gi
++
++gi.require_version("Gdk", "3.0")
++from gi.repository import Gdk, GdkPixbuf, GLib  # noqa: E402
++
++from . import mesh  # noqa: E402
++from .debug import log  # noqa: E402
++from .mesh_pane import CURSORS, PLACES  # noqa: E402
++from .picture_memory import BUTTON, KEY, MOVE_TO, WHEEL  # noqa: E402
++
++# The kernel's number of a key -> (Windows' number, whether Windows calls it "extended"), for those that make no character. The others are in PLACES
++OTHERS = {1: (27, 0), 14: (8, 0), 15: (9, 0), 28: (13, 0), 57: (32, 0), 96: (13, 1), 99: (44, 1), 119: (19, 0), 58: (20, 0), 69: (144, 0), 70: (145, 0), 127: (93, 1),
++          29: (17, 0), 97: (17, 1), 42: (16, 0), 54: (16, 0), 56: (18, 0), 100: (18, 1), 125: (91, 1), 126: (92, 1),
++          102: (36, 1), 103: (38, 1), 104: (33, 1), 105: (37, 1), 106: (39, 1), 107: (35, 1), 108: (40, 1), 109: (34, 1), 110: (45, 1), 111: (46, 1),
++          **{59 + n: (112 + n, 0) for n in range(10)}, 87: (122, 0), 88: (123, 0)}
++ARROW = ((0, 0), (0, 16), (4, 12.5), (6.5, 18.5), (9, 17.5), (6.5, 11.5), (11.5, 11.5))
++WAIT = 0.05                                     # seconds between two rounds of tiles. Each one is a small part, and the VM is told of them together
++
++
++def arrow():
++    """The pointer, as the helper draws it: (blue, green, red, solid for each pixel, width, height). The other computer only says which kind of pointer it has, not how that looks."""
++    w, h = 14, 20
++    s = cairo.ImageSurface(cairo.Format.ARGB32, w, h)
++    cr = cairo.Context(s)
++    cr.set_antialias(cairo.Antialias.NONE)      # every pixel is solid or empty, so its colours are the same with and without multiplying
++    cr.translate(1, 1)
++    for x, y in ARROW:
++        cr.line_to(x, y)
++    cr.close_path()
++    cr.set_source_rgb(0, 0, 0)
++    cr.fill_preserve()
++    cr.set_source_rgb(1, 1, 1)
++    cr.set_line_width(1)
++    cr.stroke()
++    s.flush()
++    return bytes(s.get_data()), w, h
++
++
++class FromMesh:
++    """The screen of a computer through MeshCentral."""
++
++    def __init__(self, server, node, quality=60, pause=50, say=lambda text: None):
++        """server: the mesh.Server. node: the computer's number there. quality, pause: see mesh.Screen. say: called with what the other computer has to say, for example that somebody
++        there has to agree first. It comes from another thread."""
++        self.say, self.lock = say, threading.Lock()
++        self.count, self.size, self.pixels, self.surface, self.why = 0, (0, 0), None, None, None
++        self.looked, self.shown = 0.0, 0        # when the loan was given a new picture last, and which one
++        self.at, self.keys, self.buttons, self.visible = (0, 0), set(), set(), True
++        self.shape = arrow()
++        self.link = mesh.Screen(server, node, self._heard, quality, pause)
++        self.link.start()
++
++    # -- what comes, in the thread of the connection
++
++    def _heard(self, what, got=None):
++        if what == "size":
++            self._resize(*got)
++        elif what == "tile":
++            self._tile(*got)
++        elif what == "copy":
++            self._copy(*got)
++        elif what == "cursor":
++            self.visible = not (got < len(CURSORS) and CURSORS[got] == "none")
++        elif what == "say" and got:
++            self.say(got)
++        elif what in ("end", "lost"):
++            self.why = got or "The connection to this computer ended."
++
++    def _resize(self, w, h):
++        if not (0 < w <= 16384 and 0 < h <= 16384) or (w, h) == self.size:
++            return
++        with self.lock:
++            # Memory of our own, because the loan compares and sends it by its address
++            self.pixels = (ctypes.c_char * (w * h * 4))()
++            self.surface = cairo.ImageSurface.create_for_data(memoryview(self.pixels).cast("B"), cairo.Format.RGB24, w, h, w * 4)
++            self.size, self.count = (w, h), 0
++
++    def _tile(self, x, y, jpeg):
++        try:
++            loader = GdkPixbuf.PixbufLoader()
++            try:
++                loader.write(jpeg)
++            finally:
++                loader.close()
++            pix = loader.get_pixbuf()
++        except GLib.Error as e:                 # the next one in its place repairs it
++            log.debug("MeshCentral: a tile that is no picture: %s", e.message)
++            return
++        with self.lock:
++            if self.surface and pix:
++                cr = cairo.Context(self.surface)
++                Gdk.cairo_set_source_pixbuf(cr, pix, x, y)
++                cr.paint()
++                self._done()
++
++    def _copy(self, from_x, from_y, x, y, w, h):
++        """A part of the picture moved. It goes over a second surface, because it can overlap itself."""
++        with self.lock:
++            if not self.surface or not (0 < w <= self.size[0] and 0 < h <= self.size[1]):
++                return
++            part = cairo.ImageSurface(cairo.Format.RGB24, w, h)
++            cr = cairo.Context(part)
++            cr.set_source_surface(self.surface, -from_x, -from_y)
++            cr.paint()
++            cr = cairo.Context(self.surface)
++            cr.set_source_surface(part, x, y)
++            cr.rectangle(x, y, w, h)
++            cr.fill()
++            self._done()
++
++    def _done(self):
++        self.surface.flush()
++        self.count += 1
++
++    # -- what the loan asks, in its own thread
++
++    def state(self, now):
++        """See FromHelper.state(). Many tiles come together, so a new number is given only every few hundredths of a second."""
++        if self.why is not None:
++            raise OSError(self.why)
++        with self.lock:
++            if not self.count:
++                return None
++            if self.count != self.shown and now - self.looked >= WAIT or self.shown > self.count:
++                self.shown, self.looked = self.count, now
++            if not self.shown:
++                return None
++            self.reading = self.pixels          # a new size replaces it. Until the next call this one must stay
++            return self.shown, *self.size, ctypes.addressof(self.pixels)
++
++    def pointer(self):
++        data, w, h = self.shape
++        return (2, self.visible, *self.at, 1, 1, w, h), lambda: data
++
++    def times(self):
++        return {}                               # the other computer does not tell
++
++    def screens(self):
++        return 0, None
++
++    def send(self, kind, a, b, c):
++        """The helper's kind of input, as MeshCentral has it."""
++        what, code = kind & 0xffff, kind >> 16
++        if what == MOVE_TO:
++            self.at = max(0, min(a, self.size[0] - 1)), max(0, min(b, self.size[1] - 1))
++            self.link.mouse(*self.at)
++        elif what == BUTTON and a in (1, 2, 3):
++            (self.buttons.add if b else self.buttons.discard)(a)
++            self.link.mouse(*self.at, a, bool(b))
++        elif what == WHEEL and a:               # MeshCentral has no wheel that goes sideways
++            self.link.mouse(*self.at, wheel=max(-1200, min(a, 1200)))
++        elif what == KEY and code:
++            found = OTHERS.get(code) or (PLACES[code], int(code == 98)) if code in OTHERS or code in PLACES else None
++            if found:
++                (self.keys.add if b else self.keys.discard)(found)
++                self.link.key(found[0], bool(b), bool(found[1]))
++
++    def close(self):
++        """Nothing may stay pressed there. Whatever is let go now on the monitor doesn't come here any more."""
++        for number, extended in self.keys:
++            self.link.key(number, False, bool(extended))
++        for n in self.buttons:
++            self.link.mouse(*self.at, n, False)
++        self.keys, self.buttons = set(), set()
++        self.link.close()
+diff --git a/virtmenu/lend_pages.py b/virtmenu/lend_pages.py
+index 7c3fea8..784c39a 100644
+--- a/virtmenu/lend_pages.py
++++ b/virtmenu/lend_pages.py
+@@ -92,7 +92,7 @@ class LendPages:
+         box.pack_start(label(named(n + 1, m)), False, False, 0)
+         what, loan = self.lent.get((uuid, n), (None, None))
+         if loan:
+-            shown = "Virt Menu" if what == MENU else (self.vm(gpu.URI, what) or {}).get("name", "a VM")
++            shown = "Virt Menu" if what == MENU else self.wall.title_of(what) if what.startswith("mesh|") else (self.vm(gpu.URI, what) or {}).get("name", "a VM")
+             line = [label(f"✓  It shows {shown}."), button("Give back", loan.stop, "suggested-action")]
+             count, at = loan.screens()
+             if count > 1:                       # only for a VM that has several
+@@ -113,21 +113,22 @@ class LendPages:
+         box.pack_start(row(choice, button("Show", lambda: self.lend_now(uuid, name, n, m, choice.get_active_id()))), False, False, 0)
+ 
+     def lend_now(self, uuid, name, n, m, what, screen=None):
+-        """Show it on this monitor. screen: which one of the shown VM's, from 0, or None for its main one. Returns the lend.Loan, or None when nothing came of it. The warning comes once for each VM that lends, and once more for Virt Menu, which is a bigger step."""
+-        v = what != MENU and self.vm(gpu.URI, what)
+-        if what != MENU and not v:
++        """Show it on this monitor. what: MENU, a VM's uuid, or a MeshCentral computer as wall.mesh_source() names it. screen: which one of the shown VM's, from 0, or None for its main one. Returns the lend.Loan, or None when nothing came of it. The warning comes once for each VM that lends, and once more for Virt Menu, which is a bigger step."""
++        far = what.startswith("mesh|")
++        v = what != MENU and not far and self.vm(gpu.URI, what)
++        if what != MENU and not v and not far:
+             return
+-        shown, fine = v["name"] if v else "Virt Menu", self.cfg["lend_ok"].get(uuid, [])
+-        kind = "vm" if v else MENU
++        shown, fine = v["name"] if v else self.wall.title_of(what) if far else "Virt Menu", self.cfg["lend_ok"].get(uuid, [])
++        kind = "vm" if v else "mesh" if far else MENU
+         if kind not in fine:
+             from .in_vm_pages import warning
+-            text = through(name, shown) if v else warning(name) + "\n\nScroll Lock on that monitor, or Give back here, ends it."
++            text = through(name, shown) if v or far else warning(name) + "\n\nScroll Lock on that monitor, or Give back here, ends it."
+             if not self.ask(f"Show {shown} on a monitor of {name}?", text, "Show it", danger=True):
+                 return
+             self.cfg["lend_ok"][uuid] = [*fine, kind]
+             self.save()
+         try:
+-            source = self.menu_source(uuid, n, m) if not v else self.vm_source(what, screen)
++            source = self.far_source(what) if far else self.menu_source(uuid, n, m) if not v else self.vm_source(what, screen)
+         except (OSError, RuntimeError, libvirt.libvirtError) as e:
+             self.message(f"{shown} can't be shown there.", str(e), Gtk.MessageType.INFO)
+             return
+@@ -168,6 +169,18 @@ class LendPages:
+             return socket.socket(fileno=dom.openGraphicsFD(index, 1))
+         return lambda: lend.FromVnc(connect)
+ 
++    def far_source(self, what):
++        """A function that connects to a MeshCentral computer. Like any connection there, it can show a message to whoever sits at it, or have to be allowed by them."""
++        from .lend_mesh import FromMesh
++        _mesh, sid, node = what.split("|", 2)
++        c, s, server = self.mesh_computer(sid, node), self.mesh_settings(sid) or {}, self.mesh_servers.get(sid)
++        if not c or not c.shows:
++            raise RuntimeError("This MeshCentral computer is not on now, or its server doesn't answer.")
++
++        def say(text):
++            GLib.idle_add(lambda: self.say(f"{c.name}: {text}") and False)
++        return lambda: FromMesh(server, c.id, s.get("quality", 60), s.get("pause", 50), say)
++
+     def menu_source(self, uuid, n, m):
+         """A function that starts a Virt Menu of its own for this monitor, in the monitor's size. It ends when the monitor is given back."""
+         if not in_vm.there():
+diff --git a/virtmenu/wall.py b/virtmenu/wall.py
+index 7da0f34..2b601b6 100644
+--- a/virtmenu/wall.py
++++ b/virtmenu/wall.py
+@@ -277,7 +277,7 @@ def plan(found, chosen):
+             continue
+         if p.mine:
+             windows.append((p.mine, source))
+-        elif what[0] == "vm" and what[2] != p.owner:
++        elif what[0] == "mesh" or what[2] != p.owner:
+             loans.append((p.owner, p.number, source))
+     return windows, loans
+ 
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index e5840e0..1caa42d 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -300,9 +300,7 @@ class WallPages:
+                 return f"The mouse can't go to this monitor yet, because {owner(m)} is not in the grid under All VMs, Input."
+             if m.owner and not what:
+                 return f"This monitor is plugged into a card that {owner(m)} has. It shows that VM's own desktop while the VM runs."
+-            if m.owner and what[0] == "mesh":
+-                return CARD.format(owner=owner(m)) + " That works for VMs only, not yet for MeshCentral computers, so it stays as it is."
+-            if m.owner and what[2] == m.owner:
++            if m.owner and what[0] == "vm" and what[2] == m.owner:
+                 return f"{owner(m)} shows its own desktop here by itself."
+             if m.owner:
+                 return CARD.format(owner=owner(m)) + f" {owner(m)} has to run, and could see what is on this monitor."
+diff --git a/virtmenu/wall_windows.py b/virtmenu/wall_windows.py
+index 7b88fd9..3aa7f2c 100644
+--- a/virtmenu/wall_windows.py
++++ b/virtmenu/wall_windows.py
+@@ -228,13 +228,18 @@ class Wall:
+         return trouble
+ 
+     def lend(self, owner, number, source):
+-        """Show a VM's screen on a monitor at another VM's card. Returns (lend.Loan or None, what is in the way or "")."""
+-        _vm, uri, uuid, screen = wall.parsed(source)
++        """Show a VM's screen, or a MeshCentral computer, on a monitor at another VM's card. Returns (lend.Loan or None, what is in the way or "")."""
++        kind, *rest = wall.parsed(source)
+         v = self.app.vm(gpu.URI, owner)
+         name = v["name"] if v else "a VM"
+         guest = self.app.lender and v and v["state"] == "running" and self.app.lender.guests.get(self.app.in_vm_address(owner))
+         if not guest or number is None or number >= len(guest.monitors):
+             return None, f"{name} doesn't answer, so its monitor stays as it is."
++        if kind == "mesh":
++            if not self.available(source):
++                return None, f"{self.title_of(source)} is not on, so the monitor of {name} stays as it is."
++            return self.app.lend_now(owner, name, number, guest.monitors[number], source), ""
++        uri, uuid, screen = rest
+         what = self.app.vm(uri, uuid)
+         if uri != gpu.URI or not what or what["state"] != "running":
+             return None, f"{self.title_of(source)} is not running here, so the monitor of {name} stays as it is."

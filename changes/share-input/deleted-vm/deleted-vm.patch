@@ -1,0 +1,98 @@
+diff --git a/tests/test_share.py b/tests/test_share.py
+index a5e81b5..62afa31 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -30,8 +30,8 @@ def test_nothing_is_chosen_at_first_and_a_damaged_file_does_no_harm(home):
+ 
+ def test_a_new_one_gets_a_free_spot_and_keeps_it(home):
+     config = share.load()
+-    for u in "abcde":
+-        share.place(config, u, u.upper(), "10.213.77.2")
++    for n, u in enumerate("abcde"):
++        share.place(config, u, u.upper(), f"10.213.77.{n + 2}")
+     spots = [v["spot"] for v in config["vms"].values()]
+     assert spots[:4] == [[1, 0], [-1, 0], [0, -1], [0, 1]] and len({tuple(s) for s in spots}) == 5 and share.out_of_reach(config["vms"]) == []
+     share.place(config, "c", "New name", "10.213.77.9")
+diff --git a/tests/test_share_foreign.py b/tests/test_share_foreign.py
+index 8a15dc1..12dae7f 100644
+--- a/tests/test_share_foreign.py
++++ b/tests/test_share_foreign.py
+@@ -331,6 +331,22 @@ def test_equal_names_and_a_vm_that_joined_twice():
+     assert share.doubles(vms, {"other:A:win11", "other:B:win11"}) == set(), "without the helper, Deskflow has to do"
+ 
+ 
++def test_a_new_vm_does_not_end_up_in_the_square_of_a_deleted_one(monkeypatch, tmp_path):
++    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
++    config = share.load()
++    share.place(config, "gone", "windows11", "10.213.77.4", [1, 0])
++    share.place(config, "here", "win11", "10.213.77.3", [2, 0])
++    share.place(config, "other:A:nas", "nas", "", [3, 0])
++    share.place(config, "new", "windows11-AMDGPU", "10.213.77.4", [-1, 0])      # it got the number that the deleted one had
++    assert set(config["vms"]) == {"here", "other:A:nas", "new"}
++    config["vms"]["other:A:nas"]["vm"] = "here"
++    share.save(config)
++    share.titled({"new": "windows11-AMDGPU"})
++    assert len(share.load()["vms"]) == 3, "one title says nothing about the other VMs"
++    share.titled({"new": "windows11-AMDGPU"}, True)
++    assert set(share.load()["vms"]) == {"other:A:nas", "new"} and "vm" not in share.load()["vms"]["other:A:nas"]
++
++
+ def test_the_key_file_is_private(others):
+     path = share_foreign.certificate()
+     assert os.stat(path).st_mode & 0o777 == 0o600 and len(share_foreign.own_mark()) == 64
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index f34f6f6..6efa408 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -534,12 +534,12 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+     titles_told = None                          # {uuid: title} as the grid of the mouse sharing knows them
+ 
+     def tell_titles(self, uri):
+-        """The grid of the mouse sharing shows the VMs' titles. They can also change outside this window, for example in virt-manager, so they are
+-        compared with every look at the computer. The settings are only read when one is different."""
++        """The grid of the mouse sharing shows the VMs' titles. They can also change outside this window, for example in virt-manager, and VMs can be deleted
++        there, so they are compared with every look at the computer. The settings are only read when one is different."""
+         now = {v["uuid"]: v["name"] for v in self.data[uri]["vms"]} if uri == gpu.URI and isinstance(self.data[uri], dict) else None
+         if now and now != self.titles_told:
+             self.titles_told = now
+-            share.titled(now)
++            share.titled(now, True)
+ 
+     naming = None                               # while the person edits a title in a list: {connection: news that waits until then}
+ 
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index 0893308..dd8bf97 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -137,6 +137,10 @@ def place(config, uuid, name, address, spot=None):
+     for i in [i for i, v in empty.items() if v["for"] == uuid]:
+         taken = empty.pop(i)["spot"]            # also when it has a spot already, or the square would stay behind for ever
+         spot = spot or (None if before else taken)
++    # The number of a VM that was deleted goes to the next new VM. An entry that the old one left behind would then catch the new VM's helper, and
++    # the new VM's own square would wait for ever.
++    for old in [u for u, v in config["vms"].items() if address and u != uuid and v["address"] == address]:
++        del config["vms"][old]
+     config["vms"][uuid] = {"name": name, "address": address, "spot": spot or (before["spot"] if before else free_spot(config["vms"] | empty))}
+ 
+ 
+@@ -147,11 +151,18 @@ def add_empty(config, spot):
+     return i
+ 
+ 
+-def titled(names):
++def titled(names, everything=False):
+     """Call everything in the grid that belongs to a VM by the VM's title: the VM itself, its Deskflow or Barrier, and the square that waits for it.
+-    names: {uuid: title}. The title is only for the eye. What tells them apart is the uuid, so two VMs may have the same title, and get numbers."""
++    names: {uuid: title}. The title is only for the eye. What tells them apart is the uuid, so two VMs may have the same title, and get numbers.
++    everything: these are all VMs that there are. Then the square of a VM that is not among them goes, because that VM was deleted."""
+     config = load()
+     before = copy.deepcopy(config)
++    if everything:
++        for u in [u for u in config["vms"] if not u.startswith("other:") and u not in names]:
++            del config["vms"][u]
++        for v in config["vms"].values():
++            if v.get("vm") and v["vm"] not in names:
++                del v["vm"]
+     call(config, names)
+     if config != before:
+         save(config)

@@ -1,0 +1,465 @@
+diff --git a/README.md b/README.md
+index a51535a..bb92b2e 100644
+--- a/README.md
++++ b/README.md
+@@ -352,8 +352,10 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+ Off until you turn it on under **Mouse and keyboard** in the menu. Then Virt Menu is the server for clients with Deskflow, Barrier 2.4 or newer, or
+ Input Leap, on VMs and on other computers. Type the address that the page shows into the client, and allow the client on the page.
+ 
+-- It listens on port 24800. A computer that you have not allowed gets nothing. Each one is known by its certificate.
+-- From outside this computer, only encrypted connections count. A VM on a network that ends inside this computer may do without.
++- It listens on port 24800, or on another one that you choose on the page. A computer that you have not allowed gets nothing. Each one is known by its certificate.
++- A computer in your home network with TLS turned off in its Deskflow can join, too. The page says that it does not encrypt and asks you for that computer alone.
++  Others in your network could then read what you type and copy there, passwords too. It is known only by its name and address, so with a new address it asks
++  again. Once you turn TLS on there, allow it again, and it takes the same place in the grid. A VM on a network that ends inside this computer needs no encryption.
+ - Mouse, keys and copied text work. Files do not.
+ - Deskflow 1.26 on X11 scrolls two steps for each one. That is a mistake in Deskflow, which newer versions have corrected.
+ 
+diff --git a/tests/test_share.py b/tests/test_share.py
+index 2cc9b24..a8a97cd 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -21,7 +21,7 @@ def home(tmp_path, monkeypatch):
+ 
+ 
+ def test_nothing_is_chosen_at_first_and_a_damaged_file_does_no_harm(home):
+-    empty = {"text": True, "asked": 0, "others": False, "vms": {}}
++    empty = {"text": True, "asked": 0, "others": False, "port": 24800, "vms": {}}
+     assert share.load() == empty
+     for text in ("", "[]", '{"vms": 3}', '{"vms": {"a": {"side": "up", "address": "10.213.77.2"}, "b": {"side": "left", "address": "1.2.3.4"}}}'):
+         share._write(share.config_path(), text)
+diff --git a/tests/test_share_foreign.py b/tests/test_share_foreign.py
+index 741f774..0daf962 100644
+--- a/tests/test_share_foreign.py
++++ b/tests/test_share_foreign.py
+@@ -18,7 +18,7 @@ from gi.repository import GLib  # noqa: E402
+ 
+ class Agent:
+     def __init__(self):
+-        self.config, self.guests, self.texts = {"text": True, "others": True, "vms": {}}, {}, []
++        self.config, self.guests, self.texts = {"text": True, "others": True, "port": share.OTHERS_PORT, "vms": {}}, {}, []
+ 
+     def changed(self):
+         pass
+@@ -41,6 +41,7 @@ def turn(seconds=0.05):
+ def others(tmp_path, monkeypatch):
+     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+     monkeypatch.setattr(share_foreign, "PATIENCE", 0.02)
++    monkeypatch.setattr(share_foreign, "FAR", 0.02)
+     o = Others(Agent())
+     yield o
+     o.close()
+@@ -210,11 +211,54 @@ def test_a_computer_outside_without_a_certificate_is_sent_away(others, tmp_path)
+     assert guest.sock is None and "certificate" in others.status()["away"]["192.168.122.5"]
+ 
+ 
+-def test_a_computer_outside_has_to_encrypt(others):
++def test_a_computer_outside_without_encryption_waits_for_its_own_permission(others):
+     client, guest = join(others, trusted=False)
+     turn()
+-    assert guest.sock is None and "TLS" in others.status()["away"]["192.168.122.5"]
+-    assert codes(client) == []
++    client.sendall(HELLO_BACK)
++    turn()
++    waiting = others.status()["waiting"][0]
++    assert waiting["plain"] and waiting["key"] == guest.key == share.PLAIN + "192.168.122.5:desk"
++    # The same name with encryption, or from a VM here, does not let this one in.
++    others.agent.config["vms"] = {"other:" + "A" * 64 + ":desk": {}, "other:192.168.122.5:desk": {}}
++    others.look()
++    codes(client)
++    assert guest.uuid is None and others.agent.guests == {}
++    others.agent.config["vms"][guest.key] = {}
++    others.look()
++    turn()
++    assert codes(client) == [(b"QINF", b"")] and others.agent.guests == {guest.key: guest}
++
++
++def test_a_computer_outside_the_home_network_has_to_encrypt(others):
++    client, there = pair()
++    guest = Foreign(others, there, "8.8.8.8", False, False)
++    others.guests.append(guest)
++    turn()
++    assert guest.sock is None and codes(client) == [] and "TLS" in others.status()["away"]["8.8.8.8"]
++    there = [("eth0", "8.8.4.4", ipaddress.ip_network("8.8.4.0/24"), False)]
++    assert share_foreign.near("192.168.1.9", there) and share_foreign.near("8.8.4.9", there) and not share_foreign.near("8.8.8.8", there)
++
++
++def test_the_port_can_change(others, monkeypatch):
++    monkeypatch.setattr(share_foreign, "certificate", lambda: None)
++    monkeypatch.setattr(others, "context", lambda: None)
++    ports = []
++    for _ in range(2):
++        with socket.create_server(("127.0.0.1", 0)) as s:
++            ports.append(s.getsockname()[1])
++    for port in ports:
++        others.agent.config["port"] = port
++        others.tick(True)
++        assert others.door.getsockname()[1] == port
++    with pytest.raises(OSError):
++        socket.create_connection(("127.0.0.1", ports[0]), 1)
++
++
++def test_a_computer_keeps_its_place_when_tls_is_turned_on():
++    from virtmenu.share_others_pages import replaced
++    old, new = share.PLAIN + "192.168.1.9:desk", "other:" + "A" * 64 + ":desk"
++    vms = {old: {"name": "desk"}, share.PLAIN + "192.168.1.8:office": {"name": "office"}, "other:B:desk": {"name": "desk"}}
++    assert replaced(vms, new, "desk") == [old] and replaced(vms, new, "desk", {old: [1, 1]}) == [] and replaced(vms, old, "desk") == []
+ 
+ 
+ def test_the_key_file_is_private(others):
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index 6099e96..47bb874 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -901,10 +901,10 @@ def share_unlink(uuid, conn):
+         link_network(conn, plans, shares)
+ 
+ 
+-def share_port(on):
++def share_port(on, port=24800):
+     """Let Deskflow and Barrier through Ubuntu's own firewall, from home networks and VMs only."""
+     for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"):
+-        code, out = run("ufw", *([] if on else ["delete"]), "allow", "from", net, "to", "any", "port", "24800", "proto", "tcp")[:2]
++        code, out = run("ufw", *([] if on else ["delete"]), "allow", "from", net, "to", "any", "port", str(port), "proto", "tcp")[:2]
+         if code and on:
+             raise GpuError(f"The firewall did not take the rule: {out}")
+ 
+@@ -2006,8 +2006,8 @@ USAGE = """usage: virtmenu-gpu COMMAND
+   share VM-UUID, share-off VM-UUID
+                   give a VM the network card that brings it this computer's
+                   mouse and keyboard, or take it out
+-  share-port on|off
+-                  open or close port 24800 in Ubuntu's firewall, for Deskflow and Barrier
++  share-port on|off [port]
++                  open or close port 24800, or another one, in Ubuntu's firewall, for Deskflow and Barrier
+   drivers-get [VERSION]           download Fedora's virtio drivers for Windows, the newest without VERSION
+   drivers-look VM-UUID            say which of them a Windows VM has
+   drivers-put VM-UUID [VERSION]   put them into a Windows VM
+@@ -2077,8 +2077,8 @@ def main(argv):
+             print("READY")
+         elif cmd == "share" and args and UUID_RE.match(args[0]):
+             print("RESTART" if share_link(args[0], connect()) else "READY")
+-        elif cmd == "share-port" and args and args[0] in ("on", "off"):
+-            share_port(args[0] == "on")
++        elif cmd == "share-port" and args and args[0] in ("on", "off") and all(re.fullmatch(r"\d{4,5}", a) and 1024 <= int(a) <= 65535 for a in args[1:]):
++            share_port(args[0] == "on", *map(int, args[1:2]))
+             print("READY")
+         elif cmd == "share-off" and args and UUID_RE.match(args[0]):
+             share_unlink(args[0], connect())
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index 76472b3..8035545 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -24,6 +24,7 @@ BEAT, TO, BY, BUTTON, WHEEL, KEY, ENTER, LEAVE, TEXT, SCREEN = range(1, 11)
+ MOST_TEXT = 1 << 20
+ SIDES = {"left": (-1, 0), "right": (1, 0), "top": (0, -1), "bottom": (0, 1)}      # and where in the grid that is: right, down
+ HERE, ACROSS, UP_DOWN = (0, 0), 3, 2             # this computer, and how far the grid goes from it each way at first. It grows with what is in it
++OTHERS_PORT, PLAIN = 24800, "other:plain:"      # Deskflow's usual port, and what those without encryption are known by
+ FARTHEST = 50                                   # so that a damaged file cannot make it endless
+ OPPOSITE = {"left": "right", "right": "left", "top": "bottom", "bottom": "top"}
+ NEEDED = {"linux": (2, 1, 0), "windows": (2, 1, 0)}
+@@ -68,7 +69,8 @@ def _write(path, text):
+ 
+ def load():
+     """{"text": share copied text, "asked": counts up when the person wants to be asked again, "vms": {uuid: {"name", "spot", "address"}},
+-    "others": let Deskflow and Barrier in}. Those are among the VMs, with "other:" in front of what they are known by, and no address.
++    "others": let Deskflow and Barrier in, "port": where they call}. Those are among the VMs, with "other:" in front of what they are known by,
++    and no address. "other:plain:" is one that the person let in without encryption.
+     A spot is where it is in the grid, seen from this computer: [right, down]. Up to 1.10.0 there was a "side" instead."""
+     data = _read(config_path())
+     vms, good = data.get("vms"), {}
+@@ -78,7 +80,8 @@ def load():
+         spot = v.get("spot") if "spot" in v else SIDES.get(v.get("side"))
+         if in_grid(spot):
+             good[u] = {"name": str(v.get("name") or "?"), "address": v["address"], "spot": free_spot(good, spot)}
+-    return {"text": data.get("text") is not False, "asked": int(data.get("asked") or 0), "others": data.get("others") is True, "vms": good}
++    return {"text": data.get("text") is not False, "asked": int(data.get("asked") or 0), "others": data.get("others") is True,
++            "port": port if type(port := data.get("port")) is int and 1024 <= port <= 65535 else OTHERS_PORT, "vms": good}
+ 
+ 
+ def wanted(config):
+diff --git a/virtmenu/share_foreign.py b/virtmenu/share_foreign.py
+index 12a853f..47be117 100644
+--- a/virtmenu/share_foreign.py
++++ b/virtmenu/share_foreign.py
+@@ -3,7 +3,9 @@
+ Protocol 1.6, which every one of them speaks (Deskflow's ProtocolTypes.h describes it). A message is its length, 4 letters and
+ numbers, the highest byte first. Off until the person turns it on, because it opens a port on the network. Then:
+ - A computer that the person has not allowed gets nothing, not even an answer to its name. It waits on Virt Menu's page.
+-- From outside this computer, only encrypted connections count, and only with a certificate, which is how a computer is known again.
++- A computer outside is known again by its certificate, which comes with the encryption.
++- One outside that does not encrypt can wait, too. The page says what that means, and the person allows it by itself. It is known by its
++  address and name, so with another address it waits again. It has to be in a home network.
+ - A VM on a network that ends inside this computer may do without, because nobody else can listen there.
+ """
+ import hashlib
+@@ -22,8 +24,7 @@ from gi.repository import GLib
+ from . import share
+ from .debug import log
+ 
+-PORT = 24800
+-PATIENCE = 0.4                                  # an encrypted client speaks first, at once. One without encryption waits for us
++PATIENCE, FAR = 0.4, 1.0                        # an encrypted client speaks first, at once. One without encryption waits for us. Wi-Fi can be slow
+ FEW, WAITING = 1024, 8                          # bytes a stranger may send at a time, and how many strangers may wait
+ MOST = 4 << 20                                  # the protocol's own limit for a message
+ PIECE = 256 << 10
+@@ -92,6 +93,12 @@ def inside(peer, there):
+     return any(ends and ipaddress.ip_address(peer) in net for _n, _a, net, ends in there)
+ 
+ 
++def near(peer, there):
++    """Whether this address is in a home network or in one that this computer is in itself."""
++    address = ipaddress.ip_address(peer)
++    return address.is_private or any(address in net for _n, _a, net, _ends in there)
++
++
+ def message(code, form="", *values, data=b""):
+     body = code + struct.pack(">" + form, *values) + data
+     return struct.pack(">I", len(body)) + body
+@@ -118,15 +125,15 @@ def small(n):
+ class Foreign(share.Line):
+     """One computer with Deskflow or Barrier. The agent treats it like the helper in a VM (share_agent.Guest)."""
+ 
+-    def __init__(self, others, sock, address, trusted_way):
++    def __init__(self, others, sock, address, trusted_way, home=True):
+         """others: the list that this one belongs to. address: where it calls from. trusted_way: it comes over a network inside this computer,
+-        where nobody can listen in, so it may do without encryption."""
+-        self.others, self.address, self.trusted_way = others, address, trusted_way
++        where nobody can listen in, so it may do without encryption. home: it is at least in a home network (near)."""
++        self.others, self.address, self.trusted_way, self.home = others, address, trusted_way, home
+         self.name = self.key = self.tls = self.size = self.mark = None
+         self.corner, self.greeted, self.asked, self.turn, self.clip, self.born = (0, 0), False, False, 0, None, time.monotonic()
+         self.pressed, self.clicked = {}, set()
+         super().__init__(sock)
+-        self.start = GLib.timeout_add(int(PATIENCE * 1000), self._greet)
++        self.start = GLib.timeout_add(int((PATIENCE if trusted_way else FAR) * 1000), self._greet)
+ 
+     rest = (0, 0)
+ 
+@@ -139,10 +146,10 @@ class Foreign(share.Line):
+         """Nothing came: this one does not encrypt, and waits for the server's hello."""
+         self.start = 0
+         if self.sock and not self.tls:
+-            if self.trusted_way:
++            if self.trusted_way or self.home:
+                 self._hello()
+             else:
+-                self.others.sent_away(self.address, "It does not encrypt. Turn on TLS (SSL) in its Deskflow or Barrier.")
++                self.others.sent_away(self.address, "It does not encrypt, and it is not in your home network. Turn on TLS (SSL) in its Deskflow or Barrier.")
+                 self.close("it does not encrypt")
+         return False
+ 
+@@ -150,6 +157,10 @@ class Foreign(share.Line):
+         self.greeted = True
+         self.write(message(b"Barrier", "hh", 1, 6))       # Deskflow takes this name, too
+ 
++    def plain_outside(self):
++        """Whether what goes there can be read on the way."""
++        return not self.tls and not self.trusted_way
++
+     def _encrypt(self):
+         from OpenSSL import SSL
+         self.tls = SSL.Connection(self.others.context())
+@@ -246,12 +257,12 @@ class Foreign(share.Line):
+             if proof is not None:
+                 from OpenSSL import crypto
+                 mark = fingerprint(crypto.dump_certificate(crypto.FILETYPE_ASN1, proof))
+-            elif self.trusted_way:
++            elif not self.tls:
+                 mark = ""
+             else:
+                 self.others.sent_away(self.address, f"{name} has no certificate to be known by. Update its Barrier to 2.4 or newer, or use Deskflow.")
+                 raise ValueError("it has no certificate")
+-            self.mark, self.key = mark, f"other:{mark or self.address}:{name}"
++            self.mark, self.key = mark, f"{share.PLAIN if self.plain_outside() else 'other:'}{mark or self.address}:{name}"
+             self.name = name
+             self.others.met(self)
+             return
+@@ -364,7 +375,7 @@ class Others:
+ 
+     def __init__(self, agent):
+         self.agent, self.door, self.source, self.trouble = agent, None, 0, ""
+-        self.guests, self.away, self._context, self.next_try = [], {}, None, 0.0
++        self.guests, self.away, self._context, self.next_try, self.port = [], {}, None, 0.0, None
+ 
+     @staticmethod
+     def ssl():
+@@ -392,6 +403,9 @@ class Others:
+             self.close()
+             return
+         now = time.monotonic()
++        if self.port != self.agent.config["port"]:
++            self.close()
++            self.port = self.agent.config["port"]
+         if not self.door and now >= self.next_try:
+             self.next_try = now + 5
+             self._open()
+@@ -406,7 +420,7 @@ class Others:
+         try:
+             certificate()
+             self.context()
+-            self.door = socket.create_server(("0.0.0.0", PORT), backlog=8)
++            self.door = socket.create_server(("0.0.0.0", self.port), backlog=8)
+         except ImportError:
+             self.trouble = "The package python3-openssl is missing."
+         except OSError as e:
+@@ -428,7 +442,8 @@ class Others:
+         if sum(g.uuid is None for g in self.guests) >= WAITING:
+             sock.close()
+             return True
+-        self.guests.append(Foreign(self, sock, peer[0], inside(peer[0], networks())))
++        there = networks()
++        self.guests.append(Foreign(self, sock, peer[0], inside(peer[0], there), near(peer[0], there)))
+         return True
+ 
+     def met(self, guest):
+@@ -459,7 +474,8 @@ class Others:
+ 
+     def status(self):
+         return {"open": bool(self.door), "trouble": self.trouble, "away": dict(self.away),
+-                "waiting": [{"key": g.key, "name": g.name, "address": g.address, "mark": g.mark} for g in self.guests if g.uuid is None and g.key]}
++                "waiting": [{"key": g.key, "name": g.name, "address": g.address, "mark": g.mark, "plain": g.plain_outside()}
++                            for g in self.guests if g.uuid is None and g.key]}
+ 
+     def close(self):
+         """Say goodbye to all and close the port."""
+diff --git a/virtmenu/share_others_pages.py b/virtmenu/share_others_pages.py
+index 4ab1422..6ad0bfc 100644
+--- a/virtmenu/share_others_pages.py
++++ b/virtmenu/share_others_pages.py
+@@ -4,8 +4,8 @@ from .share_grid import Grid
+ from .ui import Form, Page, button, label, row
+ 
+ HOW = ("1.  On the other computer or VM, open Deskflow, Barrier or Input Leap and choose Client (\"use another computer's mouse and keyboard\").\n"
+-       "2.  Type the address from below as the server and start it. Leave TLS (SSL) on.\n"
+-       "3.  It shows a fingerprint. If it is the one below, trust it.\n"
++       "2.  Type the address from below as the server and start it. Leave TLS (SSL) on if you can. Without TLS it can join too, but what you type there is not encrypted.\n"
++       "3.  With TLS, it shows a fingerprint. If it is the one below, trust it.\n"
+        "4.  It appears on this page. Click Allow, then drag it into place.")
+ 
+ TEXT_HINT = "Works with Windows and with KDE, such as Ubuntu Studio. GNOME inside a VM does not let programs do this. A screen gets the text when the mouse goes there."
+@@ -22,10 +22,16 @@ def addresses(networks):
+     return out + [f"{address}  for VMs on {card}" for card, address, _net, ends in networks if ends and card not in ("lo", gpu.LINK_BRIDGE)]
+ 
+ 
++def replaced(vms, key, name, here=()):
++    """The entries without encryption that this computer had before: with TLS turned on, or with another address, it comes as a new one. One that
++    is connected now (here) is another computer with the same name."""
++    return [u for u in vms if u != key and u not in here and u.startswith(share.PLAIN) and vms[u]["name"] == name]
++
++
+ def summary(status, config):
+     """What decides how the page looks. When it changes, the page is made again."""
+     others = status.get("others") or {}
+-    return (config["others"], bool(status), status.get("state"), others.get("trouble"), tuple(sorted((others.get("away") or {}).items())),
++    return (config["others"], config["port"], bool(status), status.get("state"), others.get("trouble"), tuple(sorted((others.get("away") or {}).items())),
+             tuple(sorted((w["key"], w["name"], w["address"]) for w in others.get("waiting", ()))),
+             tuple(sorted((u, v["name"], u in (status.get("vms") or {})) for u, v in config["vms"].items())))
+ 
+@@ -86,6 +92,8 @@ class ShareOthersPages:
+         self.every(1, lambda: summary(share.running(), share.load()) == shown or bool(self.go("others")))
+         if share.wanted(config):
+             self.state_rows(p, status)
++        if config["others"]:                    # whoever asks to join comes first, or nobody would see it below the grid
++            self.waiting_rows(p, others)
+         if config["vms"]:
+             self.grid_rows(p)
+         else:
+@@ -99,11 +107,11 @@ class ShareOthersPages:
+             return p
+         if others.get("trouble"):
+             p.add_row(label("✗  " + others["trouble"], "bad"))
+-        self.waiting_rows(p, others)
+         known = {u: v for u, v in config["vms"].items() if u.startswith("other:")}
+         for key, v in known.items():
+             on = key in (status.get("vms") or {})
+-            p.add_row(row(label(f"{'✓' if on else '•'}  {v['name']}: " + ("connected" if on else "not connected now"), "good" if on else ""),
++            p.add_row(row(label(f"{'✓' if on else '•'}  {v['name']}: " + ("connected" if on else "not connected now") + (", not encrypted" if key.startswith(share.PLAIN) else ""),
++                                "good" if on else ""),
+                           button("Remove", lambda key=key: self.forget_other(key))))
+         p.heading("How to connect one")
+         p.add_row(label(HOW))
+@@ -112,7 +120,10 @@ class ShareOthersPages:
+             p.add_row(label("Fingerprint of this computer (SHA-256):\n" + share_foreign.in_pairs(share_foreign.own_mark()), selectable=True))
+         except (OSError, ValueError, KeyError, TypeError):
+             pass                                # the background program makes the certificate, a moment from now
+-        p.add_row(row(button("Turn off Deskflow and Barrier", self.others_off)))
++        p.heading("Settings")
++        f = p.add_row(Form())
++        f.spin("port", "Port", config["port"], 1024, 65535, hint=f"{share.OTHERS_PORT} is what Deskflow and Barrier use. With another one, type the same port on the other computers.")
++        p.add_row(row(button("Change the port", lambda: self.others_port(f["port"])), button("Turn off Deskflow and Barrier", self.others_off)))
+         return p
+ 
+     def state_rows(self, p, status):
+@@ -132,6 +143,14 @@ class ShareOthersPages:
+         """Computers that knocked and were not let in yet. The person decides, and the fingerprint shows whether it is really the one that they
+         mean."""
+         for w in others.get("waiting", ()):
++            if w.get("plain"):
++                known = any(u.startswith("other:") and not u.startswith(share.PLAIN) and v["name"] == w["name"] for u, v in share.load()["vms"].items())
++                p.add_row(label(f"{w['name']} at {w['address']} would like to join, but TLS is turned off there, so it does not encrypt.\n"
++                                "If you allow it, others in your network could read what you type and copy there, passwords too. "
++                                "It is safer to turn on TLS in its Deskflow or Barrier." +
++                                ("\nA computer with this name encrypted before. Allow it only if you turned TLS off there yourself." if known else ""), "caution"))
++                p.add_row(row(button("Allow without encryption", lambda w=w: self.allow_other(w["key"], w["name"]))))
++                continue
+             p.add_row(label(f"{w['name']} at {w['address']} would like to join." + (f"\nIts fingerprint: {share_foreign.in_pairs(w['mark'])}" if w["mark"] else "\nNot encrypted, but it is a VM on this computer.")))
+             p.add_row(row(button("Allow", lambda w=w: self.allow_other(w["key"], w["name"]), "suggested-action")))
+         if others.get("away"):
+@@ -139,8 +158,10 @@ class ShareOthersPages:
+ 
+     def allow_other(self, key, name):
+         """Let this computer in from now on. It gets a free place in the grid, which the person can change."""
+-        config = share.load()
+-        share.place(config, key, name, "")
++        config, spot = share.load(), None
++        for old in replaced(config["vms"], key, name, share.running().get("vms") or {}):
++            spot = config["vms"].pop(old)["spot"]
++        share.place(config, key, name, "", spot)
+         share.save(config)
+         share.keep_running(__version__)
+         self.go("others")
+@@ -154,22 +175,39 @@ class ShareOthersPages:
+     def others_on(self):
+         """Turn it on after the person agreed. This opens a port to the network, unlike everything else here, so it says first what that means. The
+         firewall is asked for a hole only when it is on, because that needs the password."""
+-        text = ("Virt Menu then listens on port 24800, so other computers in your network can ask to join. They get nothing until you allow them here. "
+-                "Connections from outside this computer must be encrypted, and each computer is known by its certificate.\n\n"
++        port = share.load()["port"]
++        text = (f"Virt Menu then listens on port {port}, so other computers in your network can ask to join. They get nothing until you allow them here. "
++                "Encrypted computers are known by their certificate. One without encryption can ask too, and the page says so.\n\n"
+                 "Quit Deskflow, Barrier or Input Leap on this computer first, because they use the same port.")
+         if not self.ask("Let Deskflow and Barrier join?", text, "Turn on"):
+             return
+         if firewall_on():
+-            self.root_steps("Opening the port in Ubuntu's firewall", [(["share-port", "on"], None)], lambda _out: self.others_switch(True))
++            self.root_steps("Opening the port in Ubuntu's firewall", [(["share-port", "on", str(port)], None)], lambda _out: self.others_switch(True))
+         else:
+             self.others_switch(True)
+ 
+     def others_off(self):
+         if firewall_on():
+-            self.root_steps("Closing the port in Ubuntu's firewall", [(["share-port", "off"], None)], lambda _out: self.others_switch(False))
++            self.root_steps("Closing the port in Ubuntu's firewall", [(["share-port", "off", str(share.load()["port"])], None)], lambda _out: self.others_switch(False))
+         else:
+             self.others_switch(False)
+ 
++    def others_port(self, port):
++        """Listen on another port, and move the hole in the firewall along."""
++        old = share.load()["port"]
++        if port == old:
++            return
++
++        def save(_out=None):
++            config = share.load()
++            config["port"] = port
++            share.save(config)
++            self.go("others")
++        if firewall_on():
++            self.root_steps("Changing the port in Ubuntu's firewall", [(["share-port", "on", str(port)], None), (["share-port", "off", str(old)], None)], save)
++        else:
++            save()
++
+     def others_switch(self, on):
+         """Write the choice down, and see to it that the program in the background runs, in this version."""
+         config = share.load()

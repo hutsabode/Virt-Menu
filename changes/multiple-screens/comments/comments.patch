@@ -1,0 +1,296 @@
+diff --git a/virtmenu/arrange.py b/virtmenu/arrange.py
+index d6d654b..a71b212 100644
+--- a/virtmenu/arrange.py
++++ b/virtmenu/arrange.py
+@@ -2,6 +2,7 @@
+ 
+ 
+ def _overlap(a, b):
++    """The area that two rectangles have in common. Both are (x, y, width, height)."""
+     across = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+     down = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+     return max(across, 0) * max(down, 0)
+@@ -20,7 +21,7 @@ def arrange(monitors):
+             if any(_overlap(a, b) > 0.02 * min(a[2] * a[3], b[2] * b[3]) for b in out[:i]):
+                 out = []
+                 break
+-    if not out:
++    if not out:                                 # nothing usable: side by side always shows every screen
+         at = 0
+         for w, h, _place in monitors:
+             out.append((at, 0, w, h))
+diff --git a/virtmenu/glass.py b/virtmenu/glass.py
+index 88c0098..ec1e370 100644
+--- a/virtmenu/glass.py
++++ b/virtmenu/glass.py
+@@ -40,6 +40,7 @@ class Head:
+         return s, bool(s and now - self.seen_at < 3)
+ 
+     def shape(self):
++        """(width, height, place on the VM's desktop) of this monitor, or None while the helper has not told its size. See arrange()."""
+         s = self.memory.state()
+         return (s[1], s[2], self.memory.place()) if s and s[1] and s[2] else None
+ 
+@@ -53,10 +54,15 @@ class Drawn:
+ 
+ 
+ class Glass(Gtk.GLArea):
++    """The area of the window where the VM's screens are drawn, and where the mouse and the keyboard are picked up for the VM.
++
++    It draws with OpenGL, because a large picture that is new many times a second has to be scaled by the graphics card. All positions
++    come from view(). Drawing and mouse both use it, so a click always lands on what is seen there.
++    """
+     def __init__(self, pane, heads=()):
+         super().__init__(can_focus=True, hexpand=True, vexpand=True, auto_render=False)
+         self.pane, self.heads, self.drawn = pane, list(heads), {}
+-        self.shape = self.program = self.warped = None
++        self.shape = self.program = self.warped = None      # the pointer that shows, the drawing program, where our own jump goes
+         self.laid, self.locked, self.frames, self.uploads, self.error, self.renderer = [], False, 0, 0.0, "", ""
+         self.set_required_version(3, 2)
+         self.connect("realize", self._gl_start)
+@@ -78,6 +84,7 @@ class Glass(Gtk.GLArea):
+         self.keys, self.at = HoldKeys(self), (0, 0)
+ 
+     def show_heads(self, heads):
++        """Draw these monitors from now on. Called often, so it does nothing when they are the same as before."""
+         if heads != self.heads:
+             self.heads = list(heads)
+             self.queue_render()
+@@ -93,6 +100,8 @@ class Glass(Gtk.GLArea):
+     # -- drawing -----------------------------------------------------------
+ 
+     def _gl_start(self, _area):
++        """Prepare the drawing on the graphics card. Runs each time the area gets a new place on the screen to draw on, so nothing from
++        before may be expected to be there. What goes wrong is kept in self.error, which the pane then shows to the person."""
+         self.make_current()
+         err = self.get_error()
+         if err:
+@@ -119,6 +128,7 @@ class Glass(Gtk.GLArea):
+         self.drawn = {}
+ 
+     def _gl_stop(self, _area):
++        """Give back what _gl_start() and _render() took on the graphics card. The pictures go too, and the next _render() sends them afresh."""
+         self.make_current()
+         if self.program:
+             for d in self.drawn.values():
+@@ -146,6 +156,11 @@ class Glass(Gtk.GLArea):
+         return bool(win and win.get_state() & Gdk.WindowState.FULLSCREEN)
+ 
+     def _upload(self, m, d, state):
++        """Bring the newest picture of a monitor from the shared memory to the graphics card. Returns whether that worked.
++
++        The helper writes into several slots in turn. READING tells it which slot is being read here, so that it leaves that one alone and
++        no picture is half old and half new.
++        """
+         _beat, w, h, _slots, _seq, latest, _fault = state
+         for _ in range(4):                      # claim the newest slot; the VM may just have moved on
+             m.put(READING, latest + 1)
+@@ -171,6 +186,10 @@ class Glass(Gtk.GLArea):
+         return True
+ 
+     def _render(self, _area, _ctx):
++        """Draw everything once: the grey ground, each monitor in its place, and the VM's pointer while the mouse is locked.
++
++        GTK calls this after queue_render(). A picture goes to the graphics card only when it is a new one, because that is the slow part.
++        """
+         if not self.program:
+             return True
+         scale, a = self.get_scale_factor(), self.get_allocation()
+@@ -213,6 +232,8 @@ class Glass(Gtk.GLArea):
+         return True
+ 
+     def _quad(self, a, x, y, w, h, solid):
++        """Draw the picture that was bound last into this rectangle, given in the area's own units. OpenGL counts from -1 to 1 with the
++        upper edge at 1, so it is converted here. solid: 1 ignores the picture's transparency, 0 keeps it, for the pointer."""
+         GL.glUniform4f(self.place, 2 * x / a.width - 1, 1 - 2 * y / a.height, 2 * w / a.width, 2 * h / a.height)
+         GL.glUniform1f(self.solid, solid)
+         GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+@@ -272,11 +293,14 @@ class Glass(Gtk.GLArea):
+         return head, min(max(int((x - left) * gw / w), 0), gw - 1), min(max(int((y - top) * gh / h), 0), gh - 1)
+ 
+     def _aim(self, x, y):
++        """Tell the VM where the pointer is: the monitor and the place on it, in that monitor's own pixels."""
+         found = self._point(x, y)
+         if found:
+             self.pane.memory.send(MOVE_TO, found[1], found[2], found[0].index + 1)
+ 
+     def _motion(self, _w, e):
++        """The mouse moved. Normally the VM gets the place, so both pointers stay together. While locked it gets only how far the mouse
++        moved, which is what games want, and the pointer here is brought back to the middle before it reaches an edge."""
+         self.at = e.x, e.y
+         if self.locked:
+             a = self.get_allocation()
+@@ -295,6 +319,8 @@ class Glass(Gtk.GLArea):
+         return False                            # the full screen tab wants to know too
+ 
+     def _to_middle(self):
++        """Put Ubuntu's pointer in the middle of the area. That causes a motion event of its own, which _motion() must not send to the VM,
++        so the place is remembered in self.warped."""
+         a, win = self.get_allocation(), self.get_window()
+         _o, left, top = win.get_origin()
+         mid = a.width // 2, a.height // 2
+@@ -303,6 +329,7 @@ class Glass(Gtk.GLArea):
+         dev.warp(win.get_screen(), left + a.x + mid[0], top + a.y + mid[1])     # its window is the one around it
+ 
+     def _button(self, _w, e):
++        """A mouse button went down or up. The place is sent first, because the pointer can have come here without a motion event."""
+         if e.type in (Gdk.EventType._2BUTTON_PRESS, Gdk.EventType._3BUTTON_PRESS):
+             return True                         # GTK's extra events; the VM counts clicks itself
+         self.grab_focus()
+@@ -313,6 +340,7 @@ class Glass(Gtk.GLArea):
+         return True
+ 
+     def _scroll(self, _w, e):
++        """The wheel turned. 120 is one notch for Windows and Linux. Touchpads send parts of a notch, older mice only a direction."""
+         ok, dx, dy = e.get_scroll_deltas()
+         if not ok:
+             dx, dy = {Gdk.ScrollDirection.UP: (0, -1), Gdk.ScrollDirection.DOWN: (0, 1), Gdk.ScrollDirection.LEFT: (-1, 0),
+@@ -324,6 +352,8 @@ class Glass(Gtk.GLArea):
+         return True
+ 
+     def _key(self, _w, e):
++        """A key went down or up. Everything goes to the VM, except for Scroll Lock, which locks the mouse, and F11, which is full screen.
++        Hardware codes are 8 higher here than the Linux key codes that press() takes, a rule from the X server."""
+         down = e.type == Gdk.EventType.KEY_PRESS
+         if e.keyval == Gdk.KEY_Scroll_Lock:
+             if down:
+@@ -357,6 +387,7 @@ class Glass(Gtk.GLArea):
+         self.queue_render()
+ 
+     def _focus_out(self, *_):
++        """The keyboard goes elsewhere. Keys that are down are let go in the VM, which would not see them come up, and the mouse is freed."""
+         self.pane.let_go()
+         if self.locked:
+             self.lock(False)
+diff --git a/virtmenu/picture.py b/virtmenu/picture.py
+index 0f0fae9..a536e9b 100644
+--- a/virtmenu/picture.py
++++ b/virtmenu/picture.py
+@@ -53,6 +53,11 @@ def changed(a, b):
+ 
+ 
+ class PicturePane(Beside):
++    """The Direct GPU Access view of one VM: the picture itself, the text that stands there until it comes, and the way for keys and mouse.
++
++    The pictures come through shared memory, or over a private network for VMs that cannot use that. Both look the same from here on,
++    as a Memory for each monitor. The window's clock calls tick(), and everything that changes is noticed there.
++    """
+     modes = (FIT,)
+ 
+     def __init__(self, on_end, path, size=0, sound=None, helper=None, link=None, talk=True, boot=None):
+@@ -132,11 +137,13 @@ class PicturePane(Beside):
+ 
+     @property
+     def locked(self):
++        """Whether the mouse belongs to the VM alone, for games. The glass decides that."""
+         return self.area.locked
+ 
+     # -- following the VM --------------------------------------------------
+ 
+     def tick(self):
++        """One turn of the window's clock. False ends it, once the view is closed."""
+         return not self.ended and self.follow()
+ 
+     def newest(self):
+@@ -144,6 +151,7 @@ class PicturePane(Beside):
+         return [s and s[4] for s in (h.memory.state() for h in self.heads)]
+ 
+     def shows_picture(self):
++        """Whether a live picture of the card is to be seen now. Memory that a stopped helper left behind does not count."""
+         s = self.memory.state()
+         return bool(self.main.moving and self.lit and s and s[3] and s[4] and time.monotonic() - self.main.seen_at < 3)
+ 
+@@ -217,6 +225,7 @@ class PicturePane(Beside):
+         self.memory.send(MAIN, number)
+ 
+     def ask(self, now):
++        """Tell the helper what is wanted: all monitors at once (the 1). An older helper knows only the number before it, and sends that one."""
+         self.asked = now
+         self.memory.send(MONITOR, self.alone or 0, 1)
+ 
+@@ -273,6 +282,7 @@ class PicturePane(Beside):
+             self.ask(time.monotonic())
+ 
+     def stats(self):
++        """How fast the pictures come, since the last time this was reset. For the log and the debug report."""
+         took, w = max(time.monotonic() - self.stats_at, 0.001), [h.shape() for h in self.heads]
+         frames, uploads = self.area.frames, self.area.uploads
+         return (f"{', '.join(f'{s[0]} x {s[1]}' for s in w if s) or 'nothing'}, {frames / took:.0f} new pictures a second, "
+@@ -280,6 +290,7 @@ class PicturePane(Beside):
+                 f"{uploads / max(frames, 1) * 1000:.1f} ms to draw here")
+ 
+     def _why(self, s, alive):
++        """Why there is no picture now, for the person. The order matters: the first thing that is wrong explains the ones after it."""
+         if self.area.error:
+             return self.area.error
+         if not s and self.boot:
+@@ -297,6 +308,8 @@ class PicturePane(Beside):
+         return "Waiting for the first picture…"
+ 
+     def _say(self, text, helper=False):
++        """Show this text in place of the picture, or with an empty one the picture. helper: also offer the button that sets the helper up.
++        Called at every tick, so it returns at once when nothing changed. Otherwise the log would fill up."""
+         if text == self.text.get_text() and self.waiting.get_visible() == bool(text):
+             return
+         log.info("Direct GPU Access: %s", text or "showing")
+@@ -343,6 +356,11 @@ class PicturePane(Beside):
+     # -- keyboard ----------------------------------------------------------
+ 
+     def press(self, code, down):
++        """Send a key to the VM. code: the Linux key code. The helper also gets the PC scan code, which Windows programs may look at.
++
++        Keys that are down are kept in self.held, so that let_go() can release them. Ctrl+Alt+F1 and the like get extra care, because they
++        can take the desktop off the card, see _switch().
++        """
+         scan, extended = SCANCODES.get(code, (code if code <= 88 else 0, 0))
+         if not 0 < code < 248:
+             return
+@@ -359,6 +377,7 @@ class PicturePane(Beside):
+         self.memory.send(KEY | code << 16, scan, int(down), extended)
+ 
+     def send(self, names):
++        """Press these keys together and let go in reverse order, as for the Send key menu. names: GTK's key names."""
+         entries = [Gdk.Keymap.get_for_display(self.get_display()).get_entries_for_keyval(Gdk.keyval_from_name(n)) for n in names]
+         codes = [keys[0].keycode - 8 for ok, keys in entries if ok and keys]
+         if not codes:
+@@ -417,16 +436,19 @@ class PicturePane(Beside):
+         threading.Thread(target=work, daemon=True).start()
+ 
+     def _console(self, on):
++        """Change between the card's picture and the VM's own console, which is shown while a text console is not on the card."""
+         self.console, self.console_seq = on, self.newest()
+         self.leave.set_visible(on)
+         log.info("Direct GPU Access: %s", "the VM's text console is on its virtual screen" if on else "back to the card")
+         self.follow()
+ 
+     def let_go(self):
++        """Release every key that is still down in the VM."""
+         for code in list(self.held):            # or a key would stay down in the VM
+             self.press(code, False)
+ 
+     def lock(self, on):
++        """Give the mouse to the VM, or take it back."""
+         self.area.lock(on)
+ 
+     # -- the rest of a pane ------------------------------------------------
+@@ -452,9 +474,12 @@ class PicturePane(Beside):
+         return Gdk.pixbuf_get_from_surface(out, 0, 0, out.get_width(), out.get_height())
+ 
+     def redraw(self):
++        """Draw again, for example after another window covered this one."""
+         self.area.queue_render()
+ 
+     def grab(self):
++        """Let the keyboard go to the VM: to its console while that is what shows, otherwise to the picture. It happens a moment later,
++        because a widget that has just been made visible cannot take the keyboard yet."""
+         def now():
+             w = self.boot.text if self.boot and self.waiting.get_visible() and self.boot.is_text else self.area
+             if w.get_mapped():
+@@ -463,6 +488,7 @@ class PicturePane(Beside):
+         GLib.idle_add(now)
+ 
+     def close(self):
++        """End the view: release keys and mouse in the VM first, while it can still be reached, and then the memory and the connections."""
+         super().close()
+         self.ended = True
+         log.info("Direct GPU Access: closed")

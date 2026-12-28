@@ -1,0 +1,198 @@
+diff -ruN -x __pycache__ -x .pytest_cache a/README.md n/README.md
+--- a/README.md	2026-12-26 01:12:32.000000000 +0000
++++ n/README.md	2026-12-26 01:28:03.905243230 +0000
+@@ -493,7 +493,7 @@
+   sign-in screen.
+ - Pause, a click with the wheel and Ctrl+F11 stop at those that are on, after your VMs and this computer.
+ - **Settings of** the server: picture quality, speed, whether letters go as keys (some games need it), and which computers the key for the next VM stops at.
+-- **MeshCentral > Set up a server on this computer** installs one behind the nginx that runs here already, under a web address of its own. It adds one site and leaves the others alone. It goes into `/var/www/meshcentral`, which only its own user can look into; an install in `/opt/meshcentral` moves there. A certificate that certbot has for the address is used as it is. If nginx has a site for the address already, a tick lets MeshCentral's take its place, and taking the server off brings yours back. nginx has to approve the
++- **MeshCentral > Set up a server on this computer** installs one behind the nginx that runs here already, under a web address of its own. It adds one site and leaves the others alone. It goes into `/var/www/meshcentral`, which only its own user can look into; an install in `/opt/meshcentral` moves there. A certificate that certbot has for the address is used as it is. If nginx has a site for the address already, a tick lets MeshCentral's take its place, and taking the server off brings yours back. Two-step sign-in is required unless you take that tick away, also later (in a terminal: `--two-step off`). nginx has to approve the
+   new site before it is used, or the old state comes back. The same page takes it off again. In a terminal: `sudo virtmenu-gpu mesh-setup install mesh.example.com`.
+ - MeshCentral's agent for Linux can't show a Wayland desktop, which Ubuntu 26.04 has, in the version that server 1.3.3 hands out. Windows, Mac and Linux with X11 work.
+ 
+diff -ruN -x __pycache__ -x .pytest_cache a/tests/test_mesh_setup.py n/tests/test_mesh_setup.py
+--- a/tests/test_mesh_setup.py	2026-12-26 01:12:32.000000000 +0000
++++ n/tests/test_mesh_setup.py	2026-12-26 01:28:03.875520450 +0000
+@@ -106,3 +106,13 @@
+     assert json.loads((tmp_path / "note").read_text()) == note
+     mesh_setup.put_back(note)
+     assert (tmp_path / "link").read_text() == "mine" and not (tmp_path / "note").exists()
++
++
++def test_two_step_sign_in_is_required_until_the_person_decides_otherwise():
++    def rule(s):
++        return s["domains"][""]["passwordRequirements"]["force2factor"]
++    first = mesh_setup.settings("mesh.example.com", 4430)
++    off = mesh_setup.settings("mesh.example.com", 4430, first, False)
++    assert rule(first) is True and rule(off) is False
++    assert rule(mesh_setup.settings("mesh.example.com", 4430, off)) is False    # running it again leaves the choice alone
++    assert rule(mesh_setup.settings("mesh.example.com", 4430, off, True)) is True
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/mesh_pages.py n/virtmenu/mesh_pages.py
+--- a/virtmenu/mesh_pages.py	2026-12-26 01:12:32.000000000 +0000
++++ n/virtmenu/mesh_pages.py	2026-12-26 01:28:03.877341122 +0000
+@@ -11,9 +11,10 @@
+ 
+ from gi.repository import Gdk, GLib, Gtk
+ 
+-from . import keep_secret
++from . import keep_secret, mesh_setup
+ from .cards import ask_card
+ from .debug import log
++from .share_options_pages import note
+ from .ui import Form, Page, Table, button, label, row
+ 
+ try:
+@@ -383,8 +384,11 @@
+         f.entry("password", "Password for it", "", "At least 10 characters.", secret=True)
+         f.entry("again", "The same once more", "", secret=True)
+         f.check("replace", "Replace the site, if nginx has one for this address already", False, "Your file is kept, and taking the server off puts it back. Without the tick, the setup stops at such a site.")
++        f.check("two_step", "Require two-step sign-in", True, "A code from an authenticator app besides the password. The app takes the secret as text, too, without a camera. You can "
++                "change this later: fill in this page again with the same address.")
++        note(f, "two_step", mesh_setup.RISK, lambda on: not on)
+         p.add_row(label("The server can then be reached from the internet, and whoever gets into your account controls all of its computers. So choose a password that you use "
+-                        "nowhere else. MeshCentral also makes you set up a second step the first time you sign in on its page.", "caution"))
++                        "nowhere else.", "caution"))
+ 
+         def go():
+             a = f.answers()
+@@ -397,11 +401,11 @@
+                 self.message("The password needs at least 10 characters.")
+             else:
+                 who = json.dumps({"user": a["user"].strip(), "password": a["password"]}).encode()      # over standard input, where no other program can read it
+-                self.root_steps("Setting up MeshCentral", [(["mesh-setup", "install", name, "--stdin", *(["--replace"] if a["replace"] else [])], who)], lambda _out: done(name))
++                self.root_steps("Setting up MeshCentral", [(["mesh-setup", "install", name, "--stdin", "--two-step", "on" if a["two_step"] else "off", *(["--replace"] if a["replace"] else [])], who)], lambda _out: done(name, a["two_step"]))
+ 
+-        def done(name):
++        def done(name, second):
+             Gtk.show_uri_on_window(self, f"https://{name}/", Gdk.CURRENT_TIME)
+-            self.message("Your MeshCentral server is running.", f"Its page opens in your browser. Sign in there once and set up the second step. Then connect Virt Menu to {name}.", Gtk.MessageType.INFO)
++            self.message("Your MeshCentral server is running.", f"Its page opens in your browser. Sign in there once{' and set up the second step' if second else ''}. Then connect Virt Menu to {name}.", Gtk.MessageType.INFO)
+             self.go("newmesh")
+ 
+         def take_away():
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/mesh_setup.py n/virtmenu/mesh_setup.py
+--- a/virtmenu/mesh_setup.py	2026-12-26 01:12:32.000000000 +0000
++++ n/virtmenu/mesh_setup.py	2026-12-26 01:28:03.877440256 +0000
+@@ -21,7 +21,7 @@
+ - certbot is used as it is here, from Ubuntu or as a snap. A certificate that exists is used, and how it is renewed is not changed.
+ - Every step looks first whether it is done already, so running it again is safe, for example after the DNS entry was made.
+ - MeshCentral runs as a user of its own without rights, not as root.
+-- Nobody can make an account by themselves. Each account has to set up two-step sign-in.
++- Nobody can make an account by themselves. Each account has to set up two-step sign-in, unless the person chooses otherwise: --two-step off.
+ """
+ import argparse
+ import contextlib
+@@ -56,6 +56,10 @@
+ ACCOUNT = re.compile(r"[A-Za-z0-9._-]{1,64}")
+ 
+ 
++# What the person has to know before they turn it off, here and in Virt Menu
++RISK = "Without it, the password alone opens the server from anywhere on the internet, and with it every computer that has an agent."
++
++
+ class Stop(Exception):
+     """It cannot go on. The text says why, and what to do."""
+ 
+@@ -244,8 +248,9 @@
+ """
+ 
+ 
+-def settings(name, port, old=None):
+-    """MeshCentral's config.json. old: the one that is there. What the person added to it stays, and so do their choices about accounts."""
++def settings(name, port, old=None, two_step=None):
++    """MeshCentral's config.json. old: the one that is there. What the person added to it stays, and so do their choices about accounts.
++    two_step: whether every account must have a second step, None to leave it as it is, and on at the first time."""
+     out = json.loads(json.dumps(old)) if old else {}
+     s, d = out.setdefault("settings", {}), out.setdefault("domains", {}).setdefault("", {})
+     s.update({
+@@ -264,6 +269,8 @@
+     rules = d.setdefault("passwordRequirements", {})
+     rules.setdefault("min", 10)
+     rules.setdefault("force2factor", True)
++    if two_step is not None:
++        rules["force2factor"] = two_step
+     return out
+ 
+ 
+@@ -441,7 +448,7 @@
+         say(f"{OLD} is gone. Everything is in {HOME} now.")
+ 
+ 
+-def server(name, port):
++def server(name, port, two_step=None):
+     """The program itself, its user, its settings and its service."""
+     try:
+         pwd.getpwnam(USER)
+@@ -465,7 +472,7 @@
+         as_user("npm", "install", "--no-audit", "--no-fund", "--loglevel=error", f"meshcentral@{VERSION}")
+     old = read(f"{DATA}/config.json")
+     try:
+-        new = settings(name, port, json.loads(old) if old else None)
++        new = settings(name, port, json.loads(old) if old else None, two_step)
+     except ValueError as e:
+         raise Stop(f"{DATA}/config.json has a mistake in it: {e}") from e
+     changed = write(f"{DATA}/config.json", json.dumps(new, indent=2) + "\n", 0o600, USER)
+@@ -581,7 +588,7 @@
+     return False
+ 
+ 
+-def install(name, user="", password="", hosts=False, replace=False):
++def install(name, user="", password="", hosts=False, replace=False, two_step=None):
+     """All steps, one after the other. Without a DNS entry it stops after the server, and goes on from there the next time."""
+     now = look(name)
+     if now["taken"] and not replace:
+@@ -591,7 +598,7 @@
+     programs()
+     move()
+     port = free_port()
+-    changed = server(name, port)
++    changed = server(name, port, two_step)
+     if user:
+         account(user, password)
+     pair, proof = now["pair"], PROOF
+@@ -624,6 +631,8 @@
+             pass
+     except OSError:
+         say(f"\nNote: this computer doesn't reach {name} itself, because many routers don't lead back in. Other computers do. To put the name into /etc/hosts here, run this again with --hosts.")
++    if two_step is False:
++        say(f"\nTwo-step sign-in is not required now. {RISK} To require it again, run this with --two-step on.")
+     say(f"\nMeshCentral is ready: https://{name}/")
+ 
+ 
+@@ -681,6 +690,13 @@
+         print("Too short, or not the same twice.")
+ 
+ 
++def ask_two_step():
++    """Whether every account must have a second step. Asked once, together with the first account."""
++    print("\nTwo-step sign-in asks for a code from an authenticator app besides the password. The app takes the secret as text, too, without a camera.")
++    print(RISK)
++    return input("Require it? [Y/n] ").strip().lower() not in ("n", "no")
++
++
+ def main(argv):
+     p = argparse.ArgumentParser(description="MeshCentral behind the nginx of this computer")
+     p.add_argument("what", choices=("install", "check", "remove"))
+@@ -688,9 +704,10 @@
+     p.add_argument("--data", action="store_true", help="with remove: delete the accounts and settings, too")
+     p.add_argument("--hosts", action="store_true", help="put the name into this computer's /etc/hosts")
+     p.add_argument("--stdin", action="store_true", help="read the account from standard input as JSON, as Virt Menu does")
++    p.add_argument("--two-step", choices=("on", "off"), help="whether every account must have two-step sign-in. Works on a server that is there, too")
+     p.add_argument("--replace", action="store_true", help="take the place of a site that nginx has for this name already. It is kept, and remove puts it back")
+     a = p.parse_args(argv)
+-    name = a.name.strip().lower()
++    name, two_step = a.name.strip().lower(), {"on": True, "off": False}.get(a.two_step)
+     if os.geteuid():
+         say("Run this with sudo.")
+         return 1
+@@ -720,7 +737,9 @@
+                     if not a.replace:
+                         raise Stop("Nothing was changed.")
+                 user, password = ask_account()
+-            install(name, user, password, a.hosts, a.replace)
++                if user and two_step is None:
++                    two_step = ask_two_step()
++            install(name, user, password, a.hosts, a.replace, two_step)
+     except Stop as e:
+         say(f"\n{e}")
+         return 1

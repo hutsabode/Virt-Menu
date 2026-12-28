@@ -1,0 +1,273 @@
+diff --git a/tests/test_identify.py b/tests/test_identify.py
+index 3da3299..390108f 100644
+--- a/tests/test_identify.py
++++ b/tests/test_identify.py
+@@ -137,3 +137,13 @@ def test_the_bar_gives_way_to_what_is_under_it():
+     from virtmenu.screens import Drop
+     drop = Drop(0, 6)                           # also in the first seconds, when it shows by itself
+     assert play(drop, 0, ("beside", 0.5, False), ("bar", 0.1, False), ("beside", 0.5, False), ("beside", 0.6, False))[0] == [True, True, True, False]
++
++
++def test_f11_always_leads_out_and_not_back_in_by_mistake():
++    from virtmenu.app import f11_counts
++    assert f11_counts(10, -10, -10, -10, False) and f11_counts(10, -10, -10, 9.9, True)
++    assert not f11_counts(10.5, 10, 10, -10, True)                              # the first repeat of a key that stays down
++    assert not f11_counts(13, 10, 12.97, -10, True)                             # and a later one
++    assert f11_counts(11.0, 10, 10.7, -10, True)                                # pressed every 0.3 seconds, and letting go was not told
++    assert not f11_counts(10.5, -10, -10, 10, False)                            # pressed twice to get out
++    assert f11_counts(11.5, -10, -10, 10, False)
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 14c8922..054bede 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -70,6 +70,19 @@ checkbutton.framed:checked { border: 2px solid @theme_selected_bg_color; padding
+ 
+ 
+ 
++def f11_counts(now, did, seen, left, full):
++    """Whether this F11 is a new press that is to do something. did: when F11 last did something. seen: when it last came. left: when full screen
++    was last left. full: whether the window is in full screen now.
++
++    A key that stays down comes again and again, first after about half a second and then many times a second. It would lead out of full
++    screen and in again. That it was let go is not always told, when the VM's display has the keyboard. So a press counts after a short pause
++    in any case. It must not take a long one: someone who can't get out presses the key again and again.
++    The desktop needs a moment to leave full screen, and people press again when nothing seems to happen. That must not lead back in."""
++    if now - seen < 0.15 or now - did < 0.8:
++        return False
++    return full or now - left > 1
++
++
+ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, SharePages, ShareOthersPages, LayoutPages, Identify, Look, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+@@ -107,6 +120,8 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+         self.watch_logs()
+         self.watch_boots()
+         self.copying = copying.Doorkeeper(self)
++        for wait in (1500, 5000):               # nobody can have asked for full screen yet, so it can only be the desktop's idea
++            GLib.timeout_add(wait, self.is_out)
+ 
+     # -- window ----------------------------------------------------------
+ 
+@@ -211,22 +226,33 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+         if ev.keyval == Gdk.KEY_F9 and not self.showing_screen():
+             self.menu_toggle.set_active(not self.menu_toggle.get_active())
+             return True
+-        if ev.keyval == Gdk.KEY_F11 and self.showing_screen():
+-            # A key that stays down comes again and again, after about half a second. It would lead out of full screen and in again. That it
+-            # was let go is not always told, when the VM's display has the keyboard, so after a pause it counts as a new press in any case.
+-            now, before = time.monotonic(), self.f11_at
+-            self.f11_at = now
+-            if now - before > 0.8:
+-                self.toggle_fullscreen()
++        if ev.keyval == Gdk.KEY_Escape and self.covers_all() and not self.showing_screen():
++            self.leave_full("Escape")           # on a page, Escape has nothing else to do that would be worth staying for
++            return True
++        if ev.keyval == Gdk.KEY_F11 and not self.covers_all() and not self.showing_screen() and self.is_maximized():
++            # A maximized window fills the monitor, too, and people take it for full screen. There is no display here that F11 could enlarge.
++            debug.log.info("F11 on a page: the window gets its normal size")
++            self.unmaximize()
++            return True
++        if ev.keyval == Gdk.KEY_F11 and (self.covers_all() or self.showing_screen()):
++            # Out of full screen from anywhere, also from a page without a display. Into it only from a display.
++            now = time.monotonic()
++            if f11_counts(now, self.f11_at, self.f11_seen, self.left_at, self.covers_all()):
++                self.f11_at = now
++                self.toggle_fullscreen("F11")
++            elif now - self.left_at <= 1:
++                self.left_at = now              # still pressing to get out, so the quiet second starts again
++            self.f11_seen = now
+             return True
+         return False
+ 
+-    f11_at = -10.0                              # when F11 came last. Long ago once it was let go
++    f11_at = -10.0                              # when F11 last did something. Long ago once it was let go
++    f11_seen = -10.0                            # when it last came, also as a repeated key
+ 
+     def _key_up(self, _w, ev):
+         """F11 was let go, so the next press is a new one, however soon it comes."""
+         if ev.keyval == Gdk.KEY_F11:
+-            self.f11_at = -10.0
++            self.f11_at = self.f11_seen = -10.0
+         return False
+ 
+     def _quit(self, *_):
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index e60af59..db97eda 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -640,6 +640,8 @@ class FullScreenTab(Gtk.Window):
+         self.slide.show()
+         self.screen_width = self.width = self.height = self.reach = 0
+         self.root = None                        # the X server's own view of the screen, see pointer_here()
++        self.last = None                        # where the pointer was at the last look
++        self.pages = 0                          # how many looks in a row found a page and not a display
+         self.drop = Drop(time.monotonic(), greet)
+         self.set_app_paintable(True)            # draw() paints the ground, so that the ends can be angled
+         visual = self.get_screen().get_rgba_visual()
+@@ -753,6 +755,9 @@ class FullScreenTab(Gtk.Window):
+ 
+     def again(self):
+         """One check, and the next one in any case. GLib ends a timer whose function fails, and then the mouse would have no way out any more."""
++        if self.app.full is not self:           # full screen is over, but closing this bar failed
++            self.destroy()
++            return False
+         try:
+             self.check()
+         except Exception:                       # whatever it is, the next check can work
+@@ -769,9 +774,16 @@ class FullScreenTab(Gtk.Window):
+         gdk = self.app.get_window()
+         if gdk is None:
+             return
++        # A page can take the place of the display, for example when the VM turns off or its card's picture is set up. It belongs in the normal
++        # window, with the menu around it. Next VM passes over such pages, so one look is not enough.
++        self.pages = 0 if self.app.showing_screen() else self.pages + 1
++        if self.pages * self.STEP > 1500:
++            GLib.idle_add(self.app.normal_window, "a page without a display")
++            self.pages = 0
++            return
+         if self.f11():
+             ctrl = self.view.pane.key_down("Control_L") or self.view.pane.key_down("Control_R")
+-            GLib.idle_add(self.app.next_vm if ctrl else self.app.normal_window)
++            GLib.idle_add(self.app.next_vm if ctrl else self.app.normal_window)     # FreeRDP had the keyboard
+             return
+         locked = getattr(self.view.pane, "locked", False)
+         if locked and self.was_locked is False:     # from now on the pointer cannot come up here
+@@ -782,7 +794,9 @@ class FullScreenTab(Gtk.Window):
+         if gdk.get_width() != self.screen_width:        # full screen has only now got its size, or the monitor changed
+             self.arrange(gdk.get_width())
+         mid = left + self.screen_width // 2
+-        here = self.pointer_here()
++        # A pointer that moves is there for sure. So the bar can always be called, also should the X server's answer be wrong.
++        moved, self.last = self.last not in (None, (x, y)), (x, y)
++        here = moved or self.pointer_here()
+         # Another program's window can be in front, and then the bar would be in its way. But the desktop is not always right about which window
+         # is the active one, so the pointer over our own window counts, too.
+         if self.app.is_active() or self.get_mapped() or here and self.get_display().get_default_seat().get_pointer().get_window_at_position()[0]:
+@@ -839,9 +853,10 @@ class FullScreenTab(Gtk.Window):
+ 
+     def close_tab(self):
+         GLib.source_remove(self.timer)
+-        if self.root:
+-            self.root.display.close()
+-        self.destroy()
++        root, self.root = self.root, False
++        self.destroy()                          # before the connection is closed, which fails when the X server has ended it already
++        if root:
++            root.display.close()
+ 
+ 
+ class Screens:
+@@ -901,20 +916,59 @@ class Screens:
+         w = self.get_focus()
+         return bool(w and (isinstance(w, Pane) or w.get_ancestor(Pane)))
+ 
+-    def toggle_fullscreen(self):
+-        """Full screen shows the VM's display and nothing else: the screen that was picked, or all of them. The normal window then goes on with the same."""
++    def covers_all(self):
++        """Whether this window is in full screen: by Virt Menu's own account, or by the desktop's. The two can differ, because a desktop can make
++        any window full screen, and because leaving can fail halfway. F11 has to lead out in either case."""
++        gdk = self.get_window()
++        return bool(self.full or gdk and gdk.get_state() & Gdk.WindowState.FULLSCREEN)
++
++    def toggle_fullscreen(self, why="the button"):
++        """Full screen shows the VM's display and nothing else: the screen that was picked, or all of them. The normal window then goes on with the same.
++        why: who asked for it, for the log."""
+         view = self.visible_view()
+-        if self.full:
+-            self.full.close_tab()
+-            self.full = None
+-            if getattr(view.pane, "locked", False):
+-                view.pane.lock(False)               # or the mouse would still belong to the VM
+-            self.unfullscreen()
++        if self.covers_all():
++            self.leave_full(why)
+         elif isinstance(view, ScreenView):
++            debug.log.info("Full screen starts, asked for by %s, on the page %s", why, self.current)
+             self.fullscreen()
+             self.full = FullScreenTab(self, view)
+             GLib.timeout_add(400, lambda: self.full and self.tell_way_out(self.full.view))      # the desktop needs a moment to enlarge the window
+-        self.dress_full(view)
++            self.dress_full(view)
++
++    def leave_full(self, why):
++        """Back to the normal window, whatever shows and whatever goes wrong on the way. Someone who can't get out has no menu, no title bar and
++        no other window, so no step here may keep the next ones from happening. why: who asked for it, for the log."""
++        debug.log.info("Full screen ends, asked for by %s, on the page %s", why, self.current)
++        tab, self.full = self.full, None
++
++        def let_go():
++            """Free the mouse from every display, not only from the one that shows. A page may have taken the place of the one that has it."""
++            for p in list(self.panes.values()):
++                if getattr(p.pane, "locked", False):
++                    p.pane.lock(False)
++        for step in (self.unfullscreen, let_go, tab.close_tab if tab else None, lambda: self.dress_full(self.visible_view())):
++            try:
++                if step:
++                    step()
++            except Exception:
++                debug.log.exception("Leaving full screen")
++        self.left_at = time.monotonic()
++        GLib.timeout_add(1000, self.is_out)
++
++    left_at = -10.0                             # when full screen was last left
++
++    def is_out(self):
++        """A second later: did the desktop do it? A window as large as the monitor can be taken for a full screen one by some desktops, and
++        then it stays one. So it is made smaller, which also brings its edges and its title bar back."""
++        gdk = self.get_window()
++        if self.full or not gdk or not gdk.get_state() & Gdk.WindowState.FULLSCREEN:
++            return False
++        debug.log.warning("The desktop kept the window in full screen, so it is made smaller. Its size: %s", tuple(self.get_size()))
++        self.unmaximize()
++        self.unfullscreen()
++        g = self.get_display().get_monitor_at_window(gdk).get_geometry()
++        self.resize(g.width * 3 // 4, g.height * 3 // 4)
++        return False
+ 
+     def dress_full(self, view):
+         """Show or hide everything around the display, as full screen or the normal window needs it. Also after another VM came on the screen,
+@@ -1017,12 +1071,16 @@ class Screens:
+         It then gets full screen back, once. A second time shortly after is a person who wants to get out with the desktop's own keys, so that has
+         to work, too."""
+         S = Gdk.WindowState
++        if e.changed_mask & (S.FULLSCREEN | S.MAXIMIZED):       # also when nobody here asked for it, which the line then shows
++            debug.log.info("The desktop says: the window is %s. Virt Menu's own full screen is %s. Page: %s",
++                           " and ".join([n for n, bit in (("in full screen", S.FULLSCREEN), ("maximized", S.MAXIMIZED)) if e.new_window_state & bit]) or "normal",
++                           "on" if self.full else "off", self.current)
+         if e.changed_mask & S.FULLSCREEN and self.full and not e.new_window_state & S.FULLSCREEN:
+-            if time.monotonic() - self.refilled > 10:
++            if time.monotonic() - self.refilled > 60:       # long enough for a person to find those keys and press them again
+                 self.refilled = time.monotonic()
+                 GLib.timeout_add(200, lambda: self.full and self.fullscreen() and False)
+             else:
+-                GLib.idle_add(self.normal_window)
++                GLib.idle_add(self.normal_window, "the desktop")
+         self.redraw_soon()
+         return False
+ 
+@@ -1046,11 +1104,11 @@ class Screens:
+         for ms in (0, 150, 500, 1500):
+             GLib.timeout_add(ms, draw)
+ 
+-    def normal_window(self):
+-        """Leave full screen for the normal window with its menu."""
++    def normal_window(self, why="the bar"):
++        """Leave full screen for the normal window with its menu. why: who asked for it, for the log."""
+         self.menu_toggle.set_active(True)
+-        if self.full:
+-            self.toggle_fullscreen()
++        if self.covers_all():
++            self.leave_full(why)
+ 
+     def show_view(self, node, title, make, extra=(), desk=None):
+         """Show a display, and open it when it is not open yet. desk: the VM's display area, None for a remote desktop."""
+@@ -1084,7 +1142,7 @@ class Screens:
+                 self.desks[f"{uri}|{v['uuid']}"].shut_door()
+             for n in [n for n in self.panes if n.endswith(f"|{uri}|{v['uuid']}")]:
+                 if self.full and self.visible_view() is self.panes[n]:
+-                    self.toggle_fullscreen()
++                    self.leave_full("the VM, which is off")
+                 self.panes[n].shut()
+         # also on the way between off and on: a start can take a minute, and until then the page went on offering Run
+         if before and before[0] == node and before[2] != key[2] and (not (before[1] and key[1]) and node.split("|")[0] in ("vm", "screen", "terminal") or node.startswith("power|")):

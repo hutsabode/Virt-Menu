@@ -1,0 +1,2519 @@
+diff -ruN a/README.md b/README.md
+--- a/README.md	2026-12-26 06:38:47.658972971 +0000
++++ b/README.md	2026-12-26 06:38:55.042333460 +0000
+@@ -488,6 +488,20 @@
+ 
+ ## Virt Menu on a VM's own monitors
+ 
++### Take a whole monitor
++
++A running VM can lend one of its monitors: **On this VM's monitors**, **Show**. Another VM's screen or Virt Menu then fills that monitor, while the VM keeps running underneath. **Give back**, or
++Scroll Lock on that monitor, ends it. It is the same for Windows and Linux.
++
++- It needs helper 2.7.0 in the VM that the monitor belongs to, which **Add Deskflow** brings. In Linux, somebody has to be signed in.
++- What is shown goes through the VM that lends the monitor. A harmful program there could see it and use it. Virt Menu says so before the first time.
++- A VM with Direct Access is shown straight from its graphics card, and one without over its VNC screen. If it has several screens, choose which one.
++- The monitor also goes back by itself: when the VM that is shown is turned off, when monitors are plugged in or out, when Virt Menu closes, and within three seconds when it hangs or crashes.
++- The picture arrives a little later than on a monitor of this computer. How much, for each step, is in the Debug report under *Monitors taken from VMs*.
++- Ctrl+Alt+Del always goes to the VM that lends the monitor. Sound does not move with the picture.
++
++### In a window of the VM
++
+ The monitors that are plugged into a VM's graphics card can show Virt Menu, too, so that you can start and switch VMs from there. It is off until you turn it on for a VM: **On this VM's monitors**, in the
+ column of the VM. It is the same for Windows and Linux.
+ 
+diff -ruN a/helper/BUILD.md b/helper/BUILD.md
+--- a/helper/BUILD.md	2026-12-26 06:38:47.660494998 +0000
++++ b/helper/BUILD.md	2026-12-26 06:38:47.674728992 +0000
+@@ -10,7 +10,7 @@
+ ## Linux, inside the VM
+ Copy this folder from the disc to your home folder, open a terminal in the copy, and run:
+ 
+-    sudo apt install gcc libc6-dev linux-libc-dev libegl-dev libgles-dev    # Ubuntu and Debian
++    sudo apt install gcc libc6-dev linux-libc-dev libegl-dev libgles-dev libxrandr-dev libxcursor-dev    # Ubuntu and Debian
+     sh build-here.sh
+     sudo ./virtmenu-helper install
+ 
+diff -ruN a/helper/build-here.sh b/helper/build-here.sh
+--- a/helper/build-here.sh	2026-12-26 06:38:47.660692928 +0000
++++ b/helper/build-here.sh	2026-12-26 06:38:47.687990853 +0000
+@@ -7,13 +7,15 @@
+ if ! command -v "$cc" >/dev/null || ! echo '#include <EGL/egl.h>
+ #include <GLES3/gl3.h>
+ #include <GLES2/gl2ext.h>
+-#include <linux/uinput.h>' | "$cc" -E - >/dev/null 2>&1; then
++#include <linux/uinput.h>
++#include <X11/Xcursor/Xcursor.h>
++#include <X11/extensions/Xrandr.h>' | "$cc" -E - >/dev/null 2>&1; then
+     echo "The compiler or some headers are missing. Install them first:"
+-    echo "  Ubuntu, Debian:  sudo apt install gcc libc6-dev linux-libc-dev libegl-dev libgles-dev"
+-    echo "  Fedora:          sudo dnf install gcc glibc-devel kernel-headers libglvnd-devel"
+-    echo "  Arch:            sudo pacman -S gcc linux-api-headers libglvnd"
++    echo "  Ubuntu, Debian:  sudo apt install gcc libc6-dev linux-libc-dev libegl-dev libgles-dev libxrandr-dev libxcursor-dev"
++    echo "  Fedora:          sudo dnf install gcc glibc-devel kernel-headers libglvnd-devel libXrandr-devel libXcursor-devel"
++    echo "  Arch:            sudo pacman -S gcc linux-api-headers libglvnd libxrandr libxcursor"
+     exit 1
+ fi
+ "$cc" -std=gnu17 -O2 -DEGL_NO_X11 -DEGL_EGLEXT_PROTOTYPES -DGL_GLEXT_PROTOTYPES \
+-    "$here/linux.c" "$here/link.c" "$here/split.c" "$here/stills.c" "$here/share.c" "$here/share_linux.c" "$here/version.c" -o "$out" -lpthread -ldl -lm
++    "$here/linux.c" "$here/link.c" "$here/split.c" "$here/stills.c" "$here/share.c" "$here/share_linux.c" "$here/show.c" "$here/show_linux.c" "$here/version.c" -o "$out" -lpthread -ldl -lm
+ echo "Made $out. To put it into this system: sudo $out install"
+diff -ruN a/helper/build-linux.sh b/helper/build-linux.sh
+--- a/helper/build-linux.sh	2026-12-26 06:38:47.660775619 +0000
++++ b/helper/build-linux.sh	2026-12-26 06:38:47.691056265 +0000
+@@ -1,10 +1,10 @@
+ #!/bin/sh
+ # Builds the Linux helper so that it also runs on older systems. Usage: build-linux.sh OUTPUT
+-# Needs zig (pip install ziglang) and the Khronos headers (libegl-dev, libgles-dev), found through $HEADERS.
++# Needs zig (pip install ziglang), the Khronos headers (libegl-dev, libgles-dev) and those of X (libxrandr-dev, libxcursor-dev), found through $HEADERS.
+ set -eu
+ here=$(dirname "$(realpath "$0")")
+ h=$(mktemp -d)
+ trap 'rm -rf "$h"' EXIT
+-for d in EGL GLES2 GLES3 KHR; do cp -r "${HEADERS:-/usr/include}/$d" "$h/"; done
++for d in EGL GLES2 GLES3 KHR X11; do cp -r "${HEADERS:-/usr/include}/$d" "$h/"; done
+ ${ZIG:-zig} cc -target x86_64-linux-gnu.2.28 -std=gnu17 -O2 -Wall -Wextra -Werror -DEGL_NO_X11 -DEGL_EGLEXT_PROTOTYPES \
+-    -DGL_GLEXT_PROTOTYPES -I"$h" "$here/linux.c" "$here/link.c" "$here/split.c" "$here/stills.c" "$here/share.c" "$here/share_linux.c" "$here/version.c" -o "$1" -s -lpthread -ldl
++    -DGL_GLEXT_PROTOTYPES -I"$h" "$here/linux.c" "$here/link.c" "$here/split.c" "$here/stills.c" "$here/share.c" "$here/share_linux.c" "$here/show.c" "$here/show_linux.c" "$here/version.c" -o "$1" -s -lpthread -ldl
+diff -ruN a/helper/build.sh b/helper/build.sh
+--- a/helper/build.sh	2026-12-26 06:38:47.660823190 +0000
++++ b/helper/build.sh	2026-12-26 06:38:47.693967010 +0000
+@@ -9,5 +9,5 @@
+ "$windres" -I "$here" "$here/helper.rc" -O coff -o "$work/res.o"
+ x86_64-w64-mingw32-gcc -std=gnu17 -O2 -Wall -Wextra -Werror -D_WIN32_WINNT=0x0A00 \
+     -municode -mwindows -static -s -Wl,--no-insert-timestamp \
+-    "$here/main.c" "$here/capture.c" "$here/link.c" "$here/split.c" "$here/stills.c" "$here/stills_windows.c" "$here/share.c" "$here/share_windows.c" "$here/version.c" "$work/res.o" -o "$1" \
++    "$here/main.c" "$here/capture.c" "$here/link.c" "$here/split.c" "$here/stills.c" "$here/stills_windows.c" "$here/share.c" "$here/share_windows.c" "$here/show.c" "$here/show_windows.c" "$here/version.c" "$work/res.o" -o "$1" \
+     -ld3d11 -ldxgi -lgdi32 -luser32 -ladvapi32 -lsetupapi -lshell32 -lwtsapi32 -lwinmm -lole32 -lws2_32 -liphlpapi
+diff -ruN a/helper/helper.h b/helper/helper.h
+--- a/helper/helper.h	2026-12-26 06:38:47.660537420 +0000
++++ b/helper/helper.h	2026-12-26 06:38:47.683733888 +0000
+@@ -24,6 +24,7 @@
+ int dial(uint32_t from, uint32_t to, uint16_t port);          /* a connection over that card only */
+ #endif
+ int run_stills(void);                               /* does not return */
++int run_show(void);                                 /* the same, for monitors that are lent, see show.h */
+ int link_possible(void);                            /* is there a private network card? */
+ void *open_link(int head, size_t *size);            /* memory whose contents are sent to the window. head: the monitor, 0 for the first */
+ void *open_link_memory(void);                       /* the first one's, or NULL */
+diff -ruN a/helper/link.c b/helper/link.c
+--- a/helper/link.c	2026-12-26 06:38:47.660659032 +0000
++++ b/helper/link.c	2026-12-26 06:38:47.686538795 +0000
+@@ -44,6 +44,8 @@
+ #include <stdlib.h>
+ #include "helper.h"
+ 
++long long show_clock(void);                         /* show.c */
++
+ #define LOAD(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
+ #define STORE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)
+ #define MEMORY ((size_t)128 << 20)
+@@ -66,6 +68,8 @@
+     size_t sent_size;
+     sock line;
+     uint32_t in_flight;
++    long long sent_at;                              /* when the last picture began its way, in microseconds */
++    uint32_t trip_us;                               /* from then until the window had it and the answer was here. One clock, so it is right */
+     uint32_t broken;
+     uint8_t shape[32 + PIC_CURSOR_MAX * PIC_CURSOR_MAX * 4];
+ };
+@@ -207,9 +211,10 @@
+     while (get(l, &h, sizeof h)) {
+         if (h.kind == FROM_BEAT)
+             STORE(l->pic->host_beat, l->pic->host_beat + 1);
+-        else if (h.kind == FROM_SHOWN)
++        else if (h.kind == FROM_SHOWN) {
++            if (LOAD(l->in_flight) == 1) STORE(l->trip_us, (uint32_t)(show_clock() - l->sent_at));      /* with two under way it could be the answer to either */
+             __atomic_store_n(&l->in_flight, 0, __ATOMIC_RELEASE);
+-        else if (h.kind == FROM_INPUT && h.size <= sizeof in && h.size % sizeof *in == 0 && get(l, in, h.size)) {
++        } else if (h.kind == FROM_INPUT && h.size <= sizeof in && h.size % sizeof *in == 0 && get(l, in, h.size)) {
+             for (uint32_t i = 0; i < h.size / sizeof *in; i++) {
+                 uint32_t head = l->pic->in_head;
+                 for (int wait = 0; head - LOAD(l->pic->in_tail) >= PIC_INPUTS && wait < 100; wait++) nap(1);
+@@ -281,6 +286,11 @@
+             memcpy(copy, (uint8_t *)l->pic + 64, sizeof copy);
+             w = ((uint32_t *)copy)[2];
+             h = ((uint32_t *)copy)[3];
++            /* After the names of card and monitor, see pic_names(), the time of a picture's way. Older windows stop reading before it. */
++            char *names = (char *)copy + 64;
++            size_t end = strnlen(names, 128) + 1;
++            if (end < 128) end += strnlen(names + end, 128 - end) + 1;
++            if (end < 128 - 14) snprintf(names + end, 128 - end, "T=%u", LOAD(l->trip_us));
+             tell(l, TO_STATE, 0, 0, copy, sizeof copy);
+             state_at = now_ms();
+         }
+@@ -311,6 +321,7 @@
+         }
+         if (slots && w == l->pic->width && h == l->pic->height && LOAD(l->pic->seq) != seq && LOAD(l->in_flight) < 2) {
+             seq = LOAD(l->pic->seq);
++            if (!LOAD(l->in_flight)) l->sent_at = show_clock();
+             if (!send_picture(l)) break;
+             __atomic_add_fetch(&l->in_flight, 1, __ATOMIC_ACQ_REL);
+             tell(l, TO_SHOW, seq, 0, NULL, 0);
+diff -ruN a/helper/linux.c b/helper/linux.c
+--- a/helper/linux.c	2026-12-26 06:38:47.660714465 +0000
++++ b/helper/linux.c	2026-12-26 06:38:47.689506246 +0000
+@@ -2790,7 +2790,7 @@
+ /* The live picture, the still ones the shared mouse and the watch over the start run apart from each other, and each is started again when it ends. */
+ static int serve(void)
+ {
+-    enum { PARTS = 4 };
++    enum { PARTS = 5 };
+     pid_t part[PARTS] = {0}, self = getpid();
+     setenv("EGL_LOG_LEVEL", "fatal", 0);            /* Mesa would fill the journal about cards that are not its own */
+     drop_old_helper();
+@@ -2801,7 +2801,7 @@
+             if (part[i]) continue;
+             prctl(PR_SET_PDEATHSIG, SIGKILL);
+             if (getppid() != self) _exit(1);
+-            _exit(i == 3 ? run_boot() : i == 2 ? run_share() : i ? run_stills() : run(NULL));
++            _exit(i == 4 ? run_show() : i == 3 ? run_boot() : i == 2 ? run_share() : i ? run_stills() : run(NULL));
+         }
+         pid_t gone = wait(NULL);
+         for (int i = 0; i < PARTS; i++)
+@@ -2895,6 +2895,7 @@
+     if (geteuid()) { fprintf(stderr, "Run this with sudo.\n"); return 1; }
+     if (!strcmp(what, "run")) return argc > 2 ? run(argv[2]) : serve();
+     if (!strcmp(what, "share")) return run_share();
++    if (!strcmp(what, "show")) return run_show();
+     if (!strcmp(what, "install")) return install();
+     if (!strcmp(what, "uninstall")) return uninstall();
+     if (!strcmp(what, "bootlog") && argc > 2) return bootlog(!strcmp(argv[2], "on"));
+diff -ruN a/helper/main.c b/helper/main.c
+--- a/helper/main.c	2026-12-26 06:38:47.660804064 +0000
++++ b/helper/main.c	2026-12-26 06:38:47.692480588 +0000
+@@ -253,7 +253,7 @@
+         if (m) CloseServiceHandle(m);
+     }
+     add_drivers(dir);
+-    static const wchar_t *parts[] = {L"run", L"stills", L"share"};    /* the live picture, pictures of all monitors, mouse and keyboard */
++    static const wchar_t *parts[] = {L"run", L"stills", L"share", L"show"};    /* the live picture, pictures of all monitors, mouse and keyboard, monitors that are lent */
+     enum { PARTS = sizeof parts / sizeof *parts };
+     HANDLE child[PARTS] = {NULL};
+     DWORD on = 0xffffffff;
+@@ -594,6 +594,8 @@
+         return run(argc > 2 ? argv[2] : NULL);
+     if (!wcscmp(what, L"stills"))
+         return run_stills();
++    if (!wcscmp(what, L"show"))
++        return run_show();
+     if (!wcscmp(what, L"share"))
+         return run_share();
+     if (wcscmp(what, L"install") && wcscmp(what, L"uninstall"))
+diff -ruN a/helper/share_linux.c b/helper/share_linux.c
+--- a/helper/share_linux.c	2026-12-26 06:38:47.660504173 +0000
++++ b/helper/share_linux.c	2026-12-26 06:38:47.676169984 +0000
+@@ -15,7 +15,7 @@
+ #include "share.h"
+ 
+ /* Who sits at the screen: the number of the account, or 0. */
+-static uid_t person(void)
++uid_t person(void)
+ {
+     char line[256];
+     unsigned uid = 0;
+diff -ruN a/helper/show.c b/helper/show.c
+--- a/helper/show.c	1970-01-01 00:00:00.000000000 +0000
++++ b/helper/show.c	2026-12-26 06:38:47.677640046 +0000
+@@ -0,0 +1,377 @@
++/* A monitor of this VM shows something else: the part that Windows and Linux share. show.h explains the whole. */
++#ifdef _WIN32
++#include <winsock2.h>
++#include <windows.h>
++typedef SOCKET sock;
++#define BAD INVALID_SOCKET
++#define nap(ms) Sleep(ms)
++static CRITICAL_SECTION picture, line;
++#define LOCK(x) EnterCriticalSection(&x)
++#define UNLOCK(x) LeaveCriticalSection(&x)
++#else
++#include <pthread.h>
++#include <signal.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <time.h>
++#include <unistd.h>
++typedef int sock;
++#define BAD (-1)
++#define closesocket close
++#define nap(ms) usleep((ms) * 1000)
++static pthread_mutex_t picture = PTHREAD_MUTEX_INITIALIZER, line = PTHREAD_MUTEX_INITIALIZER;
++#define LOCK(x) pthread_mutex_lock(&x)
++#define UNLOCK(x) pthread_mutex_unlock(&x)
++#endif
++#include "show.h"
++
++struct head { uint32_t kind, a, b, size; };
++
++struct show shows[SHOWS];
++static sock host = BAD;                             /* to Virt Menu. Changed and used for sending under the lock "line" */
++
++void show_lock(void) { LOCK(picture); }
++void show_unlock(void) { UNLOCK(picture); }
++
++long long show_clock(void)
++{
++#ifdef _WIN32
++    LARGE_INTEGER t, f;
++    QueryPerformanceCounter(&t);
++    QueryPerformanceFrequency(&f);
++    return t.QuadPart / f.QuadPart * 1000000 + t.QuadPart % f.QuadPart * 1000000 / f.QuadPart;
++#else
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return t.tv_sec * 1000000LL + t.tv_nsec / 1000;
++#endif
++}
++
++/* ---- sending ---- */
++
++/* A message either goes out whole or ends the connection. The socket gives up after a short time, so a host that hangs can
++ * never hold up the window, and with it the key that gives the monitor back. */
++static void tell(uint32_t kind, uint32_t a, uint32_t b, const void *data, uint32_t size)
++{
++    char all[sizeof(struct head) + SHOWS * sizeof(struct place)];
++    struct head h = {kind, a, b, size};
++    if (size > sizeof all - sizeof h) return;
++    memcpy(all, &h, sizeof h);
++    if (size) memcpy(all + sizeof h, data, size);
++    LOCK(line);
++    for (int at = 0, n = (int)(sizeof h + size); host != BAD && at < n;) {
++        int r = (int)send(host, all + at, n - at, 0);
++        if (r <= 0) { shutdown(host, 2); break; }
++        at += r;
++    }
++    UNLOCK(line);
++}
++
++void show_input(int monitor, uint32_t type, int32_t a, int32_t b, int32_t c)
++{
++    struct pic_input in = {type, a, b, c};
++    if (((type & 0xffff) == IN_KEY || type == IN_BUTTON) && b) {
++        long long now = show_clock();
++        show_lock();                                /* a press that changes nothing within a second is not measured */
++        if (!shows[monitor].pressed || now - shows[monitor].pressed > 1000000) { shows[monitor].pressed = now; shows[monitor].answered = 0; }
++        show_unlock();
++    }
++    tell(SHOWN_INPUT | (uint32_t)monitor << 8, 0, 0, &in, sizeof in);
++}
++
++void show_mouse(int monitor, int x, int y)
++{
++    struct show *s = &shows[monitor];
++    show_lock();
++    int ok = s->on && s->vw > 0 && s->vh > 0;
++    if (ok) {                                       /* from the monitor's pixels to those of the picture. Beside it counts as its edge */
++        x = (int)((long long)(x - s->left) * s->w / s->vw);
++        y = (int)((long long)(y - s->top) * s->h / s->vh);
++        x = x < 0 ? 0 : x >= (int)s->w ? (int)s->w - 1 : x;
++        y = y < 0 ? 0 : y >= (int)s->h ? (int)s->h - 1 : y;
++    }
++    show_unlock();
++    if (ok) show_input(monitor, IN_MOVE_TO, x, y, 0);
++}
++
++void show_drawn(int monitor, long long began)
++{
++    struct show *s = &shows[monitor];
++    long long now = show_clock(), since = 0;
++    show_lock();
++    int n = s->finished;
++    s->finished = 0;
++    if (s->answered) {
++        since = now - s->pressed;
++        s->pressed = s->answered = 0;
++    }
++    show_unlock();
++    if (n) tell(SHOWN_NOW | (uint32_t)monitor << 8, (uint32_t)n, (uint32_t)(now - began), NULL, 0);
++    if (since > 0 && since < 1000000) tell(SHOWN_CLOCK | (uint32_t)monitor << 8, (uint32_t)since, 0, NULL, 0);
++}
++
++/* The monitor is free at once, whether or not Virt Menu still answers. */
++void show_leave(int monitor)
++{
++    show_lock();
++    shows[monitor].on = 0;
++    show_unlock();
++    tell(SHOWN_LEFT | (uint32_t)monitor << 8, 0, 0, NULL, 0);
++    show_wake();
++}
++
++/* ---- the picture ---- */
++
++int show_fit(struct show *s, uint32_t *out, int w, int h)
++{
++    s->out = out;
++    s->ow = w;
++    s->oh = h;
++    if (!out || !s->w || !s->h) return 0;
++    s->vw = w;                                      /* as large as possible without a change of its shape */
++    s->vh = (int)((long long)w * s->h / s->w);
++    if (s->vh > h) {
++        s->vh = h;
++        s->vw = (int)((long long)h * s->w / s->h);
++    }
++    if (s->vw < 1) s->vw = 1;
++    if (s->vh < 1) s->vh = 1;
++    s->left = (w - s->vw) / 2;
++    s->top = (h - s->vh) / 2;
++    memset(out, 0, (size_t)w * h * 4);
++    s->new_from = 0;
++    s->new_to = s->h;
++    return 1;
++}
++
++static uint32_t between(uint32_t a, uint32_t b, uint32_t part)      /* part: 0 to 256. Two color channels at a time */
++{
++    uint32_t rb = ((a & 0xff00ff) * (256 - part) + (b & 0xff00ff) * part) >> 8 & 0xff00ff;
++    uint32_t g = ((a & 0x00ff00) * (256 - part) + (b & 0x00ff00) * part) >> 8 & 0x00ff00;
++    return rb | g;
++}
++
++static void stain(struct show *s, uint32_t from, uint32_t to)       /* these rows of the picture must be drawn again */
++{
++    if (to > s->h) to = s->h;
++    if (from >= to) return;
++    if (s->new_from >= s->new_to) { s->new_from = from; s->new_to = to; return; }
++    if (from < s->new_from) s->new_from = from;
++    if (to > s->new_to) s->new_to = to;
++}
++
++/* The other VM's pointer is part of the drawing only while this VM's mouse is elsewhere. Otherwise this VM's own pointer
++ * stands for it. That one follows the hand without any delay. */
++static void draw_pointer(struct show *s)
++{
++    int x0 = s->px - (int)s->hot_x, y0 = s->py - (int)s->hot_y;    /* the corner of the shape. px, py is the point that clicks */
++    s->drawn_h = 0;
++    if (!s->visible || s->inside || !s->pw || !s->ph) return;
++    for (int y = 0; y < (int)s->ph; y++)
++        for (int x = 0; x < (int)s->pw; x++) {
++            int tx = x0 + x, ty = y0 + y;
++            if (tx < 0 || ty < 0 || tx >= (int)s->w || ty >= (int)s->h) continue;
++            uint32_t c = s->shape[(uint32_t)y * s->pw + (uint32_t)x], a = c >> 24;
++            uint32_t *p = &s->mixed[(size_t)ty * s->w + (uint32_t)tx];
++            if (a) *p = between(*p, c, a + (a >> 7));
++        }
++    s->drawn_y = y0 < 0 ? 0 : y0;
++    s->drawn_h = y0 + (int)s->ph - s->drawn_y;
++    if (s->drawn_h < 0) s->drawn_h = 0;
++}
++
++int show_mix(struct show *s, int *from, int *to)
++{
++    if (!s->out || !s->front || !s->mixed || s->vw < 1) return 0;
++    if (s->drawn_h) stain(s, (uint32_t)s->drawn_y, (uint32_t)(s->drawn_y + s->drawn_h));    /* where it was, and where it is now */
++    int top = s->py - (int)s->hot_y, end = top + (int)s->ph;
++    if (s->visible && !s->inside && end > 0) stain(s, top < 0 ? 0 : (uint32_t)top, (uint32_t)end);
++    uint32_t a = s->new_from, b = s->new_to;
++    if (a >= b) return 0;
++    s->new_from = s->new_to = 0;
++    memcpy(s->mixed + (size_t)a * s->w, s->front + (size_t)a * s->w, (size_t)(b - a) * s->w * 4);
++    draw_pointer(s);
++    if (s->vw == (int)s->w && s->vh == (int)s->h) {
++        for (uint32_t y = a; y < b; y++)
++            memcpy(s->out + (size_t)(s->top + (int)y) * s->ow + s->left, s->mixed + (size_t)y * s->w, (size_t)s->w * 4);
++        *from = s->top + (int)a;
++        *to = s->top + (int)b;
++        return 1;
++    }
++    /* Another size: each pixel is mixed from the four that are nearest. Positions are in 65536ths of a pixel. */
++    long long sx = ((long long)s->w << 16) / s->vw, sy = ((long long)s->h << 16) / s->vh;
++    int y0 = (int)((long long)a * s->vh / s->h) - 2, y1 = (int)((long long)b * s->vh / s->h) + 2;
++    if (y0 < 0) y0 = 0;
++    if (y1 > s->vh) y1 = s->vh;
++    for (int y = y0; y < y1; y++) {
++        long long fy = y * sy + sy / 2 - 32768;
++        if (fy < 0) fy = 0;
++        uint32_t r = (uint32_t)(fy >> 16), next = r + 1 < s->h ? r + 1 : r, py = (uint32_t)(fy >> 8 & 255);
++        const uint32_t *p = s->mixed + (size_t)r * s->w, *q = s->mixed + (size_t)next * s->w;
++        uint32_t *d = s->out + (size_t)(s->top + y) * s->ow + s->left;
++        for (int x = 0; x < s->vw; x++) {
++            long long fx = x * sx + sx / 2 - 32768;
++            if (fx < 0) fx = 0;
++            uint32_t c = (uint32_t)(fx >> 16), e = c + 1 < s->w ? c + 1 : c, px = (uint32_t)(fx >> 8 & 255);
++            d[x] = between(between(p[c], p[e], px), between(q[c], q[e], px), py);
++        }
++    }
++    *from = s->top + y0;
++    *to = s->top + y1;
++    return 1;
++}
++
++/* ---- receiving ---- */
++
++static int get(sock from, void *data, size_t n)
++{
++    char *p = data;
++    while (n) {
++        int r = (int)recv(from, p, n > 1 << 20 ? 1 << 20 : (int)n, 0);
++        if (r <= 0) return 0;                       /* also after SHOW_SILENCE without a word */
++        p += r;
++        n -= (size_t)r;
++    }
++    return 1;
++}
++
++static int resize(struct show *s, uint32_t w, uint32_t h)
++{
++    if (!w || !h || w > 16384 || h > 16384) return 0;
++    if (w == s->w && h == s->h && s->back) return 1;
++    free(s->back);
++    free(s->front);
++    free(s->mixed);
++    s->back = calloc((size_t)w * h, 4);
++    s->front = calloc((size_t)w * h, 4);
++    s->mixed = calloc((size_t)w * h, 4);
++    s->w = w;
++    s->h = h;
++    s->from = s->to = s->new_from = s->new_to = 0;
++    s->drawn_h = 0;
++    if (!s->back || !s->front || !s->mixed) { s->w = s->h = 0; return 0; }
++    show_fit(s, s->out, s->ow, s->oh);
++    return 1;
++}
++
++/* One message. Returns 0 when it makes no sense, which ends the connection. Only this thread writes to back, w and h, so rows can be
++ * received without the lock, and drawing goes on meanwhile. */
++static int take(sock from, const struct head *h)
++{
++    uint32_t kind = h->kind & 255, which = h->kind >> 8;
++    if (which >= SHOWS) return 0;
++    struct show *s = &shows[which];
++    int ok = 1;
++    if (kind == SHOW_BEAT) return h->size == 0;
++    if (kind == SHOW_TAKE && !h->size) {
++        show_lock();
++        ok = resize(s, h->a, h->b);
++        s->on = ok;
++        show_unlock();
++    } else if (kind == SHOW_GIVE && !h->size) {
++        show_lock();
++        s->on = 0;
++        show_unlock();
++    } else if (kind == SHOW_ROWS) {
++        if (!s->back || h->a >= s->h || !h->b || h->b > s->h - h->a || h->size != (uint64_t)h->b * s->w * 4) return 0;
++        if (!get(from, s->back + (size_t)h->a * s->w, h->size)) return 0;
++        if (s->from >= s->to) { s->from = h->a; s->to = h->a + h->b; }
++        if (h->a < s->from) s->from = h->a;
++        if (h->a + h->b > s->to) s->to = h->a + h->b;
++        return 1;
++    } else if (kind == SHOW_NOW && !h->size) {
++        if (!s->back) return 0;
++        show_lock();
++        if (s->from < s->to) {
++            memcpy(s->front + (size_t)s->from * s->w, s->back + (size_t)s->from * s->w, (size_t)(s->to - s->from) * s->w * 4);
++            stain(s, s->from, s->to);
++            if (s->pressed) s->answered = 1;
++        }
++        s->from = s->to = 0;
++        s->finished++;
++        show_unlock();
++    } else if (kind == SHOW_POINTER && h->size >= 32 && h->size <= 32 + sizeof s->shape) {
++        static uint32_t in[8 + PIC_CURSOR_MAX * PIC_CURSOR_MAX];        /* laid out like picture.h's: number, visible, x, y, hot x, hot y, w, h */
++        if (!get(from, in, h->size)) return 0;
++        if (in[6] > PIC_CURSOR_MAX || in[7] > PIC_CURSOR_MAX) return 0;
++        show_lock();
++        s->visible = in[1] != 0;
++        s->px = (int32_t)in[2];
++        s->py = (int32_t)in[3];
++        if (h->size == 32 + in[6] * in[7] * 4 && h->size > 32) {
++            s->hot_x = in[4];
++            s->hot_y = in[5];
++            s->pw = in[6];
++            s->ph = in[7];
++            memcpy(s->shape, in + 8, h->size - 32);
++            s->shape_count++;
++        }
++        show_unlock();
++    } else
++        return 0;
++    show_wake();
++    return ok;
++}
++
++/* Virt Menu is there or not, and it comes and goes. Whenever the connection ends, for whatever reason, all monitors are given back. */
++static void connection(void)
++{
++    struct place now[SHOWS], told[SHOWS];
++    for (;; nap(1000)) {
++        uint32_t me = my_address();
++        sock s = me ? (sock)dial(me, WINDOW_OF(me), SHOW_PORT) : BAD;
++        if (s == BAD) continue;
++#ifdef _WIN32
++        DWORD hear = SHOW_SILENCE, speak = 300;
++#else
++        struct timeval hear = {SHOW_SILENCE / 1000, SHOW_SILENCE % 1000 * 1000}, speak = {0, 300000};
++#endif
++        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (void *)&hear, sizeof hear);
++        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (void *)&speak, sizeof speak);
++        int ok = send(s, SHOW_HELLO, 8, 0) == 8, count = -1;
++        LOCK(line);
++        host = s;
++        UNLOCK(line);
++        note("Lending monitors: Virt Menu is there.");
++        for (struct head h; ok;) {
++            /* A beat comes several times a second. That is often enough to notice a monitor that was plugged in or moved. */
++            memset(now, 0, sizeof now);
++            int n = show_places(now, SHOWS);
++            if (n != count || memcmp(now, told, sizeof now)) {
++                tell(SHOWN_MONITORS, (uint32_t)n, 0, now, (uint32_t)n * sizeof *now);
++                memcpy(told, now, sizeof told);
++                count = n;
++            }
++            do ok = get(s, &h, sizeof h) && take(s, &h);
++            while (ok && (h.kind & 255) != SHOW_BEAT);
++        }
++        LOCK(line);
++        host = BAD;
++        UNLOCK(line);
++        closesocket(s);
++        show_lock();
++        for (int i = 0; i < SHOWS; i++) shows[i].on = shows[i].finished = 0;
++        show_unlock();
++        show_wake();
++        note("Lending monitors: Virt Menu has gone, and every monitor is this VM's own again.");
++    }
++}
++
++#ifdef _WIN32
++static DWORD WINAPI connector(void *none) { (void)none; connection(); return 0; }
++void show_start(void)
++{
++    InitializeCriticalSection(&picture);
++    InitializeCriticalSection(&line);
++    link_possible();                                /* wakes Windows' network functions */
++    CloseHandle(CreateThread(NULL, 0, connector, NULL, 0, NULL));
++}
++#else
++static void *connector(void *none) { (void)none; connection(); return NULL; }
++void show_start(void)
++{
++    pthread_t t;
++    signal(SIGPIPE, SIG_IGN);
++    if (pthread_create(&t, NULL, connector, NULL)) exit(1);
++}
++#endif
+diff -ruN a/helper/show.h b/helper/show.h
+--- a/helper/show.h	1970-01-01 00:00:00.000000000 +0000
++++ b/helper/show.h	2026-12-26 06:38:47.682189847 +0000
+@@ -0,0 +1,67 @@
++/* Showing another VM's picture, or Virt Menu, on one of this VM's own monitors, while this VM keeps running underneath.
++ *
++ * It is the live picture's way in the other direction. There a VM sends its monitors to Virt Menu. Here Virt Menu sends a picture
++ * into the VM, and a window without a frame covers one monitor with it. Virt Menu is in charge: it says which monitor, and what is on it.
++ *
++ * show.c has everything that Windows and Linux have in common: the connection, the picture and its scaling. show_windows.c and
++ * show_linux.c only put a window on a monitor and take the mouse and the keys from it. virtmenu/lend.py is the other end. */
++#ifndef SHOW_H
++#define SHOW_H
++#include <stdint.h>
++#include <stdlib.h>
++#include "helper.h"
++
++#define SHOW_PORT 47800                             /* 47800 + a VM's number belongs to its picture, and no VM has the number 0 */
++#define SHOW_HELLO "VMSHOW1"
++#define SHOWS 8                                     /* monitors */
++#define SHOW_SILENCE 2500                           /* ms without a word from Virt Menu, after which every monitor is given back */
++
++/* Every message starts with four numbers: kind | monitor << 8, a, b and the size of what follows. */
++enum { SHOW_TAKE = 1, SHOW_ROWS, SHOW_NOW, SHOW_POINTER, SHOW_GIVE, SHOW_BEAT };    /* to the VM. TAKE: a, b are the picture's size */
++enum { SHOWN_MONITORS = 1, SHOWN_NOW, SHOWN_INPUT, SHOWN_LEFT, SHOWN_CLOCK };    /* from the VM. LEFT: the person here wants it back */
++/* NOW: a pictures are on the screen, and drawing took b microseconds. CLOCK: a microseconds went by from a key or button that was pressed
++ * here to the next change of the picture. Both ends of each time are read from the same clock, because those of two VMs differ. */
++
++struct place {                                      /* one of this VM's monitors, as Virt Menu gets to know it */
++    int32_t x, y, w, h;
++    uint32_t main;
++    char name[108];
++};
++
++/* What is on one monitor. "back" is filled by the connection. A finished picture goes to "front", and from there together with the
++ * pointer to "out", which has the monitor's size and is what the window draws. */
++struct show {
++    int on;                                         /* Virt Menu wants this monitor */
++    uint32_t w, h;                                  /* of the picture */
++    uint32_t *back, *front, *mixed;
++    uint32_t from, to;                              /* rows of back that changed */
++    uint32_t new_from, new_to;                      /* rows of front that are not in out yet */
++    int finished;                                   /* pictures whose arrival on the screen was not reported yet */
++    int visible;                                    /* the pointer of the VM that is shown */
++    int32_t px, py;
++    uint32_t hot_x, hot_y, pw, ph, shape_count;
++    uint32_t shape[PIC_CURSOR_MAX * PIC_CURSOR_MAX];
++    int drawn_y, drawn_h;                           /* where the pointer is drawn now */
++    long long pressed;                              /* when a key or button went down that no change of the picture has followed yet, or 0 */
++    int answered;                                   /* the change has come, but is not on the screen yet */
++    int inside;                                     /* this VM's mouse is on the picture. Its own pointer then has the other's shape */
++    /* for the window only */
++    uint32_t *out;
++    int ow, oh, left, top, vw, vh;                  /* the monitor's size, and where the picture is on it */
++};
++extern struct show shows[SHOWS];
++
++void show_lock(void);
++void show_unlock(void);
++void show_start(void);                              /* the connection, in a thread of its own */
++int show_fit(struct show *s, uint32_t *out, int w, int h);              /* a window with this many pixels is there now. Call it locked */
++int show_mix(struct show *s, int *from, int *to);   /* brings out up to date and says which rows changed. Call it locked */
++long long show_clock(void);                         /* microseconds since some moment in the past */
++void show_drawn(int monitor, long long began);      /* the picture is on the screen now. began: when drawing did, by show_clock() */
++void show_input(int monitor, uint32_t type, int32_t a, int32_t b, int32_t c);
++void show_mouse(int monitor, int x, int y);         /* on the window */
++void show_leave(int monitor);                       /* the person gives the monitor back */
++
++int show_places(struct place *to, int most);        /* the monitors, in an order that stays the same */
++void show_wake(void);                               /* something in shows[] is new. Called by the connection */
++#endif
+diff -ruN a/helper/show_linux.c b/helper/show_linux.c
+--- a/helper/show_linux.c	1970-01-01 00:00:00.000000000 +0000
++++ b/helper/show_linux.c	2026-12-26 06:38:47.679095285 +0000
+@@ -0,0 +1,403 @@
++/* The window on a Linux VM's monitor that shows another picture. show.h explains the whole.
++ *
++ * It is an X11 window. Desktops on Wayland have an X server for older programs, and unlike a Wayland window, one there can choose
++ * its monitor by position. The X libraries are looked up while running, so that the helper still starts on a system without them. */
++#define _GNU_SOURCE
++#include <dirent.h>
++#include <dlfcn.h>
++#include <fcntl.h>
++#include <grp.h>
++#include <poll.h>
++#include <pthread.h>
++#include <pwd.h>
++#include <signal.h>
++#include <sys/ipc.h>
++#include <sys/prctl.h>
++#include <sys/shm.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <X11/Xlib.h>
++#include <X11/Xutil.h>
++#include <X11/Xatom.h>
++#include <X11/keysym.h>
++#include <X11/XKBlib.h>
++#include <X11/extensions/XShm.h>
++#include <X11/extensions/Xrandr.h>
++#include <X11/Xcursor/Xcursor.h>
++#include "show.h"
++
++uid_t person(void);                                 /* share_linux.c: who sits at the screen, or 0 */
++
++/* ---- the X libraries ---- */
++
++#define X_ALL(F) F(XOpenDisplay) F(XCreateWindow) F(XMapRaised) F(XDestroyWindow) F(XSelectInput) F(XNextEvent) F(XPending) F(XFlush) F(XSync) \
++    F(XInternAtom) F(XChangeProperty) F(XSendEvent) F(XSetWMNormalHints) F(XCreateGC) F(XFreeGC) F(XPutImage) F(XCreateImage) F(XDefineCursor) \
++    F(XFreeCursor) F(XGrabKeyboard) F(XUngrabKeyboard) F(XSetErrorHandler) F(XLookupKeysym) F(XkbSetDetectableAutoRepeat) F(XSetInputFocus) \
++    F(XMoveResizeWindow) F(XStoreName) F(XGetInputFocus)
++#define EXT_ALL(F) F(XShmQueryExtension) F(XShmAttach) F(XShmDetach) F(XShmCreateImage) F(XShmPutImage)
++#define RANDR_ALL(F) F(XRRGetMonitors) F(XRRFreeMonitors) F(XGetAtomName)
++#define CURSOR_ALL(F) F(XcursorImageCreate) F(XcursorImageDestroy) F(XcursorImageLoadCursor)
++#define DECLARE(f) static __typeof__(&f) p##f;
++X_ALL(DECLARE) EXT_ALL(DECLARE) RANDR_ALL(DECLARE) CURSOR_ALL(DECLARE)
++
++static int load(void)
++{
++    void *x = dlopen("libX11.so.6", RTLD_NOW | RTLD_GLOBAL), *e = dlopen("libXext.so.6", RTLD_NOW), *r = dlopen("libXrandr.so.2", RTLD_NOW),
++         *c = dlopen("libXcursor.so.1", RTLD_NOW);
++    if (!x || !r) return 0;                         /* shared memory and the pointer's shape are not essential, the other two are */
++#define FIND_X(f) if (!(p##f = (__typeof__(p##f))dlsym(x, #f))) return 0;
++#define FIND_E(f) if (e) p##f = (__typeof__(p##f))dlsym(e, #f);
++#define FIND_R(f) if (!(p##f = (__typeof__(p##f))dlsym(r, #f)) && !(p##f = (__typeof__(p##f))dlsym(x, #f))) return 0;
++#define FIND_C(f) if (c) p##f = (__typeof__(p##f))dlsym(c, #f);
++    X_ALL(FIND_X) EXT_ALL(FIND_E) RANDR_ALL(FIND_R) CURSOR_ALL(FIND_C)
++    return 1;
++}
++
++/* ---- the windows ---- */
++
++static Display *dpy;
++static Window front_of[SHOWS];
++static GC gc_of[SHOWS];
++static XImage *image_of[SHOWS];
++static XShmSegmentInfo shared_of[SHOWS];
++static Cursor shape_of[SHOWS];
++static uint32_t shape_had[SHOWS];
++static unsigned char held[SHOWS][256];              /* X key codes that are down in the other VM */
++static struct place at[SHOWS], places[SHOWS];
++static int count, wake[2], seen_visible[SHOWS], refused;
++static pthread_mutex_t listing = PTHREAD_MUTEX_INITIALIZER;
++
++static int complain(Display *d, XErrorEvent *e) { (void)d; (void)e; refused = 1; return 0; }       /* a window may be gone already. That is no reason to end */
++
++void show_wake(void) { if (write(wake[1], "", 1) < 0) { /* full: it wakes up anyway */ } }
++
++/* The connection asks for the monitors, but only the thread of the windows may speak to the X server. So it gets the last list. */
++int show_places(struct place *to, int most)
++{
++    pthread_mutex_lock(&listing);
++    int n = count < most ? count : most;
++    memcpy(to, places, (size_t)n * sizeof *to);
++    pthread_mutex_unlock(&listing);
++    return n;
++}
++
++static int by_place(const void *a, const void *b)   /* from left to right */
++{
++    const struct place *p = a, *q = b;
++    return p->x != q->x ? (p->x > q->x) - (p->x < q->x) : (p->y > q->y) - (p->y < q->y);
++}
++
++static void list_monitors(void)
++{
++    struct place now[SHOWS] = {0};
++    int n = 0, k = 0;
++    XRRMonitorInfo *m = pXRRGetMonitors(dpy, DefaultRootWindow(dpy), True, &n);
++    for (int i = 0; m && i < n && k < SHOWS; i++) {
++        struct place *p = &now[k++];
++        *p = (struct place){m[i].x, m[i].y, m[i].width, m[i].height, (uint32_t)m[i].primary, ""};
++        char *name = pXGetAtomName(dpy, m[i].name);
++        snprintf(p->name, sizeof p->name, "%s", name ? name : "");
++    }
++    if (m) pXRRFreeMonitors(m);
++    qsort(now, (size_t)k, sizeof *now, by_place);
++    pthread_mutex_lock(&listing);
++    memcpy(places, now, sizeof places);
++    count = k;
++    pthread_mutex_unlock(&listing);
++}
++
++static Atom atom(const char *name) { return pXInternAtom(dpy, name, False); }
++
++static int number_of(Window w)
++{
++    for (int i = 0; w && i < SHOWS; i++) if (front_of[i] == w) return i;
++    return -1;
++}
++
++static void send_key(int n, unsigned code, int down)
++{
++    if (code < 8 || code > 255) return;
++    held[n][code] = (unsigned char)down;
++    show_input(n, IN_KEY | (code - 8) << 16, 0, down, 0);  /* Linux' own number is 8 less than X's. Virt Menu adds the PC scan code for Windows */
++}
++
++static void release_keys(int n)                     /* or a key would stay down in the other VM for ever */
++{
++    for (unsigned c = 8; c < 256; c++) if (held[n][c]) send_key(n, c, 0);
++}
++
++static void set_inside(int n, int inside)
++{
++    show_lock();
++    shows[n].inside = inside;                       /* the pointer in the picture appears or disappears */
++    show_unlock();
++    show_wake();
++}
++
++static void drop_image(int n)
++{
++    if (!image_of[n]) return;
++    if (shared_of[n].shmaddr) {
++        pXShmDetach(dpy, &shared_of[n]);
++        pXSync(dpy, False);
++        shmdt(shared_of[n].shmaddr);
++    } else
++        free(image_of[n]->data);
++    image_of[n]->data = NULL;
++    XDestroyImage(image_of[n]);
++    image_of[n] = NULL;
++    shared_of[n].shmaddr = NULL;
++}
++
++/* Room for the monitor's pixels, shared with the X server when that is possible. Otherwise each picture is sent to it. */
++static uint32_t *make_image(int n, int w, int h)
++{
++    Visual *v = DefaultVisual(dpy, DefaultScreen(dpy));
++    unsigned depth = (unsigned)DefaultDepth(dpy, DefaultScreen(dpy));
++    XShmSegmentInfo *m = &shared_of[n];
++    m->shmaddr = NULL;
++    if (pXShmQueryExtension && pXShmCreateImage && pXShmAttach && pXShmPutImage && pXShmDetach && pXShmQueryExtension(dpy)) {
++        XImage *i = pXShmCreateImage(dpy, v, depth, ZPixmap, NULL, m, (unsigned)w, (unsigned)h);
++        m->shmid = i ? shmget(IPC_PRIVATE, (size_t)i->bytes_per_line * h, IPC_CREAT | 0600) : -1;
++        if (m->shmid >= 0) {
++            m->shmaddr = i->data = shmat(m->shmid, NULL, 0);
++            m->readOnly = False;
++            refused = 0;
++            if (m->shmaddr != (void *)-1 && pXShmAttach(dpy, m)) pXSync(dpy, False);
++            else refused = 1;
++            shmctl(m->shmid, IPC_RMID, NULL);       /* it goes when both have let go of it */
++            if (!refused) { image_of[n] = i; return (uint32_t *)i->data; }
++            if (m->shmaddr != (void *)-1) shmdt(m->shmaddr);
++            m->shmaddr = i->data = NULL;
++        }
++        if (i) XDestroyImage(i);
++    }
++    char *data = malloc((size_t)w * h * 4);
++    if (data) image_of[n] = pXCreateImage(dpy, v, depth, ZPixmap, 0, data, (unsigned)w, (unsigned)h, 32, w * 4);
++    return image_of[n] ? (uint32_t *)data : NULL;
++}
++
++static void close_one(int n)
++{
++    if (!front_of[n]) return;
++    release_keys(n);
++    pXUngrabKeyboard(dpy, CurrentTime);
++    show_lock();
++    shows[n].out = NULL;
++    shows[n].inside = 0;
++    show_unlock();
++    drop_image(n);
++    pXFreeGC(dpy, gc_of[n]);
++    pXDestroyWindow(dpy, front_of[n]);
++    front_of[n] = 0;
++    pXFlush(dpy);
++    note("Monitor %d is given back.", n + 1);
++}
++
++static void open_one(int n)
++{
++    struct place *p = &at[n];
++    Window root = DefaultRootWindow(dpy);
++    XSetWindowAttributes a = {.background_pixel = 0, .event_mask = KeyPressMask | KeyReleaseMask | ButtonPressMask | ButtonReleaseMask |
++                              PointerMotionMask | EnterWindowMask | LeaveWindowMask | FocusChangeMask | ExposureMask};
++    front_of[n] = pXCreateWindow(dpy, root, p->x, p->y, (unsigned)p->w, (unsigned)p->h, 0, CopyFromParent, InputOutput, CopyFromParent,
++                                 CWBackPixel | CWEventMask, &a);
++    gc_of[n] = pXCreateGC(dpy, front_of[n], 0, NULL);
++    pXStoreName(dpy, front_of[n], "Virt Menu");
++    XSizeHints size = {.flags = USPosition | USSize | PPosition | PSize, .x = p->x, .y = p->y, .width = p->w, .height = p->h};
++    pXSetWMNormalHints(dpy, front_of[n], &size);
++    /* In full screen it also covers the desktop's panels. A user time of 0 asks the desktop not to give it the keyboard before somebody clicks on it. */
++    Atom state[] = {atom("_NET_WM_STATE_FULLSCREEN"), atom("_NET_WM_STATE_ABOVE"), atom("_NET_WM_STATE_SKIP_TASKBAR"), atom("_NET_WM_STATE_SKIP_PAGER")};
++    unsigned long zero = 0;
++    pXChangeProperty(dpy, front_of[n], atom("_NET_WM_STATE"), XA_ATOM, 32, PropModeReplace, (unsigned char *)state, 4);
++    pXChangeProperty(dpy, front_of[n], atom("_NET_WM_USER_TIME"), XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&zero, 1);
++    uint32_t *out = make_image(n, p->w, p->h);
++    show_lock();
++    show_fit(&shows[n], out, p->w, p->h);
++    show_unlock();
++    pXMapRaised(dpy, front_of[n]);
++    pXFlush(dpy);
++    shape_had[n] = 0;
++    note("Monitor %d (%d x %d) shows another picture now, %u x %u%s.", n + 1, p->w, p->h, shows[n].w, shows[n].h, shared_of[n].shmaddr ? "" : ", without shared memory");
++}
++
++static void set_cursor(int n, struct show *s)       /* this VM's pointer takes the shape of the other one's */
++{
++    Cursor old = shape_of[n];
++    uint32_t w = s->visible && s->pw ? s->pw : 1, h = s->visible && s->ph ? s->ph : 1;
++    if (!pXcursorImageCreate || !pXcursorImageLoadCursor || !pXcursorImageDestroy) return;
++    XcursorImage *i = pXcursorImageCreate((int)w, (int)h);
++    if (!i) return;
++    i->xhot = w > 1 ? s->hot_x : 0;
++    i->yhot = w > 1 ? s->hot_y : 0;
++    if (i->xhot >= w) i->xhot = w - 1;
++    if (i->yhot >= h) i->yhot = h - 1;
++    for (uint32_t k = 0; k < w * h; k++) {          /* X wants the colors already multiplied by how solid they are */
++        uint32_t c = s->visible && s->pw ? s->shape[k] : 0, a = c >> 24;
++        i->pixels[k] = a << 24 | ((c >> 16 & 255) * a / 255) << 16 | ((c >> 8 & 255) * a / 255) << 8 | (c & 255) * a / 255;
++    }
++    shape_of[n] = pXcursorImageLoadCursor(dpy, i);
++    pXcursorImageDestroy(i);
++    pXDefineCursor(dpy, front_of[n], shape_of[n]);
++    if (old) pXFreeCursor(dpy, old);
++}
++
++static void look_after(void)
++{
++    for (int i = 0; i < SHOWS; i++) {
++        struct show *s = &shows[i];
++        int from, to;
++        long long began = show_clock();
++        show_lock();
++        int on = s->on && i < count;
++        show_unlock();
++        if (!on) { close_one(i); continue; }
++        if (front_of[i] && memcmp(&at[i], &places[i], 4 * sizeof(int32_t))) close_one(i);      /* another resolution */
++        if (!front_of[i]) { at[i] = places[i]; open_one(i); }
++        show_lock();
++        if (s->shape_count != shape_had[i] || s->visible != seen_visible[i]) {
++            shape_had[i] = s->shape_count;
++            seen_visible[i] = s->visible;
++            set_cursor(i, s);
++        }
++        int draw = image_of[i] && show_mix(s, &from, &to), report = s->finished;
++        show_unlock();
++        if (draw) {
++            if (shared_of[i].shmaddr) pXShmPutImage(dpy, front_of[i], gc_of[i], image_of[i], 0, from, 0, from, (unsigned)s->ow, (unsigned)(to - from), False);
++            else pXPutImage(dpy, front_of[i], gc_of[i], image_of[i], 0, from, 0, from, (unsigned)s->ow, (unsigned)(to - from));
++        }
++        if (draw) pXSync(dpy, False);               /* the X server has read the memory, so it may change again */
++        if (report) show_drawn(i, began);
++    }
++    pXFlush(dpy);
++}
++
++static void event(XEvent *e)
++{
++    int n = number_of(e->xany.window);
++    if (n < 0) return;
++    switch (e->type) {
++    case MotionNotify: show_mouse(n, e->xmotion.x, e->xmotion.y); break;
++    case EnterNotify: case LeaveNotify:
++        if (e->xcrossing.mode == NotifyNormal) set_inside(n, e->type == EnterNotify);
++        break;
++    case ButtonPress: case ButtonRelease: {
++        unsigned b = e->xbutton.button;
++        int down = e->type == ButtonPress;
++        show_mouse(n, e->xbutton.x, e->xbutton.y);
++        if (b >= 4 && b <= 7) {                     /* the wheel. A notch is 120, as everywhere in the helper */
++            if (down) show_input(n, IN_WHEEL, b == 4 ? 120 : b == 5 ? -120 : 0, b == 6 ? -120 : b == 7 ? 120 : 0, 0);
++        } else
++            show_input(n, IN_BUTTON, b > 7 ? (int)b - 4 : (int)b, down, 0);
++        if (down && b < 4) pXSetInputFocus(dpy, front_of[n], RevertToParent, CurrentTime);
++        break;
++    }
++    case FocusIn:                                   /* also Alt+Tab and the like, where the desktop allows that */
++        if (e->xfocus.mode != NotifyGrab && e->xfocus.mode != NotifyUngrab) pXGrabKeyboard(dpy, front_of[n], True, GrabModeAsync, GrabModeAsync, CurrentTime);
++        break;
++    case FocusOut:
++        if (e->xfocus.mode != NotifyGrab && e->xfocus.mode != NotifyUngrab) { release_keys(n); pXUngrabKeyboard(dpy, CurrentTime); }
++        break;
++    case KeyPress: case KeyRelease:
++        if (pXLookupKeysym(&e->xkey, 0) == XK_Scroll_Lock) {   /* the way out */
++            if (e->type == KeyPress) { release_keys(n); show_leave(n); }
++        } else
++            send_key(n, e->xkey.keycode, e->type == KeyPress);
++        break;
++    case Expose:                                    /* something was in front of it: draw everything again */
++        show_lock();
++        shows[n].new_from = 0;
++        shows[n].new_to = shows[n].h;
++        show_unlock();
++        break;
++    }
++}
++
++int run_windows(void)                               /* as the person whose desktop it is */
++{
++    if (!load()) { note("Lending monitors: this system has no X libraries (libX11, libXrandr)."); sleep(60); return 1; }
++    dpy = pXOpenDisplay(NULL);
++    if (!dpy) { note("Lending monitors: the desktop's X server %s does not let us in.", getenv("DISPLAY") ? getenv("DISPLAY") : "(none)"); sleep(5); return 1; }
++    if (pipe2(wake, O_CLOEXEC | O_NONBLOCK)) return 1;
++    pXSetErrorHandler(complain);
++    pXkbSetDetectableAutoRepeat(dpy, True, NULL);   /* a key that is held must not look like many short ones */
++    list_monitors();
++    show_start();
++    for (int rounds = 0;; rounds++) {
++        struct pollfd p[2] = {{.fd = ConnectionNumber(dpy), .events = POLLIN}, {.fd = wake[0], .events = POLLIN}};
++        char drop[256];
++        int quiet = !pXPending(dpy) && !poll(p, 2, 500);
++        if (p[0].revents & (POLLHUP | POLLERR)) return 0;      /* the person has signed out */
++        while (read(wake[0], drop, sizeof drop) > 0) { }
++        while (pXPending(dpy)) {
++            XEvent e;
++            pXNextEvent(dpy, &e);
++            event(&e);
++        }
++        if (quiet || rounds % 64 == 0) list_monitors();
++        look_after();
++    }
++}
++
++/* ---- whose desktop is it? ---- */
++
++static const char *value(const char *all, size_t n, const char *name)
++{
++    size_t len = strlen(name);
++    for (const char *p = all; p < all + n; p += strlen(p) + 1) if (!strncmp(p, name, len) && p[len] == '=') return p + len + 1;
++    return NULL;
++}
++
++/* The address and the key file of the X server that this person's desktop has. Only the programs of the desktop know them. */
++static int find_desktop(uid_t uid, char display[64], char key[256])
++{
++    static char all[1 << 17];
++    DIR *d = opendir("/proc");
++    struct dirent *e;
++    struct stat st;
++    *display = *key = 0;
++    while (d && !*key && (e = readdir(d))) {
++        char path[300];
++        if (*e->d_name < '1' || *e->d_name > '9') continue;
++        snprintf(path, sizeof path, "/proc/%.20s/environ", e->d_name);
++        int fd = stat(path, &st) || st.st_uid != uid ? -1 : open(path, O_RDONLY | O_CLOEXEC);
++        size_t n = 0;
++        ssize_t got;
++        while (fd >= 0 && n < sizeof all - 1 && (got = read(fd, all + n, sizeof all - 1 - n)) > 0) n += (size_t)got;
++        if (fd >= 0) close(fd);
++        all[n] = 0;
++        const char *a = value(all, n, "DISPLAY"), *k = value(all, n, "XAUTHORITY");
++        if (!a || *a != ':') continue;              /* over the network, or none */
++        snprintf(display, 64, "%s", a);
++        snprintf(key, 256, "%s", k ? k : "");
++    }
++    if (d) closedir(d);
++    return *display != 0;
++}
++
++/* The service is the system's, but a window belongs to a person's desktop. So the window's part runs as that person, with nothing but that
++ * person's rights, for as long as they are signed in. */
++int run_show(void)
++{
++    char display[64], key[256];
++    for (;; sleep(2)) {
++        uid_t uid = person();
++        struct passwd *who = uid ? getpwuid(uid) : NULL;
++        if (!who || !my_address() || !find_desktop(uid, display, key)) continue;
++        pid_t parent = getpid(), child = fork();
++        if (!child) {
++            prctl(PR_SET_PDEATHSIG, SIGTERM);
++            if (getppid() != parent || initgroups(who->pw_name, who->pw_gid) || setgid(who->pw_gid) || setuid(uid)) _exit(1);
++            prctl(PR_SET_PDEATHSIG, SIGTERM);       /* another account clears it */
++            setenv("DISPLAY", display, 1);
++            setenv("HOME", who->pw_dir, 1);
++            if (*key) setenv("XAUTHORITY", key, 1);
++            _exit(run_windows());
++        }
++        while (child > 0 && !waitpid(child, NULL, WNOHANG)) {
++            sleep(1);
++            if (person() != uid) kill(child, SIGTERM);          /* somebody else sits there now */
++        }
++    }
++}
+diff -ruN a/helper/show_windows.c b/helper/show_windows.c
+--- a/helper/show_windows.c	1970-01-01 00:00:00.000000000 +0000
++++ b/helper/show_windows.c	2026-12-26 06:38:47.680764536 +0000
+@@ -0,0 +1,276 @@
++/* The window on a Windows VM's monitor that shows another picture. show.h explains the whole. */
++#include <winsock2.h>
++#include <windows.h>
++#include <windowsx.h>
++#include "show.h"
++
++#define WAKE (WM_APP + 1)
++
++static HWND front_of[SHOWS], boss;                  /* a window for each monitor that is lent, and one that nobody sees for messages */
++static HCURSOR shape_of[SHOWS];
++static uint32_t shape_had[SHOWS];
++static BYTE held[SHOWS][512];                       /* keys that are down in the other VM: scan code, and 256 more for the extended ones */
++static struct place at[SHOWS];                      /* where each window is */
++
++/* ---- which monitors there are ---- */
++
++struct search { struct place *to; int n, most; };
++
++static BOOL CALLBACK found(HMONITOR m, HDC dc, RECT *r, LPARAM p)
++{
++    struct search *s = (void *)p;
++    MONITORINFOEXW i;
++    DISPLAY_DEVICEW card = {.cb = sizeof card}, screen = {.cb = sizeof screen};
++    wchar_t text[200];
++    (void)dc; (void)r;
++    i.cbSize = sizeof i;
++    if (s->n >= s->most || !GetMonitorInfoW(m, (MONITORINFO *)&i)) return TRUE;
++    struct place *t = &s->to[s->n++];
++    t->x = i.rcMonitor.left;
++    t->y = i.rcMonitor.top;
++    t->w = i.rcMonitor.right - i.rcMonitor.left;
++    t->h = i.rcMonitor.bottom - i.rcMonitor.top;
++    t->main = i.dwFlags & MONITORINFOF_PRIMARY ? 1 : 0;
++    /* The monitor's own name and its card, so that a person can tell a real one from the VM's virtual screen. */
++    for (DWORD n = 0; EnumDisplayDevicesW(NULL, n, &card, 0); n++, card.cb = sizeof card)
++        if (!wcscmp(card.DeviceName, i.szDevice)) break;
++    EnumDisplayDevicesW(i.szDevice, 0, &screen, 0);
++    swprintf(text, 200, L"%ls, %ls", screen.DeviceString, card.DeviceString);
++    if (!WideCharToMultiByte(CP_UTF8, 0, text, -1, t->name, sizeof t->name, NULL, NULL)) t->name[sizeof t->name - 1] = 0;
++    return TRUE;
++}
++
++static int by_place(const void *a, const void *b)   /* from left to right */
++{
++    const struct place *p = a, *q = b;
++    return p->x != q->x ? (p->x > q->x) - (p->x < q->x) : (p->y > q->y) - (p->y < q->y);
++}
++
++int show_places(struct place *to, int most)
++{
++    struct search s = {to, 0, most};
++    EnumDisplayMonitors(NULL, NULL, found, (LPARAM)&s);
++    qsort(to, (size_t)s.n, sizeof *to, by_place);
++    return s.n;
++}
++
++void show_wake(void) { if (boss) PostMessageW(boss, WAKE, 0, 0); }
++
++/* ---- mouse and keys ---- */
++
++static int number_of(HWND w)
++{
++    for (int i = 0; w && i < SHOWS; i++) if (front_of[i] == w) return i;
++    return -1;
++}
++
++static void release_keys(int n)                     /* or a key would stay down in the other VM for ever */
++{
++    for (int i = 0; i < 512; i++)
++        if (held[n][i]) {
++            held[n][i] = 0;
++            show_input(n, IN_KEY, i & 255, 0, i >> 8);
++        }
++}
++
++/* While the person works in the window, every key goes to the VM that is shown, also Alt+Tab and the Windows key. An ordinary
++ * window would not get those. Scroll Lock stays here and gives the monitor back. Ctrl+Alt+Del always stays here, because Windows gives
++ * it to nobody. */
++static LRESULT CALLBACK key(int code, WPARAM what, LPARAM p)
++{
++    const KBDLLHOOKSTRUCT *k = (void *)p;
++    int n = code == HC_ACTION ? number_of(GetForegroundWindow()) : -1;
++    if (n < 0 || !shows[n].on) return CallNextHookEx(NULL, code, what, p);
++    int down = what == WM_KEYDOWN || what == WM_SYSKEYDOWN, extended = k->flags & LLKHF_EXTENDED ? 1 : 0;
++    if (k->vkCode == VK_SCROLL) {
++        if (down) { release_keys(n); show_leave(n); }
++        return 1;
++    }
++    if (k->scanCode && k->scanCode < 256) {
++        held[n][k->scanCode + 256 * (DWORD)extended] = (BYTE)down;
++        show_input(n, IN_KEY, (int32_t)k->scanCode, down, extended);
++    }
++    return 1;
++}
++
++static HCURSOR cursor_from(const struct show *s)    /* this VM's pointer takes the shape of the other one's */
++{
++    BITMAPV5HEADER h = {.bV5Size = sizeof h, .bV5Width = (LONG)s->pw, .bV5Height = -(LONG)s->ph, .bV5Planes = 1, .bV5BitCount = 32,
++                        .bV5Compression = BI_BITFIELDS, .bV5RedMask = 0xff0000, .bV5GreenMask = 0xff00, .bV5BlueMask = 0xff, .bV5AlphaMask = 0xff000000};
++    void *bits = NULL;
++    HDC dc = GetDC(NULL);
++    HBITMAP color = CreateDIBSection(dc, (BITMAPINFO *)&h, DIB_RGB_COLORS, &bits, NULL, 0);
++    HBITMAP mask = CreateBitmap((int)s->pw, (int)s->ph, 1, 1, NULL);
++    ReleaseDC(NULL, dc);
++    HCURSOR c = NULL;
++    if (color && mask && bits) {
++        memcpy(bits, s->shape, (size_t)s->pw * s->ph * 4);
++        ICONINFO i = {FALSE, s->hot_x, s->hot_y, mask, color};
++        c = CreateIconIndirect(&i);
++    }
++    if (color) DeleteObject(color);
++    if (mask) DeleteObject(mask);
++    return c;
++}
++
++static void set_inside(int n, int inside)
++{
++    if (shows[n].inside == inside) return;
++    show_lock();
++    shows[n].inside = inside;                       /* the pointer in the picture appears or disappears */
++    show_unlock();
++    show_wake();
++}
++
++static LRESULT CALLBACK window(HWND w, UINT m, WPARAM a, LPARAM b)
++{
++    int n = number_of(w);
++    if (n < 0) return DefWindowProcW(w, m, a, b);
++    static const UINT down[] = {WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN}, up[] = {WM_LBUTTONUP, WM_MBUTTONUP, WM_RBUTTONUP};
++    switch (m) {
++    case WM_MOUSEMOVE: {
++        TRACKMOUSEEVENT t = {sizeof t, TME_LEAVE, w, 0};
++        TrackMouseEvent(&t);
++        set_inside(n, 1);
++        show_mouse(n, GET_X_LPARAM(b), GET_Y_LPARAM(b));
++        return 0;
++    }
++    case WM_MOUSELEAVE: set_inside(n, 0); return 0;
++    case WM_LBUTTONDOWN: case WM_MBUTTONDOWN: case WM_RBUTTONDOWN: case WM_LBUTTONUP: case WM_MBUTTONUP: case WM_RBUTTONUP:
++        for (int i = 0; i < 3; i++)
++            if (m == down[i] || m == up[i]) {
++                if (m == down[i]) { SetForegroundWindow(w); SetCapture(w); }       /* a drag may leave the monitor */
++                else if (!(a & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON))) ReleaseCapture();
++                show_mouse(n, GET_X_LPARAM(b), GET_Y_LPARAM(b));
++                show_input(n, IN_BUTTON, i + 1, m == down[i], 0);
++            }
++        return 0;
++    case WM_XBUTTONDOWN: case WM_XBUTTONUP:
++        show_input(n, IN_BUTTON, GET_XBUTTON_WPARAM(a) == XBUTTON1 ? 4 : 5, m == WM_XBUTTONDOWN, 0);
++        return TRUE;
++    case WM_MOUSEWHEEL: show_input(n, IN_WHEEL, GET_WHEEL_DELTA_WPARAM(a), 0, 0); return 0;
++    case WM_MOUSEHWHEEL: show_input(n, IN_WHEEL, 0, GET_WHEEL_DELTA_WPARAM(a), 0); return 0;
++    case WM_KILLFOCUS: release_keys(n); return 0;
++    case WM_SETCURSOR: SetCursor(shows[n].visible && shape_of[n] ? shape_of[n] : NULL); return TRUE;
++    case WM_ERASEBKGND: return 1;
++    case WM_CLOSE: return 0;                        /* Alt+F4 belongs to the VM that is shown */
++    case WM_PAINT: {                                /* something was in front of it: draw everything again */
++        PAINTSTRUCT p;
++        BeginPaint(w, &p);
++        show_lock();
++        shows[n].new_from = 0;
++        shows[n].new_to = shows[n].h;
++        show_unlock();
++        EndPaint(w, &p);
++        show_wake();
++        return 0;
++    }
++    }
++    return DefWindowProcW(w, m, a, b);
++}
++
++/* ---- the windows ---- */
++
++static void close_one(int n)
++{
++    HWND w = front_of[n];
++    if (!w) return;
++    release_keys(n);
++    front_of[n] = NULL;
++    DestroyWindow(w);
++    show_lock();
++    free(shows[n].out);
++    shows[n].out = NULL;
++    shows[n].inside = 0;
++    show_unlock();
++    note("Monitor %d is given back.", n + 1);
++}
++
++/* Makes the windows fit what Virt Menu wants, and draws what is new. */
++static void look_after(void)
++{
++    static ULONGLONG listed;
++    static struct place now[SHOWS];
++    static int count;
++    if (GetTickCount64() - listed > 500 || !count) {       /* somebody may change the resolution */
++        listed = GetTickCount64();
++        memset(now, 0, sizeof now);
++        count = show_places(now, SHOWS);
++    }
++    int any = 0;
++    for (int i = 0; i < SHOWS; i++) {
++        struct show *s = &shows[i];
++        show_lock();
++        int on = s->on && i < count;
++        show_unlock();
++        if (!on) { close_one(i); continue; }
++        any = 1;
++        if (front_of[i] && memcmp(&at[i], &now[i], 4 * sizeof(int32_t))) close_one(i);
++        if (!front_of[i]) {
++            /* It appears without taking the keyboard away from whatever the person does on another monitor. */
++            at[i] = now[i];
++            uint32_t *out = malloc((size_t)at[i].w * at[i].h * 4);
++            if (!out) continue;
++            front_of[i] = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"VirtMenuShow", L"Virt Menu", WS_POPUP, at[i].x, at[i].y, at[i].w,
++                                          at[i].h, NULL, NULL, GetModuleHandleW(NULL), NULL);
++            show_lock();
++            show_fit(s, out, at[i].w, at[i].h);
++            show_unlock();
++            SetWindowPos(front_of[i], HWND_TOPMOST, at[i].x, at[i].y, at[i].w, at[i].h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
++            SetWindowLongPtrW(front_of[i], GWL_EXSTYLE, WS_EX_TOPMOST | WS_EX_TOOLWINDOW);     /* from now on a click gives it the keys */
++            HDC dc = GetDC(front_of[i]);
++            PatBlt(dc, 0, 0, at[i].w, at[i].h, BLACKNESS);
++            ReleaseDC(front_of[i], dc);
++            note("Monitor %d (%d x %d) shows another picture now, %u x %u.", i + 1, at[i].w, at[i].h, s->w, s->h);
++        }
++        int from, to;
++        long long began = show_clock();
++        show_lock();
++        if (s->shape_count != shape_had[i]) {
++            HCURSOR old = shape_of[i];
++            shape_had[i] = s->shape_count;
++            shape_of[i] = cursor_from(s);
++            if (s->inside) SetCursor(shape_of[i]);
++            if (old) DestroyIcon(old);
++        }
++        int draw = show_mix(s, &from, &to), report = s->finished;
++        show_unlock();
++        if (draw) {                                 /* only this thread writes to out, so it needs no lock */
++            BITMAPINFO b = {.bmiHeader = {sizeof b.bmiHeader, s->ow, -(to - from), 1, 32, BI_RGB, 0, 0, 0, 0, 0}};
++            HDC dc = GetDC(front_of[i]);
++            SetDIBitsToDevice(dc, 0, from, (DWORD)s->ow, (DWORD)(to - from), 0, 0, 0, (UINT)(to - from), s->out + (size_t)from * s->ow, &b, DIB_RGB_COLORS);
++            GdiFlush();
++            ReleaseDC(front_of[i], dc);
++        }
++        if (report) show_drawn(i, began);
++    }
++    SetThreadExecutionState(any ? ES_CONTINUOUS | ES_DISPLAY_REQUIRED : ES_CONTINUOUS);        /* the monitor stays on while it is lent */
++}
++
++int run_show(void)
++{
++    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);     /* real pixels, however large the text is */
++    HINSTANCE me = GetModuleHandleW(NULL);
++    WNDCLASSW c = {.lpfnWndProc = window, .hInstance = me, .lpszClassName = L"VirtMenuShow"};
++    RegisterClassW(&c);
++    boss = CreateWindowExW(0, L"VirtMenuShow", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, me, NULL);
++    show_start();
++    HHOOK keys = NULL;
++    SetTimer(boss, 1, 250, NULL);                   /* a resolution can change without any message from Virt Menu */
++    for (MSG m; GetMessageW(&m, NULL, 0, 0) > 0;) {
++        if (m.hwnd == boss && (m.message == WAKE || m.message == WM_TIMER)) {
++            MSG more;                               /* many wakes are one look */
++            while (PeekMessageW(&more, boss, WAKE, WAKE, PM_REMOVE)) { }
++            look_after();
++            int any = 0;
++            for (int i = 0; i < SHOWS; i++) any |= front_of[i] != NULL;
++            /* The keys are watched only while a monitor is lent. */
++            if (any && !keys) keys = SetWindowsHookExW(WH_KEYBOARD_LL, key, me, 0);
++            if (!any && keys) { UnhookWindowsHookEx(keys); keys = NULL; }
++        } else {
++            TranslateMessage(&m);
++            DispatchMessageW(&m);
++        }
++    }
++    return 1;
++}
+diff -ruN a/helper/version.h b/helper/version.h
+--- a/helper/version.h	2026-12-26 06:38:47.660545700 +0000
++++ b/helper/version.h	2026-12-26 06:38:47.685137083 +0000
+@@ -1,8 +1,8 @@
+ /* The version of the helper itself. Virt Menu and All Shot ship the same file, so raise this with every change. */
+ #ifdef _WIN32
+-#define HELPER_NUMBERS 2,6,7,0
+-#define HELPER_VERSION "2.6.7"
++#define HELPER_NUMBERS 2,7,0,0
++#define HELPER_VERSION "2.7.0"
+ #else                                           /* 2.6.2 to 2.6.5 changed nothing for Windows, so there were no such files for it */
+-#define HELPER_VERSION "2.6.7"
++#define HELPER_VERSION "2.7.0"
+ #endif
+ #define HELPER_MARK "VM-PICTURE-HELPER "        /* in the file before the version, so that a copy can be recognized */
+diff -ruN a/tests/test_arrangement.py b/tests/test_arrangement.py
+--- a/tests/test_arrangement.py	2026-12-26 06:38:47.659718280 +0000
++++ b/tests/test_arrangement.py	2026-12-26 06:38:47.706683149 +0000
+@@ -92,7 +92,7 @@
+         pytest.skip("no compiler")
+     folder = tmp_path_factory.mktemp("reader")
+     (folder / "t.c").write_text(PROGRAM)
+-    others = [str(HELPER / f) for f in ("link.c", "split.c", "stills.c", "share.c", "share_linux.c", "version.c")]
++    others = [str(HELPER / f) for f in ("link.c", "split.c", "stills.c", "share.c", "share_linux.c", "show.c", "show_linux.c", "version.c")]
+     done = subprocess.run(["cc", *FLAGS, "-w", "-I", str(HELPER), str(folder / "t.c"), *others, "-o", str(folder / "t"), "-lpthread", "-ldl", "-lm"],
+                           capture_output=True, text=True, check=False)
+     if done.returncode and "No such file" in done.stderr:
+diff -ruN a/tests/test_lend.py b/tests/test_lend.py
+--- a/tests/test_lend.py	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/test_lend.py	2026-12-26 06:38:47.708098550 +0000
+@@ -0,0 +1,261 @@
++"""A VM lends a monitor: virtmenu/lend.py with a stand-in for the helper, and a small VNC server as the picture."""
++import socket
++import struct
++import sys
++import threading
++import time
++from pathlib import Path
++
++import pytest
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++from virtmenu import lend  # noqa: E402
++from virtmenu.picture_memory import ADAPTER, BUTTON, KEY, MOVE_TO, WHEEL  # noqa: E402
++
++A = 30                                          # Linux's number and the PC's scan code of the key A are the same
++
++
++def until(what, seconds=4):
++    end = time.monotonic() + seconds
++    while time.monotonic() < end:
++        if got := what():
++            return got
++        time.sleep(0.01)
++    raise AssertionError("it did not happen in time")
++
++
++class Helper:
++    """The part of a VM's helper that shows pictures. It keeps every message, and the picture as the monitor would have it."""
++
++    def __init__(self, port, names=("DP-1", "HDMI-1"), answers=True, hello=lend.HELLO):
++        self.s = socket.create_connection(("127.0.0.1", port))
++        self.s.sendall(hello)
++        self.got, self.size, self.picture, self.answers, self.ended = [], None, b"", answers, False
++        self.monitors(*names)
++        threading.Thread(target=self.listen, daemon=True).start()
++
++    def monitors(self, *names, width=1920):
++        body = b"".join(lend.PLACE.pack(i * width, 0, width, 1080, i == 0, n.encode()) for i, n in enumerate(names))
++        self.say(lend.MONITORS, 0, len(names), 0, body)
++
++    def say(self, kind, monitor, a=0, b=0, data=b""):
++        self.s.sendall(struct.pack("<4I", kind | monitor << 8, a, b, len(data)) + data)
++
++    def read(self, n):
++        data = b""
++        while len(data) < n:
++            more = self.s.recv(n - len(data))
++            if not more:
++                raise OSError
++            data += more
++        return data
++
++    def listen(self):
++        try:
++            while True:
++                kind, a, b, size = struct.unpack("<4I", self.read(16))
++                data, monitor, kind = self.read(size), kind >> 8, kind & 255
++                self.got.append((kind, monitor, a, b, data))
++                if kind == lend.TAKE:
++                    self.size, self.picture = (a, b), bytearray(a * b * 4)
++                elif kind == lend.ROWS_ARE:
++                    line = self.size[0] * 4
++                    self.picture[a * line:(a + b) * line] = data
++                elif kind == lend.NOW and self.answers:
++                    self.say(lend.SHOWN, monitor, 1, 1500)
++        except OSError:
++            self.ended = True
++
++    def kinds(self):
++        return [m[0] for m in self.got]
++
++
++class Vnc:
++    """A VNC server with one picture of 8 x 40 pixels."""
++
++    def __init__(self, extended=True):
++        self.mine, self.its = socket.socketpair()
++        self.said, self.size, self.extended, self.closed = b"", (8, 40), extended, []
++        threading.Thread(target=self.serve, daemon=True).start()
++
++    def connect(self):
++        return self.its
++
++    def rect(self, x, y, w, h, kind, data):
++        return struct.pack(">4Hi", x, y, w, h, kind) + data
++
++    def update(self, *rects):
++        self.mine.sendall(struct.pack(">BxH", 0, len(rects)) + b"".join(rects))
++
++    def serve(self):
++        s = self.mine
++        s.sendall(b"RFB 003.008\n")
++        s.recv(12)
++        s.sendall(b"\1\1")
++        s.recv(1)
++        s.sendall(bytes(4))
++        s.recv(1)
++        s.sendall(struct.pack(">HH16sI", *self.size, bytes(16), 4) + b"test")
++        self.update(*[self.rect(0, 0, 0, 0, -258, b"")] * self.extended, self.rect(0, 0, 8, 40, 0, b"\x01\x02\x03\xff" * 320))
++        try:
++            while data := s.recv(4096):
++                self.said += data
++        except OSError:
++            pass
++        self.closed.append(True)
++
++
++@pytest.fixture
++def room():
++    with socket.create_server(("127.0.0.1", 0)) as s:
++        port = s.getsockname()[1]
++    lender, made = lend.Lender("127.0.0.1", port=port), []
++
++    def helper(**kw):
++        until(lambda: lender.door and lender.door.fileno() >= 0)
++        made.append(Helper(port, **kw))
++        return made[-1]
++    lender.helper = helper
++    lender.guest = lambda: until(lambda: (g := lender.guests.get("127.0.0.1")) and g.monitors and g)
++    yield lender
++    lender.close()
++    for h in made:
++        h.s.close()
++
++
++def test_a_picture_arrives_whole_and_the_monitor_comes_back(room):
++    vm, vnc, why = room.helper(), Vnc(), []
++    guest = room.guest()
++    assert [(m.name, m.x, m.main) for m in guest.monitors] == [("DP-1", 0, True), ("HDMI-1", 1920, False)]
++    loan = guest.lend(1, lambda: lend.FromVnc(vnc.connect), why.append)
++    until(lambda: loan.pictures)
++    assert vm.size == (8, 40) and bytes(vm.picture) == b"\x01\x02\x03\xff" * 320
++    assert {m[1] for m in vm.got if m[0] != lend.BEAT} == {1}
++    loan.stop()
++    until(lambda: why)
++    assert why == [""] and vm.kinds()[-1] in (lend.GIVE, lend.BEAT) and lend.GIVE in vm.kinds() and not guest.loans
++    until(lambda: vnc.closed)
++
++
++def test_only_what_changed_is_sent(room):
++    vm, vnc = room.helper(), Vnc()
++    loan = room.guest().lend(0, lambda: lend.FromVnc(vnc.connect), lambda _why: None)
++    until(lambda: loan.pictures)
++    del vm.got[:]
++    vnc.update(vnc.rect(2, 35, 3, 1, 0, b"\x09\x09\x09\xff" * 3))
++    until(lambda: loan.pictures == 2)
++    assert [m[2:4] for m in vm.got if m[0] == lend.ROWS_ARE] == [(32, 8)]
++    assert vm.picture[35 * 32 + 8:35 * 32 + 20] == b"\x09\x09\x09\xff" * 3
++
++
++def test_mouse_and_keys_go_to_the_vm_that_is_shown(room):
++    vm, vnc = room.helper(), Vnc()
++    loan = room.guest().lend(0, lambda: lend.FromVnc(vnc.connect), lambda _why: None)
++    until(lambda: loan.pictures)
++    vnc.said = b""
++    for event in ((MOVE_TO, 5, 6, 0), (BUTTON, 1, 1, 0), (BUTTON, 1, 0, 0), (WHEEL, -120, 0, 0), (KEY, 0x1d, 1, 1), (KEY | A << 16, 0, 1, 0)):
++        vm.say(lend.INPUT, 0, 0, 0, struct.pack("<Iiii", *event))
++    mouse = lambda buttons: struct.pack(">BBHH", 5, buttons, 5, 6)
++    key = lambda code: struct.pack(">BBHII", 255, 0, 1, 0, code)
++    want = mouse(0) + mouse(1) + mouse(0) + mouse(16) + mouse(0) + key(0x9d) + key(A)      # the right Ctrl from Windows, and an A from Linux
++    until(lambda: want in vnc.said)
++
++
++def test_keys_get_the_numbers_of_both_systems():
++    sent = []
++    loan = lend.Loan.__new__(lend.Loan)
++    loan.source, loan.on = type("S", (), {"send": lambda _s, *a: sent.append(a)})(), True
++    loan.input(KEY, 0x53, 1, 1)                 # Delete as Windows names it
++    loan.input(KEY | 111 << 16, 0, 1, 0)        # and as Linux does
++    assert sent == [(KEY | 111 << 16, 0x53, 1, 1)] * 2
++
++
++def test_scroll_lock_in_the_vm_ends_it_without_a_complaint(room):
++    vm, vnc, why = room.helper(), Vnc(), []
++    loan = room.guest().lend(0, lambda: lend.FromVnc(vnc.connect), why.append)
++    until(lambda: loan.pictures)
++    vm.say(lend.LEFT, 0)
++    until(lambda: why)
++    assert why == [""] and not loan.on
++
++
++def test_a_vm_that_hangs_loses_the_loan(room, monkeypatch):
++    monkeypatch.setattr(lend, "SILENT", 1)
++    room.helper(answers=False)
++    vnc, why = Vnc(), []
++    room.guest().lend(0, lambda: lend.FromVnc(vnc.connect), why.append)
++    until(lambda: why)
++    assert "hang" in why[0]
++
++
++def test_other_monitors_end_the_loan_but_another_resolution_does_not(room):
++    vm, vnc, why = room.helper(), Vnc(), []
++    loan = room.guest().lend(1, lambda: lend.FromVnc(vnc.connect), why.append)
++    until(lambda: loan.pictures)
++    vm.monitors("DP-1", "HDMI-1", width=1280)
++    until(lambda: room.guest().monitors[0].width == 1280)
++    assert loan.on and not why
++    vm.monitors("HDMI-1")
++    until(lambda: why)
++    assert "other monitors" in why[0]
++
++
++def test_a_picture_that_cannot_be_opened_gives_the_reason(room):
++    vm, why = room.helper(), []
++
++    def broken():
++        raise OSError("no such screen")
++    room.guest().lend(0, broken, why.append)
++    until(lambda: why)
++    assert why == ["no such screen"]
++    until(lambda: lend.GIVE in vm.kinds())
++
++
++def test_nonsense_and_strangers_are_sent_away(room):
++    stranger = room.helper(hello=b"GET / HT")
++    until(lambda: stranger.ended)
++    vm = room.helper()
++    room.guest()
++    vm.say(lend.MONITORS, 0, 200, 0, b"")
++    until(lambda: vm.ended and not room.guests)
++
++
++def test_a_second_virt_menu_gets_the_monitors_size():
++    vnc = Vnc()
++    ended = []
++    source = lend.FromVnc(vnc.connect, (1920, 1080), lambda: ended.append(1))
++    vnc.update(vnc.rect(0, 0, 8, 40, -308, b"\1\0\0\0" + bytes(16)))
++    until(lambda: struct.pack(">BxHHBxI4HI", 251, 1920, 1080, 1, 0, 0, 0, 1920, 1080, 0) in vnc.said)
++    before = source.state(0)
++    vnc.update(vnc.rect(1, 0, 16, 9, -308, b"\1\0\0\0" + bytes(16)))
++    until(lambda: source.size == (16, 9))
++    assert before[1:3] == (8, 40)
++    source.close()
++    source.close()
++    assert ended == [1]
++
++
++def test_the_clock_is_in_the_report(room):
++    vm, vnc = room.helper(), Vnc()
++    loan = room.guest().lend(0, lambda: lend.FromVnc(vnc.connect), lambda _why: None, "Monitor 1 of a shows b")
++    until(lambda: loan.pictures)
++    vm.say(lend.CLOCK, 0, 25000)
++    until(lambda: loan.times.steps["press"][0])
++    text = lend.Times.report()
++    assert "Monitor 1 of a shows b" in text and "8 x 40" in text
++    assert "Drawing alone, in the VM that has the monitor (VM's clock): middle 1.5 ms" in text and "picture changed there (VM's clock): middle 25.0 ms" in text
++
++
++def test_the_helpers_own_time_is_read_behind_the_names():
++    class M:
++        map = bytearray(ADAPTER + 128)
++
++        @staticmethod
++        def copy_us():
++            return 2000
++    source = lend.FromHelper.__new__(lend.FromHelper)
++    source.memory = M
++    M.map[ADAPTER:ADAPTER + 20] = b"Card\0M=Dell\0T=4100\0\0"
++    assert source.times() == {"copy": 0.002, "fetch": 0.0041}
++    M.map[ADAPTER:ADAPTER + 20] = b"Card".ljust(20, b"\0")
++    assert source.times() == {"copy": 0.002}
+diff -ruN a/virtmenu/app.py b/virtmenu/app.py
+--- a/virtmenu/app.py	2026-12-26 06:38:47.664113863 +0000
++++ b/virtmenu/app.py	2026-12-26 06:38:47.705256326 +0000
+@@ -29,6 +29,7 @@
+ from .here_pages import HerePages  # noqa: E402
+ from .gpu_pages import GpuPages  # noqa: E402
+ from .in_vm_pages import InVmPages  # noqa: E402
++from .lend_pages import LendPages  # noqa: E402
+ from .host_pages import HostPages  # noqa: E402
+ from .later import LaterPages  # noqa: E402
+ from .look import Look  # noqa: E402
+@@ -95,7 +96,7 @@
+     return full or now - left > 1
+ 
+ 
+-class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, MeshPages, Here, HerePages, Screens):
++class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+     def __init__(self):
+@@ -324,6 +325,7 @@
+         for desk in self.desks.values():
+             desk.drop_main()
+             desk.shut_door()
++        self.stop_lending()                     # first the VMs' monitors, which may show what the next line ends
+         self.stop_in_vm()
+         self.stop_mesh()
+         self.copying.close()
+diff -ruN a/virtmenu/core.py b/virtmenu/core.py
+--- a/virtmenu/core.py	2026-12-26 06:38:47.662062343 +0000
++++ b/virtmenu/core.py	2026-12-26 06:38:47.702314304 +0000
+@@ -113,6 +113,7 @@
+                 next_here=True,                  # whether this computer is a stop on that way, see here.py
+                 next_wheel_here=False,           # whether the wheel's click counts on this computer's desktop, too, see WheelHere there
+                 mesh=[],                         # the MeshCentral servers, see mesh_pages.py
++                lend_ok={},                      # by uuid: what the person agreed to show on this VM's monitors, see lend_pages.py
+                 in_vms={})                       # the VMs that may show a Virt Menu of their own, by uuid: the code and whether it opens by itself, see in_vm.py
+ 
+ 
+diff -ruN a/virtmenu/debug.py b/virtmenu/debug.py
+--- a/virtmenu/debug.py	2026-12-26 06:38:47.661276062 +0000
++++ b/virtmenu/debug.py	2026-12-26 06:38:47.696793498 +0000
+@@ -213,7 +213,7 @@
+ 
+ def user_report(extra=""):
+     """The parts that need no password."""
+-    from . import gpu, share
++    from . import gpu, lend, share
+     cards = "\n".join(
+         f"{d.addr} group {d.group} driver {d.driver} integrated {d.integrated} boot {d.boot_vga} monitors {d.displays}  {d.name}"
+         for d in gpu.gpus(gpu.scan()))
+@@ -231,6 +231,7 @@
+                                                              tail(os.path.join(FOLDER, "share.log"), 150)])),
+            section("Your groups", sh("id")),
+            section("Picture in this window", extra or "(not open)"),
++           section("Monitors taken from VMs: how long each step took", part(lend.Times.report)),
+            section("Program log", tail(LOG, 800)),
+            section("Log of Virt Menu on a VM's monitors", tail(os.path.join(FOLDER, "virtmenu-in-vm.log"), 300)),
+            section("Crashes", tail(os.path.join(FOLDER, "crash.log"), 100))]
+diff -ruN a/virtmenu/in_vm.py b/virtmenu/in_vm.py
+--- a/virtmenu/in_vm.py	2026-12-26 06:38:47.661230662 +0000
++++ b/virtmenu/in_vm.py	2026-12-26 06:38:47.695435158 +0000
+@@ -275,9 +275,9 @@
+     end what was begun there, such as the installation of a VM. Several browser windows of the VM show the same screen, on as many monitors as one likes."""
+     SIZE = "1600x900"           # until the browser has said how large its window is
+ 
+-    def __init__(self, uuid, look=None, door=None):
+-        """look: the desktop's style, for the second window. door: a function that gives the VNC port of a VM's main screen, see FarDoor."""
+-        self.uuid, self.look, self.door = uuid, look or {}, door
++    def __init__(self, uuid, look=None, door=None, place=None):
++        """place: the name of its folder, when it is not the only one of this VM. look: the desktop's style, for the second window. door: a function that gives the VNC port of a VM's main screen, see FarDoor."""
++        self.uuid, self.look, self.door, self.place = uuid, look or {}, door, place or uuid
+         self.turn, self.server, self.program, self.line, self.at = threading.Lock(), None, None, None, ""
+ 
+     def runs(self):
+@@ -301,7 +301,7 @@
+     def _start(self):
+         if not there():
+             raise RuntimeError(f"{SERVER} is not installed")
+-        home = folder(self.uuid)
++        home = folder(self.place)
+         self.at, key = os.path.join(home, "screen"), os.path.join(home, "key")
+         for old in (self.at, key):
+             if os.path.lexists(old):
+diff -ruN a/virtmenu/in_vm_pages.py b/virtmenu/in_vm_pages.py
+--- a/virtmenu/in_vm_pages.py	2026-12-26 06:38:47.662736765 +0000
++++ b/virtmenu/in_vm_pages.py	2026-12-26 06:38:47.703825983 +0000
+@@ -96,7 +96,7 @@
+     def page_invm(self, uri, uuid):
+         """The switch for one VM, how to open the window there, and what to know about it. The same for every VM."""
+         v = self.vm(uri, uuid)
+-        p = Page(TITLE, "A second Virt Menu window, on the monitors that are plugged into the VM's graphics card. You can start and switch VMs from there, too.")
++        p = Page(TITLE, "What the monitors that are plugged into this VM's graphics card show: another VM or Virt Menu on a whole monitor, or Virt Menu in a window of the VM.")
+         if uri != gpu.URI:
+             p.add_row(label("This works only for VMs on this computer."))
+             return p
+@@ -105,6 +105,9 @@
+             return p
+         name, mine = v["name"], self.cfg["in_vms"].get(uuid)
+         address = share.address_in(self.hosts[uri].dom(uuid).XMLDesc(0 if v["state"] != "shut off" else 2))
++        self.lend_part(p, uuid, name, address)
++        p.heading("Virt Menu in a window of the VM")
++        p.add_row(label("A second Virt Menu, which you can move and close there like any other window. You can start and switch VMs from it."))
+         here = lambda: self.go(f"invm|{uri}|{uuid}")
+         if not mine:
+             p.add_row(label("It is off."))
+@@ -138,7 +141,7 @@
+                 host = address.rpartition(".")[0] + ".1"
+                 by_hand = p.add_row(label(f"Without the icon, open this in the VM's browser:\n{in_vm.address(host)}\nand type the code {mine['code']}"))
+                 by_hand.set_selectable(True)
+-        p.heading("What it does")
++        p.heading("What the window does")
+         p.add_row(label(warning(name), "caution"))
+         p.add_row(label("•  It is a Virt Menu of its own. What you open or switch there doesn't change the window here, and the other way round.\n"
+                         "•  It is there while Virt Menu is open on this computer.\n"
+diff -ruN a/virtmenu/jobs.py b/virtmenu/jobs.py
+--- a/virtmenu/jobs.py	2026-12-26 06:38:47.661658962 +0000
++++ b/virtmenu/jobs.py	2026-12-26 06:38:47.699543463 +0000
+@@ -22,7 +22,7 @@
+     "picture": ("show the picture of the VM's graphics card in this window (Direct GPU Access)", "picture|{at}", "This page sets up the picture of the VM's card in this window.", True),
+     "share": ("use this computer's mouse and keyboard on the VM's own monitor, or the pointer does not go there", "share|{at}",
+               "This page sets up the mouse and keyboard for the VM. Open the grid from there to say where its screen stands.", True),
+-    "in-vm": ("show Virt Menu itself on the monitors of this VM, to control the VMs from there", "invm|{at}", "Here you let the VM show a Virt Menu of its own. Read the warning first.", True),
++    "in-vm": ("show another VM or Virt Menu itself on a monitor that is plugged into this running VM, or give such a monitor back", "invm|{at}", "Here you choose what this VM's monitors show. Read the warning first.", True),
+     "inside": ("run Virt Menu or other VMs inside this VM", "inside|{at}", "This page prepares the VM for running VMs of its own, and says what it still lacks.", True),
+     "cards": ("give the VM a graphics card or other real hardware inside this computer, or take it away", "gpu|{at}", "Here you choose the real hardware that the VM gets.", True),
+     "usb": ("give the VM a USB device that is plugged into this computer, such as a webcam or headset, or take it away", "screen|{at}",
+diff -ruN a/virtmenu/lend.py b/virtmenu/lend.py
+--- a/virtmenu/lend.py	1970-01-01 00:00:00.000000000 +0000
++++ b/virtmenu/lend.py	2026-12-26 06:38:47.698086821 +0000
+@@ -0,0 +1,559 @@
++"""A running VM lends one of its own monitors: it shows another VM's screen there, or Virt Menu, while it keeps running underneath.
++
++A monitor that is plugged into a VM's passed-through graphics card can only be drawn on by that VM. So Virt Menu, which is in charge, sends the picture into
++the VM, and a part of the helper there (helper/show.c) covers the monitor with it. The mouse and the keys that arrive on that monitor come back here and go on
++to the VM that is shown. Nothing inside the lending VM is closed or moved, so giving the monitor back only takes the cover away.
++
++    Lender      answers the VMs' helpers on the private network
++    Guest       one VM whose helper is there, and its monitors
++    Loan        one monitor that is lent: a thread that sends what is new
++    FromHelper  a picture that comes from another VM's helper, the shortest way there is
++    FromVnc     a picture that comes from any VNC server: QEMU's for a simulated screen, or the hidden screen of a second Virt Menu
++
++A VM is not trusted. It can only call from its own address, which libvirt fixes, everything it says is checked, and its keys only go where a loan leads.
++"""
++import collections
++import ctypes
++import socket
++import struct
++import threading
++import time
++
++from .card_vnc import BUTTONS, LINUX, ROWS, STEPS, Source, same
++from .debug import log
++from .picture_memory import ADAPTER, BUTTON, CURSOR_PIXELS, KEY, MOVE_TO, WHEEL
++from .scancodes import SCANCODES
++
++PORT = 47800                                    # helper/show.h: 47800 + a VM's number belongs to its picture, and no VM has the number 0
++HELLO = b"VMSHOW1\0"
++TAKE, ROWS_ARE, NOW, POINTER, GIVE, BEAT = 1, 2, 3, 4, 5, 6                 # to the VM
++MONITORS, SHOWN, INPUT, LEFT, CLOCK = 1, 2, 3, 4, 5                         # from the VM
++MOST = 8                                        # monitors of one VM
++PLACE = struct.Struct("<4iI108s")
++SILENT = 5                                      # seconds without a sign that a picture was shown, after which the VM counts as hanging
++
++Monitor = collections.namedtuple("Monitor", "x y width height main name")
++
++
++class Times:
++    """How long each step takes while a monitor is lent, for the Debug report.
++
++    This computer and the VMs each have a clock of their own, and those differ. So every step is one that begins and ends on the same clock: a way
++    from here to a VM is timed there and back. Only the newest times are kept, so this costs next to nothing."""
++    STEPS = {"copy": "The shown VM's helper copies its picture (VM's clock)",
++             "fetch": "From that helper to Virt Menu, and its answer (VM's clock)",
++             "send": "Virt Menu finds what changed and sends it (this computer's clock)",
++             "small": "From Virt Menu having a picture until it is drawn, and the answer, when less than half of it changed (this computer's clock)",
++             "large": "From Virt Menu having a picture until it is drawn, and the answer, when half of it or more changed (this computer's clock)",
++             "draw": "Drawing alone, in the VM that has the monitor (VM's clock)",
++             "press": "From a key or button pressed at that monitor until the picture changed there (VM's clock)"}
++    recent = collections.deque(maxlen=12)       # the newest ones of all monitors, for the report
++
++    def __init__(self, title):
++        self.title, self.began, self.steps, self.size = title, time.strftime("%F %T"), {k: [0, collections.deque(maxlen=600)] for k in self.STEPS}, None
++        self.recent.append(self)
++
++    def add(self, step, seconds):
++        s = self.steps[step]
++        s[0] += 1
++        s[1].append(seconds)
++
++    def text(self):
++        """Middle, slow and slowest of each step, in milliseconds."""
++        out = [f"{self.title}, since {self.began}, " + ("{} x {}".format(*self.size) if self.size else "no picture yet")]
++        for key, name in self.STEPS.items():
++            count, times = self.steps[key][0], sorted(1000 * t for t in list(self.steps[key][1]))
++            if times:
++                out.append(f"  {name}: middle {times[len(times) // 2]:.1f} ms, 95 of 100 within {times[int((len(times) - 1) * 0.95)]:.1f}, longest {times[-1]:.1f} ({count} times)")
++        return "\n".join(out)
++
++    @classmethod
++    def report(cls):
++        return "\n".join(t.text() for t in list(cls.recent)) + "\nWhat the graphics card and the monitor themselves need afterwards is not in these times." if cls.recent else "No monitor was taken from a VM since the program started."
++
++
++# ---- where a picture can come from. All of them have the same methods, and one thread uses each ----
++
++class FromHelper:
++    """A screen of a VM as its helper sends it. The connection is shared with Direct Access, so both can show it at the same time."""
++
++    def __init__(self, path, size, end, screen=None):
++        """path, size, end: see card_vnc.Source. screen: its number from 0. None: the VM's main one, whichever that is."""
++        self.source, self.screen, self.memory, self.index = Source(path, size, end), screen, None, 0
++
++    def state(self, now):
++        """(number of the picture, width, height, address of its pixels), or None while there is none."""
++        self.source.follow(now)
++        found = self.source.picture() if self.screen is None else (self.screen, self.source.screens().get(self.screen))
++        s = found and found[1] and found[1].state()
++        if not s or not s[3] or not s[4]:
++            return None
++        self.index, m = found
++        self.memory = m
++        return s[4], s[1], s[2], m.base + m.frame(s[1], s[2], s[5])
++
++    def pointer(self):
++        """((number of the shape, visible, x, y, the shape's middle x and y, width, height), a function that gets its pixels). An odd number: just being written."""
++        m = self.memory
++        c = m.cursor()
++        return c, lambda: m.map[CURSOR_PIXELS:CURSOR_PIXELS + c[6] * c[7] * 4]
++
++    def times(self):
++        """What the helper itself measured last: {step: seconds}. The way through shared memory has no answer to time."""
++        m, out = self.memory, {"copy": self.memory.copy_us() / 1e6}
++        rest = m.map[ADAPTER:ADAPTER + 128].split(b"\0")[2:3]
++        if rest and rest[0][:2] == b"T=" and rest[0][2:].isdigit() and int(rest[0][2:]):
++            out["fetch"] = int(rest[0][2:]) / 1e6
++        return out
++
++    def send(self, kind, a, b, c):
++        if kind & 0xffff == MOVE_TO:
++            c = self.index + 1                  # positions count on the screen that is shown
++        self.source.main.send(kind, a, b, c)
++
++    def screens(self):
++        """(how many there are, which one is shown: None for the main one)."""
++        return self.source.main.monitors()[0], self.screen
++
++    def close(self):
++        self.source.close()
++
++
++class FromVnc:
++    """The picture of a VNC server without a password, on this computer. Receives in a thread of its own."""
++
++    def __init__(self, connect, size=None, after=None):
++        """connect: returns the connected socket. size: what the screen shall be, if its server can change it. after: called once this is closed."""
++        self.want, self.after = size, after
++        self.s, self.count, self.size, self.pixels, self.shape, self.at = connect(), 0, (0, 0), None, (0, b"", 0, 0, 0, 0), (0, 0)
++        self.held, self.sending, self.extended, self.over, self.fresh = 0, threading.Lock(), False, False, True
++        try:
++            self.s.settimeout(5)
++            self._hello()
++            self.s.settimeout(None)
++        except BaseException:
++            self.close()
++            raise
++        threading.Thread(target=self._listen, daemon=True, name="lend vnc").start()
++
++    def _read(self, n):
++        data = bytearray(n)
++        self._into(memoryview(data))
++        return bytes(data)
++
++    def _into(self, view):
++        at = 0
++        while at < len(view):
++            n = self.s.recv_into(view[at:])
++            if not n:
++                raise OSError("the VNC server closed")
++            at += n
++
++    def _hello(self):
++        self._read(12)
++        self.s.sendall(b"RFB 003.008\n")
++        ways = self._read(self._read(1)[0])
++        if 1 not in ways:
++            raise OSError("the VNC server wants a password")
++        self.s.sendall(b"\1")
++        if self._read(4) != bytes(4):
++            raise OSError("the VNC server refused")
++        self.s.sendall(b"\1")                   # others may watch as well
++        w, h, _format, n = struct.unpack(">HH16sI", self._read(24))
++        self._read(min(n, 4096))
++        self._resize(w, h)
++        # Blue, green, red and an unused byte, as in the VM's memory. Raw pixels, because they never leave this computer on the way here
++        self.s.sendall(struct.pack(">B3x4B3H3B3x", 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0) + struct.pack(">BxH5i", 2, 5, 0, -308, -223, -258, -314))
++        self._ask(False)
++
++    def _resize(self, w, h):
++        if not (0 < w <= 16384 and 0 < h <= 16384):
++            raise OSError("impossible size")
++        self.pixels, self.size = (ctypes.c_char * (w * h * 4))(), (w, h)
++        self.view = memoryview(self.pixels).cast("B")
++
++    def _ask(self, more):
++        with self.sending:
++            self.s.sendall(struct.pack(">BB4H", 3, int(more), 0, 0, *self.size))
++
++    def _listen(self):
++        try:
++            while True:
++                kind = self._read(1)[0]
++                if kind == 0:
++                    self._update()
++                elif kind == 1:                 # colours of a palette, which nobody asked for
++                    self._read(struct.unpack(">3xH", self._read(5))[0] * 6)
++                elif kind == 3:                 # copied text
++                    self._read(struct.unpack(">3xI", self._read(7))[0] & 0xffffff)
++                elif kind != 2:
++                    raise OSError(f"unknown message {kind}")
++        except (OSError, struct.error, ValueError) as e:
++            log.info("Lending: VNC ended: %s", e)
++            self.over = True
++
++    def _update(self):
++        whole = True                            # ask only for what changes from now on
++        for _ in range(struct.unpack(">xH", self._read(3))[0]):
++            x, y, w, h, kind = struct.unpack(">4Hi", self._read(12))
++            if kind == -223:
++                self._resize(w, h)
++                whole = False
++            elif kind == -308:                  # the same from a server that can also change its size, with its list of screens. x: why, y: whether it failed
++                self._read(self._read(4)[0] * 16)
++                if y == 0 and (w, h) != self.size:
++                    self._resize(w, h)
++                    whole = False
++                if self.want and self.want != self.size:
++                    with self.sending:
++                        self.s.sendall(struct.pack(">BxHHBxI4HI", 251, *self.want, 1, 0, 0, 0, *self.want, 0))
++                self.want = None                # asked once. If it can't, the VM's helper makes the picture fit
++            elif kind == -258:
++                self.extended = True            # keys by their place on the keyboard, not by their letter
++            elif kind == -314:                  # the pointer, its colours already multiplied by how solid they are
++                encoding = struct.unpack(">i", self._read(4))[0]
++                data = self._read(w * h * 4)
++                if encoding == 0 and w <= 128 and h <= 128:
++                    self.shape = self.shape[0] + 2, self._plain(data), x, y, w, h
++            elif kind == 0:
++                line = self.size[0] * 4
++                if x + w > self.size[0] or y + h > self.size[1]:
++                    raise OSError("a piece outside the picture")
++                if w * 4 == line:
++                    self._into(self.view[y * line:(y + h) * line])
++                else:
++                    for row in range(y, y + h):
++                        self._into(self.view[row * line + x * 4:row * line + (x + w) * 4])
++            else:
++                raise OSError(f"unknown encoding {kind}")
++        self.count += 1
++        self._ask(whole)
++
++    @staticmethod
++    def _plain(data):
++        """Red, green, blue, solid as VNC has them, to what the helper draws: blue, green, red, solid, and the colours not multiplied."""
++        out = bytearray(len(data))
++        for i in range(0, len(data), 4):
++            r, g, b, a = data[i:i + 4]
++            if a:
++                out[i:i + 4] = bytes((min(b * 255 // a, 255), min(g * 255 // a, 255), min(r * 255 // a, 255), a))
++        return bytes(out)
++
++    def state(self, _now):
++        if self.over:
++            raise OSError("What it showed is off now, or its screen was closed.")
++        # The other thread replaces the pixels when the size changes. Those that are read now must stay until the next call, or this program would crash
++        self.reading = pixels = self.pixels
++        w, h = self.size
++        return (self.count, w, h, ctypes.addressof(pixels)) if self.count and len(pixels) == w * h * 4 else None
++
++    def pointer(self):
++        number, data, hx, hy, w, h = self.shape
++        return (number, bool(data), *self.at, hx, hy, w, h), lambda: data
++
++    def send(self, kind, a, b, c):
++        """The helper's kind of input, as VNC has it."""
++        what, code = kind & 0xffff, kind >> 16
++        data = b""
++        if what == MOVE_TO:
++            self.at = max(0, min(a, self.size[0] - 1)), max(0, min(b, self.size[1] - 1))
++            data = self._mouse(self.held)
++        elif what == BUTTON:
++            for bit in (bit for bit, number in BUTTONS.items() if number == a and bit < 8):
++                self.held = self.held | 1 << bit if b else self.held & ~(1 << bit)
++            data = self._mouse(self.held)
++        elif what == WHEEL:
++            for bit, (up, right) in STEPS.items():
++                turns = a // up if up and a * up > 0 else b // right if right and b * right > 0 else 0
++                data += (self._mouse(self.held | 1 << bit) + self._mouse(self.held)) * min(turns, 10)
++        elif what == KEY and self.extended and code:
++            scan, extended = SCANCODES.get(code, (code, 0))
++            data = struct.pack(">BBHII", 255, 0, int(bool(b)), 0, scan | extended << 7)
++        if data:
++            with self.sending:
++                self.s.sendall(data)
++
++    def screens(self):
++        return 0, None
++
++    def times(self):
++        return {}                               # a VNC server does not tell
++
++    def _mouse(self, buttons):
++        return struct.pack(">BB2H", 5, buttons, *self.at)
++
++    def close(self):
++        try:
++            self.s.shutdown(socket.SHUT_RDWR)
++        except OSError:
++            pass
++        self.s.close()
++        after, self.after = self.after, None
++        if after:
++            after()
++
++
++# ---- the way to the VM that lends ----
++
++class Loan:
++    """One monitor that shows something else."""
++
++    def __init__(self, guest, monitor, source, ended, title=""):
++        """title: what is shown where, for the report. source: a function that makes the picture's source. It can take seconds, so it runs in this loan's thread. ended(why): called once, from that thread.
++        why is "" when the monitor was given back on purpose, here or in the VM."""
++        self.guest, self.monitor, self.ended = guest, monitor, ended
++        self.on, self.why, self.source, self.flying = True, "", None, 0
++        self.pictures, self.times = 0, Times(title or f"Monitor {monitor + 1} of the VM at {guest.address}")
++        self.sent_at, self.over = collections.deque(), threading.Event()
++        threading.Thread(target=self._run, args=(source,), daemon=True, name="lend").start()
++
++    def stop(self, why=""):
++        self.why, self.on = self.why or why, False
++
++    def screens(self):
++        """(how many screens the shown VM has to choose from, which one is chosen). (0, None) when there is no choice."""
++        return self.source.screens() if isinstance(self.source, FromHelper) else (0, None)
++
++    def pick(self, screen):
++        """Show another screen of the same VM. None: the main one."""
++        if isinstance(self.source, FromHelper):
++            self.source.screen = screen
++
++    def shown(self, n, drawing):
++        """The VM reports that the oldest pictures under way are on the monitor now. drawing: how many microseconds that part took."""
++        now = time.monotonic()
++        for _ in range(min(n, len(self.sent_at))):
++            at, large = self.sent_at.popleft()
++            self.times.add("large" if large else "small", now - at)
++            self.pictures += 1
++        self.times.add("draw", drawing / 1e6)
++        self.flying = len(self.sent_at)
++
++    def input(self, kind, a, b, c):
++        if self.source and self.on:
++            if kind & 0xffff == KEY:            # Windows names keys by their PC scan code, Linux by its own number. A VM of either kind needs both
++                code = kind >> 16 or LINUX.get(a | (c & 1) << 7, 0)
++                if not code:
++                    return
++                a, c = SCANCODES.get(code, (code, 0))
++                kind = KEY | code << 16
++            try:
++                self.source.send(kind, a, b, c)
++            except OSError:
++                pass                            # the picture has just ended, which the other thread notices
++
++    def _run(self, source):
++        try:
++            self.source = source()
++            self._send()
++        except Exception as e:                  # whatever happened, the monitor goes back to its VM
++            log.info("Lending: monitor %d of VM %s ends: %s", self.monitor + 1, self.guest.address, e, exc_info=not isinstance(e, OSError))
++            self.why = self.why or str(e)
++        self.on = False
++        log.info("Lending ended. %s", self.times.text())
++        self.guest.loans.pop(self.monitor, None) if self.guest.loans.get(self.monitor) is self else None
++        self.guest.say(GIVE, self.monitor)
++        if self.source:
++            self.source.close()
++        self.over.set()
++        self.ended(self.why)
++
++    def _send(self):
++        """Send what is new, for as long as the loan lasts. At most two pictures are under way: more would only wait in line and arrive late."""
++        size, seen, pointer, copy, picked = None, None, None, None, ()
++        while self.on:
++            now, idle = time.monotonic(), True
++            state = self.source.state(now)
++            if state and self.source.screens()[1:] != picked:       # another screen counts its pictures from anew
++                picked, seen = self.source.screens()[1:], None
++            if state and state[1:3] != size:
++                size = self.times.size = w, h = state[1:3]
++                copy, seen = (ctypes.c_char * (w * h * 4))(), None
++                self.guest.say(TAKE, self.monitor, w, h)
++                pointer = None
++            if state and state[0] != seen and self.flying < 2:
++                seen, idle = state[0], False
++                rows = self._rows(state, copy, pointer is None)
++                if rows:
++                    done = time.monotonic()
++                    for step, seconds in {"send": done - now, **self.source.times()}.items():
++                        self.times.add(step, seconds)
++                    self.sent_at.append((now, rows * 2 >= h))
++                    self.flying = len(self.sent_at)
++                    self.guest.say(NOW, self.monitor)
++            if size:
++                c, pixels = self.source.pointer()
++                if not c[0] & 1 and c != pointer:
++                    shape = pixels() if pointer is None or c[0] != pointer[0] else b""
++                    if len(shape) not in (0, c[6] * c[7] * 4):
++                        shape = b""
++                    self.guest.say(POINTER, self.monitor, 0, 0, struct.pack("<2I2i4I", *c) + shape)
++                    pointer, idle = c, False
++            if self.flying and now - self.sent_at[0][0] > SILENT:
++                raise OSError("The VM does not show the pictures any more. It may hang.")
++            if idle:
++                time.sleep(0.002)
++
++    def _rows(self, state, copy, every):
++        """Send the rows that differ from what the VM has, and return how many those were. Neighbouring ones go together."""
++        _n, w, h, base = state
++        line, mine, y, sent = w * 4, ctypes.addressof(copy), 0, 0
++        view = memoryview(copy).cast("B")
++        while y < h:
++            first = y
++            while y < h:
++                n = min(ROWS, h - y)
++                if not every and not same(mine + y * line, base + y * line, n * line):
++                    break
++                y += n
++            if y > first:
++                ctypes.memmove(mine + first * line, base + first * line, (y - first) * line)
++                self.guest.say(ROWS_ARE, self.monitor, first, y - first, view[first * line:y * line])
++                sent += y - first
++            y += min(ROWS, h - y)
++        return sent
++
++
++class Guest:
++    """A VM whose helper can lend monitors."""
++
++    def __init__(self, s, address, changed):
++        self.s, self.address, self.changed, self.monitors, self.loans, self.turn = s, address, changed, [], {}, threading.Lock()
++
++    def say(self, kind, monitor, a=0, b=0, data=b""):
++        """Raises OSError when the VM is gone, except in give-backs, which have no use then."""
++        try:
++            with self.turn:
++                self.s.sendall(struct.pack("<4I", kind | monitor << 8, a, b, len(data)))
++                if len(data):
++                    self.s.sendall(data)
++        except OSError:
++            if kind not in (GIVE, BEAT):
++                raise
++
++    def lend(self, monitor, source, ended, title=""):
++        """Cover this monitor, from 0, with a picture. What it showed for another loan ends."""
++        old = self.loans.pop(monitor, None)
++        if old:
++            old.stop()
++        loan = self.loans[monitor] = Loan(self, monitor, source, ended, title)
++        return loan
++
++    def run(self):
++        """Take what the VM says, until the connection ends."""
++        while True:
++            kind, a, b, size = struct.unpack("<4I", self._read(16))
++            kind, monitor = kind & 255, kind >> 8
++            loan = self.loans.get(monitor)
++            if kind == MONITORS and a <= MOST and size == a * PLACE.size:
++                data, before = self._read(size), [m.name for m in self.monitors]
++                self.monitors = [Monitor(x, y, w, h, bool(main), "".join(c for c in name.split(b"\0")[0].decode("utf-8", "replace") if c.isprintable()))
++                                 for x, y, w, h, main, name in PLACE.iter_unpack(data)]
++                if before and [m.name for m in self.monitors] != before:
++                    # One was plugged in or out, so the same number can mean another monitor now. Another resolution alone changes no names
++                    for loan in list(self.loans.values()):
++                        loan.stop("The VM has other monitors now.")
++                self.changed()
++            elif kind == SHOWN and not size:
++                if loan:
++                    loan.shown(a, b)
++            elif kind == CLOCK and not size:
++                if loan:
++                    loan.times.add("press", a / 1e6)
++            elif kind == INPUT and size == 16:
++                event = struct.unpack("<Iiii", self._read(16))
++                if loan and event[0] & 0xffff in (MOVE_TO, BUTTON, WHEEL, KEY):
++                    loan.input(*event)
++            elif kind == LEFT and not size:
++                if loan:
++                    loan.stop()
++            else:
++                raise ValueError(f"unexpected message {kind} of {size} bytes")
++
++    def _read(self, n):
++        data = bytearray()
++        while len(data) < n:
++            more = self.s.recv(n - len(data))
++            if not more:
++                raise OSError("the helper closed")
++            data += more
++        return bytes(data)
++
++
++class Lender:
++    """Answers the helpers. They call, because only the VM knows when somebody is signed in and its monitors can be used."""
++
++    def __init__(self, host, changed=lambda: None, port=PORT):
++        """host: this computer's address on the private network. changed: called from any thread when a VM comes, goes or has other monitors."""
++        self.host, self.port, self.changed, self.guests, self.closed, self.door = host, port, changed, {}, False, None
++        threading.Thread(target=self._wait, daemon=True, name="lend door").start()
++        threading.Thread(target=self._beats, daemon=True, name="lend beats").start()
++
++    def _wait(self):
++        """The address exists once the first VM with the private network runs."""
++        said = ""
++        while not self.closed:
++            try:
++                with socket.create_server((self.host, self.port), backlog=8) as self.door:
++                    while not self.closed:
++                        s, peer = self.door.accept()
++                        threading.Thread(target=self._meet, args=(s, peer[0]), daemon=True, name="lend in").start()
++            except OSError as e:
++                if not self.closed and str(e) != said:
++                    said = str(e)
++                    log.info("Lending monitors: %s", e)
++                time.sleep(1)
++
++    def _meet(self, s, address):
++        g = Guest(s, address, self.changed)
++        try:
++            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
++            s.settimeout(5)
++            if g._read(8) != HELLO:
++                raise ValueError("not the helper")
++            s.settimeout(None)
++            # Only sending gives up: a VM that hangs must not hold a thread of this program for ever
++            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", SILENT, 0))
++            old = self.guests.get(address)
++            self.guests[address] = g
++            if old:
++                old.s.shutdown(socket.SHUT_RDWR)
++            log.info("Lending monitors: the VM at %s is ready", address)
++            g.say(BEAT, 0)
++            g.run()
++        except (OSError, ValueError, struct.error) as e:
++            log.info("Lending monitors: the VM at %s has gone: %s", address, e)
++        finally:
++            if self.guests.get(address) is g:
++                del self.guests[address]
++            for loan in list(g.loans.values()):
++                loan.stop("The VM's helper has gone.")
++            s.close()
++            self.changed()
++
++    def _beats(self):
++        """The VMs hear from here all the time. When that stops, they take their monitors back by themselves."""
++        while not self.closed:
++            for g in list(self.guests.values()):
++                if g.turn.acquire(blocking=False):      # a picture that is being sent just now is a sign of life, too
++                    g.turn.release()
++                    g.say(BEAT, 0)
++            time.sleep(0.4)
++
++    def close(self):
++        """Every monitor goes back to its VM."""
++        self.closed = True
++        for g in list(self.guests.values()):
++            for loan in list(g.loans.values()):
++                loan.stop()
++            try:
++                g.s.shutdown(socket.SHUT_RDWR)
++            except OSError:
++                pass
++        if self.door:
++            try:
++                self.door.shutdown(socket.SHUT_RDWR)
++            except OSError:
++                pass
++            self.door.close()
+diff -ruN a/virtmenu/lend_pages.py b/virtmenu/lend_pages.py
+--- a/virtmenu/lend_pages.py	1970-01-01 00:00:00.000000000 +0000
++++ b/virtmenu/lend_pages.py	2026-12-26 06:38:47.700905054 +0000
+@@ -0,0 +1,180 @@
++"""Take a monitor from a running VM and show something else on it: that part of the page "On this VM's monitors". How it works is in lend.py.
++
++Nothing happens until the person presses Show for a monitor. What is shown passes through the VM that the monitor belongs to, which is said plainly before
++the first time. Then it is the person's choice."""
++import os
++
++from gi.repository import GLib, Gtk
++
++from . import gpu, in_vm, lend
++from .core import libvirt
++from .debug import log
++from .names import ADD_HELPER
++from .ui import button, label, row
++
++HELPER = "2.7.0"                                # the first helper that can lend monitors
++MENU = "menu"                                   # stands for Virt Menu in the list of what can be shown. VMs stand there by their uuid
++
++
++def named(number, m):
++    """How the page calls a monitor. number: from 1, counted from left to right."""
++    return f"Monitor {number}:  {m.width} x {m.height}" + (f",  {m.name}" if m.name else "") + (",  the main one" if m.main else "")
++
++
++def through(lender, shown):
++    """What the person should know before another VM's screen goes to a monitor of this VM."""
++    return (f"The picture of {shown} then goes into {lender}, and the mouse and keys come back from there. A harmful program in {lender} could see what is on that monitor, "
++            f"and click and type in {shown}.\n\nScroll Lock on that monitor, or Give back here, ends it.")
++
++
++class LendPages:
++    """The person's side of lend.py, in the first window only."""
++    lender = None                               # lend.Lender, once somebody has opened the page. Before that nothing listens
++    lent = {}                                   # (uuid of the VM, monitor from 0): (what is shown, lend.Loan)
++
++    def start_lending(self):
++        """Begin to listen for the helpers. They call within a second."""
++        if not self.lender:
++            self.lent = {}
++            self.lender = lend.Lender(gpu.LINK_WAYS[gpu.link_way()] + "1")
++            GLib.timeout_add_seconds(1, self.watch_lending)
++
++    def stop_lending(self):
++        """This window closes, and every VM gets its monitors back. If it ends in any other way, the VMs notice and take them back themselves."""
++        if self.lender:
++            loans, lender = [loan for _what, loan in self.lent.values()], self.lender
++            self.lender = None
++            lender.close()
++            for loan in loans:                  # a second Virt Menu may still have something to write down
++                loan.over.wait(6)
++
++    def watch_lending(self):
++        """A VM that was turned off has no picture any more. Its last one would otherwise stay on the monitor for ever."""
++        for what, loan in list(self.lent.values()):
++            v = what != MENU and self.vm(gpu.URI, what)
++            if v and v["state"] not in ("running", "paused"):
++                loan.stop(f"{v['name']} is off.")
++        return bool(self.lender)
++
++    def lend_part(self, p, uuid, name, address):
++        """Add the monitors of this VM to its page. address: on the private network, or ""."""
++        self.start_lending()
++        p.heading("Take a whole monitor")
++        p.add_row(label(f"Show another VM or Virt Menu on one of {name}'s monitors, in full screen. {name} keeps running underneath, and nothing in it is closed."))
++        state = p.add_row(label(""))
++        box = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14))
++        drawn = [None]
++
++        def look():
++            """Follow the VM: its monitors, and what is on them."""
++            g, v = self.lender and self.lender.guests.get(address), self.vm(gpu.URI, uuid)
++            monitors = list(g.monitors) if g else []
++            others = [(o["uuid"], o["name"]) for o in self.data[gpu.URI]["vms"] if o["uuid"] != uuid and o["state"] == "running"]
++            now = monitors, others, {n: (what, loan.screens()) for (u, n), (what, loan) in self.lent.items() if u == uuid}
++            text = ("" if monitors else f"{name} is off. Its monitors appear here when it runs." if not v or v["state"] != "running" else
++                    f"Waiting for the helper in {name}. It needs version {HELPER} or newer, which {ADD_HELPER} brings. In Linux, somebody has to be signed in, too.")
++            if state.get_text() != text:
++                state.set_text(text)
++            state.set_visible(bool(text))
++            if now != drawn[0]:
++                drawn[0] = now
++                for w in box.get_children():
++                    w.destroy()
++                for n, m in enumerate(monitors):
++                    self.lend_row(box, uuid, name, n, m, others)
++                box.show_all()
++            return True
++        look()
++        self.every(0.5, look)
++
++    def lend_row(self, box, uuid, name, n, m, others):
++        """One monitor: what it is, what it shows, and the button."""
++        box.pack_start(label(named(n + 1, m)), False, False, 0)
++        what, loan = self.lent.get((uuid, n), (None, None))
++        if loan:
++            shown = "Virt Menu" if what == MENU else (self.vm(gpu.URI, what) or {}).get("name", "a VM")
++            line = [label(f"✓  It shows {shown}."), button("Give back", loan.stop, "suggested-action")]
++            count, at = loan.screens()
++            if count > 1:                       # only for a VM that has several
++                pick = Gtk.ComboBoxText()
++                pick.append("", "Its main screen")
++                for i in range(count):
++                    pick.append(str(i), f"Its screen {i + 1}")
++                pick.set_active_id("" if at is None else str(at))
++                pick.connect("changed", lambda c: loan.pick(int(c.get_active_id()) if c.get_active_id() else None))
++                line.insert(1, pick)
++            box.pack_start(row(*line), False, False, 0)
++            return
++        choice = Gtk.ComboBoxText()
++        choice.append(MENU, "Virt Menu")
++        for u, other in others:
++            choice.append(u, other)
++        choice.set_active(1 if others else 0)
++        box.pack_start(row(choice, button("Show", lambda: self.lend_now(uuid, name, n, m, choice.get_active_id()))), False, False, 0)
++
++    def lend_now(self, uuid, name, n, m, what):
++        """Show it on this monitor. The warning comes once for each VM that lends, and once more for Virt Menu, which is a bigger step."""
++        v = what != MENU and self.vm(gpu.URI, what)
++        if what != MENU and not v:
++            return
++        shown, fine = v["name"] if v else "Virt Menu", self.cfg["lend_ok"].get(uuid, [])
++        kind = "vm" if v else MENU
++        if kind not in fine:
++            from .in_vm_pages import warning
++            text = through(name, shown) if v else warning(name) + "\n\nScroll Lock on that monitor, or Give back here, ends it."
++            if not self.ask(f"Show {shown} on a monitor of {name}?", text, "Show it", danger=True):
++                return
++            self.cfg["lend_ok"][uuid] = [*fine, kind]
++            self.save()
++        try:
++            source = self.menu_source(uuid, n, m) if not v else self.vm_source(what)
++        except (OSError, RuntimeError, libvirt.libvirtError) as e:
++            self.message(f"{shown} can't be shown there.", str(e), Gtk.MessageType.INFO)
++            return
++        guest = self.lender.guests.get(self.in_vm_address(uuid))
++        if not guest:
++            self.say(f"The helper in {name} does not answer now")
++            return
++        key = uuid, n
++
++        def ended(why):                         # comes from the loan's own thread
++            def tell():
++                if self.lent.get(key, (None, None))[1] is loan:
++                    del self.lent[key]
++                self.say(f"Monitor {n + 1} is {name}'s own again" + (f": {why}" if why else ""))
++                return False
++            GLib.idle_add(tell)
++        loan = guest.lend(n, source, ended, f"Monitor {n + 1} of {name} shows {shown}")
++        self.lent[key] = what, loan
++        log.info("Lending: monitor %d of %s shows %s", n + 1, name, shown)
++        self.say(f"Monitor {n + 1} of {name} shows {shown}")
++
++    def vm_source(self, uuid):
++        """A function that opens the picture of a running VM: its card's, straight from its helper, or else its simulated screen over VNC."""
++        host = self.hosts[gpu.URI]
++        if self.sends_main(gpu.URI, uuid):
++            plan = self.gpu_plans()[uuid]
++            path, window = gpu.P(gpu.frame_path(plan)), plan["window"]
++            if os.path.basename(path) in host.dom(uuid).XMLDesc(0):         # not when Direct Access was set up after the VM started
++                return lambda: lend.FromHelper(path, window["mib"] << 20, gpu.link_end(window))
++        index = next((g[1] for g in host.graphics(uuid) if g[0] == "vnc"), None)
++        if index is None:
++            raise RuntimeError("Only Direct Access and VNC can go to another VM's monitor, and this VM has neither now. Turn on its VNC screen under Turn on or off, set up, or set up Direct Access.")
++        dom = host.dom(uuid)
++
++        def connect():
++            import socket
++            return socket.socket(fileno=dom.openGraphicsFD(index, 1))
++        return lambda: lend.FromVnc(connect)
++
++    def menu_source(self, uuid, n, m):
++        """A function that starts a Virt Menu of its own for this monitor, in the monitor's size. It ends when the monitor is given back."""
++        if not in_vm.there():
++            raise RuntimeError(f"This computer still needs a program for it. In a terminal: sudo apt install {in_vm.PACKAGE}")
++        session = in_vm.Session(uuid, self.rooms.look(), self.door_for_second, place=f"{uuid}-{n + 1}")
++        return lambda: lend.FromVnc(session.open, (m.width, m.height), session.close)
++
++    def in_vm_address(self, uuid):
++        """The VM's address on the private network, or ""."""
++        from . import share
++        return share.address_in(self.hosts[gpu.URI].dom(uuid).XMLDesc(0))

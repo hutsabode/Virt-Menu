@@ -1,0 +1,265 @@
+diff --git a/tests/test_identify.py b/tests/test_identify.py
+index 87b0e6a..dd6117c 100644
+--- a/tests/test_identify.py
++++ b/tests/test_identify.py
+@@ -194,3 +194,22 @@ def test_clicks_go_through_a_label():
+     assert not x.create_resource_object("window", lab.get_window().get_xid()).shape_get_rectangles(2).rectangles      # 2: the area for input
+     lab.destroy()
+     w.destroy()
++
++
++def test_a_label_can_stand_in_the_upper_left_corner():
++    """The note of Next VM stands there, below what the bar of full screen takes. The labels of Identify stay in the middle of their screens."""
++    gi = pytest.importorskip("gi")
++    gi.require_version("Gtk", "3.0")
++    from gi.repository import Gtk
++    if not Gtk.init_check([])[0]:
++        pytest.skip("needs a display")
++    from virtmenu import identify
++    w = Gtk.Window()
++    for corner in (None, 50):
++        lab = identify.Label(w, "vm", ["1 of 4"], lambda: (100, 200, 800, 600), corner)
++        went = []
++        lab.move = lambda *at, went=went: went.append(at)
++        assert lab.follow()
++        assert went == [(round(100 + (800 - lab.size[0]) / 2), round(200 + (600 - lab.size[1]) / 2)) if corner is None else (112, 262)]
++        lab.destroy()
++    w.destroy()
+diff --git a/virtmenu/flip.py b/virtmenu/flip.py
+index 3d87323..cf1cdfa 100644
+--- a/virtmenu/flip.py
++++ b/virtmenu/flip.py
+@@ -11,7 +11,7 @@ import time
+ import gi
+ 
+ gi.require_version("Gtk", "3.0")
+-from gi.repository import GLib, Gtk  # noqa: E402
++from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+ 
+ from . import displays, share_options  # noqa: E402
+ from .debug import log  # noqa: E402
+@@ -90,6 +90,9 @@ class Flip:
+     def next_key(self, ev):
+         """A key went down: whether it was ours. One that stays down counts once, or the VMs would race past."""
+         if not is_key(self.cfg, ev.hardware_keycode, ev.state):
++            if ev.hardware_keycode == key_of(self.cfg)["code"] + X_KEYCODES or ev.keyval in (Gdk.KEY_Pause, Gdk.KEY_Break):
++                # Keyboards differ in what they send for Pause. Without this line, nobody could tell a key that never came from one that came differently.
++                log.info("Not taken as the key for the next VM: %s, key %d, modifiers %#x", Gdk.keyval_name(ev.keyval), ev.hardware_keycode - X_KEYCODES, ev.state)
+             return False
+         w = self.get_focus()
+         if w is not None and not self.typing_in_vm() and (isinstance(w, (Gtk.Editable, Gtk.TextView)) or w.get_ancestor(KeyField)):
+diff --git a/virtmenu/here.py b/virtmenu/here.py
+index b032fc1..a6eafa2 100644
+--- a/virtmenu/here.py
++++ b/virtmenu/here.py
+@@ -11,6 +11,7 @@ it. GNOME takes a shortcut of its own for that, which calls this window over D-B
+ The wheel is not taken on the desktop: there it belongs to the programs."""
+ import os
+ import socket
++import time
+ 
+ import gi
+ 
+@@ -136,6 +137,8 @@ class Here:
+ 
+     def in_front(self):
+         """Whether the keys come to Virt Menu now: to one of its windows, or to FreeRDP inside of it."""
++        if time.monotonic() - self.leaving < 1:
++            return False                        # on its way out, see to_desktop()
+         if any(w.is_active() for w in Gtk.Window.list_toplevels()):
+             return True
+         pane = self.visible_view().pane if self.showing_screen() else None
+@@ -164,6 +167,7 @@ class Here:
+         return True
+ 
+     look_failed = closed = False
++    leaving = -10.0                             # when the window last began to get out of the way
+ 
+     def stops(self):
+         """Every stop on the way of Next VM, in its order: [(page that shows its screen, name, whether it is on)]. The VMs come first, as in the lists, then
+@@ -179,16 +183,17 @@ class Here:
+     def to_desktop(self):
+         """This computer's turn. The window goes out of the way with everything that belongs to it, and stays in full screen if it was."""
+         log.info("Next is this computer")
+-        area = self.get_display().get_monitor_at_window(self.get_window()).get_geometry()
++        area = self.get_display().get_monitor_at_window(self.get_window()).get_workarea()     # without the desktop's own bars
+         if self.full:
+             self.full.away()                    # the bar is a window of its own, and would stay
+         self.iconify()
++        # The desktop needs a moment to take the keyboard away from here. The shortcuts do not wait for that, or a quick second press would be lost.
++        self.leaving = time.monotonic()
+         self.look_front()
+-        GLib.timeout_add(LOOK // 2, lambda: self.look_front() and False)     # the desktop needs a moment to take the keyboard away from here
+         ways = [k for k, other in self.wanted_shortcuts() if not other] if self.shortcuts.media else []
+         way = f"{flip.ways(self.cfg)}: next VM" if ways and same(ways[0], accelerator(flip.key_of(self.cfg))) else f"{flip.FIXED}: next VM" if ways else "Virt Menu is in the dock"
+         self.unlabel()
+-        self.labels = [identify.Label(self, computer(), ["This computer", way], lambda: (area.x, area.y, area.width, area.height))]
++        self.labels = [identify.Label(self, computer(), ["This computer", way], lambda: (area.x, area.y, area.width, area.height), 0)]     # in the corner, as on the VMs
+         self.labels_clock = GLib.timeout_add(2500, self.desktop_label_over)
+ 
+     def desktop_label_over(self):
+@@ -201,8 +206,18 @@ class Here:
+         if self.in_front():                     # it came to the front in the same moment
+             self.next_vm("the desktop's shortcut")
+         else:
++            self.time_the_way(time.monotonic())
+             self.next_vm("the desktop's shortcut", HERE)
+ 
++    def time_the_way(self, began):
++        """Write into the log how long it takes until the window is back with the keyboard. That depends on the desktop and the VM's display, so only
++        the log of the computer itself can tell why it is slow there."""
++        def came(_w, _what):
++            if self.is_active():
++                self.disconnect(there)
++                log.info("Back from the desktop after %.2f seconds", time.monotonic() - began)
++        there = self.connect("notify::is-active", came)
++
+     def close_overview(self):
+         """Close GNOME's overview, if it is open. Other desktops have nobody by this name, and then nothing happens: the answer is not waited for, so that
+         a desktop that is slow or missing cannot hold up the window."""
+@@ -221,6 +236,7 @@ class Here:
+         While GNOME shows its overview (the Super key, or the pointer in the top left corner), it leaves every window where it is, so the overview is
+         closed first. That takes a moment, so this looks again a little later. tries: how often it still may, so that a desktop that refuses is not
+         asked for ever."""
++        self.leaving = -10.0
+         self.close_overview()
+         gdk = self.get_window()
+         self.deiconify()
+diff --git a/virtmenu/identify.py b/virtmenu/identify.py
+index 42759f8..07144ba 100644
+--- a/virtmenu/identify.py
++++ b/virtmenu/identify.py
+@@ -84,11 +84,13 @@ class Label(Gtk.Window):
+     It is almost transparent, so that the VM's screen stays visible behind it. That screen can be light or dark, so the letters are white with a
+     dark outline, which can be read on both. GTK's own labels cannot have an outline, so the text is drawn here."""
+     MARGIN, GROUND, SOLID = 14, 0.12, 0.85      # pixels around the text, and how solid the ground is: normally, and on a desktop that has no transparency
++    AWAY = 12                                   # pixels between a label in the corner and the edges
+ 
+-    def __init__(self, app, vm, lines, place):
+-        """vm: its name, which comes first. lines: see screen_lines(). place: a function that gives (x, y, width, height) of the screen that it belongs to, on the monitor, or None when that is gone."""
++    def __init__(self, app, vm, lines, place, corner=None):
++        """vm: its name, which comes first. lines: see screen_lines(). place: a function that gives (x, y, width, height) of the screen that it belongs to, on the monitor, or None when that is gone.
++        corner: None for the middle of it. A number for its upper left corner, where that many pixels at the top belong to something else."""
+         super().__init__(type=Gtk.WindowType.POPUP, transient_for=app, accept_focus=False, can_focus=False, app_paintable=True)
+-        self.place = place
++        self.place, self.corner = place, corner
+         visual = self.get_screen().get_rgba_visual()
+         self.clear = bool(visual and self.get_screen().is_composited())
+         if self.clear:
+@@ -119,7 +121,7 @@ class Label(Gtk.Window):
+         if bold:
+             font.set_weight(Pango.Weight.BOLD)
+         layout.set_font_description(font)
+-        layout.set_alignment(Pango.Alignment.CENTER)
++        layout.set_alignment(Pango.Alignment.CENTER if self.corner is None else Pango.Alignment.LEFT)
+         return layout
+ 
+     def _draw(self, _w, cr):
+@@ -132,7 +134,7 @@ class Label(Gtk.Window):
+         y = self.MARGIN
+         for layout in self.text:
+             w, h = layout.get_pixel_size()
+-            cr.move_to((self.size[0] - w) / 2, y)
++            cr.move_to((self.size[0] - w) / 2 if self.corner is None else self.MARGIN, y)
+             PangoCairo.layout_path(cr, layout)
+             cr.set_source_rgba(0, 0, 0, 0.9)
+             cr.set_line_width(3)
+@@ -143,12 +145,15 @@ class Label(Gtk.Window):
+         return True
+ 
+     def follow(self):
+-        """Stay in the middle of the screen, also when the window moves or goes to full screen. False when the screen is not there any more."""
++        """Stay in the middle of the screen, or in its corner, also when the window moves or goes to full screen. False when the screen is not there any more."""
+         at = self.place()
+         if not at:
+             return False
+         self.resize(*self.size)
+-        self.move(round(at[0] + (at[2] - self.size[0]) / 2), round(at[1] + (at[3] - self.size[1]) / 2))
++        if self.corner is None:
++            self.move(round(at[0] + (at[2] - self.size[0]) / 2), round(at[1] + (at[3] - self.size[1]) / 2))
++        else:
++            self.move(round(at[0] + self.AWAY), round(at[1] + self.corner + self.AWAY))
+         return True
+ 
+ 
+@@ -189,17 +194,17 @@ class Identify:
+         self.labels_until = time.monotonic() + SECONDS
+         self.labels_clock = GLib.timeout_add(100, self._labels_tick, view, pane)
+ 
+-    def show_note(self, view, lines):
+-        """A label with something else to say about this display, in the middle of it and for as long as the others."""
++    def show_note(self, view, lines, corner=None):
++        """A label with something else to say about this display, for as long as the others. corner: where it stands, see Label."""
+         self.unlabel()
+         if view.pane:
+-            self._label(view, lines, lambda: on_monitor(view.pane) if view.pane else None)
++            self._label(view, lines, lambda: on_monitor(view.pane) if view.pane else None, corner)
+             self.labels_until = time.monotonic() + SECONDS
+             self.labels_clock = GLib.timeout_add(100, self._labels_tick, view, view.pane)
+ 
+-    def _label(self, view, lines, place):
++    def _label(self, view, lines, place, corner=None):
+         if view.get_mapped() and place():
+-            self.labels = [*self.labels, Label(self, view.title, lines, place)]
++            self.labels = [*self.labels, Label(self, view.title, lines, place, corner)]
+ 
+     def _labels_tick(self, view, pane):
+         """Keep the labels on their screens, and take them away when the time is over or something else shows."""
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 6344aff..2522598 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -1089,9 +1089,22 @@ class Screens:
+                 GLib.timeout_add_seconds(wait, lambda: self.mend_black(view) and False)
+         self.redraw_soon()
+ 
+-    flipped = -10.0                             # when next_vm() was last asked for
++    flipped = -10.0                             # when next_vm() was last done
+ 
+     def next_vm(self, asked="the button", at=None):
++        """Go to the next stop, once for each press, see next_stop().
++
++        With RDP, the window, the bar and flip.RdpWatch can each see the same press of the key, one after the other. What one of them saw can wait
++        until the VM shows, and that can take longer than the press. So the time counts from when this is done. It once counted from the beginning,
++        and then a slow VM made two of one press: with two stops, the key seemed to do nothing."""
++        if time.monotonic() - self.flipped < 0.3:
++            return
++        try:
++            self.next_stop(asked, at)
++        finally:
++            self.flipped = time.monotonic()
++
++    def next_stop(self, asked, at):
+         """Put the next running VM on the screen, in the order of the lists and from the last one to the first again. Full screen stays full screen, and
+         the window stays a window. asked: what the person used, for the log.
+         at: where the way goes on from, when that is not the screen that shows. This computer is one of the stops, too, see here.py.
+@@ -1099,11 +1112,6 @@ class Screens:
+         Not every running VM has a display that can open by itself: SPICE and VNC may be off, or Remote Desktop waits for a password. Such a VM
+         has only a page to show. In full screen there is no room for a page, and in the window a click with the wheel leads on only from a screen. So
+         it is passed over and named."""
+-        now = time.monotonic()
+-        # With RDP, both the window and the bar can see the same press of the key, see FullScreenTab.f11(). It must not count twice.
+-        if now - self.flipped < 0.3:
+-            return
+-        self.flipped = now
+         old, here = self.full.view if self.full else self.visible_view(), self.current
+         old = old if isinstance(old, ScreenView) else None      # in the window, a page can be open. The way then starts from the VM that it is about
+         at, back = at or self.stop_of(old.node if old else here), at == HERE
+@@ -1145,14 +1153,15 @@ class Screens:
+         if view is None or view is old and not back:
+             if view:
+                 self.dress_full(view)
+-            self.show_note(old, ["No other VM to show"] + (skipped or ["Only VMs that are running take part"]))
++            self.show_note(old, ["No other VM to show"] + (skipped or ["Only VMs that are running take part"]), self.full.height)
+             return
+         self.full.follow(view)                  # the same bar, so that Next VM stays under the pointer
+         self.dress_full(view)
+         on = [page for page, _name, on in stops if on]
+         lines = [f"{on.index(self.stop_of(view.node)) + 1} of {len(on)}", f"{flip.ways(self.cfg)}: next VM", "F11: back to the window", *skipped]
++        # In the upper left corner, where it covers the least of the VM. The bar comes out at the top at the same time, so the note stands below it.
+         # Its display may only now be opening, and needs a moment before a label can lie on it.
+-        GLib.timeout_add(400, lambda: self.full and self.full.view is view and self.show_note(view, lines) and False)
++        GLib.timeout_add(400, lambda: self.full and self.full.view is view and self.show_note(view, lines, self.full.height) and False)
+ 
+     def mend_black(self, view):
+         """A SPICE screen can stay black after it changed its size, but for the places where something moves. Compare it with what QEMU

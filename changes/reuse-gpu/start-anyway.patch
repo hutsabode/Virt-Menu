@@ -1,0 +1,641 @@
+diff --git a/README.md b/README.md
+index 4e667bd..e11c3a0 100644
+--- a/README.md
++++ b/README.md
+@@ -261,6 +261,9 @@ back through the bridge, everything is put back as it was.
+ - **One card for several VMs:** any VM can get a card that other VMs have. Under each card you see whose it is. All of them keep it, and one of them can run at a time. When you
+   start one while another is running, Virt Menu offers to shut that one down first. A card reaches all of its VMs in the same way, reserved from the start or handed over, so
+   a change there counts for all of them, and the page names them.
++  Or press *Start without the card this time*: the VM then shows its virtual screen for this one start, and its setup stays.
++- **A VM that is running**, for example during an installation, can be set up as well. It gets the card the next time it starts: shut it down and press *Run*.
++- **A card that counts as taken although nothing runs:** Virt Menu says what holds it, such as a process that was left behind, and offers to free it.
+ - **The check only warns.** What probably goes wrong is red, for example when Ubuntu would have no picture left. *Do it anyway* does it, and the warning says how to get back.
+   Only what Linux itself can't do stays impossible, such as giving away the disk that Ubuntu runs from.
+ - **Choose hardware** lets you pick any device: cards, USB controllers, network, drives, sound.
+diff --git a/tests/test_card_held.py b/tests/test_card_held.py
+new file mode 100644
+index 0000000..b8c2099
+--- /dev/null
++++ b/tests/test_card_held.py
+@@ -0,0 +1,142 @@
++"""A card that counts as taken although no VM runs with it, and a start without the card."""
++import json
++import os
++import subprocess
++import sys
++import time
++import types
++import xml.etree.ElementTree as ET
++
++import pytest
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from test_gpu import DOM, UUID, UUID2, Conn, fire, k  # noqa: E402, F401
++
++from virtmenu import core, gpu  # noqa: E402
++
++CARD, SOUND, OTHER = "0000:04:00.0", "0000:04:00.1", "0000:01:00.0"
++TAKEN = f"Requested operation is not valid: PCI device {CARD} is in use by driver QEMU, domain %s"
++PAUSE = time.sleep                              # the simulated kernel turns the real one off
++BUSY = "internal error: qemu unexpectedly closed the monitor: vfio 0000:04:00.0: failed to open /dev/vfio/15: Device or resource busy"
++
++
++@pytest.fixture
++def pc(k):  # noqa: F811
++    """Built-in graphics for Ubuntu, and a card for VMs that nothing reserved, so that Ubuntu's driver has it."""
++    k.add("0000:14:00.0", "1002:164e", 0x0300, 22, "amdgpu", True, "Raphael", display="DP-1")
++    k.add(CARD, "1002:73bf", 0x0300, 15, "amdgpu", False, "Radeon")
++    k.add(SOUND, "1002:ab28", 0x0403, 16, "snd_hda_intel")
++    k.put("sys/class/iommu/dmar0/x", "")
++    return k
++
++
++def vm_xml(*addrs, more=""):
++    own = "".join(f"<hostdev type='pci'><source>{ET.tostring(ET.Element('address', gpu._addr_attrs(a)), encoding='unicode')}</source></hostdev>" for a in addrs)
++    return f"<domain><name>new</name><uuid>{UUID}</uuid><memory>1</memory><devices>{own}{more}</devices></domain>"
++
++
++def host(running, xml=None, uri="qemu:///system"):
++    """A Host with these running VMs {uuid: name}. made: what createXML() got."""
++    h = core.Host(uri)
++    h.made = []
++    vms = [types.SimpleNamespace(UUIDString=lambda u=u: u, name=lambda n=n: n) for u, n in running.items()]
++    h.open = lambda: types.SimpleNamespace(listAllDomains=lambda *_: vms, createXML=lambda x, _f: h.made.append(ET.fromstring(x)))
++    h.xml = lambda _u: ET.fromstring(xml or vm_xml(CARD, SOUND))
++    return h
++
++
++@pytest.fixture
++def processes(monkeypatch):
++    """The QEMU processes, a list that a test fills."""
++    out = []
++    monkeypatch.setattr(gpu, "qemu_processes", lambda: out)
++    return out
++
++
++def test_a_vm_that_really_runs_is_not_called_a_leftover(pc, processes):
++    assert host({UUID2: "old"}).held(TAKEN % "old", UUID) is None
++    assert host({}).held("some other error", UUID) is None
++    assert host({}, uri="qemu+ssh://x/system").held(TAKEN % "old", UUID) is None        # nothing is known about the cards over there
++
++
++@pytest.mark.parametrize("named, running", [("old", {}), ("new", {}), ("old", {"9": "third"})])
++def test_a_note_of_libvirt_about_a_vm_that_is_off(pc, processes, named, running):
++    e = host(running).held(TAKEN % named, UUID)
++    assert isinstance(e, core.CardHeld) and e.addrs == [CARD, SOUND] and e.pids == [] and f"a note that {named} is using it" in str(e) and "Radeon" in str(e)
++
++
++def test_a_lost_process_is_named(pc, processes):
++    processes += [(41, UUID2, "old", {CARD}), (42, "9", "runs", {CARD}), (43, "8", "elsewhere", {OTHER})]
++    e = host({"9": "runs"}).held(BUSY, UUID)
++    assert e.pids == [41] and "old (process 41)" in str(e) and "Unsaved work in it is lost" in str(e)
++    processes.clear()
++    assert "could not find" in str(host({}).held(BUSY, UUID))
++
++
++def test_begin_passes_it_on(pc, processes):
++    def start():
++        raise core.libvirt.libvirtError("x")
++    h = host({})
++    h.held = lambda e, uuid: core.CardHeld("words", [CARD]) if uuid else None
++    with pytest.raises(core.CardHeld, match="words"):
++        h.begin(start, UUID)
++    with pytest.raises(core.libvirt.libvirtError):
++        h.begin(start)
++
++
++@pytest.fixture
++def stray(tmp_path):
++    """A process that looks like QEMU with the card."""
++    p = subprocess.Popen(["qemu-system-x86_64", "-c", "sleep 60; :", "-name", "guest=old,debug-threads=on", "-uuid", UUID2, "-device",
++                          '{"driver":"vfio-pci","host":"0000:04:00.0","id":"hostdev0"}', "-device", "vfio-pci,host=01:00.0"], executable="/bin/sh")
++    PAUSE(0.2)
++    yield p
++    p.kill()
++    p.wait()
++
++
++def test_processes_are_read_and_only_the_right_ones_are_ended(pc, stray, monkeypatch):
++    assert (stray.pid, UUID2, "old", {CARD, OTHER}) in gpu.qemu_processes()
++    bystander = subprocess.Popen(["sleep", "60"])
++    pc.units.add("libvirtd.service")
++    monkeypatch.setattr(gpu.time, "sleep", lambda _s: (PAUSE(0.02), stray.poll()))      # the parent has to notice the end
++    gpu.let_go([CARD], [stray.pid, bystander.pid])
++    assert stray.poll() is not None and bystander.poll() is None
++    bystander.kill()
++    bystander.wait()
++    assert ("systemctl", "restart", "libvirtd.service") in pc.calls and ("systemctl", "restart", "virtqemud.service") not in pc.calls
++    with pytest.raises(gpu.GpuError):
++        gpu.let_go(["../x"])
++
++
++def test_starting_once_without_the_card():
++    h = host({}, vm_xml(CARD, SOUND, OTHER, more="<video><model type='none'/></video>"))
++    h.start_once(UUID, 0, [CARD])
++    d = h.made[0].find("devices")
++    assert [gpu._hostdev_addr(x) for x in d.findall("hostdev")] == [OTHER]        # the sound goes with its card, another card stays
++    assert [v.find("model").get("type") for v in d.findall("video")] == ["vga"] and d.find("graphics").get("listen") == "127.0.0.1"
++    assert h.made[0].findtext("memory") == "1"
++    h = host({}, vm_xml(CARD, more="<video><model type='virtio'/></video><graphics type='spice'/>"))
++    h.start_once(UUID, 2048, [CARD])
++    d = h.made[0].find("devices")
++    assert d.find("video/model").get("type") == "virtio" and len(d.findall("graphics")) == 1 and h.made[0].findtext("memory") == "2048"
++
++
++@pytest.mark.parametrize("mode", ["boot", "switch"])
++def test_a_start_without_the_card_leaves_it_alone(pc, mode):
++    """Also when another VM is using it: this start has nothing to do with the card."""
++    gpu.apply(dict(uuid=UUID, vm="win11", mode=mode, devices=[CARD]), Conn())
++    before = pc.drivers()
++    gpu.hook(["win11", "prepare", "begin", "-"], DOM)
++    assert pc.drivers() == before and not os.path.exists(gpu.state_path(UUID))
++
++
++def test_a_card_that_fell_back_to_ubuntu_needs_no_restart(pc, monkeypatch):
++    pc.put(gpu.PLANS[1:], json.dumps({UUID: dict(uuid=UUID, vm="win11", mode="boot", devices=[CARD, SOUND])}))
++    busy = {7: "gnome-shell"}
++    monkeypatch.setattr(gpu, "holders", lambda nodes: busy)
++    with pytest.raises(gpu.GpuError, match="Restart this computer first"):
++        fire("prepare", "begin")
++    busy.clear()
++    fire("prepare", "begin")
++    assert pc.drivers()[CARD] == pc.drivers()[SOUND] == "vfio-pci"
+diff --git a/tests/test_gpu.py b/tests/test_gpu.py
+index 7e424cd..4621a90 100644
+--- a/tests/test_gpu.py
++++ b/tests/test_gpu.py
+@@ -279,6 +279,10 @@ def test_undo_still_works_when_vm_was_deleted_or_libvirt_is_down(k):
+ 
+ 
+ def fire(op, sub, xml=DOM):
++    """What libvirt does when a VM starts or ends. The definition has the hardware of the setup in it, as after apply()."""
++    own = gpu.load_plans().get(ET.fromstring(xml).findtext("uuid"))
++    if own and "<hostdev" not in xml:
++        xml = gpu.change_domain(xml, own)[0]
+     gpu.hook(["win11", op, sub, "-"], xml)
+ 
+ 
+@@ -350,7 +354,8 @@ def test_vm_without_a_plan_is_ignored(k):
+     assert k.drivers()["0000:01:00.0"] == "nvidia"
+ 
+ 
+-def test_boot_plan_before_restart_explains_itself(k):
++def test_boot_plan_before_restart_explains_itself(k, monkeypatch):
++    monkeypatch.setattr(gpu, "holders", lambda nodes: {7: "gnome-shell"})        # a card that nothing uses is simply taken
+     intel(k)
+     nvidia(k)
+     gpu.apply(plan(["0000:01:00.0"], "boot"), Conn())
+@@ -358,15 +363,20 @@ def test_boot_plan_before_restart_explains_itself(k):
+         fire("prepare", "begin")
+ 
+ 
+-def test_same_gpu_cannot_be_taken_twice(k):
++def test_same_gpu_cannot_be_taken_twice(k, monkeypatch):
+     nvidia(k, boot=True)
+     gpu.apply(plan(["0000:01:00.0"]), Conn())
+     fire("prepare", "begin")
+     plans = gpu.load_plans()
+     plans[UUID2] = {**plans[UUID], "uuid": UUID2}
+     k.put(gpu.PLANS[1:], json.dumps(plans))
+-    with pytest.raises(gpu.GpuError, match="Another running VM"):
++    monkeypatch.setattr(gpu, "qemu_processes", lambda: [(7, UUID, "win11", set())])
++    with pytest.raises(gpu.GpuError, match="Another running VM is using this hardware: win11"):
+         fire("prepare", "begin", DOM.replace(UUID, UUID2))
++    # The same note without its VM is left over from a crash. The card goes back to Ubuntu and then to the VM that starts.
++    monkeypatch.setattr(gpu, "qemu_processes", lambda: [])
++    fire("prepare", "begin", DOM.replace(UUID, UUID2))
++    assert not os.path.exists(gpu.state_path(UUID)) and os.path.exists(gpu.state_path(UUID2)) and k.drivers()["0000:01:00.0"] == "vfio-pci"
+ 
+ 
+ @pytest.mark.parametrize("bad", [
+@@ -732,7 +742,8 @@ def test_sound_part_is_reserved_without_a_restart(k):
+     assert k.drivers()["0000:01:00.1"] == "vfio-pci"
+ 
+ 
+-def test_card_that_ubuntu_uses_waits_for_the_restart(k):
++def test_card_that_ubuntu_uses_waits_for_the_restart(k, monkeypatch):
++    monkeypatch.setattr(gpu, "holders", lambda nodes: {7: "gnome-shell"})        # a card that nothing uses is simply taken
+     intel(k)
+     nvidia(k)
+     before = k.drivers()
+diff --git a/tests/test_reuse_card.py b/tests/test_reuse_card.py
+index 30878be..3732af8 100644
+--- a/tests/test_reuse_card.py
++++ b/tests/test_reuse_card.py
+@@ -131,3 +131,15 @@ def test_an_ordinary_setup_keeps_the_last_card_for_ubuntu(pc):
+     store(pc, given(UUID2, "both", "boot", "0000:14:00.0", SMALL))
+     gpu.apply(given(UUID, "win11", "boot", CARD), Conn())
+     assert " spare " not in gpu.current_text(gpu.UDEV_RULE)
++
++
++@pytest.mark.parametrize("mode", ["boot", "switch"])
++def test_a_running_vm_can_be_set_up_for_its_next_start(pc, mode, capsys):
++    """Hollis's case: Windows is being installed in one VM, and two others that are off have its card reserved from the start."""
++    store(pc, given(UUID2, "studio", "boot", CARD, SOUND), given(UUID3, "win11-2", "boot", SMALL, CARD, SOUND))
++    conn = Conn()
++    conn.dom.on = True
++    before = pc.drivers()
++    assert not gpu.apply(given(UUID, "win11", mode, CARD), conn)
++    assert conn.dom.xml.count("<hostdev") == 2 and pc.drivers() == before and len(gpu.load_plans()) == 3
++    assert gpu.NEXT_START in capsys.readouterr().out
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 3b3e89b..fa14963 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -444,13 +444,16 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+     again = False                               # start the program again, because a newer version is there
+     launched = {}                               # uuid -> until when a VM that was just launched counts as starting
+ 
++    leave_out = {}                              # uuid -> the PCI addresses that a VM starts without, for the next start only
++
+     def launch(self, uri, uuid, then=None):
+         """Start a VM. The menu and the lists say so at once, not when libvirt is done with it."""
+         name, h = self.vm(uri, uuid)["name"], self.hosts[uri]
+         if self.launched.get(uuid) == float("inf"):
+             self.say(f"{name} is starting already.")    # a second start would find the port and the memory taken, by the first one
+             return
+-        debug.log.info("Start %s, from %s", name, self.current)
++        without = self.leave_out.pop(uuid, ())
++        debug.log.info("Start %s, from %s%s", name, self.current, f", without {', '.join(without)}" if without else "")
+ 
+         def cancelled():
+             self.launched.pop(uuid, None)
+@@ -488,7 +491,7 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+             if keep == "other":
+                 self.cfg.setdefault("no_boot_text", []).append(uuid)        # asked once
+                 self.save()
+-            self.bg(lambda: (found and h.define(core.set_vnc(h.xml(uuid), found[1])), keep is True and h.keep_boot(h.dom(uuid)), h.start_smaller(uuid, less) if less else h.power(uuid, "start")), started, f"Starting {name}", failed)
++            self.bg(lambda: (found and h.define(core.set_vnc(h.xml(uuid), found[1])), keep is True and h.keep_boot(h.dom(uuid)), h.start_once(uuid, less, without) if less or without else h.power(uuid, "start")), started, f"Starting {name}", failed)
+         self.launched = {**self.launched, uuid: float("inf")}
+         self.take(uri, copy.deepcopy(self.data[uri]))
+ 
+@@ -505,6 +508,10 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+             self.launched.pop(uuid, None)
+             self.polling.discard(uri)
+             self.poll()
++            if isinstance(e, core.CardHeld):
++                if self.ask(f"{name} did not start. Free the card and try again?", str(e), "End it and start" if e.pids else "Free the card and start", danger=bool(e.pids)):
++                    self.root_steps("Freeing the card", [(["let-go", ",".join(e.addrs), *map(str, e.pids)], None)], lambda _out: self.launch(uri, uuid, then))
++                return
+             if gpu.RESTART_FIRST in str(e):     # nothing else helps, so the restart is offered right here
+                 self.offer_restart(f"{name} did not start. {e}")
+                 return
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index 4d10202..2e8a3e8 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -28,6 +28,14 @@ class HostError(Exception):
+     pass
+ 
+ 
++class CardHeld(HostError):
++    """A VM did not start because its hardware counts as taken, although no VM in the list has it. The window offers to free it.
++    addrs: the hardware. pids: QEMU processes that still have it, which would have to end."""
++    def __init__(self, text, addrs, pids=()):
++        super().__init__(text)
++        self.addrs, self.pids = sorted(addrs), list(pids)
++
++
+ def hook_says(error):
+     """What our own part of libvirt's start says, or "" for every other error. libvirt wraps it in the command line of the script and puts everything
+     in front that the script noted on the way, which has nothing to do with the problem."""
+@@ -386,13 +394,42 @@ class Host:
+         """Start a VM that is off. One that was saved comes back as it was, so its hardware is left alone."""
+         if not d.hasManagedSaveImage(0):
+             self.drop_empty_usb_drives(d)
+-        self.begin(d.create)
++        self.begin(d.create, d.UUIDString())
++
++    def held(self, error, uuid):
++        """Why the hardware of a VM counts as taken when no VM in the list runs with it: a CardHeld, or None for every other error.
+ 
+-    def begin(self, start):
++        Seen in libvirt's words: "PCI device … is in use by driver QEMU, domain X" while X is off, or while X is this very VM, and "Device or resource busy"
++        when a QEMU process has the card that libvirt knows nothing about."""
++        text = str(error)
++        m = re.search(r"PCI device (\S+) is in use by driver \w+, domain (.+)", text)
++        if not self.local or not (m or "vfio" in text and "busy" in text):
++            return None
++        on = {d.UUIDString(): d.name() for d in self.open().listAllDomains(libvirt.VIR_CONNECT_LIST_DOMAINS_ACTIVE)}
++        if m and m[2].strip() in [name for u, name in on.items() if u != uuid]:
++            return None                         # that VM really runs, and device_taken() names it
++        mine = {_hostdev_addr(h) for h in self.xml(uuid).findall("devices/hostdev")} - {None}
++        lost = [(pid, name) for pid, u, name, cards in gpu.qemu_processes() if cards & mine and u not in on]
++        found = gpu.scan()
++        what = " and ".join(found[a].name for a in sorted(mine) if a in found and found[a].is_gpu) or "This VM's hardware"
++        if lost:
++            who = " and ".join(f"{name or 'a VM without a name'} (process {pid})" for pid, name in lost)
++            return CardHeld(f"{what} is still held by {who}. It is not in the list of running VMs: it is left over from an earlier run, or another program started it. Freeing the card "
++                            "ends it at once, as if you pulled the plug. Unsaved work in it is lost.", mine, [pid for pid, _name in lost])
++        if m:
++            return CardHeld(f"{what} is free, but libvirt still has a note that {m[2].strip()} is using it. That VM does not run. Freeing the card starts libvirt's service again, "
++                            "so that it looks for itself. VMs that run keep running.", mine)
++        return CardHeld(f"{what} is held by something that Virt Menu could not find. Starting libvirt's service again can free it. VMs that run keep running. If that does not "
++                        "help, restart this computer.", mine)
++
++    def begin(self, start, uuid=""):
+         """Run a function that starts a VM, and put the errors that a person can do something about into plain words."""
+         try:
+             return start()
+         except libvirt.libvirtError as e:
++            if uuid and (held := self.held(e, uuid)):
++                log.info("libvirt said: %s", e)
++                raise held from e
+             words = (hook_says(e) or device_taken(e)) if self.local else ""     # the addresses of another computer say nothing about the cards in this one
+             if not words:
+                 raise
+@@ -415,15 +452,32 @@ class Host:
+             log.info("The console of %s cannot be kept: %s", d.name(), e)
+ 
+     def start_smaller(self, uuid, mib):
+-        """Start a VM with less memory. libvirt keeps the saved definition beside the one that runs, and goes back to it when the VM is off."""
++        """Start a VM with less memory."""
++        self.start_once(uuid, mib)
++
++    def start_once(self, uuid, mib=0, without=()):
++        """Start a VM differently for this one time. libvirt keeps the saved definition beside the one that runs, and goes back to it when the VM is off.
++        mib: this much memory. without: leave out the cards that have these PCI addresses, whole, because the sound part is of no use alone."""
+         root = self.xml(uuid)
+-        for tag in ("memory", "currentMemory"):
++        if without:
++            devs, slots = root.find("devices"), {a.rpartition(".")[0] for a in without}
++            for h in devs.findall("hostdev"):
++                if (_hostdev_addr(h) or "").rpartition(".")[0] in slots:
++                    devs.remove(h)
++            # Without its card the VM needs a virtual screen, or nobody could see it. VGA works with every system and without a driver.
++            if all(v.find("model") is None or v.find("model").get("type") == "none" for v in devs.findall("video")):
++                for v in devs.findall("video"):
++                    devs.remove(v)
++                ET.SubElement(ET.SubElement(devs, "video"), "model", type="vga")
++            if devs.find("graphics") is None:
++                ET.SubElement(devs, "graphics", type="vnc", port="-1", autoport="yes", listen="127.0.0.1")
++        for tag in ("memory", "currentMemory") if mib else ():
+             e = root.find(tag)
+             if e is None:
+                 e = ET.SubElement(root, tag)
+             e.set("unit", "MiB")
+             e.text = str(mib)
+-        self.begin(lambda: self.open().createXML(ET.tostring(root, encoding="unicode"), 0))
++        self.begin(lambda: self.open().createXML(ET.tostring(root, encoding="unicode"), 0), uuid)
+ 
+     def storage(self, uuid):
+         """The VM's virtual disks: [dict(path, size, full, kind, changed, keep)]. keep says why a disk must stay, '' when it can be deleted. Discs are not listed."""
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index 9d29274..5ecb092 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -1414,8 +1414,8 @@ def prepare(plan, conn):
+     Returns (plan, all plans, VM definition before, after, system files, devices)."""
+     plan = check_plan_input(plan)
+     dom = conn.lookupByUUIDString(plan["uuid"])
+-    if dom.isActive():
+-        raise GpuError(f"Shut down {dom.name()} first.")
++    # The VM may be running, for example while a system is being installed in it. libvirt keeps the definition for the next start apart from the one that runs,
++    # and only the first is changed here (see XMLDesc(3) below). The hardware reaches the VM when it starts the next time.
+     plan["vm"] = dom.name()
+     devs, plans = scan(), load_plans()
+     previous = plans.pop(plan["uuid"], None)
+@@ -1487,6 +1487,9 @@ def take_edits(edits, original, xml, files):
+     return xml, files
+ 
+ 
++NEXT_START = "Ready. The VM is running, so it gets the hardware the next time it starts. A restart from inside is not enough: shut it down, then press Run."
++
++
+ def apply(plan, conn, edits=None):
+     """Set up passthrough for one VM. Returns True when a restart is needed."""
+     plan, plans, original, xml, files, devs = prepare(plan, conn)
+@@ -1512,7 +1515,7 @@ def apply(plan, conn, edits=None):
+         # The new files count from the next start of the computer on. That is only worth a restart now if the IOMMU is still off, or if a device
+         # cannot be reserved while the computer runs. Often a card is reserved already, for another VM.
+         reboot = bool(iommu_state()[2]) or bool(reserve_now(plan["devices"]))
+-    log("Restart this computer to finish." if reboot else "Ready. Start the VM when you like.")
++    log("Restart this computer to finish." if reboot else NEXT_START if conn.lookupByUUIDString(plan["uuid"]).isActive() else "Ready. Start the VM when you like.")
+     return reboot
+ 
+ 
+@@ -1897,6 +1900,77 @@ def consoles(on):
+                 log(str(e))
+ 
+ 
++def qemu_processes():
++    """The QEMU processes on this computer: [(pid, uuid, name, the PCI devices it was started with)]. libvirt can lose sight of one, for example after a crash,
++    and a VM of another program, such as GNOME Boxes, is in a list of its own. Both hold their card all the same, and the process list shows them."""
++    out = []
++    for f in glob.glob("/proc/[0-9]*/cmdline"):
++        try:
++            with open(f, "rb") as fh:
++                args = fh.read().decode(errors="replace").split("\0")
++        except OSError:                         # it ended this moment
++            continue
++        if "qemu" not in os.path.basename(args[0]):
++            continue
++        after = {a: b for a, b in zip(args, args[1:]) if a in ("-uuid", "-name")}      # noqa: B905  the last one has nothing after it
++        name = re.sub(r"^guest=|,.*", "", after.get("-name", ""))
++        # libvirt writes {"driver":"vfio-pci","host":"0000:04:00.0",…}, people write vfio-pci,host=04:00.0
++        cards = {a if a.count(":") == 2 else "0000:" + a for arg in args if "vfio-pci" in arg
++                 for a in re.findall(r"host\"?[:=]\"?((?:[0-9a-f]{4}:)?[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])", arg)}
++        out.append((int(f.split("/")[2]), after.get("-uuid", ""), name, cards))
++    return out
++
++
++def wait_for_others(uuid, addrs):
++    """Before the hardware is taken for this VM: make sure that no other VM has it. One that is just shutting down gets time to give it back.
++
++    The note that a VM leaves in RUN_DIR says that it has the hardware. After a crash the note can stay, and then every start would be refused although nothing
++    runs. So a note without a QEMU process does not count: the hardware goes back to Ubuntu first, as it would have done at the end of that VM."""
++    for path in glob.glob(P(RUN_DIR + "/*.json")):
++        st = {}
++        for _ in range(60):                     # 30 seconds, because NVIDIA's driver takes a while to come back
++            try:
++                with open(path, encoding="utf-8") as f:
++                    st = json.load(f)
++            except FileNotFoundError:           # it has given everything back
++                st = {}
++            if not set(st.get("drivers", ())) & set(addrs) or st["uuid"] == uuid or any(u == st["uuid"] for _p, u, _n, _c in qemu_processes()):
++                break
++            time.sleep(0.5)
++        if not set(st.get("drivers", ())) & set(addrs) or st["uuid"] == uuid:
++            continue
++        if any(u == st["uuid"] for _p, u, _n, _c in qemu_processes()):
++            raise GpuError(f"Another running VM is using this hardware: {st['vm']}.")
++        log(f"{st['vm']} does not run any more, but it never gave its hardware back. That is done now.")
++        attach(st["uuid"])
++
++
++def let_go(addrs, pids=()):
++    """Free hardware that only counts as taken: end the QEMU processes that the person agreed to, and let libvirt look again which VMs run.
++    pids come from the window, so each one has to be a QEMU process with this hardware."""
++    if not addrs or not all(ADDR_RE.match(a) for a in addrs):
++        raise GpuError("The request is not valid.")
++    mine = {p: name for p, _u, name, cards in qemu_processes() if cards & set(addrs)}
++    for sig in (signal.SIGTERM, signal.SIGKILL):
++        for p in [p for p in pids if p in mine and os.path.exists(f"/proc/{p}")]:
++            log(f"Ending the QEMU process {p} ({mine[p] or 'without a name'}).")
++            try:
++                os.kill(p, sig)
++            except ProcessLookupError:
++                pass
++        for _ in range(20):
++            if not any(os.path.exists(f"/proc/{p}") for p in pids if p in mine):
++                break
++            time.sleep(0.5)
++    # libvirt keeps its list of taken devices in memory and makes it again from the running VMs when its service starts. The VMs themselves keep running.
++    for unit in ("virtqemud.service", "libvirtd.service"):
++        if active(unit):
++            log(f"Starting {unit} again. Running VMs keep running.")
++            code, out = run("systemctl", "restart", unit)
++            if code:
++                raise GpuError(f"{unit} did not start again: {out}")
++
++
+ def detach(plan):
+     """Take the plan's hardware from the host. Undoes itself on failure."""
+     uuid, addrs = plan["uuid"], plan["devices"]
+@@ -1908,11 +1982,8 @@ def detach(plan):
+             raise GpuError(f"The device {a} is no longer in this computer. Run the setup again.")
+         if devs[a].critical:
+             raise GpuError(f"{devs[a].name} cannot be handed over: {devs[a].critical}.")
+-    for other in glob.glob(P(RUN_DIR + "/*.json")):
+-        with open(other, encoding="utf-8") as f:
+-            st = json.load(f)
+-        if set(st["drivers"]) & set(addrs) and st["uuid"] != uuid:
+-            raise GpuError("Another running VM is using this hardware.")
++    wait_for_others(uuid, addrs)
++    devs = scan()                               # another VM may have given it back just now
+     state = dict(uuid=uuid, vm=plan["vm"], drivers={a: devs[a].driver for a in addrs},
+                  modules=[], services=[])
+     save_state(uuid, state)
+@@ -1990,16 +2061,20 @@ def bind_vfio(addr):
+ RESTART_FIRST = "Restart this computer first"      # the window looks for these words, and offers the restart
+ 
+ 
+-def reserve_now(addrs):
++def reserve_now(addrs, starting=False):
+     """Reserve what is not reserved yet, without a restart. Returns the devices for which only a restart helps.
+     The sound part of a card often falls back to Ubuntu's sound driver: at the start of the computer, or when libvirt gives it back after another VM
+     was shut down. It can be taken at any time, as udev's rule does at the start as well. A graphics part that a driver already runs is not touched,
+-    because pulling it away can freeze the computer. Then the rest of the card stays as it is, too."""
++    because pulling it away can freeze the computer. Then the rest of the card stays as it is, too.
++    starting: a VM wants to start with it. Then a graphics part is taken as well when no program uses it, just as detach() does. A card can fall back to
++    Ubuntu's driver while the computer runs, and a restart only for that is not needed."""
+     late = [a for a in addrs if current_driver(a) != "vfio-pci"]
+     if not late:
+         return []
+     devs = scan()
+-    if any(a not in devs or devs[a].critical or (devs[a].is_gpu and devs[a].driver) for a in late):
++    if any(a not in devs or devs[a].critical for a in late):
++        return late
++    if any(devs[a].is_gpu and devs[a].driver for a in late) and (not starting or desktop_uses(devs, addrs)):
+         return late
+     code, out = run("modprobe", "vfio-pci")
+     if code:
+@@ -2083,19 +2158,25 @@ def hook(argv, xml):
+     plan = load_plans().get(uuid)
+     if plan is None:
+         return
++    # A VM can be started without its card for once, see Host.start_once(). Only what it really gets now is taken from Ubuntu.
++    left_out = bool(plan["devices"]) and not set(plan["devices"]) & set(owned)
+     notes = follow(plan, scan())[1]
+     if notes:
+         raise GpuError(f"The hardware in this computer changed. {' '.join(notes)} Open Hardware passthrough for "
+                        f"{plan['vm']} in Virt Menu and set it up again.")
+     if plan.get("window"):
+         ready_window(plan)
++    if left_out:
++        log(f"{plan['vm']} starts without its hardware this time.")
++        return
++    plan = {**plan, "devices": [a for a in plan["devices"] if a in owned]}
+     if plan["mode"] == "switch":
+         if plan.get("own_hook"):
+             log("Your own hook hands the hardware over.")
+         else:
+             detach(plan)
+         return
+-    late = reserve_now(plan["devices"])
++    late = reserve_now(plan["devices"], starting=True)
+     if late:
+         devs = scan()
+         names = " and ".join(f"{devs[a].name} ({a})" if a in devs else a for a in late)
+@@ -2133,6 +2214,9 @@ USAGE = """usage: virtmenu-gpu COMMAND
+   drivers-put VM-UUID [VERSION]   put them into a Windows VM
+   card-reset ADDRESS
+                   reset a card that no running VM uses, such as 0000:01:00.0
++  let-go ADDRESS,… [PID …]
++                  free hardware that counts as taken although its VM is off, and
++                  end these QEMU processes that still have it
+   release         give back hardware that was reserved without a VM
+   report          print everything useful for finding a problem, without passwords
+   bridge create|remove
+@@ -2181,6 +2265,9 @@ def main(argv):
+             from . import intent
+             intent.refresh()
+             print("READY")
++        elif cmd == "let-go" and args and all(re.fullmatch(r"\d+", a) for a in args[1:]):
++            let_go(args[0].split(","), [int(a) for a in args[1:]])
++            print("READY")
+         elif cmd == "release":
+             from . import intent
+             print("REBOOT" if intent.release() else "READY")
+diff --git a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+index f74394b..2db2ae1 100644
+--- a/virtmenu/gpu_pages.py
++++ b/virtmenu/gpu_pages.py
+@@ -72,9 +72,15 @@ class GpuPages:
+             cards = [devs[a].name for a in addrs if a in devs and devs[a].is_gpu]
+             lines.append(f"{shown[u]} is running and has {' and '.join(cards or [devs[a].name if a in devs else a for a in sorted(addrs)])}.")
+         names, one = " and ".join(shown.values()), len(shown) == 1
+-        if not self.ask(f"Shut down {names} and start {v['name']}?", "\n".join(lines) + f"\n\n{v['name']} needs the same hardware, and only one VM can use it at a time. "
+-                        f"Save your work in {names} first. {v['name']} starts as soon as {'it is' if one else 'they are'} off.",
+-                        "Shut down and start"):
++        card = "card" if any(a in devs and devs[a].is_gpu for _n, addrs in busy.values() for a in addrs) else "hardware"
++        said = self.ask(f"Shut down {names} and start {v['name']}?", "\n".join(lines) + f"\n\n{v['name']} needs the same hardware, and only one VM can use it at a time. "
++                        f"Save your work in {names} first. {v['name']} starts as soon as {'it is' if one else 'they are'} off.\n\n"
++                        f"Or start {v['name']} without the {card} this time, for example to finish an installation. It then shows its virtual screen, and its setup stays as it is.",
++                        "Shut down and start", other=f"Start without the {card} this time")
++        if said == "other":
++            self.leave_out = {**self.leave_out, v["uuid"]: sorted({a for _n, addrs in busy.values() for a in addrs})}
++            return True
++        if not said:
+             return False
+         left = list(shown.items())
+ 
+@@ -94,6 +100,8 @@ class GpuPages:
+         again: starts the VM once more from the beginning, for when another one had to shut down first. That takes time, so False comes back then."""
+         if not self.free_hardware(uri, v, again):
+             return False
++        if v["uuid"] in self.leave_out:         # its card stays where it is, so nothing changes for the desktop
++            return True
+         plan = self.gpu_plans().get(v["uuid"]) if uri == URI else None
+         if not plan:
+             return True
+@@ -350,7 +358,7 @@ class GpuPages:
+                 except core.libvirt.libvirtError as e:
+                     problems.append(str(e))
+                 if running(d["uuid"]):
+-                    warnings = [*warnings, f"{d['vm']} is running. It has to be off while its hardware changes, so Virt Menu offers to shut it down first."]
++                    warnings = [*warnings, f"{d['vm']} is running and can stay on. It gets the hardware the next time it starts: shut it down and press Run. A restart from inside is not enough."]
+             blocked[:] = problems
+             for t in problems:
+                 verdict.pack_start(label("✗  " + t, "bad"), False, False, 0)
+@@ -374,10 +382,6 @@ class GpuPages:
+             if blocked:
+                 self.message("This cannot be set up yet.", "\n".join(blocked))
+                 return
+-            if running(d["uuid"]):
+-                if self.ask(f"Shut down {d['vm']} and go on?", "Its hardware can only be changed while it is off. Save your work in it first.", "Shut down and go on"):
+-                    self.when_off(URI, d["uuid"], start, "Shut it down from inside, then press Set up passthrough again.")
+-                return
+             if o["window"] and not d["window"]["private"] and not (kept()[0].get("window")):
+                 # Some VMs can send the picture only through the private network, which is never made without asking.
+                 try:
+@@ -624,7 +628,8 @@ class GpuPages:
+         if "REBOOT" in out.split():
+             self.offer_restart("The hardware is reserved from the next restart. After that, start the VM as usual.")
+         else:
+-            self.message("Passthrough is ready.", f"Start {plan['vm']} when you like.", Gtk.MessageType.INFO)
++            self.message("Passthrough is ready.", f"{plan['vm']} is running, so it gets the hardware the next time it starts. A restart from inside is not enough: shut it down, "
++                         "then press Run." if gpu.NEXT_START in out else f"Start {plan['vm']} when you like.", Gtk.MessageType.INFO)
+         self.go(f"picture|{URI}|{plan['uuid']}" if plan.get("window") else f"power|{URI}|{plan['uuid']}")
+ 
+     def offer_restart(self, text):

@@ -1,0 +1,163 @@
+diff --git a/tests/test_share_foreign.py b/tests/test_share_foreign.py
+index 12dae7f..e42ca2d 100644
+--- a/tests/test_share_foreign.py
++++ b/tests/test_share_foreign.py
+@@ -347,6 +347,47 @@ def test_a_new_vm_does_not_end_up_in_the_square_of_a_deleted_one(monkeypatch, tm
+     assert set(share.load()["vms"]) == {"other:A:nas", "new"} and "vm" not in share.load()["vms"]["other:A:nas"]
+ 
+ 
++def test_a_vm_twice_and_another_one_without_a_square(monkeypatch, tmp_path):
++    """As it really happened: win11 joined with the helper and with Deskflow, and windows11-AMDGPU was connected but in no square."""
++    from virtmenu import share_others_pages as pages
++    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
++    monkeypatch.setattr(share, "keep_running", lambda *_: None)
++    flow = "other:" + "1" * 64 + ":win11"
++    config = share.load()
++    for uuid, name, address, spot in (("studio", "ubuntu-studio-26.04", "10.213.77.4", [1, 0]), ("win11", "win11", "10.213.77.2", [-1, 0]),
++                                      (flow, "win11", "", [3, 0]), ("both", "win11 NVIDIA/AMDGPU", "10.213.77.7", [2, 0])):
++        share.place(config, uuid, name, address, spot)
++    share.save(config)
++    status = {"vms": {"10.213.77.8": [3840, 1080], "win11": [3200, 2160], flow: [3200, 2160]}, "others": {"here": {flow: {"address": "192.168.4.117", "mac": "52:54:00:00:00:09"}}}}
++    monkeypatch.setattr(share, "running", lambda: status)
++
++    class Window(pages.ShareOthersPages):
++        went = ""
++
++        def card_owners(self, _others):
++            return {"52:54:00:00:00:09": ("win11", "Win11 Nvidia Display")}
++
++        def vm_list(self, _uri):
++            return [("studio", "ubuntu-studio-26.04"), ("win11", "Win11 Nvidia Display"), ("amd", "windows11-AMDGPU")]
++
++        def link_address(self, uuid):
++            return {"studio": "10.213.77.4", "win11": "10.213.77.2", "amd": "10.213.77.8"}[uuid]
++
++        def go(self, page):
++            self.went = page
++    w = Window()
++    w.recognise_screens()
++    config = share.load()
++    assert share.doubles(config["vms"], status["vms"]) == {flow} and config["vms"]["win11"]["name"] == "Win11 Nvidia Display"
++    assert w.unplaced_vms(config, status) == [("amd", "windows11-AMDGPU", "10.213.77.8")] and "amd" not in config["vms"], "it is only offered"
++    square = share.add_empty(config, (-2, 0))
++    share.save(config)
++    w.square_vm(square, "amd", "windows11-AMDGPU")
++    config = share.load()
++    assert config["vms"]["amd"] == {"name": "windows11-AMDGPU", "address": "10.213.77.8", "spot": [-2, 0]} and not config["empty"]
++    assert w.went == "others|amd" and pages.unplaced(status, config) == []
++
++
+ def test_the_key_file_is_private(others):
+     path = share_foreign.certificate()
+     assert os.stat(path).st_mode & 0o777 == 0o600 and len(share_foreign.own_mark()) == 64
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 6efa408..53c8dc6 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -540,6 +540,7 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+         if now and now != self.titles_told:
+             self.titles_told = now
+             share.titled(now, True)
++            GLib.timeout_add_seconds(5, self.recognise_screens)     # not at once: after an update, the program in the background starts just now
+ 
+     naming = None                               # while the person edits a title in a list: {connection: news that waits until then}
+ 
+diff --git a/virtmenu/share_others_pages.py b/virtmenu/share_others_pages.py
+index 27ea846..38c0005 100644
+--- a/virtmenu/share_others_pages.py
++++ b/virtmenu/share_others_pages.py
+@@ -66,10 +66,17 @@ def square_for(empty, square=""):
+     return square if square in empty else open_ones[0] if len(open_ones) == 1 and not square else ""
+ 
+ 
++def unplaced(status, config):
++    """The addresses on the private network of VMs whose helper is connected, but which have no square. They are here because their screen is open
++    in Virt Menu, for copy and paste. The mouse can never reach them, and nothing would say why."""
++    known = {v["address"] for v in config["vms"].values()}
++    return sorted(u for u in status.get("vms") or {} if u.startswith(tuple(gpu.LINK_WAYS.values())) and u not in known)
++
++
+ def summary(status, config):
+     """What decides how the page looks. When it changes, the page is made again."""
+     others = status.get("others") or {}
+-    return (config["others"], config["port"], bool(status), status.get("state"), others.get("trouble"), tuple(sorted((others.get("away") or {}).items())),
++    return (config["others"], config["port"], bool(status), status.get("state"), tuple(unplaced(status, config)), others.get("trouble"), tuple(sorted((others.get("away") or {}).items())),
+             tuple(sorted((w["key"], w["name"], w["address"]) for w in others.get("waiting", ()))),
+             tuple(sorted((u, now.get("mac", "")) for u, now in (others.get("here") or {}).items())),
+             tuple(sorted((u, v["name"], v.get("vm", ""), u in (status.get("vms") or {})) for u, v in config["vms"].items())))
+@@ -140,8 +147,8 @@ class ShareOthersPages:
+         while the person reads."""
+         config, status = share.load(), share.running()
+         others = status.get("others") or {}
+-        if recognise(config, others.get("here") or {}, self.card_owners(others)):
+-            share.save(config)
++        self.recognise_screens()
++        config = share.load()
+         p = Page("Mouse and keyboard", "One mouse and keyboard for this computer, its VMs, and other computers.")
+         shown = summary(status, config)
+         self.every(1, lambda: summary(share.running(), share.load()) == shown or bool(self.go(self.current)))
+@@ -149,6 +156,7 @@ class ShareOthersPages:
+             self.state_rows(p, status)
+         if config["others"]:                    # whoever asks to join comes first, or nobody would see it below the grid
+             self.waiting_rows(p, others)
++        self.unplaced_rows(p, config, status)
+         self.twice_rows(p, config, status)
+         self.grid_rows(p, chosen)
+         self.text_row(p, config)
+@@ -185,6 +193,45 @@ class ShareOthersPages:
+                 log.info("Sharing the mouse: no network cards of %s: %s", name, e)
+         return out
+ 
++    def recognise_screens(self):
++        """Find out which connections come from our own VMs. The window also does this without the page being open, or a VM that joined twice would
++        be crossed twice until somebody looks here."""
++        others, config = share.running().get("others") or {}, share.load()
++        if recognise(config, others.get("here") or {}, self.card_owners(others)):
++            share.save(config)
++        return False                            # a timer calls it once
++
++    def unplaced_vms(self, config, status):
++        """[(uuid, title, address)] of the VMs behind unplaced()."""
++        out, wanted = [], unplaced(status, config)
++        for uuid, name, *_ in (self.vm_list(gpu.URI) or ()) if wanted else ():
++            if uuid not in config["vms"] and (address := self.link_address(uuid)) in wanted:
++                out.append((uuid, name, address))
++        return out
++
++    def link_address(self, uuid):
++        """The VM's address on the private network, or "" when it has none or was deleted a moment ago."""
++        try:
++            return share.address_in(self.hosts[gpu.URI].dom(uuid).XMLDesc(0))
++        except Exception as e:                  # libvirt's own kind of error
++            log.info("Sharing the mouse: no address of %s: %s", uuid, e)
++            return ""
++
++    def unplaced_rows(self, p, config, status):
++        """Offer these VMs, and leave it to the person: one that was removed from the grid on purpose must not come back by itself."""
++        for uuid, name, address in self.unplaced_vms(config, status):
++            p.add_row(label(f"!  {name} is connected, but it is not in the grid, so the mouse cannot go there.", "caution"))
++            p.add_row(row(button(f"Put {name} in the grid", lambda uuid=uuid, name=name, address=address: self.put_in_grid(uuid, name, address), "suggested-action")))
++
++    def put_in_grid(self, uuid, name, address, square=""):
++        """Give a VM a square whose helper is connected already, so nothing has to be set up in the VM. square: the empty one that it was chosen for."""
++        config = share.load()
++        spot = config["empty"].pop(square)["spot"] if square in config["empty"] else None
++        share.place(config, uuid, name, address, spot)
++        share.save(config)
++        share.keep_running(__version__)
++        self.go(f"others|{uuid}")
++
+     def twice_rows(self, p, config, status):
+         """A VM that has our helper and runs Deskflow too has two squares. Nothing is wrong with that, but one of them does nothing."""
+         for u in sorted(share.doubles(config["vms"], status.get("vms") or {})):
+@@ -241,6 +288,10 @@ class ShareOthersPages:
+         """A VM was chosen for an empty square. The square waits under the VM's name until the VM is set up on its own page, which can need a restart
+         of the VM. share.place then gives it the spot. A VM can wait in one square only."""
+         config = share.load()
++        ready = {u: address for u, _name, address in self.unplaced_vms(config, share.running())}
++        if uuid in ready:                       # its helper is there and connected, so only the square was missing
++            self.put_in_grid(uuid, name, ready[uuid], square)
++            return
+         for i, v in config["empty"].items():
+             if i == square:
+                 v.update({"name": name, "for": uuid})

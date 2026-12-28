@@ -1,0 +1,546 @@
+diff --git a/README.md b/README.md
+index d068a7f..c1ce2ff 100644
+--- a/README.md
++++ b/README.md
+@@ -30,10 +30,10 @@ screen, open the arrow beside *Full screen* and pick *The VM's desktop uses the
+ The VM's screen keeps its size in every display. While you look at SPICE, which can only show the virtual screen, that one repeats the picture of the card in the same size. RDP asks the VM for the size that Direct Access showed last.
+ If the VM's system shows the same picture on several monitors, the arrow beside *Full screen* says so at that screen.
+ 
+-- Four buttons stay at the bottom of the menu: **All VMs**, **This VM**, **Networking** and **Computer**. **This VM** shows the screen of the VM that has the cursor, without starting it. **Computer** has a menu of its own inside the left window. Opening a branch there closes the others.
++- Four buttons stay at the bottom of the menu: **All VMs**, **This VM**, **Networking** and **Computer**. **This VM** is a switch, and on when Virt Menu starts, with the first VM chosen. While it is on, the left window shows the screen of the VM that has the cursor in the list, without starting it, and the keyboard stays in the list until you click the picture. Another click turns it off, and then the left window has the information about that VM, as with **All VMs**. The AI, Networking, Computer and a new VM stay open when the cursor moves. **Computer** has a menu of its own inside the left window. Opening a branch there closes the others.
+ - **Everything opens in the left window**, the one with the border: pages, screens of VMs, questions, warnings, forms and the choice of files. It has the same size and place whatever it shows, and longer pages scroll. The list of VMs and the column beside it stay as they are. Under the pages of Networking and Computer is the information about the VM that has the cursor.
+ - **Below the left window** is the advice, on every page except that of the AI. A click on **Advice** folds it away, which makes the left window higher everywhere.
+-- **Ways out:** the arrow at the top left goes back one step and names where it leads, and **Close** beside it goes straight back to the information about the chosen VM. Esc is the arrow, except while a VM's screen has the keyboard. In a field, the first Esc only leaves the field. On a question, Esc is **Cancel**. When something that you typed or edited would be lost, Virt Menu asks first.
++- **Ways out:** the arrow at the top left goes back one step and names where it leads, and **Close** beside it goes straight back to the chosen VM. Esc is the arrow, except while a VM's screen has the keyboard. In a field, the first Esc only leaves the field. On a question, Esc is **Cancel**. When something that you typed or edited would be lost, Virt Menu asks first.
+ - **Between the list and those four** are four more buttons, on every screen. **Create** makes a virtual machine, and asks on which computer when you have several connections. **Input** is the mouse and keyboard for all VMs.
+   **RemoteDesktop** lists the connections you saved, and **RDP/VNC/SPICE** makes a new one.
+ - **AI**, the last button, gives the AI the whole left side. The two columns on the right stay.
+@@ -42,7 +42,7 @@ If the VM's system shows the same picture on several monitors, the arrow beside
+ - **Every list looks and works the same**: it lies in an opening of the panel, a click highlights the whole line, and the buttons for the chosen line are at its right.
+ - **The list of VMs** has columns for the name and the state. In a narrower list the text gets smaller, and in a very narrow one the state stands behind the name.
+ - **In the lists of VMs** the names are blue. A VM that runs is green on a green bar for as long as it runs. Where the highlighted line is on a running VM, it is red instead of your desktop's colour.
+-- **Click a VM** in the list to choose it. **Launch**, below the list or in the right-click menu, starts it if it is off and opens its screen. The column beside the list has everything about the VM that has the cursor: every way to see it, its hardware, passthrough, snapshots and tools. It follows the cursor, also with the arrow keys, which also only choose. It names the real hardware, with the cards and USB devices of this computer that the VM gets at the top. Both columns stay while you open pages from them. **Double-click** it to give it another title, which every list and page then shows instead of its name. Enter saves it, Esc leaves it as it was, and an empty title brings the name back. The name itself does not change, so this also works while the VM runs. Press Enter on a VM, or choose **This VM**, to see its screen without starting it. A VM that is off has a dark screen with **Start** in the same place and of the same size. The menu is the same for every VM.
++- **Click a VM** in the list to choose it. **Add hardware**, below the column beside the list, is for the VM that has the cursor. **Launch**, below the list or in the right-click menu, starts it if it is off and opens its screen. The column beside the list has everything about the VM that has the cursor: every way to see it, its hardware, passthrough, snapshots and tools. It follows the cursor, also with the arrow keys, which also only choose. It names the real hardware, with the cards and USB devices of this computer that the VM gets at the top. Both columns stay while you open pages from them. **Double-click** it to give it another title, which every list and page then shows instead of its name. Enter saves it, Esc leaves it as it was, and an empty title brings the name back. The name itself does not change, so this also works while the VM runs. Press Enter on a VM, or choose **This VM**, to see its screen without starting it. A VM that is off has a dark screen with **Start** in the same place and of the same size. The menu is the same for every VM.
+ - **The hardware** of a VM is grouped by kind: **Disks**, **Network**, **Cards and USB**, **Display and sound** and **Other devices**. Click a group for all its parts on one page, as
+   **Settings** or as **XML**. Under **Disks** you see what is in each CD drive, and change or eject it, also while the VM runs.
+ - **Details** first shows everything the VM has now. Click a part to see what is possible, with the present choice selected and the best one starred. Its own **XML** is one tab
+diff --git a/tests/test_menu.py b/tests/test_menu.py
+index 618a6fc..7d0ca29 100644
+--- a/tests/test_menu.py
++++ b/tests/test_menu.py
+@@ -87,6 +87,7 @@ class Parts(menu.Menu):
+         self.parts = type("Rows", (list,), {})()
+         self.parts_box = SimpleNamespace(on=False, get_visible=lambda: self.parts_box.on, set_visible=lambda on: setattr(self.parts_box, "on", on))
+         self.parts_view = SimpleNamespace(get_selection=lambda: SimpleNamespace(unselect_all=lambda: setattr(self, "lit", None), select_path=lambda i: setattr(self, "lit", self.parts[i][0])))
++        self.add_button = SimpleNamespace(set_visible=lambda on: setattr(self, "can_add", on))
+         self.nodes = {}
+         self.hosts, self.desks, self.data = {"qemu:///system": None}, {}, {"qemu:///system": dict(vms=[self.vm("", "u"), self.vm("", "w")])}
+         self.fit_side = lambda: seen.append(self.parts_box.on)
+@@ -191,3 +192,44 @@ def test_launch_starts_only_what_is_off():
+     m.vm = lambda _uri, uuid: dict(name="v", uuid=uuid, state="shut off")
+     m.launch_vm("qemu:///system", "u")
+     assert did == [f"screen|{AT}"]
++
++
++def test_this_vm_is_a_switch():
++    """On from the start: the left side shows the screen of the VM that has the cursor. Off: the information about it."""
++    m, was = Parts(), []
++    m.nodes = {f"vm|{AT}": 1, "vm|qemu:///system|w": 1, "vms|qemu:///system": 1, "here": 1}
++    m.moving = 0
++    m.last, m.show_tab, m.first_page = {}, lambda: None, lambda: "vms|qemu:///system"
++
++    def go(node):
++        was.append(node)
++        m.current = node.replace("back|", "vms|")
++        m.came_to(m.current)
++    m.go, m.current = go, "vms|qemu:///system"
++    assert m.live and m.follows() and m.main_page() == f"screen|{AT}", "the first VM at the start"
++    m.show_main()
++    assert m.current == f"screen|{AT}" and m.lit_area() == "vm" and not m.follows() and m.on_main() and not m.moving
++    m.pointed = "vm|qemu:///system|w"
++    m.vm_now = ("qemu:///system", "w")
++    assert m.follows()
++    m.show_main()
++    assert m.current == "screen|qemu:///system|w"
++    m.pointed = "here"                              # it has no screen here
++    assert m.follows() and m.main_page() == "vms|qemu:///system"
++    m.show_main()
++    assert m.lit_area() == "vm" and m.live
++    for page in ("ask", "prefs", "nets|qemu:///system", "create|qemu:///system"):
++        go(page)
++        m.pointed = f"vm|{AT}"
++        assert not m.follows(), page
++    m.vm_now = ("qemu:///system", "u")
++    m.open_area("vm")                               # from another page it shows the VM and does not turn off
++    assert m.current == f"screen|{AT}" and m.live
++    m.open_area("vm")
++    assert m.current == "vms|qemu:///system" and not m.live and m.lit_area() == "run"
++    m.pointed = "vm|qemu:///system|w"
++    assert not m.follows()
++    go(f"screen|{AT}")                              # Launch
++    assert m.live and m.lit_area() == "vm"
++    m.open_area("run")
++    assert not m.live and m.current == "vms|qemu:///system"
+diff --git a/tests/test_trail.py b/tests/test_trail.py
+index c98fe39..919c9d8 100644
+--- a/tests/test_trail.py
++++ b/tests/test_trail.py
+@@ -12,6 +12,11 @@ class Window(Trail):
+         self.vms, self.current, self.detail_xml, self.desks, self.hosts = {A, B}, "vms|u", False, {}, {"u": 1}
+         self.drafts, self.builds, self.nodes, self.cfg = {}, {}, {}, {"remotes": []}
+ 
++        self.live = False
++
++    def on_main(self):
++        return self.current.startswith("vms|")
++
+     def vm(self, uri, uuid):
+         return {"name": uuid, "state": "running"} if uuid in self.vms else None
+ 
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 47621cd..51a43bf 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -130,6 +130,9 @@ class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, Host
+         self.show_all()
+         self.rebuild_tree()
+         self.go(self.first_page())
++        self._quiet = True                      # the list takes the keyboard, which puts the cursor on its first line. That is no choice of the person
++        self.tree.grab_focus()
++        self._quiet = False
+         self.poll()
+         self.poll_id = GLib.timeout_add_seconds(max(1, int(self.cfg["interval"])), self.poll)
+         self.first_bridge()
+@@ -168,7 +171,7 @@ class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, Host
+         self.back.add(inner)
+         self.back.connect("clicked", lambda _b: self.go_back())
+         bar.pack_start(self.back)
+-        self.leave = button("Close", self.close_page, tip="Close this page and go back to the information about the chosen VM")
++        self.leave = button("Close", self.close_page, tip="Close this page and go back to the chosen VM")
+         bar.pack_start(self.leave)
+         bar.pack_start(self.menu_toggle)
+ 
+@@ -196,7 +199,7 @@ class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, Host
+         self.left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+         self.left.pack_start(self.frame, True, True, 0)
+         self.left.pack_start(self.advice, False, False, 0)
+-        self.stack.connect("notify::visible-child", lambda *_: [d.dress() for d in self.desks.values()])
++        self.stack.connect("notify::visible-child", lambda *_: ([d.dress() for d in self.desks.values()], self.frame.queue_draw()))   # the edge is another one around a display
+         self.paned = Gtk.Paned()
+         self.paned.connect("button-press-event", self.border_pressed)
+         self.paned.connect("button-release-event", self.border_let_go)
+@@ -227,7 +230,7 @@ class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, Host
+             pack(w, w is self.left, False)
+         # From the outside in: the VMs, the hardware of the chosen one, its display. Each belongs to the one before, also when the person
+         # has the menu on the right.
+-        self.lists.reorder_child(self.parts_box, 1 if left else 0)
++        self.lists.reorder_child(self.parts_column, 1 if left else 0)
+         self.fit_lists()
+         width, side = self.paned.get_allocated_width(), self.side_width()
+         self.paned.set_position(side if left else (width if width > 600 else self.get_default_size()[0]) - side)
+@@ -454,6 +457,16 @@ class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, Host
+         uri = gpu.URI if gpu.URI in self.hosts else next(iter(self.hosts), None)
+         return f"vms|{uri}" if uri else "home"
+ 
++    def first_known(self):
++        """Whether the first VM of the list is known. With several connections, a fast one must not show its VM before the first has answered."""
++        for uri in self.hosts:
++            d = self.data.get(uri)
++            if d is None:
++                return False
++            if isinstance(d, dict) and d["vms"]:
++                return True
++        return False
++
+     not_there = None                            # the connection whose failure is shown now in place of the page that was asked for
+ 
+     def vm_list(self, uri):
+@@ -619,6 +632,8 @@ class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, Host
+             elif kind == "hw" and args[0] == uri and not self.has_part(self.current) and \
+                     (self.editor is None or self.editor.text == self.editor.original):
+                 self.go(f"hw|{uri}|{args[1]}|overview")     # this part was removed
++            elif self.live and self.current.startswith("vms|") and self.first_known() and not self.on_main():
++                self.show_main()                # the start: the VMs are known now, and the first one shows
+             elif self.not_there == uri and isinstance(result, dict) or \
+                     self.current == f"vms|{uri}" and (not isinstance(before, list) or not isinstance(result, dict) or bool(before) != bool(result["vms"])):
+                 self.go(self.current)           # connected now, so the page that was asked for can open. Or gone, or the first VM, or the last
+@@ -635,6 +650,7 @@ class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, Host
+     def go(self, node, from_tree=False):
+         """Open the page for a menu entry, and remember the one before it for the back arrow."""
+         before, chosen = None if self.moving else self.place(), node.startswith("view|")
++        self.keys_stay = self.following
+         self.moving += 1
+         try:
+             self.open_page(node, from_tree)
+@@ -644,12 +660,23 @@ class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, Host
+             self.went_from(before, chosen)
+             self.show_tab()
+ 
++    keys_stay = False                           # the open page came up because the cursor in the list moved, so the list keeps the keyboard
++
++    def give_keys(self, pane):
++        """Let a display have the keyboard. Not while the person walks through the list of VMs or types a title there."""
++        w = self.get_focus()
++        if not (self.keys_stay and w is not None and (w is self.tree or w.is_ancestor(self.tree))):
++            pane.grab()
++
+     def open_page(self, node, from_tree):
+         """Open a page. node: its id. from_tree: the click came from the menu, whose row is marked already. Ids that only stand for another page
+         are turned into that page first."""
+         kind, *args = node.split("|")
+         if kind in VM_NODES and not self.vm(*args[:2]):
+-            kind, node = "back", f"back|{args[0]}"                  # the VM was deleted in the meantime
++            if self.live and self.cursor_vm():                      # the VM was deleted in the meantime. This VM is on, so the next one shows
++                self.pointed = None
++                return self.open_page(f"screen|{'|'.join(self.cursor_vm())}", False)
++            kind, node = "back", f"back|{args[0]}"
+             args = args[:1]
+         if kind in IN_LIST:
+             self.detail_xml = kind == "xml" or self.detail_xml
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 0dcde41..13b7e50 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -13,7 +13,7 @@ from .look import AROUND, LEAST_CHARS, PAGE, lists_width
+ from .ui import ABOVE, SIDE, Facts, Page, Sunken, WindowFrame, by_mouse, button, label, roomy, vm_look, watch_cursor
+ 
+ AREAS = [("run", "All VMs", "Every virtual machine, new ones, remote desktops and MeshCentral computers"),
+-         ("vm", "This VM", "The display and the details of one virtual machine"),
++         ("vm", "This VM", "On: the left side shows the screen of the VM that you choose in the list. Off: information about it"),
+          ("net", "Networking", "Networks, bridges and Wi-Fi for VMs"),
+          ("pc", "Computer", "This computer: passthrough, storage, checks and preferences")]
+ # Buttons below the list: (key, text, what it does in full). They stand there and not among the VMs, so that the list of All VMs has nothing but
+@@ -232,6 +232,8 @@ class Menu:
+     """The menu's part of the main window. On the right, on every page: the list of VMs with the buttons below it, and the column about the VM that has
+     the cursor. Whatever the person opens shows in the left window. Where that has many pages, their menu is inside the left window, too."""
+     focus = None                                # what the menu inside the left window has: ("net", ()), ("pc", ()), ("set", ("draft", which)), or ("run", ()) for none
++    live = True                                 # the switch This VM: the left side shows the screen of the VM that has the cursor. On at every start
++    following = False                           # a page opens because the cursor moved, see show_main()
+     vm_now = None                               # the VM that was looked at or chosen last
+     pointed = None                              # the row in the list of all VMs that has the cursor, when the open page is not about a computer, see point()
+     came = None                                 # the page that opened last, see came_to()
+@@ -257,7 +259,8 @@ class Menu:
+             b = self.tabs[area] = Gtk.RadioButton(label=text, draw_indicator=False, tooltip_text=tip)      # words only: icons made the whole menu wider
+             b.join_group(first)
+             first = first or b
+-            b.connect("clicked", lambda _b, a=area: self.open_area(a))
++            # GTK also reports a click for the button of the group that goes out, which would turn This VM off.
++            b.connect("clicked", lambda b, a=area: b.get_active() and self.open_area(a))
+         # AI is the last one, so that the eight others keep the places that the person knows.
+         for b in (*(b for k, b in self.tools.items() if k != "ask"), *self.tabs.values(), self.tools["ask"]):
+             b.get_style_context().add_class("menu-tool")
+@@ -275,6 +278,24 @@ class Menu:
+         self.launch_button.set_margin_top(0)
+         return self.launch_button
+ 
++    def make_add(self):
++        """The button below the column of the VM: it adds hardware to the VM that the column is about. It looks and lights up like the buttons beside it.
++        Only VMs have it, because no other computer can get hardware from here."""
++        b = self.add_button = Gtk.ToggleButton(label="Add hardware", tooltip_text="Add a disk, a network card, a USB device or another part to this VM", margin=GAP, margin_top=0)
++        b.get_style_context().add_class("menu-tool")
++        b.connect("clicked", self.add_hardware)
++        b.show()
++        b.set_no_show_all(True)
++        return b
++
++    def add_hardware(self, _button):
++        """A click on that button."""
++        vm = self.cursor_vm()
++        if self._quiet or not vm:                       # show_tools() lights the button, which GTK reports as a click
++            return
++        self.go(f"add|{'|'.join(vm)}")
++        self.show_tab()                                 # the click has turned the light over, also when the page did not change
++
+     def launch_chosen(self):
+         """The button Launch. A click in the list only chooses. This one acts."""
+         node = self.chosen()
+@@ -344,6 +365,7 @@ class Menu:
+         kind = (self.current or "").split("|")[0]
+         for key, b in self.tools.items():
+             b.set_active(key == TOOL_PAGES.get(kind, kind))
++        self.add_button.set_active(kind == "add" and self.vm_of(self.current) == self.cursor_vm())
+ 
+     def open_area(self, area):
+         """A click on one of the four buttons for the screens, below the tree."""
+@@ -351,21 +373,63 @@ class Menu:
+         here = self.current or ""
+         if self._quiet:
+             return
+-        if area == "vm":                        # the VM that has the cursor, which can be another one than the open page is about
++        if area == "vm":                        # a switch: on shows the screen of the VM that has the cursor, off the information about it
+             vm = self.cursor_vm()
+-            if not vm or self.vm_of(here) != vm:
++            if self.live and (here.startswith("vms|") or vm and here == f"screen|{'|'.join(vm)}"):
++                self.show_information(uri)
++            else:                               # also from any other page, where a click means that the person wants to see the VM
+                 self.go(f"screen|{'|'.join(vm)}" if vm else "configure")
++                self.live = self.live or not vm     # a screen has turned it on, see came_to(). Not before, as the back arrow notes how it was
+         elif area == "run":                     # also from Create, Input and the remote desktops, whose pages light this button
+-            if not here.startswith("vms|"):
+-                self.go(f"back|{uri}" if uri else "remotes")
++            if self.live or not here.startswith("vms|"):
++                self.show_information(uri)
+         elif self.lit_area() != area:
+             self.go(node or {"net": f"nets|{uri}", "pc": f"host|{uri}" if uri else "home"}[area])
+         self.show_tab()                         # the page may have refused to be left
+ 
++    def show_information(self, uri):
++        """All VMs, or This VM turned off: the left side has the information about the VM that has the cursor, and no display."""
++        before, self.live = self.live, False
++        self.go(f"back|{uri}" if uri else "remotes")
++        if uri and not self.current.startswith("vms|"):         # the person wants to stay on a page with changes
++            self.live = before
++
++    def main_page(self):
++        """The page that Virt Menu starts with, and that Close leads to. With This VM on, it is the screen of the VM that has the cursor, and
++        otherwise the information about it. What has the cursor and is no VM, such as this computer, has no screen here, so it is the information, too."""
++        at = self.chosen() or ""
++        vm = self.cursor_vm() if self.live and (not at or at.startswith("vm|")) else None
++        return f"screen|{'|'.join(vm)}" if vm else self.first_page()
++
++    def on_main(self):
++        """Whether that page is open. With several connections, each has a page with information, and they count as one."""
++        main = self.main_page()
++        return self.current == main or main.startswith("vms|") and (self.current or "").startswith("vms|")
++
++    def show_main(self):
++        """Open the main page because the cursor or the list has changed. The keyboard stays in the list, so that the arrow keys go on there and
++        nothing that is typed gets into a VM by accident. From one VM to the next is no step for the back arrow, but leaving another page is."""
++        step = (self.current or "").split("|")[0] not in ("vms", "screen")
++        self.moving += not step
++        self.following = True                           # go() takes this over
++        try:
++            self.go(self.main_page())
++        finally:
++            self.moving -= not step
++            self.following = False
++        self.show_tab()
++
++    def follows(self):
++        """Whether the left side has to go along with the cursor now: This VM is on, and what is open is about another computer of the list than the one
++        that has the cursor. The pages that are about none of them stay, such as the AI, Networking, Computer and a new VM."""
++        here = self.current or "home"
++        about = self.computer_of(here)
++        return self.live and not self.on_main() and (here.startswith("vms|") or about is not None and about != self.chosen())
++
+     def lit_area(self):
+-        """Which of the four buttons the open page belongs to."""
++        """Which of the four buttons the open page belongs to. This VM is lit while it is on, which its pages and the information have in common."""
+         node = self.current or "home"
+-        return "vm" if self.vm_of(node) else self.tab_of(area_of(node))
++        return ("vm" if self.live else "run") if self.vm_of(node) or node.startswith("vms|") else self.tab_of(area_of(node))
+ 
+     @staticmethod
+     def tab_of(area):
+@@ -388,6 +452,7 @@ class Menu:
+             self.came, self.pointed = node, None if self.computer_of(node) else before
+         if vm and self.vm(*vm):
+             self.vm_now = vm
++            self.live = self.live or node.startswith("screen|")     # whoever opens a screen, such as with Launch, has turned This VM on
+         self.last[self.lit_area()] = node
+ 
+     @staticmethod
+@@ -482,7 +547,6 @@ class Menu:
+         for page, what, names, icon in self.vm(uri, uuid).get("short") or ():
+             kind, part = page.split("|")
+             yield f"{kind}|{at}|{part}", "\n".join([what, *names]), icon
+-        yield f"add|{at}", "Add hardware", "list-add-symbolic"
+ 
+     def beside_rows(self, uri, uuid):
+         """Everything of This VM in one column, for the VM that has the cursor in the list of all VMs: [(id, label, icon)].
+@@ -538,7 +602,6 @@ class Menu:
+         for key, (title, icon, _tags, _why) in KINDS.items():
+             yield from branch(key, title, icon, [x[:3] for x in hw if x[3] not in BASIC and kind_of(x[3]) == key])
+         yield f"more|{at}", None, "More hardware", "view-more-symbolic"             # too many for a branch: its page lists them
+-        yield f"add|{at}", None, "Add hardware", "list-add-symbolic"
+         yield from branch("pass", "Passthrough", "applications-engineering-symbolic",
+                           ([(f"gpu|{at}", "Hardware passthrough", "video-display-symbolic"), (f"inside|{at}", "VMs inside this VM", "computer-symbolic")] if local else []) +
+                           [(f"vmdrivers|{at}", "Windows drivers", "application-x-firmware-symbolic")])
+@@ -658,8 +721,11 @@ class Menu:
+         for w in (scrolls[0], view):
+             w.show()                            # show_all() does not reach them while the box is hidden
+         self.lists = Gtk.Box(homogeneous=True)     # both have the same width
+-        self.lists.pack_start(self.parts_box, True, True, 0)
+-        # The buttons are part of this column, so that the hardware beside it keeps its full height.
++        self.parts_column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
++        self.parts_column.pack_start(self.parts_box, True, True, 0)
++        self.parts_column.pack_start(self.make_add(), False, False, 0)
++        self.lists.pack_start(self.parts_column, True, True, 0)
++        # Each column has its own buttons, so that both lists are as high as they can be.
+         self.list_column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+         self.list_column.pack_start(self.list_box, True, True, 0)
+         self.list_column.pack_start(self.make_launch(), False, False, 0)
+@@ -712,6 +778,7 @@ class Menu:
+                 self.parts.append(x)
+         if bool(want) != self.parts_box.get_visible():
+             self.parts_box.set_visible(bool(want))
++        self.add_button.set_visible(bool(shown) and not other)
+         self.mark_parts()
+         if self.fitted != (now := (self.lists_shown(), self.shows_display())):
+             self.fitted = now
+@@ -874,7 +941,7 @@ class Menu:
+         """The row that stands for a page in one of the menus, whose rows are given. A page without one of its own belongs to the nearest."""
+         kind, *args = (node or "home").split("|")
+         at = "|".join(args[:2])
+-        near = [node, {"picture": f"virtual|{at}", "add": f"add|{at}", "net": f"nets|{args[0]}" if args else None, "newnet": f"nets|{args[0]}" if args else None, "netxml": f"net|{at}", "poolxml": f"pool|{at}", "awake": "gpu-status",
++        near = [node, {"picture": f"virtual|{at}", "net": f"nets|{args[0]}" if args else None, "newnet": f"nets|{args[0]}" if args else None, "netxml": f"net|{at}", "poolxml": f"pool|{at}", "awake": "gpu-status",
+                        "images": "gpu-status"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
+         return next((nodes[n] for n in near if n in nodes), None)
+ 
+@@ -890,6 +957,8 @@ class Menu:
+         ref = self.row_of(node, self.page_nodes) if self.focus[0] != "run" and node not in self.page_nodes else None
+         if ref:
+             return self.page_store[ref.get_path()][0]
++        if self.live:
++            return self.main_page()
+         uri = node.split("|")[1] if node.count("|") and node.split("|")[1] in self.hosts else gpu.URI
+         return f"back|{uri if uri in self.hosts else next(iter(self.hosts), '')}"
+ 
+@@ -909,6 +978,8 @@ class Menu:
+         tree.expand_to_path(ref.get_path())
+         tree.expand_row(ref.get_path(), False)
+         tree.get_selection().select_path(ref.get_path())
++        if tree.get_cursor()[0] != ref.get_path():      # the arrow keys go on from the highlighted row, also after the list was filled anew
++            tree.set_cursor(ref.get_path(), None, False)
+ 
+     def _selected(self, sel):
+         """A row was selected in the list of all VMs. A click on a computer only chooses it, as the arrow keys do. Launch opens it, or Enter, or its
+@@ -920,7 +991,7 @@ class Menu:
+         if node.split("|")[0] in COMPUTERS:
+             self.point(node)
+             return
+-        self.pointed = node                     # All VMs: no computer has the cursor
++        self.pointed, self.live = node, False   # All VMs: no computer has the cursor, so there is no screen to show either
+         self.rebuild_parts()
+         self.follow_cursor()
+         if node != self.current:
+diff --git a/virtmenu/overview.py b/virtmenu/overview.py
+index a13bdd1..b68d0de 100644
+--- a/virtmenu/overview.py
++++ b/virtmenu/overview.py
+@@ -93,18 +93,24 @@ class OverviewPages:
+         return bool(self.overview) and bool(self.focus) and ((self.current or "").startswith("vms|") or self.focus[0] in ("net", "pc"))
+ 
+     def follow_cursor(self):
+-        """The cursor went to another computer. Wait a moment, because the arrow keys can pass many of them."""
++        """The cursor went to another computer. Wait a moment, because the arrow keys can pass many of them. A screen takes a little longer to come
++        up, so that no connection is made to VMs that the cursor only passes."""
+         if self.soon:
+             GLib.source_remove(self.soon)
+ 
+         def now():
++            if self.naming is not None:         # a double click: the title is being typed in the list, which must not change now
++                return True
+             self.soon = 0
++            if self.follows():
++                self.show_main()                # with the information, the advice and the AI that belong to it
++                return False
+             if self.on_overview():
+                 self.fill_overview()
+             if self.advice_subject() != self.advised:       # the advice and the AI are about the same computer
+                 self.show_advice()
+             return False
+-        self.soon = GLib.timeout_add(120, now)
++        self.soon = GLib.timeout_add(300 if self.follows() else 120, now)
+ 
+     def fill_overview(self):
+         """Bring the page in line with the cursor and with the news from libvirt."""
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 1d611ff..0d5491c 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -254,7 +254,7 @@ class ScreenView(Gtk.Box):
+         if hasattr(p, "on_monitors"):
+             p.on_monitors = self._monitors_seen
+         self.dress()
+-        p.grab()
++        self.app.give_keys(p)
+ 
+     def screens(self):
+         """[(number or None, name)] to choose from. The same for every VM, also for one that has a single screen now."""
+@@ -1260,7 +1260,7 @@ class Screens:
+         if fresh:
+             view.start()
+         elif view.pane:
+-            view.pane.grab()
++            self.give_keys(view.pane)
+         return view
+ 
+     # -- a VM's own screen ----------------------------------------------
+diff --git a/virtmenu/trail.py b/virtmenu/trail.py
+index 0b1eb0b..f5fc5e5 100644
+--- a/virtmenu/trail.py
++++ b/virtmenu/trail.py
+@@ -10,7 +10,8 @@ from .ui import Page
+ LONGEST = 100
+ # node: the page. xml: the XML tab of a part was open.
+ # kind, picked: the display that was shown, and whether the person had chosen it.
+-Place = namedtuple("Place", "node title xml kind picked")
++# live: whether This VM was on, see Menu.live.
++Place = namedtuple("Place", "node title xml kind picked live")
+ 
+ 
+ def page_title(widget):
+@@ -43,7 +44,7 @@ class Trail:
+             now = getattr(getattr(self, "network_panel", None), "now", "")
+             if now and now != "new" and not now.startswith("edit:"):
+                 node = f"nets|{args[0]}|{now}"
+-        return Place(node, self.title_of(node, desk), self.detail_xml, shown, picked)
++        return Place(node, self.title_of(node, desk), self.detail_xml, shown, picked, self.live)
+ 
+     def title_of(self, node, desk):
+         """The name of a screen for the arrow's text, with the VM's name when it is about one. It takes the words that the person saw there: the
+@@ -103,13 +104,19 @@ class Trail:
+     def show_arrow(self):
+         """The arrow names the screen that it leads to."""
+         to = self.last_place()
+-        title, on = to.title if to else "All VMs", bool(to) or self.current.split("|")[0] != "vms"
++        there = self.on_main()
++        title, on = to.title if to else self.main_title(), bool(to) or not there
+         self.back.set_sensitive(on)
+-        self.leave.set_sensitive(self.current.split("|")[0] != "vms")
++        self.leave.set_sensitive(not there)
+         self.back_to.set_text(title if on else "")
+         self.back.set_tooltip_text(f"Back to {title}" if on else "Back")
+         self.back.get_accessible().set_name(self.back.get_tooltip_text())
+ 
++    def main_title(self):
++        """What the arrow calls the main page when no earlier screen is known: the VM whose screen it is, or the list."""
++        at = self.vm_of(self.main_page())
++        return self.vm(*at)["name"] if at else "All VMs"
++
+     def go_back(self):
+         """To the screen before this one, as it was. Without one, to the list of all VMs."""
+         if not self.may_leave():
+@@ -125,7 +132,7 @@ class Trail:
+             if not self.same_place(self.place(), here):
+                 self.show_tab()
+                 return
+-        if self.current.split("|")[0] != "vms":
++        if not self.on_main():
+             self.moving += 1
+             try:
+                 self.go(self.up_from(self.current))
+@@ -134,9 +141,10 @@ class Trail:
+         self.show_tab()
+ 
+     def close_page(self):
+-        """The button Close: from any page and any display straight back to the start, the information about the VM that has the cursor."""
+-        if self.current.split("|")[0] != "vms":
+-            self.open_area("run")
++        """The button Close: from any page and any display straight back to the VM that has the cursor: its screen while This VM is on, and otherwise the information
++        about it."""
++        if not self.on_main():
++            self.go(self.main_page())
+ 
+     def escape(self):
+         """Esc on a page. In a field it first only leaves that, so that what was typed there is not gone with one key. Otherwise it is the back arrow."""
+@@ -164,7 +172,7 @@ class Trail:
+     def return_to(self, to):
+         """Open a remembered screen again with everything that belonged to it. to: the step. The display is chosen before the page opens, so that
+         no other one is connected first."""
+-        self.detail_xml = to.xml
++        self.detail_xml, self.live = to.xml, to.live
+         uri, uuid = (to.node.split("|") + ["", ""])[1:3]
+         desk = self.desks.get(f"{uri}|{uuid}") if to.kind else None
+         if desk and to.kind != "terminal":

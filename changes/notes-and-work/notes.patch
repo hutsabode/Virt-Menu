@@ -1,0 +1,957 @@
+diff -ruN orig/virtmenu/README.md src/virtmenu/README.md
+--- orig/virtmenu/README.md	2026-12-27 01:05:09.470470135 +0000
++++ src/virtmenu/README.md	2026-12-27 01:05:09.505133901 +0000
+@@ -246,6 +246,17 @@
+ - **While a backup runs**, its disks can be read, but not changed, through a port that only this computer reaches. As with the VMs' VNC, there is no password, so another person who is signed in on this computer could read them in that time.
+ - **Without Virt Menu:** each disk is an ordinary qcow2 image, and `vm.xml` is libvirt's definition. In a terminal: `virtmenu-backup help`.
+ 
++## Notes and work done
++
++For whoever looks after several computers. Every VM, every MeshCentral computer and this computer has a page **Notes**: right-click a VM, or use **More** below its screen, or the column beside the list.
++
++- **Client or owner** and **Good to know** are saved while you type. They also show in the information about the computer, and the search field above the MeshCentral computers finds a computer by them.
++- **What was done here** is a list with a day and, if you count them, minutes. For the day, `-1` is yesterday.
++- **Computer**, **Work done** has all of it: for one client or all, for a month or any time. **Copy as text** is for a message to the client, and **Save as a table** makes a CSV file for a spreadsheet.
++- Work belongs to the client that the computer had when you wrote it down. If the computer goes to somebody else, the earlier work stays with the earlier client. **Rename the client** changes a name everywhere.
++- What you did on a VM stays in the list when the VM is deleted.
++- **Where it is:** in `~/.config/virtmenu/notebook.json`, which only your account can read. It is not encrypted. It isn't sent anywhere, the AI doesn't get it, and it isn't in a Debug report. Put this file in your own backups.
++
+ ## Networks and Wi-Fi
+ 
+ The networks are listed as in virt-manager's Connection Details: details on the right of the list, and buttons to create, start and stop. The same
+diff -ruN orig/virtmenu/tests/test_notebook.py src/virtmenu/tests/test_notebook.py
+--- orig/virtmenu/tests/test_notebook.py	1970-01-01 00:00:00.000000000 +0000
++++ src/virtmenu/tests/test_notebook.py	2026-12-27 01:05:09.505426486 +0000
+@@ -0,0 +1,115 @@
++"""The notes on computers and what was done there: what is kept, who it belongs to, and that nothing gets lost."""
++import datetime
++import json
++import os
++import stat
++import threading
++import types
++
++import pytest
++
++from virtmenu import mesh_list, notebook
++
++DAY = datetime.date(2026, 3, 1)
++PC, VM = "mesh:node//a", "vm:1111"
++
++
++@pytest.fixture(autouse=True)
++def book(tmp_path, monkeypatch):
++    """A file of its own for each test."""
++    monkeypatch.setattr(notebook, "FILE", str(tmp_path / "config" / "notebook.json"))
++    monkeypatch.setattr(notebook, "_seen", {"at": None, "what": notebook.EMPTY})
++    return tmp_path / "config" / "notebook.json"
++
++
++@pytest.mark.parametrize("node, key", [("vm|qemu:///system|1111", VM), ("notes|qemu:///system|1111", VM), ("mesh|3|node//a", PC), ("meshnotes|9|node//a", PC),
++                                       ("here", "here"), ("herenotes", "here"), ("vms|qemu:///system", None), ("meshserver|3", None), ("work", None)])
++def test_every_kind_of_computer_has_a_key(node, key):
++    assert notebook.key_of(node) == key
++
++
++def test_notes_are_kept_and_an_empty_one_goes(book):
++    notebook.keep(PC, "Front desk", " Smith & Co ", "Call Ann first\n\n")
++    assert notebook.about(PC) == {"name": "Front desk", "client": "Smith & Co", "text": "Call Ann first"}
++    assert stat.S_IMODE(book.stat().st_mode) == 0o600
++    notebook.keep(PC, "Front desk", "", " ")
++    assert notebook.about(PC) == {"client": "", "text": ""} and not notebook.lines(PC)
++    assert notebook.EMPTY == {"version": 1, "computers": {}, "done": []}
++
++
++def test_a_file_that_can_not_be_read_is_never_written_over(book):
++    book.parent.mkdir()
++    for text in ("{ half", "[]", '{"computers": 3}'):
++        book.write_text(text)
++        assert notebook.done() == []            # the lists go on without it
++        with pytest.raises(notebook.Unreadable):
++            notebook.keep(PC, "x", "y", "z")
++        assert book.read_text() == text
++
++
++def test_work_done_belongs_to_the_client_of_that_time():
++    notebook.write_down(PC, "Desk", "Set it up", "2026-01-02")          # nobody has said yet whose it is
++    notebook.keep(PC, "Desk", "Smith", "")
++    notebook.write_down(PC, "Desk", "New disk", "2026-01-03", 45)
++    notebook.keep(PC, "Desk", "Jones", "")
++    assert [(d["what"], d["client"]) for d in notebook.done()] == [("New disk", "Smith"), ("Set it up", "Jones")]
++    assert notebook.clients() == ["Jones", "Smith"]
++    notebook.rename("Smith", "Jones")
++    assert notebook.clients() == ["Jones"] and len(notebook.done(client="Jones")) == 2
++
++
++def test_the_list_can_be_narrowed():
++    notebook.keep(VM, "win11", "Smith", "")
++    notebook.write_down(VM, "win11", "Updates", "2026-01-31", 30)
++    notebook.write_down(PC, "Old name", "Cleaned the fan", "2026-02-01")
++    notebook.write_down(VM, "win11", "More updates", "2026-02-01")
++    what = lambda **kw: [d["what"] for d in notebook.done(**kw)]
++    assert what() == ["More updates", "Cleaned the fan", "Updates"]     # the newest first, also within a day
++    assert what(client="") == ["Cleaned the fan"] and what(client="Smith") == ["More updates", "Updates"]
++    assert what(since="2026-02-01", key=VM) == ["More updates"] and what(until="2026-01-31") == ["Updates"]
++    assert what(words="SMITH more") == ["More updates"] and what(words="new", names={PC: "New name"}) == ["Cleaned the fan"]
++
++
++def test_a_line_can_be_changed_and_deleted():
++    notebook.write_down(PC, "Desk", "One", "2026-01-02", 5)
++    notebook.write_down(PC, "Desk", "Two", "2026-01-02")
++    two, one = notebook.done()
++    notebook.write_down(PC, "Desk", "First", "2026-01-01", 10, one["id"])
++    assert [(d["what"], d["day"], d["minutes"]) for d in notebook.done()] == [("Two", "2026-01-02", 0), ("First", "2026-01-01", 10)]
++    notebook.take_out(two["id"])
++    assert [d["what"] for d in notebook.done()] == ["First"]
++
++
++@pytest.mark.parametrize("text, day", [("", "2026-03-01"), ("-1", "2026-02-28"), (" 2026-2-3 ", "2026-02-03"), ("2026-02-30", None), ("3/4", None), ("yesterday", None)])
++def test_the_day_that_was_typed(text, day):
++    assert notebook.day_of(text, DAY) == day
++
++
++@pytest.mark.parametrize("which, days", [("month", ("2026-03-01", "")), ("last", ("2026-02-01", "2026-02-28")), ("year", ("2026-01-01", "")), ("all", ("", ""))])
++def test_periods(which, days):
++    assert notebook.period(which, DAY) == days
++
++
++def test_what_a_client_gets():
++    notebook.keep(PC, "=cmd()", "Smith, Ann", "")
++    notebook.write_down(PC, "=cmd()", "New disk", "2026-01-02", 90)
++    notebook.write_down(PC, "=cmd()", "Looked at it", "2026-01-03")
++    assert notebook.as_text(notebook.done()) == "2026-01-02  =cmd(): New disk  (1:30 h)\n2026-01-03  =cmd(): Looked at it\n\nTogether: 1:30 h\n"
++    assert notebook.as_table(notebook.done()).splitlines()[1:] == ["2026-01-02,\"Smith, Ann\",'=cmd(),New disk,90", "2026-01-03,\"Smith, Ann\",'=cmd(),Looked at it,"]
++
++
++def test_two_programs_at_once_lose_nothing(book):
++    """Each thread opens the lock by itself, as another program would."""
++    ts = [threading.Thread(target=lambda n=n: [notebook.write_down(PC, "Desk", f"{n} {i}", "2026-01-02") for i in range(20)]) for n in range(4)]
++    for t in ts:
++        t.start()
++    for t in ts:
++        t.join()
++    assert len(json.loads(book.read_text())["done"]) == 80 and not os.path.exists(f"{book}.new")
++
++
++def test_the_search_finds_a_computer_by_its_client():
++    notebook.keep(PC, "DESKTOP-7Q", "Smith & Co", "the one in the kitchen")
++    computers = [types.SimpleNamespace(id=i, name=n, group="", system="Windows", on=True) for i, n in (("node//a", "DESKTOP-7Q"), ("node//b", "DESKTOP-8R"))]
++    find = lambda text: [r.name for r in mesh_list.find([{"id": "3", "name": "home"}], {"3": types.SimpleNamespace(computers=computers)}, text, lambda c: notebook.words_of(f"mesh:{c.id}"))]
++    assert find("smith kitchen") == ["DESKTOP-7Q"] and find("desktop") == ["DESKTOP-7Q", "DESKTOP-8R"] and find("jones") == []
+diff -ruN orig/virtmenu/virtmenu/app.py src/virtmenu/virtmenu/app.py
+--- orig/virtmenu/virtmenu/app.py	2026-12-27 01:05:09.499915146 +0000
++++ src/virtmenu/virtmenu/app.py	2026-12-27 01:05:09.527191112 +0000
+@@ -38,6 +38,7 @@
+ from .mesh_pages import MeshPages  # noqa: E402
+ from .menu import IN_LIST, VM_NODES, Menu, lean_tree  # noqa: E402
+ from .nested_pages import InsidePages  # noqa: E402
++from .notebook_pages import NotebookPages  # noqa: E402
+ from .overview import OverviewPages  # noqa: E402
+ from .networks import NetworkPages  # noqa: E402
+ from .problem_pages import ProblemPages  # noqa: E402
+@@ -104,7 +105,7 @@
+     return full or now - left > 1
+ 
+ 
+-class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, BackupPages, SpreadPages, WallPages, MoreScreens, Screens):
++class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, BackupPages, SpreadPages, WallPages, MoreScreens, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+     def __init__(self):
+@@ -329,6 +330,7 @@
+ 
+     def _quit(self, *_):
+         """Keep what is not finished, close the screens and stop the AI."""
++        self.keep_notes()
+         for d in self.drafts.values():
+             self.keep_draft(d)
+         self.wall.end()                         # it has displays of its own, and monitors of VMs
+@@ -717,6 +719,7 @@
+         if not self.may_leave():
+             self._mark_quietly()
+             return
++        self.keep_notes()                       # before the next page is made, which may show them
+         for t in self.timers:
+             GLib.source_remove(t)
+         self.timers = []
+diff -ruN orig/virtmenu/virtmenu/cards.py src/virtmenu/virtmenu/cards.py
+--- orig/virtmenu/virtmenu/cards.py	2026-12-27 01:05:09.485580958 +0000
++++ src/virtmenu/virtmenu/cards.py	2026-12-27 01:05:09.515508995 +0000
+@@ -134,7 +134,7 @@
+         self.files = Gtk.FileChooserWidget(action=action, select_multiple=select_multiple, vexpand=True)
+         self.content.pack_start(self.files, True, True, 0)
+         self.files.connect("file-activated", lambda _w: self.response(Gtk.ResponseType.OK))
+-        for name in ("get_filename", "get_filenames", "set_current_folder", "add_filter"):
++        for name in ("get_filename", "get_filenames", "set_current_folder", "set_current_name", "add_filter"):
+             setattr(self, name, getattr(self.files, name))
+ 
+     def response(self, answer):
+diff -ruN orig/virtmenu/virtmenu/details.py src/virtmenu/virtmenu/details.py
+--- orig/virtmenu/virtmenu/details.py	2026-12-27 01:05:09.500462776 +0000
++++ src/virtmenu/virtmenu/details.py	2026-12-27 01:05:09.527664693 +0000
+@@ -417,7 +417,7 @@
+                 ("Start into BIOS setup", lambda: self.start_into_bios(uri, uuid), on or off), ("Save and stop", act("save"), on),
+                 ("Reset now", act("reset"), on), ("Force off", act("off"), not off), None,
+                 ("Open without starting", lambda: self.go(f"screen|{uri}|{uuid}"), True), ("Edit title", lambda: self.title_from_menu(uri, uuid), True),
+-                ("Backups…", lambda: self.go(f"backups|{uri}|{uuid}"), True), ("Clone…", lambda: self.go(f"clone|{uri}|{uuid}"), off), ("Move…", lambda: self.go(f"move|{uri}|{uuid}"), True),
++                ("Notes…", lambda: self.go(f"notes|{uri}|{uuid}"), True), ("Backups…", lambda: self.go(f"backups|{uri}|{uuid}"), True), ("Clone…", lambda: self.go(f"clone|{uri}|{uuid}"), off), ("Move…", lambda: self.go(f"move|{uri}|{uuid}"), True),
+                 ("Higher in the list", lambda: self.shift_vm(uri, uuid, -1), uuid != order[0]), ("Lower in the list", lambda: self.shift_vm(uri, uuid, 1), uuid != order[-1]),
+                 # the same as the box in the list of VMs, also for whoever works with the keyboard or is in another list
+                 ("Don't start at boot" if v.get("boot") else "Start at boot", lambda: self.boot_with(uri, [v], not v.get("boot")), True),
+diff -ruN orig/virtmenu/virtmenu/here_pages.py src/virtmenu/virtmenu/here_pages.py
+--- orig/virtmenu/virtmenu/here_pages.py	2026-12-27 01:05:09.488985870 +0000
++++ src/virtmenu/virtmenu/here_pages.py	2026-12-27 01:05:09.518826240 +0000
+@@ -47,7 +47,7 @@
+     def here_links(self):
+         """[(text, page)] of what a VM has on its own pages, too. The names are those of the pages."""
+         uri = self.here_host()
+-        return [("Arrange all screens", "wall"), ("Hardware", f"host|{uri}"), ("Storage", f"pools|{uri}"), *([("Mouse and keyboard", "others"), ("Graphics cards and passthrough", "gpu-status")] if uri == gpu.URI else []),
++        return [("Notes", "herenotes"), ("Arrange all screens", "wall"), ("Hardware", f"host|{uri}"), ("Storage", f"pools|{uri}"), *([("Mouse and keyboard", "others"), ("Graphics cards and passthrough", "gpu-status")] if uri == gpu.URI else []),
+                 ("Networking", f"nets|{uri}"), ("Settings of Next VM", "next")]
+ 
+     def page_here(self):
+diff -ruN orig/virtmenu/virtmenu/jobs.py src/virtmenu/virtmenu/jobs.py
+--- orig/virtmenu/virtmenu/jobs.py	2026-12-27 01:05:09.485753518 +0000
++++ src/virtmenu/virtmenu/jobs.py	2026-12-27 01:05:09.515673685 +0000
+@@ -37,6 +37,7 @@
+     "boot-order": ("which disk or disc the VM starts from first", "hw|{at}|boot", "Here you choose what the VM starts from.", False),
+     "drivers": ("Windows drivers from Fedora (VirtIO)", "vmdrivers|{at}", "This page shows the Windows drivers that the VM has.", False),
+     "backup": ("back up the VM to another drive, restore it from a backup, or get a deleted file back", "backups|{at}", "Here you make backups of the VM, and get the whole VM or single files back.", True),
++    "notes": ("write down whose the VM is, what is good to know about it, or what was done on it", "notes|{at}", "Here you write down whose the VM is, what is good to know, and what you did. I don't read it.", False),
+     "snapshots": ("save the state of the VM, or go back to one", "snapshots|{at}", "Here you take snapshots and go back to them.", False),
+     "terminal": ("a command line inside the VM", "terminal|{at}", "This is a command line inside the VM.", False),
+     "power": ("start, stop, restart, suspend or force off the VM", "power|{at}", "Start or stop the VM with these buttons. I don't press them for you.", False),
+diff -ruN orig/virtmenu/virtmenu/menu.py src/virtmenu/virtmenu/menu.py
+--- orig/virtmenu/virtmenu/menu.py	2026-12-27 01:05:09.483711644 +0000
++++ src/virtmenu/virtmenu/menu.py	2026-12-27 01:05:09.514485889 +0000
+@@ -18,7 +18,7 @@
+          ("net", "Networking", "Networks, bridges and Wi-Fi for VMs"),
+          ("pc", "Computer", "This computer: passthrough, storage, checks and preferences"),
+          ("mesh", "MeshCentral", "The computers of your MeshCentral servers, in a list of their own")]
+-MESH_PAGES = ("mesh", "meshes", "meshserver", "newmesh", "meshsetup")       # pages that belong to that list
++MESH_PAGES = ("mesh", "meshnotes", "meshes", "meshserver", "newmesh", "meshsetup")       # pages that belong to that list
+ # Buttons below the list: (key, text, what it does in full). They stand there and not among the VMs, so that the list of All VMs has nothing but
+ # computers, and they stay in sight however long it gets. The texts are short because two of them share the width of one list.
+ TOOLS = [("create", "Create", "Create a virtual machine"),
+@@ -35,14 +35,14 @@
+ IN_LIST = {"overview": "overview", "cpu": "cpu", "memory": "memory", "firmware": "firmware", "boot": "boot", "xml": "overview"}
+ LIST_NODES = ("vm", "screen", "view", "clone", "move", "made", "manage")        # these lead from a VM's own screen to the list, for another VM
+ SHOW_NODES = (*LIST_NODES, "virtual", "picture", "share", "terminal", "bootlog", "power", "performance", "vmrdp", "invm")
+-SET_NODES = ("facts", "hw", "group", "more", "add", "gpu", "inside", "vmdrivers", "snapshots", "backups", "wrong", "vmdebug", "spread", *IN_LIST)
++SET_NODES = ("facts", "hw", "group", "more", "add", "gpu", "inside", "vmdrivers", "snapshots", "backups", "notes", "wrong", "vmdebug", "spread", *IN_LIST)
+ VM_NODES = (*SHOW_NODES, *SET_NODES, "own")
+ PC_NODES = ("home", "host", "drivers", "pools", "pool", "newpool", "poolxml", "problems", "connections", "prefs", "layout", "debug", "sources", "program", "awake", "images", "next")
+ BASIC = ("overview", "cpu", "memory", "firmware", "boot")
+ GPU_MENU = [("gpu-auto", "Automatic setup"), ("gpu-single", "Single GPU"), ("gpu-multi", "Multiple GPUs"), ("gpu-custom", "Choose hardware"),
+             ("gpu-groups", "Devices and IOMMU groups"), ("gpu-board", "Your motherboard"), ("gpu-status", "Check this computer"), ("gpu-files", "Driver settings"),
+             ("gpu-undo", "Undo passthrough")]
+-GROUPS = {"basics": "Its name, processor, memory and how it starts.", "pass": "Real hardware of this computer that the VM gets, and what goes with that.", "tools": "Copies of the VM and of its state, and help."}
++GROUPS = {"basics": "Its name, processor, memory and how it starts.", "pass": "Real hardware of this computer that the VM gets, and what goes with that.", "tools": "Notes on the VM, copies of it and of its state, and help."}
+ 
+ 
+ def area_of(node):
+@@ -365,7 +365,8 @@
+ 
+     def computer_of(self, node):
+         """The row in the list of all VMs for the computer that a page is about, or None."""
+-        vm = self.vm_of(node)
++        vm, kind = self.vm_of(node), node.split("|")[0]
++        node = {"herenotes": "here", "meshnotes": node.replace("meshnotes|", "mesh|", 1)}.get(kind, node)      # the notes on a computer are about that one
+         return f"vm|{'|'.join(vm)}" if vm and self.vm(*vm) else node if node.split("|")[0] in COMPUTERS and node in self.nodes else None
+ 
+     def point(self, node):
+@@ -492,7 +493,7 @@
+         self.rebuild_tree()
+ 
+     def make_search(self):
+-        """The field above the computers of MeshCentral. It looks for the name, the group, the system and the server."""
++        """The field above the computers of MeshCentral. It looks for the name, the group, the system, the server and what the person's notes say."""
+         self.cursors = {}                       # the row with the cursor in the list that does not show now, see show_list()
+         self.search = Gtk.SearchEntry(placeholder_text="Search", margin=GAP, margin_bottom=0, width_chars=1, no_show_all=True)
+         self.search.get_accessible().set_name("Search the computers of MeshCentral")
+@@ -537,8 +538,8 @@
+         """A page opens. When it is about a computer, the cursor in the list of VMs goes there. Otherwise it stays where it is."""
+         vm, kind = self.vm_of(node), node.split("|")[0]
+         # The list goes along with the page: a VM, this computer and what is not built yet are among the VMs. All other pages leave it as it is.
+-        self.show_list("mesh" if kind in MESH_PAGES else "vms" if vm or kind in COMPUTERS else self.listing)
+-        if kind == "mesh" and node != self.came:
++        self.show_list("mesh" if kind in MESH_PAGES else "vms" if vm or kind in COMPUTERS or kind == "herenotes" else self.listing)
++        if kind in ("mesh", "meshnotes") and node != self.came:
+             self.mesh_show(*node.split("|", 2)[1:])
+         if kind == "mesh" and self.seeking and node not in self.nodes:
+             self.seek_no_more()
+@@ -666,6 +667,7 @@
+             for text, page in self.here_links():
+                 yield page, text, ""
+         elif kind == "mesh":
++            yield f"meshnotes|{'|'.join(args)}", "Notes", ""
+             yield f"meshserver|{args[0]}", "Settings of its server", ""
+             yield "sep-mesh", "", ""
+             yield from self.mesh_links()
+@@ -702,7 +704,7 @@
+                           ([(f"gpu|{at}", "Hardware passthrough", "video-display-symbolic"), (f"inside|{at}", "VMs inside this VM", "computer-symbolic")] if local else []) +
+                           [(f"vmdrivers|{at}", "Windows drivers", "application-x-firmware-symbolic")])
+         yield from branch("tools", "Tools", "applications-utilities-symbolic",
+-                          [(f"backups|{at}", "Backups", "drive-harddisk-symbolic"), (f"snapshots|{at}", "Snapshots", "document-open-recent-symbolic"),
++                          [(f"notes|{at}", "Notes", "accessories-text-editor-symbolic"), (f"backups|{at}", "Backups", "drive-harddisk-symbolic"), (f"snapshots|{at}", "Snapshots", "document-open-recent-symbolic"),
+                            (f"wrong|{at}", "Find what's wrong", "edit-find-symbolic"), (f"vmdebug|{at}", "Debug report", "dialog-question-symbolic")])
+ 
+     def rows_net(self):
+@@ -733,6 +735,7 @@
+             yield "drivers", None, "Windows drivers", "application-x-firmware-symbolic"
+             yield "problems", None, "Problems found" + (f"  ({len(self.problems)})" if self.problems else ""), "dialog-warning-symbolic"
+             yield "allbackups", None, "Backups", "drive-harddisk-symbolic"
++        yield "work", None, "Work done", "accessories-text-editor-symbolic"
+         yield "wall", None, "Arrange all screens", "video-display-symbolic"
+         yield "program", None, "Virt Menu itself", "help-about-symbolic"
+         for key, text, icon in (("home", "Start here", "go-home-symbolic"), ("layout", "Layout", "view-dual-symbolic"), ("prefs", "Preferences", "preferences-system-symbolic"), ("next", "Next VM", "go-next-symbolic"), ("connections", "Connections", "network-server-symbolic"),
+@@ -1046,7 +1049,7 @@
+         kind, *args = (node or "home").split("|")
+         at = "|".join(args[:2])
+         near = [node, {"picture": f"virtual|{at}", "net": f"nets|{args[0]}" if args else None, "newnet": f"nets|{args[0]}" if args else None, "netxml": f"net|{at}", "poolxml": f"pool|{at}", "awake": "gpu-status",
+-                       "images": "gpu-status", "inbackup": "allbackups"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
++                       "images": "gpu-status", "inbackup": "allbackups", "herenotes": "here", "meshnotes": f"mesh|{at}"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
+         return next((nodes[n] for n in near if n in nodes), None)
+ 
+     def row_text(self, node):
+diff -ruN orig/virtmenu/virtmenu/mesh_list.py src/virtmenu/virtmenu/mesh_list.py
+--- orig/virtmenu/virtmenu/mesh_list.py	2026-12-27 01:05:09.484968084 +0000
++++ src/virtmenu/virtmenu/mesh_list.py	2026-12-27 01:05:09.515093690 +0000
+@@ -48,11 +48,12 @@
+     return (sid,), name, rows
+ 
+ 
+-def find(settings, servers, text):
+-    """The computers that have all of these words in their name, group, system or server: [Row]. It looks everywhere, whatever the place is."""
++def find(settings, servers, text, more=lambda _c: ""):
++    """The computers that have all of these words in their name, group, system or server: [Row]. It looks everywhere, whatever the place is.
++    more: a function(computer) for what else there is to look through, such as the person's notes on it."""
+     words = text.casefold().split()
+     return [Row("computer", None, s["id"], c.name, int(c.on), 1, c) for s in settings if servers.get(s["id"]) for c in servers[s["id"]].computers
+-            if all(w in f"{c.name} {c.group} {c.system} {s['name']}".casefold() for w in words)]
++            if all(w in f"{c.name} {c.group} {c.system} {s['name']} {more(c)}".casefold() for w in words)]
+ 
+ 
+ def place_of(servers, sid, node):
+diff -ruN orig/virtmenu/virtmenu/mesh_pages.py src/virtmenu/virtmenu/mesh_pages.py
+--- orig/virtmenu/virtmenu/mesh_pages.py	2026-12-27 01:05:09.487241884 +0000
++++ src/virtmenu/virtmenu/mesh_pages.py	2026-12-27 01:05:09.516520315 +0000
+@@ -12,7 +12,7 @@
+ 
+ from gi.repository import Gdk, GLib, Gtk
+ 
+-from . import keep_secret, mesh_list, mesh_setup
++from . import keep_secret, mesh_list, mesh_setup, notebook
+ from .cards import ask_card
+ from .debug import log
+ from .share_options_pages import note, only_when
+@@ -202,13 +202,15 @@
+         for s in self.cfg["mesh"]:
+             yield f"meshserver|{s['id']}", f"Settings of {s['name']}", ""
+         yield "meshsetup", "Set up a server here", ""
++        yield "work", "Work done", ""
+ 
+     def mesh_lines(self, node):
+         """What there is to know about a computer, for the page beside the list: [(what, value)]. Without one, how many each server has."""
+         kind, *args = node.split("|")
+         c = self.mesh_computer(*args) if kind == "mesh" else None
+         if c:
+-            return [("State", "on" if c.on else "off, or its agent has no connection"), ("Group", c.group or "none"), ("System", c.system or "unknown"), ("Server", self.mesh_settings(args[0])["name"])]
++            return [("State", "on" if c.on else "off, or its agent has no connection"), ("Group", c.group or "none"), ("System", c.system or "unknown"), ("Server", self.mesh_settings(args[0])["name"]),
++                    *notebook.lines(notebook.key_of(node))]
+         return [(s["name"], f"{sum(c.on for c in server.computers)} of {len(server.computers)} computers are on" if server and server.connected else self.mesh_says(server, s["id"] in self.mesh_off))
+                 for s in self.cfg["mesh"] for server in (self.mesh_servers.get(s["id"]),)]
+ 
+@@ -223,7 +225,7 @@
+             return
+         if self.seeking.split():
+             self.mesh_title = "Found"
+-            rows = mesh_list.find(settings, self.mesh_servers, self.seeking)
++            rows = mesh_list.find(settings, self.mesh_servers, self.seeking, lambda c: notebook.words_of(f"mesh:{c.id}"))
+             if not rows:
+                 yield "meshes", None, "Nothing found", ""
+                 return
+@@ -506,7 +508,7 @@
+             self.panes[page].shut()
+             self.go(f"meshserver|{sid}")
+         view = self.show_view(page, c.name, make, [("Disconnect", leave)])
+-        view.pane_items = [None, ("Type the copied text", lambda: self.mesh_type(view)),
++        view.pane_items = [None, ("Notes", lambda: self.go(f"meshnotes|{sid}|{c.id}")), ("Type the copied text", lambda: self.mesh_type(view)),
+                            (f"Copy my text to {c.name}", lambda: self.mesh_clip_put(view, server, c)), (f"Copy the text from {c.name}", lambda: self.mesh_clip_get(server, c)),
+                            None, ("Restart it…", lambda: self.mesh_power(sid, c, mesh.RESTART)), ("Put it to sleep…", lambda: self.mesh_power(sid, c, mesh.SLEEP)),
+                            ("Shut it down…", lambda: self.mesh_power(sid, c, mesh.OFF))]
+diff -ruN orig/virtmenu/virtmenu/notebook.py src/virtmenu/virtmenu/notebook.py
+--- orig/virtmenu/virtmenu/notebook.py	1970-01-01 00:00:00.000000000 +0000
++++ src/virtmenu/virtmenu/notebook.py	2026-12-27 01:05:09.528540222 +0000
+@@ -0,0 +1,223 @@
++"""What the person writes down about computers: whose each one is, what is good to know about it, and what was done there and when.
++
++It is for whoever looks after several computers, of several people, and can't keep all of that in their head. A VM, a computer of MeshCentral and this computer
++have the same notes. There is no GTK in here. The pages are in notebook_pages.py.
++
++Everything is in one file of its own and not in the settings, because it is the person's work: a Debug report never has any of it, and the settings can be
++thrown away without it. Nothing of it goes into a VM or to a server of MeshCentral."""
++import contextlib
++import copy
++import csv
++import datetime
++import fcntl
++import io
++import json
++import os
++import re
++import uuid
++
++from . import core
++from .debug import log
++
++FILE = os.path.join(os.path.dirname(core.CONFIG), "notebook.json")
++EMPTY = {"version": 1, "computers": {}, "done": []}
++NOBODY = "Without a client"
++HERE = "here"                                   # the key of this computer
++_seen = {"at": None, "what": EMPTY}             # the file as it was read last, see read()
++
++
++def key_of(node):
++    """What a computer is called in the file, from the id of its row in a list or of one of its pages, or None for what is no computer.
++
++    A VM is known by its UUID alone, so its notes stay when it is moved to another computer and seen through another connection. A computer of MeshCentral is known
++    by the id that its server gave it, without the made-up number of the server in our settings, which is another one after signing in anew."""
++    kind, *args = node.split("|")
++    if kind in (HERE, "herenotes"):
++        return HERE
++    if kind in ("mesh", "meshnotes") and len(args) == 2:
++        return f"mesh:{args[1]}"
++    return f"vm:{args[1]}" if kind in ("vm", "screen", "notes") and len(args) >= 2 else None
++
++
++# -- the file ---------------------------------------------------------------
++
++class Unreadable(Exception):
++    """The file is there, but it is not what this program writes. Nothing may be saved over it, because it could still be rescued by hand."""
++
++
++def _load():
++    """What the file has now. Raises Unreadable."""
++    try:
++        with open(FILE, encoding="utf-8") as f:
++            found = json.load(f)
++    except FileNotFoundError:
++        return copy.deepcopy(EMPTY)
++    except (OSError, ValueError) as e:
++        raise Unreadable(f"The file with your notes can't be read, so nothing is saved over it: {FILE}\n\n{e}") from e
++    if not isinstance(found, dict) or not isinstance(found.get("computers"), dict) or not isinstance(found.get("done"), list):
++        raise Unreadable(f"The file with your notes has something else in it, so nothing is saved over it: {FILE}")
++    return found
++
++
++def read():
++    """All notes, only for reading. The lists ask at every change, so the file is only opened again when it is another one."""
++    try:
++        s = os.stat(FILE)
++        at = (s.st_mtime_ns, s.st_ino, s.st_size)
++    except OSError:
++        at = None
++    if at != _seen["at"] or at is None:
++        try:
++            _seen.update(at=at, what=_load())
++        except Unreadable as e:
++            log.warning("%s", e)
++            _seen.update(at=at, what=EMPTY)
++    return _seen["what"]
++
++
++@contextlib.contextmanager
++def _change():
++    """Change the notes: gives what the file has now, and writes it when the block ends well.
++
++    A second Virt Menu can be open on the monitors of a VM, so the file is locked from reading to writing. The lock is on a file of its own, because the real one is
++    exchanged for a new one each time, which also means that a crash never leaves half a file. Only the person's own account can read it."""
++    os.makedirs(os.path.dirname(FILE), exist_ok=True)
++    with open(os.open(FILE + ".lock", os.O_CREAT | os.O_RDWR, 0o600), "w") as lock:
++        fcntl.flock(lock, fcntl.LOCK_EX)
++        now = _load()
++        yield now
++        with open(os.open(FILE + ".new", os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
++            json.dump(now, f, indent=1, ensure_ascii=False)
++            f.flush()
++            os.fsync(f.fileno())                # these words can't be made again, so they have to be on the disk before the old file goes
++        os.replace(FILE + ".new", FILE)
++
++
++# -- one computer -----------------------------------------------------------
++
++def about(key):
++    """{"client", "text"} of a computer, each "" while nobody has written anything."""
++    return {"client": "", "text": "", **read()["computers"].get(key, {})}
++
++
++def keep(key, name, client, text):
++    """Save whose a computer is and what is good to know about it. name: what it is called now, for when it is gone one day."""
++    with _change() as now:
++        if client.strip() or text.strip():
++            now["computers"][key] = {"name": name, "client": client.strip(), "text": text.rstrip()}
++        else:
++            now["computers"].pop(key, None)
++
++
++def clients():
++    """The names of all clients, each once, in the order of the alphabet. Also those that only something that was done long ago still names."""
++    now = read()
++    return sorted({c.get("client", "") for c in [*now["computers"].values(), *now["done"]]} - {""}, key=str.casefold)
++
++
++def rename(old, new):
++    """Another name for a client, everywhere. With a name that is there already, the two become one."""
++    with _change() as now:
++        for c in [*now["computers"].values(), *now["done"]]:
++            if c.get("client") == old:
++                c["client"] = new.strip()
++
++
++# -- what was done ----------------------------------------------------------
++
++def write_down(key, name, what, day, minutes=0, which=None):
++    """Write down that something was done on a computer, or change what was written there. day: "2026-12-27". which: the id of the one to change.
++
++    The client is written down with it, because a computer can go to somebody else, and what was done before that still belongs to the earlier one. While a computer
++    has no client yet, nothing is written, and it counts for the client that the computer gets later, see done()."""
++    with _change() as now:
++        old = next((d for d in now["done"] if d["id"] == which), None)
++        new = dict(what=what.strip(), day=day, minutes=int(minutes))
++        if old:
++            old.update(new)
++        else:
++            now["done"].append(dict(id=uuid.uuid4().hex, key=key, name=name, client=now["computers"].get(key, {}).get("client", ""), **new))
++
++
++def take_out(which):
++    """Delete one line of what was done."""
++    with _change() as now:
++        now["done"] = [d for d in now["done"] if d["id"] != which]
++
++
++def done(key=None, client=None, since="", until="", words="", names=None):
++    """What was done, the newest first. key: only on this computer. client: only for this one, "" for none, and None for all. since, until: the first and the last day.
++    words: all of them have to be somewhere in it. names: {key: what a computer is called now}, because it may have another name since then."""
++    now, wanted, out = read(), words.casefold().split(), []
++    for n, d in enumerate(now["done"]):
++        d = {**d, "name": (names or {}).get(d["key"]) or d["name"], "client": d["client"] or now["computers"].get(d["key"], {}).get("client", "")}
++        if (key is None or d["key"] == key) and (client is None or d["client"] == client) and (not since or d["day"] >= since) and (not until or d["day"] <= until) \
++                and all(w in f"{d['what']} {d['name']} {d['client']} {d['day']}".casefold() for w in wanted):
++            out.append((d["day"], n, d))        # of one day, the one that was written last comes first
++    return [d for _day, _n, d in sorted(out, key=lambda x: x[:2], reverse=True)]
++
++
++def day_of(text, today=None):
++    """The day that a person typed, as "2026-12-27", or None when it is none. Empty means today. "-1" is yesterday, since work is often written down the day after."""
++    today, text = today or datetime.date.today(), text.strip()
++    if re.fullmatch(r"-\d{1,4}", text):
++        return (today + datetime.timedelta(days=int(text))).isoformat()
++    try:
++        # No other order of day and month is guessed: 3/4 is two different days, depending on where one lives
++        return datetime.date(*map(int, re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", text).groups())).isoformat() if text else today.isoformat()
++    except (AttributeError, ValueError):
++        return None
++
++
++PERIODS = [("month", "This month"), ("last", "Last month"), ("year", "This year"), ("all", "Any time")]
++
++
++def period(which, today=None):
++    """(first day, last day) of one of the PERIODS, "" for an open end."""
++    today = today or datetime.date.today()
++    first = today.replace(day=1)
++    if which == "last":
++        end = first - datetime.timedelta(days=1)
++        return end.replace(day=1).isoformat(), end.isoformat()
++    # Without an end, so that something with a day in the future is not lost from sight
++    return {"month": first.isoformat(), "year": today.replace(month=1, day=1).isoformat()}.get(which, ""), ""
++
++
++# -- how it reads -----------------------------------------------------------
++
++def time_words(minutes):
++    """Hours and minutes, such as "1:30", or "" where nobody counted them."""
++    return f"{minutes // 60}:{minutes % 60:02}" if minutes else ""
++
++
++def as_text(rows):
++    """What was done as plain text, for a message to the client: the oldest first, as one tells it."""
++    lines = [f"{d['day']}  {d['name']}: {d['what']}" + (f"  ({time_words(d['minutes'])} h)" if d["minutes"] else "") for d in reversed(rows)]
++    total = sum(d["minutes"] for d in rows)
++    return "\n".join([*lines, *(["", f"Together: {time_words(total)} h"] if total else [])]) + "\n"
++
++
++def as_table(rows):
++    """The same for a spreadsheet, as CSV. The minutes are plain numbers there, so that they can be added up."""
++    out = io.StringIO()
++    w = csv.writer(out)
++    w.writerow(["Day", "Client", "Computer", "What was done", "Minutes"])
++    # A spreadsheet takes a cell that begins with one of these for a formula. The name of a MeshCentral computer comes from that computer, so it isn't to be trusted.
++    plain = lambda x: "'" + x if x[:1] in ("=", "+", "-", "@", "\t") else x
++    w.writerows([d["day"], plain(d["client"]), plain(d["name"]), plain(d["what"]), d["minutes"] or ""] for d in reversed(rows))
++    return out.getvalue()
++
++
++def lines(key):
++    """What the information about a computer says of its notes: [(what, value)], and nothing where nobody has written anything."""
++    a, last = about(key), done(key)[:1]
++    text = a["text"].strip()
++    short = text.split("\n")[0]
++    return [*([("Client", a["client"])] if a["client"] else []), *([("Notes", short[:120] + (" …" if text != short[:120] else ""))] if text else []),
++            *([("Last done", f"{last[0]['day']}: {last[0]['what'][:120]}")] if last else [])]
++
++
++def words_of(key):
++    """What the search field looks through, besides what a computer says of itself."""
++    a = about(key)
++    return f"{a['client']} {a['text']}"
+diff -ruN orig/virtmenu/virtmenu/notebook_pages.py src/virtmenu/virtmenu/notebook_pages.py
+--- orig/virtmenu/virtmenu/notebook_pages.py	1970-01-01 00:00:00.000000000 +0000
++++ src/virtmenu/virtmenu/notebook_pages.py	2026-12-27 01:05:09.528595915 +0000
+@@ -0,0 +1,299 @@
++"""The pages for notebook.py: the notes on one computer, the same for every kind of computer, and the page with everything that was done for all clients."""
++import os
++
++from gi.repository import Gdk, GLib, Gtk, Pango
++
++from . import debug, notebook
++from .cards import Card, file_card
++from .here import computer
++from .ui import Form, Page, Sunken, Table, beside, button, label, row
++
++PRIVATE = "Only you see this. It is in a file on this computer and not in the VM or on a server. The file is not encrypted, so better keep passwords elsewhere."
++WAIT = 800                                      # milliseconds after the last letter until it is saved
++
++
++class NotebookPages:
++    """A part of the main window."""
++    work_shown = ("", "month", "")              # what the page work was set to: the client's line in the list, the period and the words, for the next time
++
++    half_written = {}                           # key of a computer -> what stood in the field "What did you do?" when the page was left
++    notes_open = None                           # what saves the fields of the open page Notes, see keep_notes()
++
++    def keep_notes(self):
++        """Save what was typed on the page Notes, because another page opens or the window closes. Whoever leaves right after the last letter loses nothing."""
++        save, self.notes_open = self.notes_open, None
++        if save:
++            save()
++
++    # -- the notes on one computer ------------------------------------------
++
++    def page_notes(self, uri, uuid):
++        return self.notes_page(f"notes|{uri}|{uuid}", self.vm(uri, uuid)["name"])
++
++    def page_meshnotes(self, sid, node):
++        return self.notes_page(f"meshnotes|{sid}|{node}", self.names_now().get(f"mesh:{node}") or "this computer")
++
++    def page_herenotes(self):
++        return self.notes_page("herenotes", computer())
++
++    def names_now(self):
++        """{key: name} of every computer that is known now."""
++        return {notebook.HERE: computer(), **{f"mesh:{c.id}": c.name for s in self.mesh_servers.values() for c in s.computers},
++                **{f"vm:{v['uuid']}": v["name"] for d in self.data.values() if isinstance(d, dict) for v in d["vms"]}}
++
++    def notes_node(self, key):
++        """The page with the notes on a computer that something was done on, or None when it is not there any more."""
++        kind, _colon, at = key.partition(":")
++        if key == notebook.HERE:
++            return "herenotes"
++        if kind == "vm":
++            return next((f"notes|{uri}|{at}" for uri in self.hosts if self.vm(uri, at)), None)
++        return next((f"meshnotes|{sid}|{at}" for sid, s in self.mesh_servers.items() if s.computer(at)), None)
++
++    def note_it(self, change, *args, **kw):
++        """Save something in the notes. Returns whether that worked, and says why when it did not."""
++        try:
++            change(*args, **kw)
++            return True
++        except (OSError, notebook.Unreadable) as e:
++            self.message("Your notes could not be saved.", str(e))
++            return False
++
++    def notes_page(self, node, name):
++        """Whose a computer is, what is good to know about it, and what was done there."""
++        key, p = notebook.key_of(node), Page(f"Notes on {name}", PRIVATE)
++        a = notebook.about(key)
++        f = p.add_row(Form())
++        client = f.combo("client", "Client or owner", notebook.clients(), a["client"], free=True)
++        text = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False, left_margin=8, right_margin=8, top_margin=6, bottom_margin=6)
++        text.get_buffer().set_text(a["text"])
++        text.get_accessible().set_name("Good to know")
++        scroll = Gtk.ScrolledWindow(min_content_height=110, hexpand=True)
++        scroll.add(text)
++        f._add("text", "Good to know", Sunken(scroll), "What runs there, who to call, what to be careful with. It is saved while you type.")
++        f.rows["text"][0].set_yalign(0)
++        waiting, kept = [], [(a["client"], a["text"])]
++
++        def save():
++            """Save what is in the two fields, if it is something else than before."""
++            if waiting:
++                GLib.source_remove(waiting.pop())
++            b = text.get_buffer()
++            now = (f["client"].strip(), b.get_text(*b.get_bounds(), True).rstrip())
++            if now != kept[0]:
++                kept[0] = now                   # also when it fails, or the message about that would come again with every letter
++                if self.note_it(notebook.keep, key, name, *now):
++                    self.say("Notes saved")
++            return False
++
++        def soon(*_):
++            if waiting:
++                GLib.source_remove(waiting.pop())
++            waiting.append(GLib.timeout_add(WAIT, lambda: waiting.clear() or save()))
++        client.connect("changed", soon)
++        text.get_buffer().connect("changed", soon)
++        p.heading("What was done here")
++        what = self.done_fields(p, key, name, save)
++        what.set_text(self.half_written.get(key, ""))
++
++        def left():
++            """The page is left. A line that was not written down yet stands there again when the person comes back."""
++            save()
++            self.half_written = {**self.half_written, key: what.get_text()}
++        self.notes_open = left
++        p.add_row(row(button("What was done for all clients", lambda: (save(), self.go("work")))))
++        return p
++
++    def done_fields(self, p, key, name, save):
++        """The fields to write down what was done, and the list of it. save: what saves the fields above, so that a new line knows the client. Returns the field for what was done."""
++        what = Gtk.Entry(placeholder_text="What did you do?", hexpand=True, width_chars=20)
++        what.get_accessible().set_name("What did you do?")
++        day, minutes = Gtk.Entry(width_chars=11, max_width_chars=11), Gtk.SpinButton.new_with_range(0, 6000, 5)
++        minutes.set_tooltip_text("How long it took, if you count that. 0 leaves it out")
++        day.set_tooltip_text("Year, month and day, such as 2026-12-27. -1 is yesterday")
++        editing = []                            # the line that is being changed, while it is
++
++        def fill():
++            table.fill([((d["day"], notebook.time_words(d["minutes"]), d["what"]), d) for d in notebook.done(key)])
++
++        def fresh():
++            """Empty fields for the next line."""
++            editing.clear()
++            what.set_text("")
++            day.set_text(notebook.day_of(""))
++            minutes.set_value(0)
++            write.set_label("Write it down")
++            cancel.hide()
++
++        def go(*_):
++            minutes.update()                    # a number that was typed counts for GTK only when the field is left
++            when = notebook.day_of(day.get_text())
++            if not what.get_text().strip():
++                self.say("Say in a few words what you did, then press the button again.")
++                what.grab_focus()
++            elif not when:
++                self.say("Write the day as year, month and day, such as 2026-12-27.")
++                day.grab_focus()
++            else:
++                save()
++                if self.note_it(notebook.write_down, key, name, what.get_text(), when, minutes.get_value_as_int(), editing[0]["id"] if editing else None):
++                    self.say("Written down")
++                    fresh()
++                    fill()
++                    what.grab_focus()
++
++        def change():
++            d = table.selected
++            if not d:
++                self.say("Click a line in the list first.")
++                return
++            editing[:] = [d]
++            what.set_text(d["what"])
++            day.set_text(d["day"])
++            minutes.set_value(d["minutes"])
++            write.set_label("Save the change")
++            cancel.show()
++            what.grab_focus()
++
++        def delete():
++            d = table.selected
++            if not d:
++                self.say("Click a line in the list first.")
++            elif self.ask("Delete this line?", f"{d['day']}: {d['what']}\n\nIt can't be brought back.", "Delete", danger=True) and self.note_it(notebook.take_out, d["id"]):
++                if editing and editing[0]["id"] == d["id"]:
++                    fresh()                     # it can't be changed any more
++                fill()
++        write, cancel = button("Write it down", go, "suggested-action"), button("Cancel", lambda: fresh())
++        cancel.set_no_show_all(True)
++        for w in (what, day):
++            w.connect("activate", go)
++        p.add_row(what)
++        p.add_row(row(label("Day"), day, label("Minutes"), minutes, write, cancel))
++        table = Table(["Day", "Time", "What"], [], height=150, on_open=lambda _d: change())
++        wrap_last(table)
++        p.add_row(beside(table, button("Change", change), button("Delete", delete, "destructive-action")))
++        fresh()
++        fill()
++        return what
++
++    # -- everything that was done -------------------------------------------
++
++    def page_work(self):
++        """What was done on all computers, for one client or for all, in a month or at any time."""
++        p = Page("Work done", "Everything that you wrote down on the pages Notes, for example to tell a client what you did this month.")
++        names, everyone = self.names_now(), notebook.clients()
++        # The ids are numbers, so that no client's name can be the same as one of the two other lines
++        choices = [("all", "All clients"), *((str(i), c) for i, c in enumerate(everyone)), ("none", notebook.NOBODY)]
++        was, when, words = self.work_shown
++        f = p.add_row(Form())
++        who = f.combo("client", "Client", choices, next((i for i, t in choices if t == was), "all"))
++        time = f.combo("period", "When", notebook.PERIODS, when)
++        find = f.entry("words", "Find", words, "Words in what was done or in a computer's name")
++        rows = []
++
++        def fill(*_):
++            a = f.answers()
++            self.work_shown = (dict(choices)[a["client"]], a["period"], a["words"])
++            since, until = notebook.period(a["period"])
++            client = {"all": None, "none": ""}[a["client"]] if a["client"] in ("all", "none") else everyone[int(a["client"])]
++            rows[:] = notebook.done(client=client, since=since, until=until, words=a["words"], names=names)
++            # The client stands below the computer, and only while there can be several. A column of its own would take the room of what was done.
++            place = lambda d: f"{d['name']}\n{d['client']}" if a["client"] == "all" and d["client"] else d["name"]
++            table.fill([((d["day"], place(d), notebook.time_words(d["minutes"]), d["what"]), d) for d in rows])
++            minutes = sum(d["minutes"] for d in rows)
++            total.set_text((f"{len(rows)} line{'s' if len(rows) != 1 else ''}" + (f", {notebook.time_words(minutes)} hours together" if minutes else "") + ".") if rows
++                           else "Nothing here. You write down what you did on the page Notes of a computer: right-click it in the list, or More below its screen.")
++
++        def opened(d):
++            node = d and self.notes_node(d["key"])
++            if node:
++                self.go(node)
++            else:
++                self.say("That computer is not in Virt Menu any more, or its server is not connected." if d else "Click a line in the list first.")
++
++        def copy():
++            if rows:
++                Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(notebook.as_text(rows), -1)
++            self.say("Copied. Paste it into a message or a document." if rows else "There is nothing to copy.")
++
++        def rename():
++            a = f.answers()["client"]
++            if a in ("all", "none"):
++                self.say("Choose a client first.")
++                return
++            old = everyone[int(a)]
++            new = self.ask_name(f"Another name for {old}", old)
++            if not new or new == old or new in everyone and not self.ask(
++                    "Put the two together?", f"There is a client {new} already. The computers and the work of both would be under that name, and they can't be told apart again.", "Put together"):
++                return
++            if self.note_it(notebook.rename, old, new):
++                self.work_shown = (new, *self.work_shown[1:])
++                self.go("work")
++        table = Table(["Day", "Computer", "Time", "What"], [], height=300, on_open=opened)
++        wrap_last(table)
++        p.add_row(beside(table, button("Open its notes", lambda: opened(table.selected)), button("Copy as text", copy, tip="Everything in the list, for a message"),
++                         button("Save as a table…", lambda: self.save_work(rows), tip="Everything in the list, for a spreadsheet"), button("Rename the client…", rename)))
++        total = p.add_row(label(""))
++        for w, signal in ((who, "changed"), (time, "changed"), (find, "changed")):
++            w.connect(signal, fill)
++        fill()
++        return p
++
++    def ask_name(self, title, name):
++        """Ask for a name. None when the person cancels."""
++        dlg = Card(title, self)
++        field = Gtk.Entry(text=name, width_chars=36, activates_default=True)
++        dlg.get_content_area().add(label("It changes on all computers of this client, and in what was done."))
++        dlg.get_content_area().add(field)
++        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
++        dlg.add_button("Rename", Gtk.ResponseType.OK).get_style_context().add_class("suggested-action")
++        dlg.set_default_response(Gtk.ResponseType.OK)
++        dlg.show_all()
++        said, new = dlg.run(), field.get_text().strip()
++        dlg.destroy()
++        return new if said == Gtk.ResponseType.OK and new else None
++
++    def save_work(self, rows):
++        """Save the list for a spreadsheet, where the person chooses."""
++        if not rows:
++            self.say("There is nothing to save.")
++            return
++        dlg = file_card("Save the work as a table", self, Gtk.FileChooserAction.SAVE)
++        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
++        dlg.set_current_folder(os.path.expanduser("~"))     # else it is the folder that the program was started from
++        dlg.set_current_name(f"work-{notebook.day_of('')}.csv")
++        path = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
++        dlg.destroy()
++        if not path or os.path.exists(path) and not self.ask("Write over that file?", f"{path} is there already. What it has now would be gone.", "Write over it", danger=True):
++            return
++        try:
++            with open(path, "w", encoding="utf-8-sig", newline="") as f:        # with a mark in front, without which Excel spoils letters such as é
++                f.write(notebook.as_table(rows))
++            self.say(f"Saved as {os.path.basename(path)}")
++        except OSError as e:
++            debug.log.info("The table was not saved: %s", e)
++            self.message("The table could not be saved.", str(e))
++
++
++def wrap_last(table):
++    """Let the last column of a table take several lines, because what was done can be a whole sentence. It gets the width that the others leave, and no more than
++    that, or the ends of the lines would be out of sight. GTK needs the width of the text in pixels, so that follows the column's."""
++    col = table.view.get_columns()[-1]
++    cell = col.get_cells()[0]
++    cell.set_property("wrap-mode", Pango.WrapMode.WORD_CHAR)
++    cell.set_property("wrap-width", 160)
++    col.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
++    col.set_fixed_width(120)
++    col.set_expand(True)
++    for c in table.view.get_columns():          # the short ones stay at the top of a line that is higher than one
++        c.get_cells()[0].set_property("yalign", 0)
++
++    def fit():
++        wide = max(col.get_width() - 2 * cell.get_property("xpad") - 4, 80)
++        if abs(wide - cell.get_property("wrap-width")) > 2:
++            cell.set_property("wrap-width", wide)
++            col.queue_resize()
++            for r in table.store:               # their heights were worked out for the width before
++                table.store.row_changed(r.path, r.iter)
++        return False
++    table.view.connect("size-allocate", lambda *_: GLib.idle_add(fit) and None)
+diff -ruN orig/virtmenu/virtmenu/overview.py src/virtmenu/virtmenu/overview.py
+--- orig/virtmenu/virtmenu/overview.py	2026-12-27 01:05:09.499168108 +0000
++++ src/virtmenu/virtmenu/overview.py	2026-12-27 01:05:09.526741622 +0000
+@@ -1,7 +1,7 @@
+ """What is known about the chosen VM: on the page beside the list of all VMs, and under the pages of Networking and Computer."""
+ from gi.repository import GLib, Gtk
+ 
+-from . import core
++from . import core, notebook
+ from .graphs import vm_sampler
+ from .vm_pages import memory_held
+ from .ui import Page, button, clear, label, row
+@@ -196,7 +196,7 @@
+     def vm_facts(self, uri, uuid):
+         """What a VM is, for the page beside the list: [(what, value)]. Runs in the background."""
+         return [(what, text) for what, text, _key in self.vm_lines(uri, uuid)] + (
+-            [("Addresses", ", ".join(core._try(lambda: self.hosts[uri].addresses(uuid), [])) or "none reported yet")] if self.vm(uri, uuid)["state"] == "running" else [])
++            [("Addresses", ", ".join(core._try(lambda: self.hosts[uri].addresses(uuid), [])) or "none reported yet")] if self.vm(uri, uuid)["state"] == "running" else []) + notebook.lines(f"vm:{uuid}")
+ 
+     def computer_facts(self):
+         """The same for this computer, while no VM is chosen."""
+diff -ruN orig/virtmenu/virtmenu/screens.py src/virtmenu/virtmenu/screens.py
+--- orig/virtmenu/virtmenu/screens.py	2026-12-27 01:05:09.500852732 +0000
++++ src/virtmenu/virtmenu/screens.py	2026-12-27 01:05:09.528029721 +0000
+@@ -589,7 +589,7 @@
+         discs = [(DRIVER_DISC, lambda: self.app.driver_disc(self.uri, self.uuid)), None] if self.uri == gpu.URI else []
+         # Everyday things whose pages are deep in Details or behind a right click. These only lead there.
+         at = f"{self.uri}|{self.uuid}"
+-        daily = [("Backups", lambda: self.app.go(f"backups|{at}")), ("Snapshots", lambda: self.app.go(f"snapshots|{at}")), ("Share a folder with the VM", lambda: self.app.go(f"add|{at}|Shared folder")),
++        daily = [("Notes", lambda: self.app.go(f"notes|{at}")), ("Backups", lambda: self.app.go(f"backups|{at}")), ("Snapshots", lambda: self.app.go(f"snapshots|{at}")), ("Share a folder with the VM", lambda: self.app.go(f"add|{at}|Shared folder")),
+                  ("Start into BIOS setup", lambda: self.app.start_into_bios(self.uri, self.uuid)), ("Clone, move or delete", lambda: self.app.go(f"manage|{at}")), None]
+         fill(self.more, [*items, *([None] if items else []), *daily, *discs,
+                          ("Edit XML", lambda: self.app.pick_view(self, "xml")),
+diff -ruN orig/virtmenu/virtmenu/trail.py src/virtmenu/virtmenu/trail.py
+--- orig/virtmenu/virtmenu/trail.py	2026-12-27 01:05:09.487072627 +0000
++++ src/virtmenu/virtmenu/trail.py	2026-12-27 01:05:09.516422265 +0000
+@@ -84,7 +84,7 @@
+             return any(s["uuid"] == args[0] for s in self.drafts_kept())
+         if kind == "remote":
+             return int(args[0]) < len(self.cfg["remotes"])
+-        if kind in ("mesh", "meshserver"):
++        if kind in ("mesh", "meshnotes", "meshserver"):
+             return any(s["id"] == args[0] for s in self.cfg.get("mesh", ()))
+         return kind not in ("hosterr", "build") and (kind not in ("vms", "nets", "pools", "create") or args[0] in self.hosts)
+ 

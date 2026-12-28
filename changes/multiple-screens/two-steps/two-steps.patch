@@ -1,0 +1,1175 @@
+diff --git a/README.md b/README.md
+index ab17102..25ebbcb 100644
+--- a/README.md
++++ b/README.md
+@@ -440,6 +440,10 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   with the keyboard, and on to the next VM's monitor or back. This works without full screen, and while a VM or the arranged screens fill
+   your monitors. Putting the monitor in place is enough: a VM with the helper then gets its square under *All VMs*, *Input* by itself. The delay and
+   double tap chosen there don't count between these monitors. *Super+Shift+Escape* always brings the mouse back. A tick box on the page turns it off.
++- Two steps: when a monitor at a VM's card has no place yet, both pages first ask where your monitors stand. Each one says which graphics card it is on, and *Show a number on each monitor* puts a
++  large number on every one for a few seconds. *Next* leads to the screens. The places are kept, so the first step only comes again for a monitor that is new. *Back to step 1* is always there.
++- Small pictures: each screen in the rows shows what is on it now, a new picture about every two seconds, and so does the monitor where you drop it. A MeshCentral computer has one only while its
++  screen is open in Virt Menu, because a connection just for that could show a message to the person there. This computer's own desktop has none, and neither does a VM that is off.
+ - Choose where each screen goes: the same arrow has *Choose where each screen goes…*, for every VM. It opens the same grid with this VM's screens below. Drag them onto your monitors and press
+   *Full screen*. F11 ends it. From then on, this VM's full screen always uses these monitors. A monitor at the VM's own card shows its own screen by itself, so just put it where it stands. One
+   at another VM's card can show a screen of this VM, too. If you choose only such monitors, nothing opens on this computer's own, and Virt Menu stays as it is; F11 on the VM's page
+diff --git a/tests/test_miniatures.py b/tests/test_miniatures.py
+new file mode 100644
+index 0000000..2b329c2
+--- /dev/null
++++ b/tests/test_miniatures.py
+@@ -0,0 +1,107 @@
++"""The small pictures on the page that arranges screens."""
++import io
++import threading
++import time
++
++import cairo
++import pytest
++
++pytest.importorskip("gi")
++from virtmenu import miniatures as mini
++
++
++def png(w, h, colour):
++    s = cairo.ImageSurface(cairo.Format.RGB24, w, h)
++    cr = cairo.Context(s)
++    cr.set_source_rgb(*colour)
++    cr.paint()
++    out = io.BytesIO()
++    s.write_to_png(out)
++    return out.getvalue()
++
++
++def until(what, seconds=5):
++    end = time.monotonic() + seconds
++    while time.monotonic() < end and not what():
++        time.sleep(0.02)
++    return what()
++
++
++class Memory:
++    """One screen as the helper writes it, all in one colour."""
++    def __init__(self, w, h, pixel):
++        self.size, self.map, self.seq, self.beat = (w, h), pixel * (w * h), 1, 0
++
++    def state(self):
++        self.beat += 1
++        return self.beat, *self.size, 1, self.seq, 0, 0, 0
++
++    def frame(self, *_):
++        return 0
++
++
++class Helper:
++    def __init__(self, screens):
++        self.source, self.closed, self.there, self.main = self, False, screens, None
++
++    def state(self, now):
++        pass
++
++    def screens(self):
++        return dict(self.there)
++
++    def alive(self, _m, _now):
++        return True
++
++    def close(self):
++        self.closed = True
++
++
++def test_small_and_in_its_proportions():
++    small = mini.of_file(png(1920, 1080, (1, 0, 0)))
++    assert (small.get_width(), small.get_height()) == (480, 270)
++    assert bytes(small.get_data()[:3]) == b"\0\0\xff"
++    assert mini.of_file(b"nothing that is a picture") is None
++
++
++def test_every_screen_from_the_helper_and_it_ends_when_nobody_asks(monkeypatch):
++    monkeypatch.setattr(mini, "FORGET", 0.6)
++    monkeypatch.setattr(mini, "EACH", 0.05)
++    monkeypatch.setattr(mini, "BEAT", 0.02)
++    helper = Helper({0: Memory(64, 36, b"\xff\0\0\0"), 2: Memory(36, 64, b"\0\xff\0\0")})
++    asked = threading.Event()
++    w = mini.Watcher("vm", lambda: helper, lambda: asked.set() or b"", 0.05, lambda: None)
++    w.start()
++    assert until(lambda: set(w.shots) == {0, 2})
++    first = w.shots[0]
++    assert bytes(first.get_data()[:3]) == b"\xff\0\0" and w.shots[2].get_height() == 64
++    time.sleep(0.15)
++    assert w.shots[0] is first                  # nothing changed there, so nothing was drawn again
++    helper.there[0].map, helper.there[0].seq = b"\0\0\xff\0" * (64 * 36), 2
++    assert until(lambda: w.shots[0] is not first)
++    helper.there.pop(2)
++    assert until(lambda: set(w.shots) == {0})   # the VM lost a screen, and its picture goes too
++    assert not asked.is_set()                   # QEMU isn't asked for what the helper sends
++    w.join(3)
++    assert not w.is_alive() and helper.closed
++
++
++def test_without_a_helper_it_is_the_virtual_screen_and_an_error_takes_it_away(monkeypatch):
++    monkeypatch.setattr(mini, "BEAT", 0.02)
++    state = {"data": png(80, 60, (0, 1, 0))}
++
++    def virtual():
++        if not state["data"]:
++            raise OSError("off")
++        return state["data"]
++    w = mini.Watcher("vm", None, virtual, 0.05, lambda: None)
++    w.start()
++    assert until(lambda: w.shots.get(None))
++    all_ = mini.Miniatures(lambda: None)
++    all_.watchers["k"] = w
++    assert all_.of("k", 0, True) and all_.of("k", 1, False) is None         # it stands for the main screen, not for the others
++    state["data"] = None
++    assert until(lambda: not w.shots)
++    all_.drop("k")
++    w.join(3)
++    assert not w.is_alive()
+diff --git a/tests/test_wall.py b/tests/test_wall.py
+index ff08221..fae7093 100644
+--- a/tests/test_wall.py
++++ b/tests/test_wall.py
+@@ -1,7 +1,13 @@
+ """Any screen on any monitor: which monitors there are, where they stand, and what goes where. See virtmenu/wall.py."""
+ import pytest
+ 
+-from virtmenu import lend, wall
++try:                                            # before anything loads GTK 4, which is on Ubuntu as well
++    import gi
++    gi.require_version("Gdk", "3.0")
++    gi.require_version("Gtk", "3.0")
++except (ImportError, ValueError):               # the thinking part needs neither
++    pass
++from virtmenu import lend, wall  # noqa: E402
+ 
+ OWN = {"HDMI-1": (0, 1080, 1920, 1080), "DP-1": (0, 0, 1920, 1080)}
+ LG, HP, ACER, DELL = ("1e6d010203040506", "LG TV"), ("22f0112244556677", "HP 24"), ("0472aaaa00000000", "Acer"), ("10acbbbb01010101", "DELL")
+@@ -178,3 +184,55 @@ def test_a_vm_s_monitor_is_matched_to_its_screen_by_its_place():
+     assert wall.itself(found, "u", VMS["u"], {0: (0, 0, 1920, 1080), 1: (0, 1080, 1920, 1080)}) == {ACER[0]: 0}
+     assert wall.itself(found, "u", VMS["u"], {0: (1917, 1, 1920, 1080), 1: (0, 0, 1920, 1080)}) == {ACER[0]: 1, DELL[0]: 0}
+     assert wall.itself(found, "u", VMS["u"], {}) == {}
++
++
++def test_only_a_monitor_that_nobody_was_asked_about_leads_back_to_the_first_step():
++    from virtmenu.lend import Monitor
++    guests = {"u": [Monitor(0, 0, 1920, 1080, True, "Generic PnP Monitor, NVIDIA GeForce RTX 3050", "10ac000001010101", ""), Monitor(1920, 0, 1920, 1080, False, "DP-2", "10ac000002010101", "")]}
++    own = {"HDMI-1": (0, 0, 1920, 1080)}
++    found = wall.pieces(own, {}, guests, {})
++    assert [p.card for p in found] == ["", "NVIDIA GeForce RTX 3050", ""]
++    assert [p.number for p in wall.unknown(found, None)] == [0, 1]
++    assert wall.unknown(found, ["10ac000001010101", "10ac000002010101"]) == []
++    kept = wall.remember({"places": {"10ac000001010101": [1920, 0]}}, found)
++    assert [p.number for p in wall.unknown(wall.pieces(own, {}, guests, kept), [])] == [1]
++    off = wall.pieces(own, {}, {}, kept)
++    assert off[1].card == "NVIDIA GeForce RTX 3050" and off[1].where == (1920, 0)      # its VM is off, and the page still says which card it is
++
++
++def test_the_screens_of_all_vms_stand_side_by_side_and_those_that_run_come_first():
++    pytest.importorskip("gi")
++    from virtmenu.wall_board import Rows
++    a, b, c, d = wall.vm_source("u", "a"), wall.vm_source("u", "b"), wall.vm_source("u", "b", 1), wall.vm_source("u", "c")
++    class R:
++        tall = {b, c, d}
++        groups = [("This computer", 0, [(wall.HERE, "Its desktop", "")]), ("off one  (is off)", 1, [(a, "Its screen", "")]), ("two", 2, [(b, "Screen 1", "main"), (c, "Screen 2", "")]),
++                  ("one", 3, [(d, "Its screen", "")]), ("MeshCentral", 4, [("mesh|s|n", "pc", "")])]
++    out = Rows.blocks(R)
++    assert [t for t, _tiles in out] == ["This computer", "Screens of the VMs", "VMs that are not running", "MeshCentral"]
++    assert out[1][1] == [(b, "two", "Screen 1, main", 2), (c, "two", "Screen 2", 2), (d, "one", "", 3)]
++    assert out[2][1] == [(a, "off one", "is off", 1)]
++    R.groups = R.groups[:1] + R.groups[2:3]     # the page of one VM: its name is the heading, and the screens have their own
++    assert Rows.blocks(R)[1] == ("two", [(b, "Screen 1", "main", 2), (c, "Screen 2", "", 2)])
++
++
++def test_a_card_whose_monitors_nobody_told_gets_one_by_hand_and_the_real_one_takes_its_place():
++    from virtmenu.lend import Monitor
++    own = {"HDMI-1": (0, 0, 1920, 1080)}
++    cards = {"01": ("NVIDIA GA107 [GeForce RTX 3050]", "u"), "02": ("Advanced Micro Devices, Inc. [AMD/ATI] Navi 21", "u")}
++    kept = wall.cards_told({}, cards, wall.pieces(own, {}, {}, {}))
++    waiting = wall.unknown(wall.pieces(own, {}, {}, kept), None)
++    assert [p.name for p in waiting] == ["NVIDIA 1", "AMD 1"] and all(p.owner == "u" for p in waiting)
++    assert wall.cards_told({**kept, "hand": {}}, cards, []) is None        # one that was removed stays away
++    kept = wall.by_hand(kept, "01", *cards["01"])
++    assert "card:01:2" in kept["hand"]
++    kept = {**kept, "places": {"card:01:1": [-1920, 0], "card:02:1": [1920, 0]}, "over": {"x": {"card:02:1": 1}}, "left": ["card:01:2"]}
++    guests = {"u": [Monitor(0, 0, 2560, 1440, True, "Generic PnP Monitor, NVIDIA GeForce RTX 3050", "10ac000001010101", ""),
++                    Monitor(2560, 0, 1920, 1080, False, "Generic PnP Monitor, AMD Radeon RX 6800 XT", "", "")]}
++    found = wall.pieces(own, {}, guests, kept)
++    after = wall.matched(kept, found, {"u": ["01", "02"]})
++    assert list(after["hand"]) == ["card:01:2"]
++    now = {p.number: p.where for p in wall.pieces(own, {}, guests, after) if p.number is not None}
++    assert now[1] == (1920, 0) and now[0] is not None and now[0][0] < 0
++    assert list(after["over"]["x"].values()) == [1] and "card:02:1" not in after["over"]["x"]
++    assert wall.matched(after, wall.pieces(own, {}, guests, after), {"u": ["01", "02"]}) is None        # both have a place, so the second one by hand stays
+diff --git a/virtmenu/lend_pages.py b/virtmenu/lend_pages.py
+index 12eb6ca..ec821b9 100644
+--- a/virtmenu/lend_pages.py
++++ b/virtmenu/lend_pages.py
+@@ -151,14 +151,21 @@ class LendPages:
+         self.say(f"Monitor {n + 1} of {name} shows {shown}")
+         return loan
+ 
+-    def vm_source(self, uuid, screen=None):
+-        """A function that opens the picture of a running VM: its card's, straight from its helper, or else its simulated screen over VNC. screen: as in lend_now()."""
+-        host = self.hosts[gpu.URI]
++    def helper_source(self, uuid, screen=None):
++        """A function that opens the picture of this VM's own card, straight from its helper, or None when it has none."""
+         if self.sends_main(gpu.URI, uuid):
+             plan = self.gpu_plans()[uuid]
+             path, window = gpu.P(gpu.frame_path(plan)), plan["window"]
+-            if os.path.basename(path) in host.dom(uuid).XMLDesc(0):         # not when Direct Access was set up after the VM started
++            if os.path.basename(path) in self.hosts[gpu.URI].dom(uuid).XMLDesc(0):          # not when Direct Access was set up after the VM started
+                 return lambda: lend.FromHelper(path, window["mib"] << 20, gpu.link_end(window), screen)
++        return None
++
++    def vm_source(self, uuid, screen=None):
++        """A function that opens the picture of a running VM: its card's, straight from its helper, or else its simulated screen over VNC. screen: as in lend_now()."""
++        host = self.hosts[gpu.URI]
++        helper = self.helper_source(uuid, screen)
++        if helper:
++            return helper
+         index = next((g[1] for g in host.graphics(uuid) if g[0] == "vnc"), None)
+         if index is None:
+             raise RuntimeError("Only Direct Access and VNC can go to another VM's monitor, and this VM has neither now. Turn on its VNC screen under Turn on or off, set up, or set up Direct Access.")
+diff --git a/virtmenu/miniatures.py b/virtmenu/miniatures.py
+new file mode 100644
+index 0000000..5cccdf9
+--- /dev/null
++++ b/virtmenu/miniatures.py
+@@ -0,0 +1,182 @@
++"""Small pictures of what is on the VMs' screens now, for the page that arranges screens.
++
++There are two ways to such a picture. The helper in a VM with a graphics card of its own sends all of its screens, see lend.FromHelper. For every other VM, QEMU gives what is on the
++virtual screen. Both can take a while or get stuck, so each VM has a thread of its own: one that hangs keeps neither the page nor the pictures of the others waiting.
++
++Nothing runs while nobody looks. The page asks again and again, and a thread whose VM wasn't asked for during some seconds ends by itself.
++
++MeshCentral computers get a picture only when their screen is open in Virt Menu anyway. A connection of its own could show a message to whoever sits there, just for a small picture."""
++import threading
++import time
++
++import cairo
++import gi
++
++gi.require_version("Gdk", "3.0")
++gi.require_version("GdkPixbuf", "2.0")
++from gi.repository import Gdk, GdkPixbuf, GLib  # noqa: E402
++
++from .debug import log  # noqa: E402
++
++WIDE, HIGH = 480, 300                           # pixels of a small picture at most: enough for a monitor on the drawing, also on a dense display
++EACH, FAR = 2, 8                                # seconds between two pictures of a screen, and of one on another computer, where each has to come over the network
++BEAT = 0.2                                      # seconds between two signs to the helper that somebody looks
++FORGET = 4                                      # seconds without being asked, after which a thread ends
++SILENT = 3                                      # seconds that a helper has for its first picture. After that, QEMU's virtual screen shows meanwhile
++
++
++def shrink(surface, w, h):
++    """The same picture, small. In one with its proportions kept."""
++    k = min(WIDE / w, HIGH / h, 1)
++    out = cairo.ImageSurface(cairo.Format.RGB24, max(1, round(w * k)), max(1, round(h * k)))
++    cr = cairo.Context(out)
++    cr.scale(k, k)
++    cr.set_source_surface(surface)
++    cr.get_source().set_filter(cairo.Filter.GOOD)               # the quick filters leave out lines, and small text would look broken
++    cr.paint()
++    out.flush()
++    return out
++
++
++def of_file(data):
++    """A small picture out of the bytes of an image file, or None when it is none. QEMU says itself which kind it writes."""
++    loader = GdkPixbuf.PixbufLoader()
++    try:
++        loader.write(data)
++        loader.close()
++    except GLib.Error:
++        try:
++            loader.close()                      # it complains when it is dropped while open
++        except GLib.Error:
++            pass
++        return None
++    return of_pixbuf(loader.get_pixbuf())
++
++
++def of_pixbuf(pix):
++    """This runs in the watchers' threads, so nothing here may touch the display. Gdk.cairo_surface_create_from_pixbuf() does, and crashes without one."""
++    if not pix:
++        return None
++    k = min(WIDE / pix.get_width(), HIGH / pix.get_height(), 1)
++    small = pix.scale_simple(max(1, round(pix.get_width() * k)), max(1, round(pix.get_height() * k)), GdkPixbuf.InterpType.BILINEAR) if k < 1 else pix
++    out = cairo.ImageSurface(cairo.Format.RGB24, small.get_width(), small.get_height())
++    cr = cairo.Context(out)
++    Gdk.cairo_set_source_pixbuf(cr, small, 0, 0)
++    cr.paint()
++    out.flush()
++    return out
++
++
++class Watcher(threading.Thread):
++    """Looks at one VM. shots: {number of the screen from 0: small picture}, where None stands for QEMU's virtual screen."""
++
++    def __init__(self, name, helper, virtual, each, changed):
++        """helper: opens a lend.FromHelper, or None. virtual: gets QEMU's picture as the bytes of a file. each: seconds between two of those. changed: called in this thread when there
++        is something new."""
++        super().__init__(daemon=True, name=f"miniatures {name}")
++        self.vm_name, self.helper, self.virtual, self.each, self.changed = name, helper, virtual, each, changed
++        self.shots, self.asked, self.seen, self.said = {}, time.monotonic(), {}, None
++
++    def run(self):
++        source, began, looked, drawn = None, time.monotonic(), 0.0, 0.0
++        try:
++            if self.helper:
++                try:
++                    source = self.helper()
++                except (OSError, ValueError, RuntimeError) as e:
++                    log.info("Small pictures of %s: %s", self.vm_name, e)
++            while (now := time.monotonic()) - self.asked < FORGET:
++                if source:
++                    source.state(now)           # keeps the helper sending, and finds out which screens there are
++                    if now - looked >= EACH:
++                        looked = now
++                        self.look(source.source, now)
++                if now - drawn >= self.each and not (source and (self.seen or now - began < SILENT)):
++                    self.draw()
++                    drawn = time.monotonic()    # after it, so that a slow computer isn't asked without a pause
++                time.sleep(BEAT)
++        except Exception:                       # a small picture is not worth a broken page, but the log has to say what went wrong
++            log.exception("Small pictures of %s ended", self.vm_name)
++        finally:
++            if source:
++                source.close()
++
++    def look(self, source, now):
++        """Take from the helper what is new."""
++        here = {}
++        for i, m in source.screens().items():
++            s = m.state()
++            if s and s[3] and s[4] and 0 < s[1] <= 16384 and 0 < s[2] <= 16384:
++                here[i] = m, s
++        # What a stopped helper left behind is not on the screen any more
++        if here and not source.alive(source.main, now):
++            here = {}
++        for i, (m, s) in here.items():
++            if self.seen.get(i) != s[1:]:       # the beat comes first and always changes. The rest only does with the picture
++                at = m.frame(s[1], s[2], s[5])
++                data = bytearray(m.map[at:at + s[1] * s[2] * 4])
++                if len(data) == s[1] * s[2] * 4:
++                    self.shots[i] = shrink(cairo.ImageSurface.create_for_data(data, cairo.Format.RGB24, s[1], s[2]), s[1], s[2])
++                    self.seen[i] = s[1:]
++                    self.changed()
++        for i in [i for i in self.shots if i not in here and i is not None]:
++            del self.shots[i]
++            self.seen.pop(i, None)
++            self.changed()
++        if here and self.shots.pop(None, None):
++            self.changed()
++
++    def draw(self):
++        """Take QEMU's virtual screen."""
++        try:
++            shot = of_file(self.virtual())
++        except Exception as e:                  # libvirt's own kind of error, or a connection that is gone: the VM was turned off, or has no virtual screen
++            shot = None
++            if str(e) != self.said:             # once for each reason, because it is tried again every few seconds
++                self.said = str(e)
++                log.info("Small picture of %s: %s", self.vm_name, e)
++        if shot:
++            self.shots[None] = shot
++        elif not self.shots.pop(None, None):
++            return
++        self.changed()
++
++
++class Miniatures:
++    """All of them. want() is called again and again while the page shows, and of() gives what there is."""
++
++    def __init__(self, changed):
++        """changed: called in the main thread soon after something new came."""
++        self.told, self.waiting, self.watchers = changed, False, {}
++
++    def want(self, key, name, helper, virtual, far=False):
++        """Somebody looks at this VM. helper: gives a function that opens its helper's pictures, or None. It is only asked when a thread begins."""
++        w = self.watchers.get(key)
++        if not w or not w.is_alive():
++            shots = w.shots if w else {}        # the old ones show until the first new one
++            w = self.watchers[key] = Watcher(name, helper(), virtual, FAR if far else EACH, self.changed)
++            w.shots = dict(shots)
++            w.start()
++        w.asked = time.monotonic()
++
++    def drop(self, key):
++        """This VM is off. An old picture would only mislead."""
++        w = self.watchers.pop(key, None)
++        if w:
++            w.asked = 0.0
++
++    def of(self, key, screen, main):
++        """The small picture of this screen, or None. main: whether it is the VM's main one, for which QEMU's stands in while the helper says nothing."""
++        w = self.watchers.get(key)
++        return w and (w.shots.get(screen) or (w.shots.get(None) if main else None))
++
++    def changed(self):
++        """In a watcher's thread. Several at once become one new drawing."""
++        if not self.waiting:
++            self.waiting = True
++            GLib.timeout_add(100, self._tell)
++
++    def _tell(self):
++        self.waiting = False
++        self.told()
++        return False
+diff --git a/virtmenu/number_card.py b/virtmenu/number_card.py
+new file mode 100644
+index 0000000..3cfb920
+--- /dev/null
++++ b/virtmenu/number_card.py
+@@ -0,0 +1,47 @@
++"""A large number on a monitor at a VM's card, for a few seconds.
++
++Two monitors of the same model look the same on a drawing, and nobody knows which socket a cable is in. The number on the monitor itself answers that. It goes there on the same way as
++any other picture, see lend.py, so this is a source for a loan like FromHelper and FromVnc: one still picture, and nothing to click."""
++import ctypes
++
++import cairo
++
++
++class FromNumber:
++    """size: of the monitor. lines: the large number first, and then what stands below it."""
++
++    def __init__(self, size, lines):
++        w, h = self.size = max(1, size[0]), max(1, size[1])
++        self.pixels = (ctypes.c_char * (w * h * 4))()           # memory of our own, because the loan sends it by its address
++        surface = cairo.ImageSurface.create_for_data(memoryview(self.pixels).cast("B"), cairo.Format.RGB24, w, h, w * 4)
++        cr = cairo.Context(surface)
++        cr.set_source_rgb(0.10, 0.22, 0.42)
++        cr.paint()
++        cr.set_source_rgb(1, 1, 1)
++        for text, high, at in zip(lines, (0.5, *[0.05] * 5), (0.6, 0.76, 0.84, 0.92)):
++            cr.set_font_size(h * high)
++            wide = cr.text_extents(text).x_advance
++            if wide > w * 0.9:                  # the name of a card can be long
++                cr.set_font_size(h * high * w * 0.9 / wide)
++                wide = w * 0.9
++            cr.move_to((w - wide) / 2, h * at)
++            cr.show_text(text)
++        surface.finish()
++
++    def state(self, _now):
++        return 1, *self.size, ctypes.addressof(self.pixels)
++
++    def pointer(self):
++        return (0,) * 8, lambda: b""            # invisible
++
++    def screens(self):
++        return 0, None
++
++    def times(self):
++        return {}
++
++    def send(self, *_):
++        pass
++
++    def close(self):
++        pass
+diff --git a/virtmenu/spread.py b/virtmenu/spread.py
+index 6305636..b2c34ec 100644
+--- a/virtmenu/spread.py
++++ b/virtmenu/spread.py
+@@ -25,8 +25,10 @@ from .debug import log
+ from .flip import WHEEL
+ from .glass import Glass
+ from .identify import Label
++from .number_card import FromNumber
+ 
+ LOOK = 200                                      # milliseconds between two looks at whether all is still as it should be
++NUMBERS = 8                                     # seconds that each monitor shows its number
+ ASK_AGAIN = 2                                   # seconds between two tries to get a monitor of a VM that didn't answer
+ WHOLE = 3                                       # seconds to wait at the start for screens of the VM that have no picture yet
+ 
+@@ -588,3 +590,23 @@ class SpreadPages:
+         self.unlabel()
+         self.labels = [Label(self, m, [m, f"{area[2]} x {area[3]}"], lambda area=area: area) for m, (_n, area) in monitors_of(self.get_display()).items()]
+         self.labels_clock = GLib.timeout_add_seconds(5, self.desktop_label_over)
++
++    def number_monitors(self, found):
++        """The same for all monitors on the page "Arrange all screens", with the numbers that they have there. Those at VMs' cards get a picture for these seconds, see
++        number_card.py. One that shows something else for the person now keeps it."""
++        self.unlabel()
++        own, loans = monitors_of(self.get_display()), []
++        self.labels = [Label(self, str(n), ["This computer", p.name], lambda area=own[p.mine][1]: area) for n, p in enumerate(found, 1) if p.mine in own]
++        self.labels_clock = GLib.timeout_add_seconds(NUMBERS, self.desktop_label_over)
++        silent = 0
++        for n, p in enumerate(found, 1):
++            guest = self.lender and p.owner and p.number is not None and self.lender.guests.get(self.in_vm_address(p.owner))
++            if p.mine or guest and guest.loans.get(p.number):
++                continue
++            if not guest or p.number >= len(guest.monitors):
++                silent += 1
++                continue
++            loans.append(guest.lend(p.number, lambda p=p, n=n: FromNumber(p.size, [str(n), p.card or p.name]), lambda _why: None, f"Monitor {p.number + 1} shows its number"))
++        if silent:
++            self.say(f"{silent} of the monitors can't show a number, because the VM that has the card is off or doesn't answer")
++        GLib.timeout_add_seconds(NUMBERS, lambda: [loan.stop() for loan in loans] and False)
+diff --git a/virtmenu/wall.py b/virtmenu/wall.py
+index 2b601b6..e343ff2 100644
+--- a/virtmenu/wall.py
++++ b/virtmenu/wall.py
+@@ -20,8 +20,9 @@ STEPS = 8                                       # squares of the grid in the wid
+ NEAR = 8                                        # pixels by which two places can differ and still be the same one
+ 
+ # key: under which its place is kept. where: (x, y) on the desk, or None while it waits. size: (width, height) in pixels. mine: its name among this computer's
+-# monitors, or "". owner: uuid of the VM whose card it is plugged into, or "". number: which of that VM's monitors, from 0, or None when the VM is off.
+-Piece = collections.namedtuple("Piece", "key name where size mine owner number")
++# monitors, or "". owner: uuid of the VM whose card it is plugged into, or "". number: which of that VM's monitors, from 0, or None when the VM is off. card: the name of the VM's
++# graphics card that it is plugged into, or "" when nobody said it.
++Piece = collections.namedtuple("Piece", "key name where size mine owner number card", defaults=("",))
+ 
+ 
+ def marks_of(data):
+@@ -87,16 +88,78 @@ def pieces(own, own_marks_, guests, kept):
+             if simulated(m) or any(same(marks, other) for other in mine):
+                 continue                        # not real, or it has a cable to this computer as well and stands there already
+             key = key_of(marks, {p.key for p in out}, f"{uuid}:{m.name or n}")
+-            out.append(Piece(key, m.model or m.name or f"Monitor {n + 1}", _spot(places.get(key)), (m.width, m.height), "", uuid, n))
++            name, _comma, card = m.name.rpartition(", ")        # the helper says "Generic PnP Monitor, NVIDIA GeForce RTX 3050", or only one of the two
++            out.append(Piece(key, m.model or name or m.name or f"Monitor {n + 1}", _spot(places.get(key)), (m.width, m.height), "", uuid, n, card if name else ""))
+     for key, was in seen.items():
+         if not isinstance(was, dict) or was.get("owner") in guests or any(p.key == key for p in out) or any(same((key, was.get("name", "")), other) for other in mine):
+             continue                            # its VM answers and doesn't have it any more, or it is this computer's now
+         size = _spot(was.get("size"))
+         if size and min(size) > 0:
+-            out.append(Piece(key, str(was.get("name") or "Monitor"), _spot(places.get(key)), size, "", str(was.get("owner", "")), None))
++            out.append(Piece(key, str(was.get("name") or "Monitor"), _spot(places.get(key)), size, "", str(was.get("owner", "")), None, str(was.get("card") or "")))
++    for key, h in _dict(kept, "hand").items():
++        if isinstance(h, dict):
++            out.append(Piece(key, str(h.get("name") or "Monitor"), _spot(places.get(key)), _spot(h.get("size")) or (1920, 1080), "", str(h.get("owner", "")), None, str(h.get("card") or "")))
+     return apart(out)
+ 
+ 
++# -- monitors that nobody has told yet
++#
++# A card that is set aside for a VM tells this computer nothing about its monitors. Only the helper does, and only while the VM runs. The person knows them all the same, so they can be put
++# on the desk by hand: kept["hand"] is {key: {"name", "card", "addr", "owner", "size"}}. Once the helper tells of the real ones, each takes the place of one that was put there by hand.
++
++
++def cards_told(kept, cards, found):
++    """The settings with one monitor for every card of which none is known yet, or None when nothing is new. It happens once for each card, so one that the person removed stays away.
++    cards: {address: (name of the card, uuid of a VM that has it)}."""
++    told = kept.get("cards") if isinstance(kept.get("cards"), list) else []
++    # The person sees at least where to begin. Whether a monitor is known can only be said by the card's name here, or by its VM when that has no other card
++    new = [a for a, (name, uuid) in cards.items() if a not in told and not any(p.owner == uuid and (brand(p.card) == brand(name) or not brand(p.card) and [u for _n, u in cards.values()].count(uuid) == 1) for p in found)]
++    if not new:
++        return None
++    kept = {**kept, "cards": [*told, *new]}
++    for a in new:
++        kept = by_hand(kept, a, *cards[a])
++    return kept
++
++
++def by_hand(kept, address, card, uuid):
++    """The settings with one more monitor at this card."""
++    hand = _dict(kept, "hand")
++    n = next(n for n in range(1, 1000) if f"card:{address}:{n}" not in hand)
++    return {**kept, "hand": {**hand, f"card:{address}:{n}": {"name": f"{brand(card) or 'Card'} {n}", "card": card, "addr": address, "owner": uuid, "size": [1920, 1080]}}}
++
++
++def brand(card):
++    """Who made the card's chip. Windows and Linux call the same card by different names, but both say this."""
++    text = card.lower()
++    return next((b for b, words in (("NVIDIA", ("nvidia", "geforce", "quadro")), ("AMD", ("amd", "radeon", "ati ", "advanced micro")), ("Intel", ("intel", "arc "))) if any(w in text for w in words)), "")
++
++
++def matched(kept, found, of_vms):
++    """The settings after the real monitors took the places of those put there by hand, or None when nothing is to do. of_vms: {uuid: addresses of its cards}. Several at one card
++    are taken in their order, which can be wrong. Then the numbers on the monitors show it, and the person swaps them."""
++    hand, places, over, now = dict(_dict(kept, "hand")), dict(_dict(kept, "places")), _dict(kept, "over"), _dict(kept, "now")
++    swapped = {}                                # {key by hand: key of the real one}
++    for p in found:
++        if p.number is None or p.where is not None:
++            continue                            # not there now, or the person has put it somewhere already
++        mine = [k for k, h in hand.items() if k not in swapped and isinstance(h, dict) and h.get("addr") in of_vms.get(p.owner, ()) and (not brand(p.card) or brand(str(h.get("card") or "")) == brand(p.card))]
++        mine.sort(key=lambda k: k not in places)                # one with a place is worth more than one that waits as well
++        if mine:
++            swapped[mine[0]] = p.key
++    if not swapped:
++        return None
++    renamed = lambda part: {swapped.get(k, k): v for k, v in part.items()}
++    left = kept.get("left")
++    return {**kept, "hand": {k: h for k, h in hand.items() if k not in swapped}, "places": renamed(places), "now": renamed(now), "over": {u: renamed(c) if isinstance(c, dict) else c for u, c in over.items()},
++            **({"left": [swapped.get(k, k) for k in left]} if isinstance(left, list) else {})}
++
++
++def unknown(found, left):
++    """The monitors that the person has to put in place first: they wait beside the desk, and nobody has said yet that they may go on waiting. left: the keys of those that may."""
++    return [p for p in found if p.where is None and p.key not in (left if isinstance(left, list) else ())]
++
++
+ def _dict(settings, name):
+     """A part of the settings. The file can have anything in it, because people edit it."""
+     part = settings.get(name)
+@@ -183,7 +246,7 @@ def remember(kept, found):
+     seen = {k: v for k, v in seen.items() if isinstance(v, dict) and (v.get("owner") not in answering or any(p.key == k for p in found))}
+     for p in found:
+         if p.number is not None:
+-            seen[p.key] = {"name": p.name, "size": list(p.size), "owner": p.owner}
++            seen[p.key] = {"name": p.name, "size": list(p.size), "owner": p.owner, "card": p.card}
+     return {**kept, "seen": seen} if seen != _dict(kept, "seen") else None
+ 
+ 
+diff --git a/virtmenu/wall_board.py b/virtmenu/wall_board.py
+index 0a26224..7675dee 100644
+--- a/virtmenu/wall_board.py
++++ b/virtmenu/wall_board.py
+@@ -18,8 +18,10 @@ from .look import highlight  # noqa: E402
+ 
+ TALL, LEAST = 460, 300                          # the desk's height: at most, and at least, in units of the window
+ SIDE = 0.2                                      # the part of the width that the monitors beside the desk get
++ROOM = 150                                      # pixels that its words need at least
+ STILL = 6                                       # a hand that shakes this much has clicked, and not dragged
+-TILE, FLAT, GAP = 176, 74, 10                   # one screen in the rows
++TILE, FLAT, GAP = 224, 74, 10                   # one screen in the rows
++SHOT = 126                                      # the height of the small picture on it: 16 to 9, as most screens are
+ COLOURS = ((0.16, 0.45, 0.80), (0.72, 0.33, 0.08), (0.18, 0.52, 0.28), (0.52, 0.27, 0.68), (0.70, 0.18, 0.36), (0.10, 0.50, 0.54), (0.46, 0.42, 0.10), (0.36, 0.36, 0.62))
+ ARROWS = {Gdk.KEY_Left: (-1, 0), Gdk.KEY_Right: (1, 0), Gdk.KEY_Up: (0, -1), Gdk.KEY_Down: (0, 1)}
+ 
+@@ -107,6 +109,37 @@ class Drawing(Gtk.DrawingArea):
+             top += one.get_pixel_size()[1]
+         cr.restore()
+ 
++    def picture(self, cr, at, shot):
++        """The small picture of a screen, as large as fits, in the middle of a rectangle. What stays free is black, as on the VM's page. Its words come over it."""
++        x, y, w, h = at
++        wide, high = shot.get_width(), shot.get_height()
++        k = min(w / wide, h / high)
++        cr.save()
++        cr.rectangle(*at)
++        cr.clip()
++        cr.set_source_rgb(0, 0, 0)
++        cr.paint()
++        cr.translate(x + (w - wide * k) / 2, y + (h - high * k) / 2)
++        cr.scale(k, k)
++        cr.set_source_surface(shot)
++        cr.paint()
++        cr.restore()
++
++    def band(self, cr, at, lines, colour):
++        """The words at the lower end of a small picture, on a ground of their own, because the picture below them can have any colour."""
++        fill, ink = self.filled(colour)
++        lines = [t for t in lines if t][:2]
++        high = min(at[3], len(lines) * self.line() + 8)
++        low = (at[0], at[1] + at[3] - high, at[2], high)
++        cr.set_source_rgba(*fill[:3], 0.92)
++        cr.rectangle(*low)
++        cr.fill()
++        self.words(cr, low, lines, ink)
++
++    def line(self):
++        """The height of one line of text, which the person can make larger."""
++        return self.create_pango_layout("Xg").get_pixel_size()[1]
++
+     def filled(self, colour):
+         """(colour of an area, a text colour that can be read on it)."""
+         fill, ink = highlight(colour)
+@@ -124,11 +157,17 @@ class Desk(Drawing):
+         self.scale, self.origin, self.places = 1, (0, 0), {}        # places: {key: rectangle in this drawing}
+         self.set_has_tooltip(True)              # small monitors have no room for all of their text, so it shows in full when the mouse rests on one
+         self.connect("query-tooltip", self._tip)
+-        self.ghost = None                       # a screen from the rows that is in the hand above here: (x, y, its texts, colour)
++        self.shots = {}                         # {key: small picture of what the monitor shows}
++        self.ghost = None                       # a screen from the rows that is in the hand above here: (x, y, its texts, colour, small picture or None)
+ 
+     def high_for(self, width):
+         return round(max(LEAST, min(TALL, width * 0.45)))
+ 
++    @staticmethod
++    def beside(width):
++        """How wide the part at the right is, for the monitors that wait. In a small window it takes more than its share, or its words would be cut off."""
++        return min(max(width * SIDE, ROOM), width * 0.45)
++
+     def show(self, found, texts):
+         """found: wall.pieces(). texts: {key: (lines, colour or None)}, what each monitor shows. During a drag nothing may jump, so it waits until the next look then."""
+         if self.drag and self.drag[4]:
+@@ -148,7 +187,7 @@ class Desk(Drawing):
+         """Work out the scale and where everything is. The desk is on the left. What waits for its place is on the right, as large as there is room for."""
+         a = self.get_allocation()
+         waiting = [p for p in self.found if p.where is None]
+-        side = a.width * SIDE if waiting else 0
++        side = self.beside(a.width) if waiting else 0
+         x, y, w, h = wall.bounds(self.found, 0.5)
+         if waiting:                             # there must be room on the desk for one that comes from the side
+             x, y, w, h = wall.bounds(self.found, 1)
+@@ -176,7 +215,7 @@ class Desk(Drawing):
+         """Where the monitor in the hand would go: (x, y) on the desk, or None beside it."""
+         p, x, y = self.drag[0], self.drag[2], self.drag[3]
+         a = self.get_allocation()
+-        if not (0 <= x < a.width and 0 <= y < a.height) or p.where is None and x > a.width * (1 - SIDE):
++        if not (0 <= x < a.width and 0 <= y < a.height) or p.where is None and x > a.width - self.beside(a.width):
+             return None
+         w, h = p.size
+         left, top = (x - self.origin[0]) / self.scale - w * self.drag[1][0], (y - self.origin[1]) / self.scale - h * self.drag[1][1]
+@@ -297,12 +336,16 @@ class Desk(Drawing):
+                 w, h = held.size[0] * self.scale, held.size[1] * self.scale
+             self._monitor(cr, held, (self.drag[2] - w * self.drag[1][0], self.drag[3] - h * self.drag[1][1], w, h))
+         if self.ghost:
+-            x, y, lines, colour = self.ghost
+-            self.tile(cr, x, y, lines, colour)
++            self.tile(cr, *self.ghost)
+         return False
+ 
+-    def tile(self, cr, x, y, lines, colour):
++    def tile(self, cr, x, y, lines, colour, shot=None):
+         fill, ink = self.filled(colour)
++        if shot:
++            at = x - TILE / 2, y - SHOT / 2, TILE, SHOT
++            self.picture(cr, at, shot)
++            self.band(cr, at, lines, colour)
++            return
+         self.box(cr, (x - TILE / 2, y - FLAT / 2, TILE, FLAT), fill, ink, 2)
+         self.words(cr, (x - TILE / 2, y - FLAT / 2, TILE, FLAT), lines, ink)
+ 
+@@ -334,6 +377,15 @@ class Desk(Drawing):
+         chosen, target = p.key == self.chosen, self.over == p.key
+         # A broken line says that it is not one of this computer's. The thick one is the chosen one, or where the screen in the hand would go
+         self.box(cr, (at[0] + 2, at[1] + 2, at[2] - 4, at[3] - 4), fill, (ink.red, ink.green, ink.blue, 1 if chosen or target else 0.6), 5 if target else 4 if chosen else 1.5, () if p.mine or chosen else (6, 4))
++        shot = self.shots.get(p.key)
++        if shot:                                # inside of the frame, which goes on saying whose monitor it is and whether it is chosen
++            inner = at[0] + 6, at[1] + 6, at[2] - 12, at[3] - 12
++            self.picture(cr, inner, shot)
++            # What it shows is worth more than the name of the monitor when there is room for one line. On a very small one the words would cover all of the picture. They show when the mouse rests on it
++            rows = int(inner[3] / self.line() - 2)
++            if rows > 0:
++                self.band(cr, inner, [p.name, *lines] if rows > 1 else [t for t in lines if t][:1], colour or (0.25, 0.25, 0.25))
++            return
+         self.words(cr, at, [p.name, *lines], text)
+ 
+ 
+@@ -352,29 +404,47 @@ class Rows(Drawing):
+         super().__init__("Screens to show")
+         self.desk, self.on_drop, self.on_take, self.on_open = desk, on_drop, on_take, on_open
+         self.groups, self.taken, self.drag, self.tiles, self.focus = [], None, None, [], 0
++        self.tall, self.shots = frozenset(), {}
+ 
+-    def show(self, groups):
+-        if groups != self.groups:
+-            self.groups = groups
++    def show(self, groups, tall=frozenset()):
++        """tall: the sources with room for a small picture, whether it is there yet or not. Otherwise all below would jump when it comes. self.shots has the pictures: {source: picture}."""
++        if (groups, tall) != (self.groups, self.tall):
++            self.groups, self.tall = groups, tall
+             self.get_accessible().set_description("; ".join(f"{title}: {', '.join(n for _s, n, _t in tiles)}" for title, _c, tiles in groups) + ". The arrow keys choose one, and Enter takes it for a monitor.")
+             self.asked = 0
+             self._sized(self, self.get_allocation())
+             self.queue_draw()
+ 
+-    def line(self):
+-        """The height of one line of text, which the person can make larger."""
+-        return self.create_pango_layout("Xg").get_pixel_size()[1]
++    def blocks(self):
++        """The groups as they are drawn. Most VMs have one screen, and a row for each would make a long page with little on it. So the screens of all VMs stand side by side, each with the
++        name of its VM: first those that run, with their small pictures, and then the others."""
++        ours = [g for g in self.groups if g[2] and all(isinstance(s, str) and s.startswith("vm|") for s, _n, _t in g[2])]
++        if len(ours) < 2:
++            return [(title, [(*t, colour) for t in tiles]) for title, colour, tiles in self.groups]
++        on, off = [], []
++        for title, colour, tiles in ours:
++            name, _gap, state = title.partition("  (")
++            for source, screen, note in tiles:
++                (on if source in self.tall else off).append((source, name, ", ".join(t for t in (screen if len(tiles) > 1 else "", note, state.rstrip(")")) if t), colour))
++        out = []
++        for g in self.groups:
++            if g not in ours:
++                out.append((g[0], [(*t, g[1]) for t in g[2]]))
++            elif g is ours[0]:
++                out += [(title, tiles) for title, tiles in (("Screens of the VMs", on), ("VMs that are not running", off)) if tiles]
++        return out
+ 
+     def lay(self, width):
+         """Fill self.tiles with (rectangle, source, name, note, colour), and return the headings with their places and the height of all."""
+         flat, y, heads, tiles = max(FLAT, self.line() * 3), 0, [], []
+         fits = max(1, int((width + GAP) // (TILE + GAP)))
+-        for title, colour, screens in self.groups:
++        for title, screens in self.blocks():
+             heads.append((y, title))
+             y += self.line() + 6
+-            for n, (source, name, note) in enumerate(screens):
+-                tiles.append(((n % fits * (TILE + GAP), y + n // fits * (flat + GAP), TILE, flat), source, name, note, colour))
+-            y += math.ceil(len(screens) / fits) * (flat + GAP) + 8
++            high = SHOT + 2 * self.line() + 14 if any(t[0] in self.tall for t in screens) else flat        # the same for a whole group, so that its rows stay straight
++            for n, (source, name, note, colour) in enumerate(screens):
++                tiles.append(((n % fits * (TILE + GAP), y + n // fits * (high + GAP), TILE, high), source, name, note, colour))
++            y += math.ceil(len(screens) / fits) * (high + GAP) + 8
+         return tiles, heads, y
+ 
+     def high_for(self, width):
+@@ -429,8 +499,8 @@ class Rows(Drawing):
+         ghost = None
+         if self.drag and self.drag[3]:
+             x, y = self.translate_coordinates(desk, round(self.drag[1]), round(self.drag[2])) or (-9999, -9999)
+-            _at, _source, name, _note, colour = self.drag[0]
+-            ghost, p = (x, y, [name], colour), desk.at(x, y)
++            _at, source, name, _note, colour = self.drag[0]
++            ghost, p = (x, y, [name], colour, self.shots.get(source)), desk.at(x, y)
+         if (ghost, p and p.key) != (desk.ghost, desk.over):
+             desk.ghost, desk.over = ghost, p and p.key
+             desk.queue_draw()
+@@ -504,7 +574,12 @@ class Rows(Drawing):
+             taken = source is not None and source == self.taken
+             ring = taken or self.has_focus() and n == self.focus
+             self.box(cr, (at[0] + 3, at[1] + 3, at[2] - 6, at[3] - 6), fill, (ink.red, ink.green, ink.blue, 1) if ring else fill, 5 if taken else 3 if ring else 1)
+-            self.words(cr, at, [name, note], text)
++            shot = self.shots.get(source)
++            if shot:                            # above its words, not below them, so that all of it can be seen
++                self.picture(cr, (at[0] + 8, at[1] + 8, at[2] - 16, SHOT), shot)
++                self.words(cr, (at[0], at[1] + SHOT + 6, at[2], at[3] - SHOT - 8), [name, note], text)
++            else:
++                self.words(cr, at, [name, note], text)
+         if self.drag and self.drag[3]:
+-            self.desk.tile(cr, self.drag[1], self.drag[2], [self.drag[0][2]], self.drag[0][4])
++            self.desk.tile(cr, self.drag[1], self.drag[2], [self.drag[0][2]], self.drag[0][4], self.shots.get(self.drag[0][1]))
+         return False
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index 9cdd2bf..25e29f2 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -10,7 +10,7 @@ import time
+ 
+ from gi.repository import Gio, GLib, Gtk
+ 
+-from . import __version__, gpu, in_vm, like_here, mesh_list, own_monitors, share, share_desk, spread, wall
++from . import __version__, gpu, in_vm, like_here, mesh_list, miniatures, own_monitors, share, share_desk, spread, wall
+ from .debug import log
+ from .names import ADD_HELPER
+ from .ui import Page, button, label, menu_button, row
+@@ -33,6 +33,8 @@ class WallPages:
+     """The person's side of it."""
+     wall_marks = ((), {}, {})                   # this computer's monitors, and their marks and cards. Read again when there are other monitors
+     wall_addresses = {}                         # {uuid: (when, address on the private network)}, because libvirt is slow to ask twice a second
++    minis, mesh_minis = None, {}                # the small pictures: a miniatures.Miniatures, and {("mesh", server, node): (when, picture)}
++    on_miniature = staticmethod(lambda: None)   # draws them on the page that is open
+ 
+     # -- what there is
+ 
+@@ -65,7 +67,13 @@ class WallPages:
+             self.wall_marks = tuple(own), wall.own_marks(own), like_here.cards_of(own)
+             log.info("This computer's monitors: %s", "; ".join(f"{m} at {a}, {' '.join(self.wall_marks[1].get(m, ('no marks',)))}" for m, a in own.items()))
+         self.wall_shift(own)
+-        found = wall.pieces(own, self.wall_marks[1], self.wall_guests(), self.cfg["wall"])
++        guests = self.wall_guests()
++        found = wall.pieces(own, self.wall_marks[1], guests, self.cfg["wall"])
++        if self.cfg["wall"].get("hand") and any(p.number is not None and p.where is None for p in found):          # the helper told of a new one
++            matched = wall.matched(self.cfg["wall"], found, {u: [d.addr for d in self.vm_gpus(gpu.URI, u)] for u in guests})
++            if matched:
++                self.wall_keep(matched)
++                found = wall.pieces(own, self.wall_marks[1], guests, matched)
+         kept = wall.remember(self.cfg["wall"], found)
+         if kept:
+             self.wall_keep(kept)
+@@ -254,22 +262,40 @@ class WallPages:
+         if not in_vm.SHOWN_IN:
+             self.start_lending()                # the helpers in the VMs tell which monitors are at their cards
+         vm_name = self.vm(*one)["name"] if one else ""
+-        p = Page(f"Full screen of {vm_name}", "Above are your monitors, and below are the screens of this VM. Drag a screen onto a monitor, or click the screen and then the monitor. "
+-                 "Then press Full screen. F11 ends it.") if one else \
+-            Page("Arrange all screens", "Above are your monitors, and below is all that they can show. Drag a screen onto a monitor, or click the screen and then the monitor. "
+-                 "Show puts everything in full screen at once. F11 ends it.")
+-        state = {"found": [], "groups": [], "filling": False, "place": ()}
++        p = Page(f"Full screen of {vm_name}", "First say where your monitors stand, and then which one shows which screen of this VM.") if one else \
++            Page("Arrange all screens", "First say where your monitors stand, and then what each of them shows.")
++        # placing: the first of the two steps shows. This computer can't find out where a monitor at a VM's card stands, so without it the second one would mean little
++        state = {"found": [], "groups": [], "filling": False, "place": (), "placing": False, "drawn": None}
++        step, no_monitor = p.add_row(label("")), label("")
++        show = button("Full screen", lambda: whole(), "suggested-action", tip="This VM on all monitors that you chose. F11 ends it") if one else \
++            button("Show", lambda: start(), "suggested-action", tip="Everything in full screen at once. F11 ends it")
++        forward = button("Next: choose the screens", lambda: placed_all(), "suggested-action")
++        numbers = button("Show a number on each monitor", lambda: self.number_monitors(state["found"]), tip="For a few seconds, to see which one is which")
++        back = button("Back to step 1", lambda: place_again(), tip="Move the monitors to where they stand")
++        for w in (show, forward, numbers, back):
++            w.set_no_show_all(True)
++        p.add_row(row(show, forward, back, numbers))            # above the drawing, because in a small window everything below it is out of sight
+         desk = p.add_row(Desk(lambda key, spot: placed(key, spot), lambda key: picked(key), lambda m, spot: own(m, spot)))
++        cards = self.cards_of_vms()
++        told = wall.cards_told(self.cfg["wall"], cards, self.wall_pieces())
++        if told:                                # a card without a monitor yet gets one to begin with
++            self.wall_keep(told)
++        adding = p.add_row(row(*(button(f"Add a monitor on the {name}", lambda a=a, name=name, uuid=uuid: add_at(a, name, uuid), tip="One that this computer can't see. Drag it to where it stands")
++                                 for a, (name, uuid) in cards.items())))
++        adding.show_all()
++        adding.set_no_show_all(True)
++        p.add_row(no_monitor)
++        no_monitor.set_no_show_all(True)
++        no_monitor.set_text("NVIDIA 1, AMD 1 and the like stand for monitors that Virt Menu can't see yet. When the VM with the card runs with the helper in it, the real monitor takes that place by itself.")
+         about, pick, tools, note = label(""), Gtk.ComboBoxText(), Gtk.Box(spacing=8), label("")
+         pick.set_property("popup-fixed-width", False)
+         line = p.add_row(row(about, pick, tools))
+         p.add_row(note)
+         note.set_no_show_all(True)
+-        show = button("Full screen", lambda: whole(), "suggested-action", tip="This VM on all monitors that you chose. F11 ends it") if one else \
+-            button("Show", lambda: start(), "suggested-action", tip="Everything in full screen at once. F11 ends it")
+-        acts = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10))
+         entry = Gtk.Entry(placeholder_text="A name for this arrangement", width_chars=26)
+         rows = Rows(desk, lambda source, key: put(source, key), lambda source: took(source), lambda place: into(place))
++        p.add_row(rows)                         # right below the drawing, because one is dragged onto the other
++        acts = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10))
+ 
+         def of(key):
+             return next((m for m in state["found"] if m.key == key), None)
+@@ -288,11 +314,15 @@ class WallPages:
+             now = self.cfg["wall"].get("now")
+             return current() if one else now if isinstance(now, dict) else {}
+ 
+-        def by_itself():
+-            """{key: number for the person} of the monitors at the card of the VM whose page this is."""
++        def own_screens():
++            """{key: screen from 0} of the monitors at the card of the VM whose page this is."""
+             view = one and self.panes.get(f"gpuview|{one[0]}|{one[1]}")
+             stands = view.pane.stands() if view and view.pane else {}
+-            return {k: self.wall_number(one[1], s) for k, s in wall.itself(state["found"], one[1], self.wall_guests().get(one[1], ()), stands).items()} if stands else {}
++            return wall.itself(state["found"], one[1], self.wall_guests().get(one[1], ()), stands) if stands else {}
++
++        def by_itself():
++            """The same with the numbers that the person knows them by."""
++            return {k: self.wall_number(one[1], s) for k, s in own_screens().items()}
+ 
+         def texts():
+             chosen, own, out = current(), by_itself(), {}
+@@ -330,6 +360,8 @@ class WallPages:
+                 if self.link_address(m.owner):
+                     return f"The mouse doesn't go to this monitor, because {owner(m)} was taken out of the grid under All VMs, Input. Move the monitor here, and it goes there again."
+                 return f"The mouse can't go to this monitor yet, because {owner(m)} has no connection for it. Press {ADD_HELPER} on its page Mouse and keyboard."
++            if key.startswith("card:"):
++                return f"Virt Menu can't see this monitor yet, so nothing can show on it. Start {owner(m)} with the helper in it, and the real monitor takes this place, with what you chose for it."
+             if m.owner and not what:
+                 return f"This monitor is plugged into a card that {owner(m)} has. It shows that VM's own desktop while the VM runs."
+             if m.owner and what[0] == "vm" and what[2] == m.owner:
+@@ -340,14 +372,35 @@ class WallPages:
+                 return "This VM shows here over VNC or SPICE, which bring one screen. So its monitors show the same."
+             return ""
+ 
++        def paint():
++            """Only the small pictures: those of the rows, and on each monitor that of what it shows."""
++            of_rows = {s: shot for _t, _c, tiles in state["groups"] for s, _n, _x in tiles if isinstance(s, str) and (shot := self.miniature(s))}
++            of_desk = {}
++            if not state["placing"]:
++                own = own_screens()
++                on = {**{k: wall.vm_source(*one, i) for k, i in own.items()}, **{k: s for k, s in current().items() if k not in own}}
++                of_desk = {k: shot for k, s in on.items() if (shot := self.miniature(s))}
++            for drawing, shots in ((rows, of_rows), (desk, of_desk)):
++                if shots != drawing.shots:      # each picture is an object of its own, so a new one differs
++                    drawing.shots = shots
++                    drawing.queue_draw()
++
+         def draw():
+             """Bring everything in line with the settings and with what there is."""
+             state["found"] = self.wall_pieces()
+             if one and not self.vm(*one):       # deleted at this moment. The page goes away by itself
+                 return True
+             state["groups"] = [("This computer", GREY, [(wall.HERE, "Its desktop", "as it is")]), self.spread_group(*one, state["found"])] if one else self.wall_groups(state["place"])
+-            desk.show(state["found"], texts())
+-            rows.show(state["groups"])
++            if not state["placing"] and wall.unknown(state["found"], self.cfg["wall"].get("left")):
++                state["placing"] = True         # at the start, and also when a VM with another card comes on
++            show_step()
++            desk.show(*((numbered(), {m.key: ([m.name, "This computer" if m.mine else m.card or f"a card of {owner(m)}", f"{m.size[0]} x {m.size[1]}"], None) for m in state["found"]}) if state["placing"] else
++                        (state["found"], texts())))
++            sources = {s for _t, _c, tiles in state["groups"] for s, _n, _x in tiles if isinstance(s, str)}
++            if not state["placing"]:            # nothing is fetched for what nobody sees
++                self.want_miniatures(sources | set(current().values()))
++            rows.show(state["groups"], frozenset(s for s in sources if self.has_miniature(s)))
++            paint()
+             choices = [(s, name_of(s)[0]) for _t, _c, tiles in state["groups"] for s, _n, _x in tiles if isinstance(s, str)]
+             m = of(desk.chosen)
+             now = current().get(desk.chosen, wall.HERE)
+@@ -358,10 +411,11 @@ class WallPages:
+             if now not in dict(choices):        # deleted, or its server doesn't answer. It stays chosen until the person changes it
+                 choices.append((now, name_of(now)[0]))
+             line.set_visible(bool(m))
+-            wanted = m, tuple(choices), now, bool(m and m.owner and m.where)
++            pick.set_visible(not state["placing"])
++            wanted = m, tuple(choices), now, bool(m and m.owner and m.where), state["placing"]
+             if m and wanted != state.get("line"):
+                 state["line"], state["filling"] = wanted, True
+-                about.set_text(f"{m.name} shows")
++                about.set_text(m.name + ("" if state["placing"] else " shows"))
+                 pick.remove_all()
+                 for s, text in choices:
+                     pick.append(s, text)
+@@ -374,7 +428,9 @@ class WallPages:
+                 else:
+                     if m.number is not None:
+                         tools.pack_start(button(f"Place them as {owner(m)} has them", lambda: as_the_vm(m.owner)), False, False, 0)
+-                    tools.pack_start(button("Take it off the desk", lambda: placed(m.key, None)), False, False, 0)
++                    tools.pack_start(button("Take it off the desk", lambda: taken_off(m.key)), False, False, 0)
++                    if m.key.startswith("card:"):
++                        tools.pack_start(button("Remove it", lambda: removed(m.key)), False, False, 0)
+                 tools.show_all()
+             if not one:
+                 show.set_label("End (F11)" if self.wall.on else "Show")
+@@ -382,14 +438,46 @@ class WallPages:
+             if names != state.get("names"):
+                 state["names"] = names
+                 fill_acts(names[0])
++                acts.set_visible(not state["placing"])       # show_all() in there shows it in any case
+             return True
+ 
++        def numbered():
++            """The monitors with the numbers that number_monitors() puts on them. The number stands alone in the first line, so it can be read however small the drawing is."""
++            return [m._replace(name=str(n)) for n, m in enumerate(state["found"], 1)]
++
++        def show_step():
++            """Only what belongs to the step is there: where the monitors stand, or what they show."""
++            first = state["placing"]
++            drawn = first, any(m.key.startswith("card:") for m in state["found"])
++            if state["drawn"] == drawn:
++                return
++            state["drawn"] = drawn
++            step.set_text("Step 1 of 2: where do your monitors stand? This computer can't know it for those at the graphics cards of VMs. Drag each of them from the right to where it "
++                          "really stands on your desk. Then press Next. You do this only once." if first else
++                          "Step 2 of 2: drag a screen from below onto a monitor, or click the screen and then the monitor. Then press " + ("Full screen" if one else "Show") + ". F11 ends it.")
++            for w, on in ((show, not first), (back, not first), (forward, first), (numbers, first), (acts, not first), (rows, not first), (about_kinds, not first),
++                          (adding, first and bool(cards)), (no_monitor, first and any(m.key.startswith("card:") for m in state["found"]))):
++                if w:
++                    w.set_visible(on)
++
++        def placed_all():
++            """On to the second step. Whoever leaves a monitor beside the desk is not asked for it again."""
++            self.wall_keep({**self.cfg["wall"], "left": [m.key for m in state["found"] if m.where is None]})
++            state["placing"] = False
++            tell()
++            draw()
++
++        def place_again():
++            state["placing"] = True
++            tell()
++            draw()
++
+         def saved():
+             s = self.cfg["wall"].get("saved")
+             return s if isinstance(s, dict) else {}
+ 
+         def fill_acts(names):
+-            for w in (show, entry):             # these two stay, with what is typed in there
++            for w in (entry,):                  # this one stays, with what is typed in there
+                 if w.get_parent():
+                     w.get_parent().remove(w)
+             for w in acts.get_children():
+@@ -399,7 +487,7 @@ class WallPages:
+                 match.get_child().set_line_wrap(True)       # a long name of a VM would otherwise make the page wider than its window, which cuts off everything on the right
+                 match.connect("toggled", matched)
+                 acts.pack_start(match, False, False, 0)
+-                acts.pack_start(row(show, button("Only one monitor, as at first", only_one), button("Show the monitors' names", self.name_monitors),
++                acts.pack_start(row(button("Only one monitor, as at first", only_one), button("Show the monitors' names", self.name_monitors),
+                                     button("Add a screen…", lambda: self.add_screen(*one), tip="One more screen for this VM, without a cable"),
+                                     button("Arrange the screens of all VMs…", lambda: self.go("wall"), tip="Different VMs on your monitors at the same time")), False, False, 0)
+                 acts.show_all()
+@@ -407,9 +495,10 @@ class WallPages:
+             items = [(n, lambda n=n: load(n)) for n in names] + [None] + [(f"Delete {n}", lambda n=n: drop(n)) for n in names]
+             mouse = Gtk.CheckButton(label="The mouse goes from monitor to monitor as they stand here", active=bool(self.cfg["wall"].get("mouse", True)),
+                                     tooltip_text="Also onto the monitors at VMs' cards and back, without full screen as well. The keyboard goes with it. Super+Shift+Escape always brings both back")
++            mouse.get_child().set_line_wrap(True)       # otherwise this one line makes the page wider than a small window
+             mouse.connect("toggled", lambda c: (self.wall_keep({**self.cfg["wall"], "mouse": c.get_active()}), tell(special(desk.chosen))))
+             acts.pack_start(mouse, False, False, 0)
+-            acts.pack_start(row(show, one_vm(), more(), button("Clear all", lambda: keep({})), button("Show the monitors' names", self.name_monitors)), False, False, 0)
++            acts.pack_start(row(one_vm(), more(), button("Clear all", lambda: keep({})), button("Show the monitors' names", self.name_monitors)), False, False, 0)
+             acts.pack_start(row(entry, button("Save", store), menu_button("Saved arrangements", items if names else [("Nothing is saved yet", lambda: None)])), False, False, 0)
+             acts.show_all()
+ 
+@@ -497,6 +586,21 @@ class WallPages:
+                 self.desk_welcome(m.owner, True)
+             draw()
+ 
++        def add_at(address, name, uuid):
++            self.wall_keep(wall.by_hand(self.cfg["wall"], address, name, uuid))
++            draw()
++
++        def removed(key):
++            """Away with a monitor that was added by hand."""
++            self.wall_keep({**self.cfg["wall"], "hand": {k: h for k, h in self.cfg["wall"].get("hand", {}).items() if k != key}})
++            draw()
++
++        def taken_off(key):
++            """It waits beside the desk again. That was on purpose, so the first step doesn't come back for it."""
++            left = self.cfg["wall"].get("left")
++            self.wall_keep({**self.cfg["wall"], "left": [*(left if isinstance(left, list) else []), key]})
++            placed(key, None)
++
+         def as_the_vm(uuid):
+             spots = wall.like_the_vm(state["found"], uuid, self.wall_guests().get(uuid, []))
+             for key, spot in spots.items():
+@@ -567,16 +671,74 @@ class WallPages:
+                 put(c.get_active_id(), desk.chosen)
+         pick.connect("changed", chosen)
+         entry.connect("activate", lambda *_: store())
+-        p.add_row(rows)
++        about_kinds = None
+         if one:                                 # for every VM the same, because the kind of display can be changed at any time
+-            p.add_row(label("Direct Access: a monitor whose screen the VM doesn't have stays as it is.\n"
++            about_kinds = p.add_row(label("Direct Access: a monitor whose screen the VM doesn't have stays as it is.\n"
+                             "RDP: Windows makes a screen for each of this computer's monitors that you choose, whatever its number. It connects anew when full screen begins and ends, which "
+                             "takes a few seconds. Your programs go on running.\n"
+                             "SPICE and VNC show one screen, so they use one monitor of this computer."))
++        self.on_miniature = paint               # only one such page is there at a time
+         p.after_show = [lambda: draw() and tell()]
+         self.every(0.5, draw)
+         return p
+ 
++    # -- small pictures of the screens, see miniatures.py
++
++    def has_miniature(self, source):
++        """Whether there is, or soon will be, a small picture of this."""
++        what = wall.parsed(source)
++        if what and what[0] == "vm":
++            v = self.vm(*what[1:3])
++            return bool(v) and v["state"] in ("running", "paused")
++        return self.miniature(source) is not None
++
++    def want_miniatures(self, sources):
++        """Keep the pictures of these coming. It is called every half second while the page shows them."""
++        if not self.minis:
++            self.minis = miniatures.Miniatures(lambda: self.on_miniature())
++        for what in {w[:3] for s in sources if (w := wall.parsed(s)) and w[0] in ("vm", "mesh")}:
++            if what[0] == "mesh":               # only out of a screen that is open, see miniatures.py
++                view, now = self.panes.get("|".join(what)), time.monotonic()
++                if not view or not view.pane:
++                    self.mesh_minis.pop(what, None)
++                elif now - self.mesh_minis.get(what, (0, None))[0] >= miniatures.EACH:
++                    self.mesh_minis[what] = now, miniatures.of_pixbuf(view.pane.screenshot())
++                continue
++            uri, uuid = what[1:]
++            v, host = self.vm(uri, uuid), self.hosts.get(uri)
++            if not host or not v or v["state"] not in ("running", "paused"):
++                self.minis.drop(what)
++                continue
++
++            def helper(uuid=uuid, mine=uri == gpu.URI and not in_vm.SHOWN_IN):          # a Virt Menu in a VM has no way to the helpers of others
++                try:
++                    return self.helper_source(uuid) if mine else None
++                except Exception as e:          # libvirt's, when the VM goes off at this moment
++                    log.info("No small pictures from the helper: %s", e)
++                    return None
++            self.minis.want(what, v["name"], helper, lambda host=host, uuid=uuid: host.picture(uuid), uri != gpu.URI)
++
++    def miniature(self, source):
++        """The small picture of this, or None."""
++        what = wall.parsed(source)
++        if not what or what[0] == wall.HERE:
++            return None                         # this computer's desktop lets no program look at it without asking the person each time
++        if what[0] == "mesh":
++            return self.mesh_minis.get(what, (0, None))[1]
++        if not self.minis:
++            return None
++        order = self.wall_order(what[2]) if self.sends_main(*what[1:3]) else [0]
++        screen = order[0] if what[3] is None else what[3]
++        return self.minis.of(what[:3], screen, screen == order[0])
++
++    def cards_of_vms(self):
++        """{address: (name of the card, uuid of the VM that has it)} for all graphics cards that VMs have. Several VMs can share one in turn: the one that runs counts, or else the first."""
++        out = {}
++        for v in sorted((self.data.get(gpu.URI) or {}).get("vms") or (), key=lambda v: v["state"] != "running"):
++            for d in self.vm_gpus(gpu.URI, v["uuid"]):
++                out.setdefault(d.addr, (d.name, v["uuid"]))
++        return out
++
+     def wall_settings(self):
+         if not settings_page():
+             self.say("Open the display settings of your desktop to move this computer's own monitors")

@@ -1,0 +1,12 @@
+[Unit]
+Description=Back up the virtual machines whose time has come
+
+[Service]
+Type=oneshot
+# The computer doesn't go to sleep in the middle of a backup. Switching it off is never held up: the backup then ends cleanly and is made up for later.
+ExecStart=/usr/bin/systemd-inhibit --what=sleep "--who=Virt Menu" "--why=A backup is running" /usr/bin/virtmenu-backup due
+# A VM that could not be backed up is said in the window and in a message of the desktop. It is no fault of this service.
+SuccessExitStatus=1 3
+TimeoutStartSec=infinity
+Nice=15
+IOSchedulingClass=idle

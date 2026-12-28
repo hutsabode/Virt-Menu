@@ -1,0 +1,536 @@
+diff --git a/README.md b/README.md
+index 618d3da..d985f26 100644
+--- a/README.md
++++ b/README.md
+@@ -339,7 +339,8 @@ It has no paid signature, so Windows may warn about it.
+   so that program itself is not installed. An older helper, or the same one, is written over without a question. Virt Menu asks only before it shuts the VM down,
+   which a running VM with a guest agent does not need once it is set up, and before it creates the private network.
+ - **Put in a CD** is beside them. It opens the choice of files at once. The same window takes a disc out again, and offers the CD drive of your computer if it has one. It works
+-  while the VM runs and while it is off. A VM without a free drive gets one more, and a disc that you put in earlier is swapped. The driver disc and the helper disc stay in.
++  while the VM runs and while it is off. A VM without a free drive gets one more, and a disc that you put in earlier is swapped. A drive that was added that way goes again when you take its disc out. The driver disc and the helper disc stay in.
++- Both look at the VM's disk first. When it is empty, they say that a system has to be installed, and change nothing. When it is encrypted, *Add Deskflow* says so while the VM still runs.
+ - **By hand:** if one of them fails, the window that says so has a button that inserts the disc. *Insert the driver disc* and *Insert the helper disc* are also always
+   under **More**, below the screen, and on the page **Direct Access**. In Windows, open the CD drive and run `virtio-win-guest-tools` or `virtmenu-helper`.
+ - The drivers are taken from the driver disc if `virtmenu-drivers` is installed, otherwise from Fedora, and the program checks who signed them.
+diff --git a/tests/test_add_buttons.py b/tests/test_add_buttons.py
+index ee4f572..f85dabc 100644
+--- a/tests/test_add_buttons.py
++++ b/tests/test_add_buttons.py
+@@ -31,6 +31,8 @@ class Window(gpu_pages.GpuPages, driver_pages.DriverPages):
+         now, saved = now or whole, saved or whole
+         self.hosts = {gpu.URI: types.SimpleNamespace(dom=lambda _u: types.SimpleNamespace(XMLDesc=lambda flags: saved if flags & 2 else now), xml=lambda _u: saved)}
+ 
++    blank = False                               # nothing is installed
++    if_installed = lambda self, _uri, _uuid, _what, go: None if self.blank else go()    # noqa: E731
+     gpu_plans = lambda self: self.plans                                             # noqa: E731
+     vm = lambda self, _uri, _uuid: {"name": "box", "state": self.state}             # noqa: E731
+     go = lambda self, node: self.went.append(node)                                  # noqa: E731
+@@ -122,3 +124,14 @@ def test_no_text_names_the_old_buttons():
+         with open(path, encoding="utf-8") as f:
+             text = f.read()
+         assert not [old for old in ("Set up again", "Install helper", "Set up helper") if old in text], path
++
++
++def test_an_empty_disk_stops_before_any_question(monkeypatch):
++    """A VM without a system was set up for the picture and told to shut down, which it could not do, and only then came the word that it is empty."""
++    monkeypatch.setattr(driver_pages.drivers, "seen", dict)
++    w = Window("running", WINDOW, now=domain())
++    w.blank = True
++    w.add_helper(gpu.URI, "u")
++    monkeypatch.setattr(driver_pages, "guess", lambda _xml, _seen: ("windows", "Windows 11"))
++    w.add_drivers(gpu.URI, "u")
++    assert not w.asked and not w.ran
+diff --git a/tests/test_disk_reason.py b/tests/test_disk_reason.py
+index a6bff7b..eda3713 100644
+--- a/tests/test_disk_reason.py
++++ b/tests/test_disk_reason.py
+@@ -37,3 +37,19 @@ EFI = {"/dev/sda1": (bytes(512), "vfat", "")}
+ def test_the_reason_is_what_is_on_the_disk(monkeypatch, parts, words):
+     monkeypatch.setattr(guest, "log", lambda _text: None)
+     assert words in guest.Disk.why_nothing(SimpleNamespace(g=Fake(parts)))
++
++
++@pytest.mark.parametrize("trouble, conclusive, stops", [(guest.NeedsDisc, True, True), (guest.NeedsDisc, False, False), (guest.GpuError, False, False)])
++def test_a_running_vm_is_only_given_up_when_its_disk_is_encrypted(monkeypatch, trouble, conclusive, stops):
++    """A disk that is in use can look damaged, which proves nothing."""
++    class Disk:
++        def __init__(self, _dom, live=False):
++            self.conclusive = conclusive
++            raise trouble("x")
++    monkeypatch.setattr(guest, "Disk", Disk)
++    monkeypatch.setattr(guest, "log", lambda _text: None)
++    if stops:
++        with pytest.raises(guest.NeedsDisc):
++            guest.reachable(None)
++    else:
++        guest.reachable(None)
+diff --git a/tests/test_empty.py b/tests/test_empty.py
+new file mode 100644
+index 0000000..764cba4
+--- /dev/null
++++ b/tests/test_empty.py
+@@ -0,0 +1,72 @@
++"""Whether a VM's disk is empty. Saying so when it is not would be the worse mistake, so everything unusual counts as not empty."""
++import shutil
++import subprocess
++
++import pytest
++
++from virtmenu import empty
++
++pytestmark = pytest.mark.skipif(not shutil.which("qemu-img"), reason="needs qemu-img")
++
++
++def make(path, kind, *options):
++    subprocess.run(["qemu-img", "create", "-q", "-f", kind, *options, str(path), "64M"], check=True)
++    return path
++
++
++def blank(path, kind):
++    return empty.blank(kind, empty.reader(path))
++
++
++def written(tmp_path, *convert):
++    """A disk with something at its start, as a partition table is."""
++    raw = tmp_path / "full.raw"
++    raw.write_bytes(bytes(510) + b"\x55\xaa" + bytes((8 << 20) - 512))
++    out = tmp_path / "full.qcow2"
++    subprocess.run(["qemu-img", "convert", "-O", "qcow2", *convert, str(raw), str(out)], check=True)
++    return raw, out
++
++
++@pytest.mark.parametrize("options", [(), ("-o", "preallocation=metadata"), ("-o", "preallocation=falloc"), ("-o", "compat=0.10"), ("-o", "cluster_size=4096")])
++def test_a_new_disk_is_blank(tmp_path, options):
++    assert blank(make(tmp_path / "a", "qcow2", *options), "qcow2")
++
++
++def test_a_new_raw_disk_is_blank(tmp_path):
++    assert blank(make(tmp_path / "a", "raw"), "raw")
++
++
++@pytest.mark.parametrize("convert", [(), ("-c",), ("-o", "compat=0.10"), ("-o", "cluster_size=4096")])
++def test_a_partition_table_is_seen(tmp_path, convert):
++    raw, out = written(tmp_path, *convert)
++    assert not blank(raw, "raw") and not blank(out, "qcow2")
++
++
++def test_a_snapshot_is_never_called_blank(tmp_path):
++    """Its own file holds nothing yet, but the system is in the file below it."""
++    _raw, out = written(tmp_path)
++    over = tmp_path / "over"
++    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", str(out), "-F", "qcow2", str(over)], check=True)
++    assert not blank(over, "qcow2")
++
++
++def test_other_kinds_of_images_are_not_judged(tmp_path):
++    assert not blank(make(tmp_path / "a", "vmdk"), "vmdk")
++
++
++DISK = "<disk type='{}' device='{}'><driver type='raw'/><source {}/><target dev='{}' bus='sata'/></disk>"
++
++
++@pytest.mark.parametrize("disks, storage, nothing", [
++    ([("file", "disk", "sda")], False, True), ([("file", "disk", "sda")], True, False),                 # a real drive can hold the system
++    ([("file", "disk", "sda"), ("file", "disk", "sdb")], False, False),                             # it is on the second one
++    ([("file", "disk", "sda"), ("volume", "disk", "sdc")], False, False), ([("file", "cdrom", "sdd")], False, False), ([], False, False)])
++def test_all_disks_have_to_be_empty(tmp_path, disks, storage, nothing):
++    for name in ("sda", "sdb", "sdd"):
++        (tmp_path / name).write_bytes((b"x" if name == "sdb" else b"\0") * 100000)
++    xml = "".join(DISK.format(kind, device, "pool='p' volume='v'" if kind == "volume" else f"file='{tmp_path / name}'", name) for kind, device, name in disks)
++    assert empty.no_system(f"<domain><devices>{xml}</devices></domain>", storage) == nothing
++
++
++def test_a_disk_that_cannot_be_read_is_not_called_empty():
++    assert not empty.no_system(f"<domain><devices>{DISK.format('file', 'disk', "file='/nowhere'", 'sda')}</devices></domain>")
+diff --git a/tests/test_put_cd.py b/tests/test_put_cd.py
+index bf96037..72ff7a5 100644
+--- a/tests/test_put_cd.py
++++ b/tests/test_put_cd.py
+@@ -56,3 +56,23 @@ def test_long_names_keep_their_end():
+     assert media_pages.short("/x/a.iso") == "a.iso"
+     a, b = (media_pages.short(f"/x/a-very-long-name-of-a-game-disc-{i}.iso") for i in (1, 2))
+     assert len(a) <= 24 and a != b
++
++
++@pytest.mark.parametrize("bus, unplugged", [("usb", True), ("sata", False)])
++def test_a_usb_drive_goes_with_its_disc(bus, unplugged):
++    """A VM with an empty CD drive on USB does not start. In 1.35.0 taking out a CD left one behind."""
++    done = []
++    dom = types.SimpleNamespace(isActive=lambda: False, updateDeviceFlags=lambda *_: done.append("update"))
++    root = f"<domain><devices><disk type='file' device='cdrom'><source file='/a.iso'/><target dev='sdb' bus='{bus}' removable='on'/></disk></devices></domain>"
++    host = types.SimpleNamespace(xml=lambda _u: ET.fromstring(root), dom=lambda _u: dom, unplug_stick=lambda *_: done.append("unplug"))
++    core.Host.change_media(host, "u", "sdb", "")
++    assert done == ["unplug" if unplugged else "update"]
++
++
++def test_empty_usb_drives_go_before_the_start():
++    out = []
++    drives = "".join(f"<disk type='file' device='cdrom'>{source}<target dev='{dev}' bus='{bus}'/></disk>" for dev, bus, source in
++                     (("sda", "sata", ""), ("sdb", "usb", ""), ("sdc", "usb", "<source file='/a.iso'/>")))
++    dom = types.SimpleNamespace(name=lambda: "x", UUIDString=lambda: "u", detachDeviceFlags=lambda xml, _f: out.append(ET.fromstring(xml).find("target").get("dev")))
++    core.Host.drop_empty_usb_drives(types.SimpleNamespace(xml=lambda _u: ET.fromstring(f"<domain><devices>{drives}</devices></domain>")), dom)
++    assert out == ["sdb"]
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 14c8922..9a706ea 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -305,6 +305,8 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+ 
+     # -- background work -------------------------------------------------
+ 
++    last_failed = ""                            # the last line in the log about background work that failed
++
+     def bg(self, fn, done=None, doing=None, failed=None):
+         """Run fn off the UI thread, then done(result) on it."""
+         if doing:
+@@ -338,7 +340,11 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+                 expected = isinstance(e, (core.HostError, gpu.GpuError, core.libvirt.libvirtError))
+                 frames = traceback.extract_tb(e.__traceback__)
+                 at = [f for f in frames if "virtmenu" in f.filename][-1]      # ours, not a line inside libvirt
+-                debug.log.warning("%s failed%s", doing or "Background work", f" in {os.path.basename(at.filename)}:{at.lineno}: {e}" if expected else "\n" + traceback.format_exc())
++                line = f"{doing or 'Background work'} failed" + (f" in {os.path.basename(at.filename)}:{at.lineno}: {e}" if expected else "\n" + traceback.format_exc())
++                # What is asked again and again by itself, such as "is the helper there now?", gets its same answer into the log only once.
++                if doing or line != self.last_failed:
++                    debug.log.warning("%s", line)
++                self.last_failed = line
+             GLib.idle_add(finish, res, err)
+         threading.Thread(target=work, daemon=True).start()
+ 
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index 69cc558..4458536 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -367,11 +367,26 @@ class Host:
+         if action in ("shutdown", "off") and not d.isActive():
+             return                              # it went off by itself while the window still showed it as running
+         paused = d.state()[0] == libvirt.VIR_DOMAIN_PAUSED
+-        {"start": lambda: d.resume() if paused else self.begin(d.create),
++        {"start": lambda: d.resume() if paused else self.start(d),
+          "pause": d.suspend, "resume": d.resume, "shutdown": d.shutdown,
+          "reboot": d.reboot, "reset": d.reset, "off": d.destroy,
+          "save": lambda: d.managedSave(0), "forget": lambda: d.managedSaveRemove(0)}[action]()
+ 
++    def drop_empty_usb_drives(self, d):
++        """Before a VM starts: take empty CD drives on USB out of its definition, because it would not start with them. Virt Menu 1.35.0 left such
++        drives behind when a disc was taken out."""
++        for disk in self.xml(d.UUIDString()).findall("devices/disk"):
++            source = disk.find("source")
++            if disk.get("device") == "cdrom" and disk.find("target").get("bus") == "usb" and (source is None or not (source.get("file") or source.get("dev"))) and disk.get("type") in ("file", "block"):
++                log.info("%s: an empty CD drive on USB is taken out, because the VM would not start with it", d.name())
++                d.detachDeviceFlags(ET.tostring(disk, encoding="unicode"), libvirt.VIR_DOMAIN_AFFECT_CONFIG)
++
++    def start(self, d):
++        """Start a VM that is off. One that was saved comes back as it was, so its hardware is left alone."""
++        if not d.hasManagedSaveImage(0):
++            self.drop_empty_usb_drives(d)
++        self.begin(d.create)
++
+     def begin(self, start):
+         """Run a function that starts a VM, and put the errors that a person can do something about into plain words."""
+         try:
+@@ -515,7 +530,10 @@ class Host:
+         if there is not None:
+             if path == HELPER_DISC:             # a running VM keeps the disc of the Virt Menu that it was put in with
+                 self.change_media(uuid, there.find("target").get("dev"), "")
+-                self.change_media(uuid, there.find("target").get("dev"), path)
++                if there.find("target").get("bus") == "usb":        # such a drive is gone together with its disc, see change_media()
++                    self.new_usb_drive(uuid, path)
++                else:
++                    self.change_media(uuid, there.find("target").get("dev"), path)
+             return
+         empty = next((x for x in drives if not source(x)), None)
+         if empty is not None:
+@@ -869,6 +887,10 @@ class Host:
+         disk = next(x for x in self.xml(uuid).findall("devices/disk")
+                     if x.find("target").get("dev") == target)
+         target_ = disk.find("target")
++        # A VM with an empty CD drive on USB does not start: QEMU refuses it. So the drive goes with its disc, and the next disc brings a new one.
++        if not path and disk.get("device") == "cdrom" and target_.get("bus") == "usb":
++            self.unplug_stick(uuid, target)
++            return
+         # USB drives from before 1.35.0 lack this, and QEMU then keeps their disc while the VM runs. So such a drive is unplugged and comes back
+         # with the other disc in it.
+         stuck = disk.get("device") == "cdrom" and target_.get("bus") == "usb" and target_.get("removable") != "on" and d.isActive()
+@@ -965,7 +987,7 @@ class Host:
+             if not d.isActive() or all(t.get("dev") != target for t in ET.fromstring(d.XMLDesc(0)).iterfind("devices/disk/target")):
+                 return
+             time.sleep(0.1)
+-        raise HostError("The VM has not let go of the stick yet. Eject it inside the VM, then try again.")
++        raise HostError("The VM has not let go of it yet. Eject it inside the VM, then try again.")
+ 
+     def add_drive(self, uuid, kind):
+         """An empty drive for discs or floppies. Only for a VM that is off."""
+diff --git a/virtmenu/driver_pages.py b/virtmenu/driver_pages.py
+index e213d20..e672470 100644
+--- a/virtmenu/driver_pages.py
++++ b/virtmenu/driver_pages.py
+@@ -71,6 +71,13 @@ class DriverPages:
+         if verdict(system, name) is False:
+             self.message(f"There are no drivers for {name}.", "Fedora's current drivers are made for Windows 10 and 11.", Gtk.MessageType.INFO)
+             return
++        self.if_installed(uri, uuid, ADD_DRIVERS, lambda: self.put_newest_drivers(uri, uuid))
++
++    def put_newest_drivers(self, uri, uuid):
++        """The second half of add_drivers(), once it is known that something is installed in the VM."""
++        v = self.vm(uri, uuid)
++        if not v:
++            return
+         text = ("This adds Red Hat's virtio drivers for disk, network and memory, in the newest version that Fedora has. If that is not on this computer yet, "
+                 "it is downloaded first, about 850 MB.\n\n")
+         text += ("The VM is on, so its guest agent installs them now. Its network may stop for a moment. Save your work in it first." if v["state"] != "shut off" else
+diff --git a/virtmenu/empty.py b/virtmenu/empty.py
+new file mode 100644
+index 0000000..3b6cdb3
+--- /dev/null
++++ b/virtmenu/empty.py
+@@ -0,0 +1,63 @@
++"""Whether anything was ever written to the start of a VM's disk. Without that no system is installed, and nothing can be put into it.
++
++It takes a moment only and works while the VM runs, because only a few bytes of the image file are read. libguestfs would start a small VM of
++its own for this. Runs as root, because the images belong to root. libvirt could read them for us, but only those of type raw."""
++import struct
++import xml.etree.ElementTree as ET
++
++START = 1 << 16         # a partition table, a file system and an encrypted disk all begin within the first 64 KB
++
++
++def blank(kind, read):
++    """Is the start of this disk blank? kind: "raw" or "qcow2", read(at, size): bytes of the image file. False also when that is not certain, so
++    that nobody is told that a disk is empty when it is not."""
++    if kind == "raw":
++        return not any(read(0, START))
++    if kind != "qcow2":
++        return False
++    # A qcow2 file says in two steps, "L1" and "L2", where the first piece of the disk is kept. No place means that it was never written.
++    # The numbers are from QEMU's docs/interop/qcow2.txt.
++    head = read(0, 104)
++    magic, version, backing, _size, bits = struct.unpack_from(">4sIQII", head)
++    crypt, _l1_size, l1_at = struct.unpack_from(">IIQ", head, 32)
++    other = struct.unpack_from(">Q", head, 72)[0] if version >= 3 else 0
++    if magic != b"QFI\xfb" or backing or crypt or other & 4:            # a snapshot's base, encryption, or the data in another file
++        return False
++    place = (1 << 56) - (1 << 9)
++    l2_at = struct.unpack(">Q", read(l1_at, 8))[0] & place
++    if not l2_at:
++        return True
++    entry = struct.unpack(">Q", read(l2_at, 8))[0]
++    if entry >> 62 & 1:                         # compressed, so there is something
++        return False
++    if entry & 1 and not other & 16 or not entry & place:
++        return True
++    return not any(read(entry & place, min(START, 1 << bits)))
++
++
++def reader(path):
++    """A function that gives bytes of this file. It is opened anew each time, for reading only."""
++    def read(at, size):
++        with open(path, "rb") as f:
++            f.seek(at)
++            return f.read(size)
++    return read
++
++
++def no_system(xml, storage=False):
++    """True when all disks of the VM are blank. xml: its definition. storage: it has a real drive or controller of its own, where a system can be as well."""
++    found = 0
++    for disk in ET.fromstring(xml).findall("devices/disk"):
++        source, driver = disk.find("source"), disk.find("driver")
++        if disk.get("device", "disk") != "disk" or disk.find("target").get("bus") == "usb":
++            continue
++        path = (source.get("file") or source.get("dev")) if source is not None else None
++        if not path:                            # in a storage pool or on the network: not looked at
++            return False
++        try:
++            if not blank(driver.get("type", "raw") if driver is not None else "raw", reader(path)):
++                return False
++        except (OSError, struct.error):         # it can't be read, or is no such image
++            return False
++        found += 1
++    return bool(found) and not storage
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index 3a737a1..89a6b36 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -2061,6 +2061,7 @@ USAGE = """usage: virtmenu-gpu COMMAND
+   check-system    show whether this computer is ready for passthrough
+   plans           show the current setup
+   undo VM|all     remove passthrough (works from a text console or recovery mode)
++  disk-look VM-UUID               say EMPTY if nothing was ever written to the VM's disks
+   helper-put VM-UUID [now] [over] [drivers], helper-remove VM-UUID
+                   "now": say LATER and change nothing if the VM is on and has no guest agent
+                   "over": write over a helper of the same version, too. A newer one always stays
+@@ -2159,6 +2160,12 @@ def main(argv):
+             from . import drivers
+             drivers.get(*args[:1])
+             print("READY")
++        elif cmd == "disk-look" and args and UUID_RE.match(args[0]):
++            from . import empty
++            xml, devs = connect().lookupByUUIDString(args[0]).XMLDesc(0), scan()
++            given = [devs.get(a) for a in map(_hostdev_addr, ET.fromstring(xml).findall("devices/hostdev")) if a]
++            # Class 1 is storage, for example an NVMe drive that belongs to the VM alone.
++            print("EMPTY" if empty.no_system(xml, any(d is None or d.cls >> 8 == 1 for d in given)) else "READY")
+         elif cmd in ("drivers-look", "drivers-put") and args and UUID_RE.match(args[0]):
+             from . import drivers, guest
+             conn = connect()
+@@ -2191,6 +2198,8 @@ def main(argv):
+                 remember_helper(args[0], True, system=guest.likely_system(dom))
+                 print("READY")
+             elif "now" in args[1:] and dom.isActive() and not guest.Agent(dom).system():
++                log("No guest agent answers. Looking at the VM's disk without changing it. This takes a moment.")
++                guest.reachable(dom)            # else the VM would go down for nothing
+                 print("LATER")                  # it has to be off first
+             else:
+                 try:
+diff --git a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+index f1a3a83..75eb4a4 100644
+--- a/virtmenu/gpu_pages.py
++++ b/virtmenu/gpu_pages.py
+@@ -8,7 +8,7 @@ import time
+ from gi.repository import Gdk, GLib, Gtk
+ 
+ from . import boards, compendium, compare, compat, core, debug, explain, gpu, intent, usb
+-from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC
++from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
+ from .ui import Form, Page, Table, button, clear, label, row
+ 
+ URI = gpu.URI
+@@ -399,6 +399,15 @@ class GpuPages:
+         if not size:
+             self.go(f"{'picture' if self.vm_gpus(uri, uuid) else 'share'}|{uri}|{uuid}")
+             return
++        # First of all, so that nothing is asked, changed or shut down for a VM without a system.
++        self.if_installed(uri, uuid, ADD_HELPER, lambda: self.put_helper(uri, uuid, size))
++
++    def put_helper(self, uri, uuid, size):
++        """The second half of add_helper(), once it is known that something is installed in the VM."""
++        plan, v = self.gpu_plans().get(uuid) or {}, self.vm(uri, uuid)
++        if not v:
++            return
++        have = plan.get("window") or {}
+         name, dom, on = v["name"], self.hosts[uri].dom(uuid), v["state"] != "shut off"
+         now, saved = dom.XMLDesc(0), dom.XMLDesc(2)         # what runs, and what counts from the next start (VIR_DOMAIN_XML_INACTIVE)
+         why = "" if have.get("link") else gpu.needs_link(saved)
+@@ -430,6 +439,18 @@ class GpuPages:
+         # No question here: writing over a helper does no harm.
+         self.root_steps(f"{ADD_HELPER} to {name}", steps + [(["helper-put", uuid, "now", "over"], None)], done, disc=self.by_hand_helper(uri, uuid))
+ 
++    def if_installed(self, uri, uuid, what, go):
++        """Run go() when a system is installed in the VM. When its disk is empty, say so instead. what: the button that was pressed.
++        The root tool looks, because only root can read the disks. It says EMPTY only when that is certain."""
++        def looked(out):
++            if "EMPTY" not in out.split():
++                go()
++                return
++            name = self.vm(uri, uuid)["name"]
++            self.message(f"No system is installed in {name} yet.", f"Its disk is empty, so there is nothing that {what} could put something into. Nothing was changed.\n\n"
++                         f"Install Windows or Ubuntu first: press {PUT_CD} below the VM's screen, choose the installation disc and start the VM. After that, press {what} again.", Gtk.MessageType.INFO)
++        self.root_steps("Looking at the VM's disk", [(["disk-look", uuid], None)], looked)
++
+     def ask_shutdown(self, name, why):
+         """The one question of Add Deskflow. Whatever is not saved in the VM would be lost, so it never goes down without a yes."""
+         return self.ask(f"Shut down {name} for this?", f"{why} It is shut down and started again. Save your work in it first.", "Shut down and start again")
+@@ -495,7 +516,7 @@ class GpuPages:
+         def show(line):
+             out.append(line)
+             debug.log.info("root: %s", line.rstrip())
+-            if line.strip() not in ("REBOOT", "READY", "DISC"):
++            if line.strip() not in ("REBOOT", "READY", "DISC", "EMPTY"):
+                 buf.insert(buf.get_end_iter(), line)
+             return False
+ 
+diff --git a/virtmenu/guest.py b/virtmenu/guest.py
+index 809a15f..5dad821 100644
+--- a/virtmenu/guest.py
++++ b/virtmenu/guest.py
+@@ -244,10 +244,11 @@ def agent_remove(agent, system, _extra=None):
+ class Disk:
+     """The VM's system disk. Read-only until write() is called."""
+ 
+-    def __init__(self, dom, write=False):
++    def __init__(self, dom, write=False, live=False):
+         """Open the disks of a VM that is off. write: False opens them read-only, so that looking can do no harm. Raises GpuError when the VM runs,
+-        because two systems writing to one disk destroy it."""
+-        if dom.isActive():
++        because two systems writing to one disk destroy it. live: look at a running VM all the same, never together with write. What is seen then
++        can be half written, so it is only good for reachable()."""
++        if dom.isActive() and (write or not live):
+             raise GpuError(f"Shut down {dom.name()} first.")
+         try:
+             import guestfs
+@@ -272,7 +273,10 @@ class Disk:
+                     (write and disk.find("readonly") is not None):
+                 continue
+             drv = disk.find("driver")
+-            g.add_drive_opts(path, format=(drv.get("type") if drv is not None else None) or "raw", readonly=not write)
++            # A disk with sectors of 4096 bytes looks empty when it is read as one with 512, because its partition table is then in another place.
++            sector = disk.find("blockio")
++            large = {"blocksize": 4096} if sector is not None and sector.get("logical_block_size") == "4096" else {}
++            g.add_drive_opts(path, format=(drv.get("type") if drv is not None else None) or "raw", readonly=not write, **large)
+             n += 1
+         if not n:
+             raise GpuError("This VM has no disk that can be opened from here. " + BY_HAND)
+@@ -281,6 +285,7 @@ class Disk:
+         except RuntimeError as e:
+             raise GpuError(f"The VM's disk could not be opened: {e}") from e
+         roots = g.inspect_os()
++        self.conclusive = False
+         if len(roots) != 1:
+             raise NeedsDisc(("More than one system was found on this VM's disks. " if roots else self.why_nothing() + " ") + BY_HAND)
+         self.root = roots[0]
+@@ -320,6 +325,7 @@ class Disk:
+                     g.umount_all()
+         log("On the VM's disks: " + ", ".join(f"{part} {kind}" for part, kind in seen) + ".")
+         kinds = {kind for _part, kind in seen}
++        self.conclusive = bool(kinds & {"BitLocker", "crypto_LUKS"})     # true at any time, also for a disk that is in use
+         if "BitLocker" in kinds:
+             return ("Windows has encrypted this VM's disk with BitLocker. Windows 11 often does that by itself. So the disk can't be read or changed from outside, "
+                     "and the helper has to be installed from inside Windows.")
+@@ -455,6 +461,20 @@ class Disk:
+             self.g.rm_f(path)
+ 
+ 
++def reachable(dom):
++    """Raise NeedsDisc when the disk of a running VM is encrypted, because then a shutdown would not help either. Any other trouble with a disk
++    that is in use proves nothing, so it is left to the real try, when the VM is off."""
++    disk = Disk.__new__(Disk)
++    try:
++        disk.__init__(dom, live=True)
++        disk.close()
++    except NeedsDisc:
++        if disk.conclusive:
++            raise
++    except GpuError as e:
++        log(str(e))
++
++
+ def driver_files(system, name, version, skip=()):
+     """Fedora's virtio drivers for this VM, or nothing if its system has its own."""
+     if not version:
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index e60af59..16ecd21 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -1379,7 +1379,8 @@ class Screens:
+ 
+         def failed(e):
+             desk.seeking = False
+-            debug.log.info("No main screen over VNC: %s", e)
++            if desk.vnc_why != str(e):          # it is tried again every few seconds, and one line is enough for the same reason
++                debug.log.info("No main screen over VNC: %s", e)
+             desk.vnc_why = str(e)
+             view = there()
+             if not view:
+diff --git a/virtmenu/share_pages.py b/virtmenu/share_pages.py
+index b793594..10783bd 100644
+--- a/virtmenu/share_pages.py
++++ b/virtmenu/share_pages.py
+@@ -93,6 +93,9 @@ class SharePages:
+             if gpu.link_way() != "6d" and gpu.no_link(xml):
+                 self.message("This VM cannot share the mouse", gpu.INNER_SHARE)
+                 return
++            self.if_installed(uri, uuid, ADD_HELPER, put_in)
++
++        def put_in():
+             # Writing over a helper needs no question. A new network card in the VM does.
+             if address or self.ask_share(name):
+                 self.root_steps("Setting up the mouse and keyboard", [(["share", uuid], None), (["helper-put", uuid, "now", "over"], None)],

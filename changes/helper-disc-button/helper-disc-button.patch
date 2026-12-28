@@ -1,0 +1,278 @@
+diff --git a/README.md b/README.md
+index 068fd3b..3e1a176 100644
+--- a/README.md
++++ b/README.md
+@@ -366,8 +366,9 @@ It has no paid signature, so Windows may warn about it.
+ - **Put in a CD** is beside them. It opens the choice of files at once. The same window takes a disc out again, and offers the CD drive of your computer if it has one. It works
+   while the VM runs and while it is off. A VM without a free drive gets one more, and a disc that you put in earlier is swapped. A drive that was added that way goes again when you take its disc out. The driver disc and the helper disc stay in.
+ - Both look at the VM's disk first. When it is empty, they say that a system has to be installed, and change nothing. When it is encrypted, *Add Deskflow* says so while the VM still runs.
+-- **By hand:** if one of them fails, the window that says so has a button that inserts the disc. *Insert the driver disc* and *Insert the helper disc* are also always
+-  under **More**, below the screen, and on the page **Direct Access**. In Windows, open the CD drive and run `virtio-win-guest-tools` or `virtmenu-helper`.
++- **By hand:** if one of them fails, the window that says so has a button that inserts the disc. **Insert Deskflow CD** is also always
++  below the screen, beside **Put in a CD**, and *Insert Driver CD* is under **More**. Both are on the page **Direct Access**, too.
++  *Insert Deskflow CD* starts the VM if it is off and always leads to its screen, where the next step stands below the picture. In Windows, open the CD drive and run `virtio-win-guest-tools` or `virtmenu-helper`.
+ - The drivers are taken from the driver disc if `virtmenu-drivers` is installed, otherwise from Fedora, and the program checks who signed them.
+ - Other systems show on the VM's own monitor, or over SPICE, VNC or RDP.
+ 
+diff --git a/tests/test_add_buttons.py b/tests/test_add_buttons.py
+index 404722e..f566f9b 100644
+--- a/tests/test_add_buttons.py
++++ b/tests/test_add_buttons.py
+@@ -5,7 +5,7 @@ import types
+ 
+ import pytest
+ 
+-from virtmenu import driver_pages, gpu, gpu_pages, guest, names
++from virtmenu import driver_pages, gpu, gpu_pages, guest, names, virtual_screen
+ 
+ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ SHARED = "<shmem name='x'><model type='ivshmem-plain'/><size unit='M'>64</size></shmem>"
+@@ -19,7 +19,7 @@ def domain(inside="", system="ubuntu.com/ubuntu/26.04"):
+             f"<devices>{inside}</devices></domain>")
+ 
+ 
+-class Window(gpu_pages.GpuPages, driver_pages.DriverPages):
++class Window(gpu_pages.GpuPages, driver_pages.DriverPages, virtual_screen.VirtualScreenPages):
+     """Only what the two buttons ask of the program's window. It writes down what they do."""
+     current = "here"
+ 
+@@ -139,3 +139,23 @@ def test_an_empty_disk_stops_before_any_question(monkeypatch):
+     monkeypatch.setattr(driver_pages, "guess", lambda _xml, _seen: ("windows", "Windows 11"))
+     w.add_drivers(gpu.URI, "u")
+     assert not w.asked and not w.ran
++
++
++@pytest.mark.parametrize("state, picked", [("running", None), ("shut off", "gpu"), ("running", "terminal")])
++def test_the_disc_by_hand_ends_on_the_screen_of_the_vm(state, picked):
++    """No window to read and close comes first. The screen itself says what to do, until the person hides that."""
++    w = Window(state, WINDOW)
++    desk = types.SimpleNamespace(picked=picked, kind="gpu", card_on=False, missing=True, said=[])
++    desk.say = lambda text, acts=(): desk.said.append((text, acts))
++    w.desks, w.started = {f"{gpu.URI}|u": desk}, []
++    w.hosts = {gpu.URI: types.SimpleNamespace(insert_disc=lambda *_a: None)}
++    w.do = lambda _doing, fn, then: then(fn())
++    w.start_afresh = lambda _uri, uuid: w.started.append(uuid)
++    w.virtual_state = lambda _uri, _uuid: (None, None, "box")
++    w.helper_disc(gpu.URI, "u")
++    assert w.went == [f"screen|{gpu.URI}|u"] and not w.said and w.started == ["u"] * (state == "shut off") and desk.picked == ("gpu" if picked == "gpu" else None)
++    w.desk_note(gpu.URI, "u", desk, "gpu", [], True)
++    text, acts = desk.said[-1]
++    assert "virtmenu-helper" in text and "install.sh" in text
++    acts[0][1]()
++    assert desk.said[-1][0] == "" and not w.installs_by_hand
+diff --git a/tests/test_virtual_screen.py b/tests/test_virtual_screen.py
+index d411f3d..d593704 100644
+--- a/tests/test_virtual_screen.py
++++ b/tests/test_virtual_screen.py
+@@ -203,7 +203,7 @@ def test_an_old_helper_is_named_above_a_picture_that_works(monkeypatch, version,
+     for system in ("linux", "windows"):
+         monkeypatch.setattr(vs.guest, "likely_system", lambda _dom, system=system: system)
+         Page().desk_note("h", "u", desk, "gpu", [SimpleNamespace(name="Radeon")], True)
+-    assert len(said) == 2 and all(("mouse can land beside" in text) == warned and [name for name, _fn in acts] == ["Insert the helper disc"] * warned for text, acts in said)
++    assert len(said) == 2 and all(("mouse can land beside" in text) == warned and ("Insert Deskflow CD" in text) == warned and not acts for text, acts in said)
+ 
+ 
+ @pytest.mark.parametrize("card_on, silent, aside, words, acts", [
+@@ -245,7 +245,7 @@ def test_a_vm_without_the_helper_is_said_to_show_only_its_boot_screen(monkeypatc
+                            inside_vm="", why="", say=lambda text, acts=(): said.append((text, [name for name, _fn in acts])))
+     monkeypatch.setattr(vs.guest, "likely_system", lambda _dom: system)
+     Page().desk_note("h", "u", desk, kind, [SimpleNamespace(name="Radeon")], True)
+-    assert "only the VM's boot screen" in said[0][0] and said[0][1] == ["Insert the helper disc"] and "Press Add Deskflow" in said[0][0]
++    assert "only the VM's boot screen" in said[0][0] and said[0][1] == [] and "Press Add Deskflow, or Insert Deskflow CD" in said[0][0]
+ 
+ 
+ def test_the_helper_itself_says_which_version_it_is(monkeypatch):
+diff --git a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+index 8f1fb15..77c65a7 100644
+--- a/virtmenu/gpu_pages.py
++++ b/virtmenu/gpu_pages.py
+@@ -583,24 +583,20 @@ class GpuPages:
+         return HELPER_DISC, lambda: self.helper_disc(uri, uuid)
+ 
+     def helper_disc(self, uri, uuid):
+-        """Put the helper's disc into the VM, start the VM if it is off, and say what to do there.
++        """Put the helper's disc into the VM and show the VM's screen, wherever the button was pressed. A VM that is off is started.
+ 
+-        The person has to work in the VM once. Virt Menu may show only its boot screen then, because the desktop is on the card's monitor and the helper
+-        that would bring it here is what is missing. So the text sends people to that monitor."""
+-        name = self.vm(uri, uuid)["name"]
++        The next step is inside the VM, so nothing may stand in front of its screen. What to do there is said below it, see desk_note()."""
+         share.welcome(uuid)                     # it gets its square when the helper answers, see share_others_pages.place_new
+ 
+         def inserted(_r):
+-            running = self.vm(uri, uuid)["state"] != "shut off"
+-            self.message("The disc is in. The helper is not installed yet.", ("" if running else f"{name} starts now. ") +
+-                         "Do the next step inside the VM. If you only see its boot screen here, use the monitor on its graphics card.\n\n"
+-                         "Windows: open the CD drive VIRTMENU in Explorer, run virtmenu-helper and answer Yes. It says Done when it has worked.\n\n"
+-                         "Ubuntu: open a terminal on the disc and run: sudo sh install.sh\n\nThe main screen then appears here by itself.", Gtk.MessageType.INFO)
+-            if running:
+-                self.go(f"screen|{uri}|{uuid}")
+-            else:
++            self.installs_by_hand = self.installs_by_hand | {uuid}
++            desk = self.desks.get(f"{uri}|{uuid}")
++            if desk and desk.picked == "terminal":
++                desk.picked = None              # that is no screen, and it hides the text below. The choice is still in the settings for the next start
++            self.go(f"screen|{uri}|{uuid}")     # also before a start, so that a question or an error of the start comes on the right page
++            if self.vm(uri, uuid)["state"] == "shut off":
+                 self.start_afresh(uri, uuid)
+-        self.do("Inserting the helper disc", lambda: self.hosts[uri].insert_disc(uuid, gpu.HELPER_DISC), inserted)
++        self.do("Inserting the Deskflow CD", lambda: self.hosts[uri].insert_disc(uuid, gpu.HELPER_DISC), inserted)
+ 
+     def finish_picture(self, uri, uuid, helper_missing):
+         """The VM must be off once, so that it gets the shared memory. Then it starts."""
+diff --git a/virtmenu/guest.py b/virtmenu/guest.py
+index 5dad821..3a9e3a3 100644
+--- a/virtmenu/guest.py
++++ b/virtmenu/guest.py
+@@ -44,7 +44,7 @@ RestartSec=2
+ [Install]
+ WantedBy=sysinit.target
+ """
+-BY_HAND = f"Use the helper disc instead: Virt Menu puts it in the VM's CD drive when you press “{HELPER_DISC}” under More, below the VM's screen."
++BY_HAND = f"Use the Deskflow CD instead: Virt Menu puts it in the VM's CD drive when you press “{HELPER_DISC}” below the VM's screen."
+ 
+ 
+ NETS = {"61:73": "10.213.78", "76:6d": "10.213.77", "76:6e": "10.213.79"}     # All Shot's private network, and ours outside and inside a VM
+diff --git a/virtmenu/names.py b/virtmenu/names.py
+index ac4c97f..d1ef0ff 100644
+--- a/virtmenu/names.py
++++ b/virtmenu/names.py
+@@ -6,5 +6,6 @@ else by now. No GTK is loaded here, because guest.py runs as root without a wind
+ ADD_DRIVERS = "Add Drivers"             # Red Hat's virtio drivers, for Windows
+ ADD_HELPER = "Add Deskflow"             # Virt Menu's own helper, which does the work of Deskflow. The program Deskflow itself is not installed
+ PUT_CD = "Put in a CD"                  # any disc image, or the CD in this computer's own drive
+-DRIVER_DISC = "Insert the driver disc"  # the way by hand, for when Add Drivers fails
+-HELPER_DISC = "Insert the helper disc"  # the same for Add Deskflow
++DRIVER_DISC = "Insert Driver CD"        # the way by hand, for when Add Drivers fails. It is under More
++HELPER_DISC = "Insert Deskflow CD"      # the same for Add Deskflow, with Virt Menu's own helper on it. It is below the screen itself, because it is needed
++                                        # more often: Add Deskflow can't write to an encrypted disk, and nobody found this one under More
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 05f7282..fcb102a 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -422,8 +422,9 @@ class VmDesk(Gtk.Box):
+         self.stack.connect("notify::visible-child", lambda *_: (self.refresh(), self.dress()))
+         self.pack_start(self.stack, True, True, 0)
+         # What is to be said about the display is below it, together with the advice, so that a picture neither moves nor gets smaller when
+-        # a text comes. See PageBox. First come the buttons, which so keep their place, too: Add Drivers, Add Deskflow, Put in a CD, what to do about the
+-        # text, and More.
++        # a text comes. See PageBox. First come the buttons, which so keep their place, too: Add Drivers, Add Deskflow, Put in a CD, Insert Deskflow CD, and
++        # More. Then the text, and under it what to do about it. Those buttons have a line of their own, because their words can be long, and in the first
++        # line they would make the whole window wider.
+         self.note = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=6, spacing=4, no_show_all=True)
+         self.text, self.acts, self.more = label(""), Gtk.Box(spacing=8), Gtk.MenuButton(label="More")
+         # These never change their words or their place, whatever the VM runs and has. What is special about a VM is said after the click.
+@@ -437,13 +438,18 @@ class VmDesk(Gtk.Box):
+             low.pack_start(b, False, False, 0)
+         # This one works for a VM on another computer, too.
+         low.pack_start(button(PUT_CD, lambda: app.put_in_cd(uri, uuid), tip="Puts a disc image or a real CD into the VM, or takes it out, also while the VM runs"), False, False, 0)
+-        low.pack_start(self.acts, False, False, 0)
++        # The way by hand for Add Deskflow, next to the other disc. Like the two adders it needs this computer's libvirt.
++        by_hand = button(HELPER_DISC, lambda: app.helper_disc(uri, uuid),
++                         tip="Puts the disc with Virt Menu's helper into the VM, to install it there yourself. For when Add Deskflow can't, for example with BitLocker")
++        by_hand.set_visible(uri == gpu.URI)
++        by_hand.set_no_show_all(True)
++        low.pack_start(by_hand, False, False, 0)
+         low.pack_end(self.more, False, False, 0)
+         self.usb = UsbPanel(app, uri, uuid)     # between that and the advice, with a heading and a line above it like the advice
+-        for w in (low, self.text):              # those lines go from edge to edge, so everything else keeps the distance by itself
++        for w in (low, self.text, self.acts):   # those lines go from edge to edge, so everything else keeps the distance by itself
+             w.set_margin_start(6)
+             w.set_margin_end(6)
+-        for w in (low, self.text, self.usb):
++        for w in (low, self.text, self.acts, self.usb):
+             self.note.pack_start(w, False, True, 0)     # fills the height, see PageBox
+             w.show_all()
+         app.notes.pack_start(self.note, False, True, 0)
+@@ -479,9 +485,8 @@ class VmDesk(Gtk.Box):
+         view = view if isinstance(view, ScreenView) else None
+         self.top.follow(view)
+         items = view.more_items() + [*view.extra] if view else []
+-        # The way by hand, for when one of the two buttons fails. Both discs are here for every VM, also while no display is open.
+-        discs = [(DRIVER_DISC, lambda: self.app.driver_disc(self.uri, self.uuid)), (HELPER_DISC, lambda: self.app.helper_disc(self.uri, self.uuid)),
+-                 None] if self.uri == gpu.URI else []
++        # The way by hand, for when Add Drivers fails. It is here for every VM, also while no display is open. The helper's disc has its own button.
++        discs = [(DRIVER_DISC, lambda: self.app.driver_disc(self.uri, self.uuid)), None] if self.uri == gpu.URI else []
+         # Everyday things whose pages are deep in Details or behind a right click. These only lead there.
+         at = f"{self.uri}|{self.uuid}"
+         daily = [("Snapshots", lambda: self.app.go(f"snapshots|{at}")), ("Share a folder with the VM", lambda: self.app.go(f"add|{at}|Shared folder")),
+@@ -530,6 +535,7 @@ class VmDesk(Gtk.Box):
+         for name, fn in acts:
+             self.acts.pack_start(button(name, fn), False, False, 0)
+         self.acts.show_all()
++        self.acts.set_visible(bool(acts))       # an empty line would still take its distance
+         self.dress()
+ 
+     def offer(self, kinds):
+diff --git a/virtmenu/virtual_screen.py b/virtmenu/virtual_screen.py
+index 8a740b4..4428e3a 100644
+--- a/virtmenu/virtual_screen.py
++++ b/virtmenu/virtual_screen.py
+@@ -624,6 +624,8 @@ class VirtualScreenPages:
+ 
+     helpers_now = {}                # by VM: the version that its running helper gave itself, see watch_card(). Replaced, never changed
+ 
++    installs_by_hand = frozenset()  # VMs whose helper is being installed from the disc, so their screens say how. Replaced, never changed
++
+     def helper_in(self, uuid):
+         """(version of the helper in this VM, whether it said so itself). Its own word comes first, because Virt Menu's note only holds what Virt
+         Menu put there. A helper from the disc or from All Shot is not in it, and an old one would then never be noticed. () means that nobody knows
+@@ -654,11 +656,24 @@ class VirtualScreenPages:
+     def desk_note(self, uri, uuid, desk, kind, cards, ready):
+         """The text below the screen: why SPICE shows although the VM has a card, and what to do."""
+         at = f"{uri}|{uuid}"
++        if uuid in self.installs_by_hand:
++            # The disc was put in just now. This comes before all other texts, because most of them are about what the helper will mend.
++            # It stays until the new helper answers, or until the person has read it. Both systems are named, since the VM's settings don't
++            # always tell which one is inside.
++            def hide():
++                """The person knows what to do, or has done it."""
++                self.installs_by_hand = self.installs_by_hand - {uuid}
++                self.desk_note(uri, uuid, desk, desk.kind, cards, ready)
++            desk.say("The Deskflow CD is in the VM. Now install it there:\nWindows: open the CD drive VIRTMENU, run virtmenu-helper and answer Yes.\n"
++                     "Ubuntu: open a terminal on the CD and run: sudo sh install.sh" +
++                     ("\nIf you only see the boot screen here, use the monitor on the VM's graphics card." if cards and not desk.card_on else ""),
++                     [("Hide this text", hide)])
++            return
+         try:
+             now, then, name = self.virtual_state(uri, uuid)
+         except core.libvirt.libvirtError:
+             return
+-        # Add Deskflow, which puts the helper in, is always below the screen. So the texts here only name it and bring no second button for it.
++        # Add Deskflow and the helper's disc are always below the screen. So the texts here only name them and bring no second button for them.
+         plan = self.gpu_plans().get(uuid) or {}
+         view = self.panes.get(f"vncview|{at}") if kind == "vnc" else None
+         over_vnc = bool(view and getattr(view.pane, "main", False))         # the main screen comes over VNC now, so there is a helper
+@@ -669,8 +684,8 @@ class VirtualScreenPages:
+             desk.say(f"The virtual screen is {'on' if then == ON else 'off'} from the next start.", [("Shut down and start again", lambda: self.start_afresh(uri, uuid))])
+         elif ready and desk.no_helper and not desk.card_on and not plan.get("helper") and not over_vnc:
+             # Virt Menu has never got the helper into this VM, or a setup failed. Without this line, people would wait for a picture that can't come.
+-            desk.say(f"This is only the VM's boot screen. Its main screen can't come here, because Virt Menu's helper is not in the VM. Press {ADD_HELPER}. {desk.inside_vm}".strip(),
+-                     [(HELPER_DISC, lambda: self.helper_disc(uri, uuid))])
++            desk.say(f"This is only the VM's boot screen. Its main screen can't come here, because Virt Menu's helper is not in the VM. Press {ADD_HELPER}, "
++                     f"or {HELPER_DISC} to install it yourself. {desk.inside_vm}".strip())
+         elif kind == "vnc" and self.sends_main(uri, uuid):
+             if over_vnc:
+                 desk.say("")
+@@ -687,9 +702,9 @@ class VirtualScreenPages:
+         elif kind == "gpu" and ready and desk.card_on and self.old_helper(uri, uuid):
+             # The picture comes, so nothing looks broken. But helpers before 2.4.0 can lose track of where a screen stands on the VM's
+             # desktop, and then the mouse lands further off the further it moves. People can't know that the helper is the reason, so say it.
+-            # The disc is offered beside it, because Add Deskflow needs a disk that can be read from here, and an encrypted one can't.
+-            desk.say(f"{self.helper_words(uri, uuid)} Press {ADD_HELPER} to renew it. Until then the mouse can land beside the pointer, or a screen can be missing.",
+-                     [(HELPER_DISC, lambda: self.helper_disc(uri, uuid))])
++            # The disc is named, too, because Add Deskflow needs a disk that can be read from here, and an encrypted one can't.
++            desk.say(f"{self.helper_words(uri, uuid)} Press {ADD_HELPER} to renew it, or {HELPER_DISC} to do it yourself. "
++                     "Until then the mouse can land beside the pointer, or a screen can be missing.")
+         elif desk.no_helper and desk.silent and not desk.card_on:
+             # Without the helper nothing can change over, and the boot screen would stay without a reason that people can see.
+             desk.say(" ".join(filter(None, ("The picture of the VM's graphics card does not come, because Virt Menu's helper does not answer in this VM. This screen can stay at "
+@@ -793,6 +808,8 @@ class VirtualScreenPages:
+                     if version is not None and version != self.helpers_now.get(uuid):
+                         log.info("The helper in this VM says that it is %s. Needed: %s", dotted(version) or "2.6.3 or older", dotted(self.helper_needed(uri, uuid)))
+                         self.helpers_now = {**self.helpers_now, uuid: version}
++                        if version >= self.helper_needed(uri, uuid):
++                            self.installs_by_hand = self.installs_by_hand - {uuid}        # the one from the disc has come up, so that is done
+                         self.desk_note(uri, uuid, desk, desk.kind, self.vm_gpus(uri, uuid), True)
+                 self.bg(lambda: guest.answers(self.hosts[uri].dom(uuid)), told, failed=lambda _e: None)
+             if not desk.card_on and ticks[0] % 120 == 40:      # after 10 seconds, then every 30

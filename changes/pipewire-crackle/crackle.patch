@@ -1,0 +1,132 @@
+diff -ruN orig/README.md virtmenu/README.md
+--- orig/README.md	2026-12-25 01:03:39.927418584 +0000
++++ virtmenu/README.md	2026-12-25 01:15:57.202631340 +0000
+@@ -185,6 +185,9 @@
+ keep working, you see everything that is installed and removed first, and the same page brings PulseAudio back. Sound that already works through PipeWire is left alone.
+ Inside a VM, the page also offers a shorter delay: PipeWire waits about 64 thousandths of a second in a VM, and the two files Virt Menu writes make that about 16.
+ 
++If a VM's PipeWire sound crackles, open its **Sound** page, keep PipeWire and press **Use this way**, then shut the VM down and start it again. Virt Menu up to 1.30.1
++set PipeWire up in a way that could crackle, and this replaces it. The advice at the bottom tells you when a VM still has it. Virt Menu never changes a VM's sound by itself: you see the change and approve it first.
++
+ PipeWire and JACK play without an open window. The VM reaches only the sound of the account that chose it, and only while that account is signed in.
+ 
+ ## VMs that start with the computer
+diff -ruN orig/tests/test_advice.py virtmenu/tests/test_advice.py
+--- orig/tests/test_advice.py	2026-12-25 01:03:39.928400120 +0000
++++ virtmenu/tests/test_advice.py	2026-12-25 01:15:57.194187372 +0000
+@@ -53,3 +53,15 @@
+     texts = [x["text"] for x in advice.about_vm(Host(tmp_path / "here.qcow2"), "1", True, 64, 16)]
+     assert not any("not there" in t or "more processor" in t or "takes" in t for t in texts)
+     assert advice.about_vm(Host(tmp_path / "gone.qcow2"), "1", False, 4, 4) == []        # nothing is known about another computer
++
++
++def test_a_vm_whose_sound_crackles_is_told_where_the_repair_is(monkeypatch):
++    """VMs made before the reserve was right keep the old value until somebody chooses PipeWire once more."""
++    sounds = '<audio id="1" type="pipewire"><output latency="%s"/></audio></devices>'
++    monkeypatch.setattr(Host, "uri", advice.gpu.URI)
++    monkeypatch.setattr(advice.sound, "look", lambda kind: ("", ""))        # as where PipeWire runs
++    monkeypatch.setattr(advice.gpu, "scan", dict)
++    for reserve, told in (("10000", True), (str(advice.sound.RESERVE), False)):
++        monkeypatch.setattr(Host, "xml", lambda _s, _u, r=reserve: advice.core.ET.fromstring(VM.replace("</devices>", sounds % r) % "/nowhere"))
++        tips = [t for t in advice.about_vm(Host(""), "1", True, 64, 8) if "may crackle" in t["text"]]
++        assert bool(tips) == told and all(t["go"].endswith("|sound") for t in tips)
+diff -ruN orig/tests/test_sound.py virtmenu/tests/test_sound.py
+--- orig/tests/test_sound.py	2026-12-25 01:03:39.928608300 +0000
++++ virtmenu/tests/test_sound.py	2026-12-25 01:15:57.194419206 +0000
+@@ -17,6 +17,28 @@
+     assert "PIPEWIRE" not in back and "/run/virtmenu" not in back
+ 
+ 
++def test_pipewire_gets_the_values_that_cured_a_real_vm():
++    """win11-2 rattled with 10000 and with 20000 while QEMU's mixer was off. With the mixer on and 46440 it was clean."""
++    root = sound.change(ET.fromstring(VM), "pipewire", 1000)
++    new = sound.install_options("pipewire", "studio", 1000)
++    for way in ("input", "output"):
++        e = root.find(f"devices/audio/{way}")
++        assert (e.get("mixingEngine"), e.get("latency")) == ("yes", "46440")
++        assert f"./devices/audio/{way}/@mixingEngine=yes" in new and f"./devices/audio/{way}/@latency=46440" in new      # a new VM gets the same
++
++
++def test_a_vm_with_the_old_reserve_is_found_and_repaired():
++    root = sound.change(ET.fromstring(VM), "pipewire", 1000)
++    assert not sound.crackles(root)
++    for way in ("input", "output"):
++        root.find(f"devices/audio/{way}").set("latency", "20000")
++    before = ET.tostring(root)
++    assert sound.crackles(root) and ET.tostring(root) == before         # looking changes nothing
++    assert sound.crackles(root) and not sound.crackles(sound.change(root, "pipewire", 1000))
++    by_hand = ET.fromstring('<domain><name>win11</name><devices><audio id="1" type="pipewire"/></devices></domain>')
++    assert not sound.crackles(by_hand) and not sound.crackles(ET.fromstring(VM))     # QEMU's own reserve, and SPICE
++
++
+ def test_other_qemu_options_stay():
+     root = ET.fromstring(VM)
+     extra = ET.SubElement(root, sound.QEMU + "commandline")
+diff -ruN orig/virtmenu/advice.py virtmenu/virtmenu/advice.py
+--- orig/virtmenu/advice.py	2026-12-25 01:03:39.931331334 +0000
++++ virtmenu/virtmenu/advice.py	2026-12-25 01:15:57.193860066 +0000
+@@ -100,6 +100,9 @@
+     trouble, _fix = sound.look(way)
+     if trouble:
+         out.append(tip("bad", f"Its sound is set to {sound.NAMES[way]}, but that does not work now, so the VM may not start. {trouble}", f"hw|{at}|sound", "Sound"))
++    elif sound.crackles(root):                  # choosing PipeWire once more is the whole repair, and that page asks first
++        out.append(tip("caution", "Its sound may crackle, because PipeWire has too small a reserve. If it does, open Sound, keep PipeWire and press Use this way. Nothing changes before you approve it. "
++                       "Then shut the VM down and start it again.", f"hw|{at}|sound", "Sound"))
+     elif way == "spice" and sound.found.get("pipewire", (False,))[0]:
+         out.append(tip("tip", "Its sound goes through SPICE. PipeWire works on this computer and has less lag.", f"hw|{at}|sound", "Sound"))
+     devs = gpu.scan()
+diff -ruN orig/virtmenu/sound.py virtmenu/virtmenu/sound.py
+--- orig/virtmenu/sound.py	2026-12-25 01:03:39.931533784 +0000
++++ virtmenu/virtmenu/sound.py	2026-12-25 01:15:57.192870974 +0000
+@@ -31,11 +31,17 @@
+          "A VM inside a VM works the same way: the outer VM needs an ICH9 sound card, and PipeWire inside the outer VM takes the inner VM's sound. Virt Menu inside the outer VM checks that "
+          "under Check this computer, and can shorten the delay there.")
+ NAMES = {"pipewire": "PipeWire", "jack": "JACK", "spice": "SPICE", "none": "No sound"}
+-WHAT = {"pipewire": "Goes straight to Ubuntu's sound system. About 5 thousandths of a second behind here, and it plays without an open window.",
++WHAT = {"pipewire": "Goes straight to Ubuntu's sound system. Little delay, and it plays without an open window.",
+         "jack": "For music programs. The VM shows up as a JACK client that you can connect to others, for example in qpwgraph.",
+         "spice": "Travels with SPICE's screen. More lag, and it plays only while the VM's screen is open in Virt Menu.",
+         "none": "Nothing of the VM is heard here. A graphics card or USB headset that belongs to the VM keeps its own sound."}
+ BY_LAG = ("pipewire", "jack", "spice")
++# How QEMU hands a VM's sound to PipeWire. Until 1.30.1 Virt Menu wrote a "latency" of 10000 and turned QEMU's mixer off, and Windows VMs crackled.
++# latency is the sound that QEMU keeps in reserve, in millionths of a second. QEMU tops it up on a timer, every 10000, so a reserve of 10000 is empty
++# just when the next sound is due: in a test VM with Ubuntu 26.04's QEMU 10.2 and PipeWire 1.6 a steady tone broke about 90 times a second. 20000 was
++# clean there, but with the mixer off it still rattled on a real computer with Windows 11. The two values below cured that, together. 46440 is also what
++# QEMU uses by itself, and a tone took no longer to go in and come back out with it than with 30000.
++MIXER, RESERVE = "yes", 46440
+ 
+ 
+ # ------------------------------------------------------------- the definition
+@@ -66,7 +72,7 @@
+     if kind == "pipewire":
+         a = ET.SubElement(devices, "audio", id="1", type=kind, runtimeDir=folder)
+         for way in ("input", "output"):
+-            ET.SubElement(a, way, mixingEngine="no", streamName=name, latency="10000")
++            ET.SubElement(a, way, mixingEngine=MIXER, streamName=name, latency=str(RESERVE))
+     elif kind == "jack":
+         a = ET.SubElement(devices, "audio", id="1", type=kind)
+         for way in ("input", "output"):
+@@ -79,13 +85,22 @@
+     return root
+ 
+ 
++def crackles(root):
++    """Whether a VM's PipeWire sound has so small a reserve that it may break up, as Virt Menu itself wrote it until 1.30.1. No value means QEMU's own, which is enough.
++    This only looks. The VM is changed when its owner chooses PipeWire on the Sound page and approves the change, never by itself."""
++    if current(root) != "pipewire":
++        return False
++    given = [e.get("latency", "") for e in root.find("devices/audio") if e.tag in ("input", "output")]
++    return any(x.isdigit() and int(x) < RESERVE for x in given)
++
++
+ def install_options(kind, name, uid):
+     """The same for a new VM, as options of virt-install."""
+     if kind not in NAMES:
+         return []
+     out, folder = ["--audio", f"id=1,type={kind}"], f"{FOLDER}/{uid}"
+     if kind in ("pipewire", "jack"):
+-        both = dict(mixingEngine="no", streamName=name, latency="10000") if kind == "pipewire" else dict(clientName=name, connectPorts=".*")
++        both = dict(mixingEngine=MIXER, streamName=name, latency=str(RESERVE)) if kind == "pipewire" else dict(clientName=name, connectPorts=".*")
+         out += ["--xml", f"./devices/audio/@runtimeDir={folder}"] if kind == "pipewire" else ["--qemu-commandline", f"env=PIPEWIRE_RUNTIME_DIR={folder}",
+                                                                                            "--qemu-commandline", "env=PIPEWIRE_LATENCY=256/48000"]
+         for way in ("input", "output"):

@@ -1,0 +1,1103 @@
+diff --git a/tests/test_own_files.py b/tests/test_own_files.py
+new file mode 100644
+index 0000000..3ba9625
+--- /dev/null
++++ b/tests/test_own_files.py
+@@ -0,0 +1,72 @@
++"""The shared ways to read and write the program's files, and the places that hand them their own differences."""
++import io
++import json
++import os
++import stat
++import sys
++
++import pytest
++
++sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
++
++from virtmenu import own_files  # noqa: E402
++
++
++def rights(path):
++    return stat.S_IMODE(os.stat(path).st_mode)
++
++
++def test_a_file_that_cannot_be_used_counts_as_what_the_caller_says(tmp_path):
++    f = tmp_path / "a.json"
++    assert own_files.read_json(f, {}) == {} and own_files.read_json(f, []) == []
++    f.write_text('{"half": ')
++    assert own_files.read_json(f, {}) == {}
++    f.write_bytes(b"\xff\xfe\x00")
++    assert own_files.read_json(f, {}) == {}
++    f.write_text("[1, 2]")
++    assert own_files.read_json(f, {}) == {} and own_files.read_json(f, []) == [1, 2]
++
++
++def test_a_failed_write_leaves_the_old_file(tmp_path):
++    f = str(tmp_path / "in" / "a.json")
++    own_files.write_json(f, {"a": 1})
++    with pytest.raises(TypeError):
++        own_files.write_json(f, {"a": object()})
++    assert json.load(open(f)) == {"a": 1} and os.listdir(tmp_path / "in") == ["a.json"]
++
++
++def test_a_private_file_is_private_also_over_what_a_crash_left(tmp_path):
++    f = str(tmp_path / "in" / "a.json")
++    old = os.umask(0o022)
++    try:
++        own_files.write_json(f, 1, mode=0o600, folder_mode=0o700, aside=".tmp")
++        assert rights(f) == 0o600 and rights(tmp_path / "in") == 0o700
++        with open(f + ".tmp", "w") as left:
++            left.write("something much longer than the new contents")
++        os.chmod(f + ".tmp", 0o644)
++        own_files.write_json(f, 2, mode=0o600, aside=".tmp")
++        assert rights(f) == 0o600 and open(f).read() == "2"
++        own_files.write_text(f, "x")
++        assert rights(f) == 0o644, "without a mode it gets the usual rights"
++    finally:
++        os.umask(old)
++
++
++def test_letters_stay_readable_only_where_that_is_wanted(tmp_path):
++    f = str(tmp_path / "a.json")
++    own_files.write_json(f, "é")
++    assert open(f).read() == '"\\u00e9"'
++    own_files.write_json(f, "é", plain=False)
++    assert open(f, encoding="utf-8").read() == '"é"'
++
++
++def test_a_download_can_be_stopped_and_is_measured():
++    class Stop(Exception):
++        pass
++    data, out, seen = b"x" * (2 << 20) + b"y", io.BytesIO(), []
++    sha = own_files.download(io.BytesIO(data), out, lambda: False, lambda done, total: seen.append((done, total)), len(data), Stop)
++    import hashlib
++    assert sha == hashlib.sha256(data).hexdigest() and out.getvalue() == data
++    assert seen == [(1 << 20, len(data)), (2 << 20, len(data)), (len(data), len(data))]
++    with pytest.raises(Stop, match="Stopped."):
++        own_files.download(io.BytesIO(data), io.BytesIO(), lambda: True, lambda *_: None, 0, Stop)
+diff --git a/tests/test_shared_steps.py b/tests/test_shared_steps.py
+new file mode 100644
+index 0000000..f3e35b3
+--- /dev/null
++++ b/tests/test_shared_steps.py
+@@ -0,0 +1,57 @@
++"""Steps that several parts of the program share. Each has the differences between those parts as a parameter, and these tests hold on to them."""
++import os
++import sys
++import urllib.error
++import xml.etree.ElementTree as ET
++
++import pytest
++
++sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
++
++from virtmenu import bridge, details, drivers, gpu  # noqa: E402
++
++
++def test_the_router_counts_only_behind_this_device_and_when_it_answers(monkeypatch):
++    asked = []
++    monkeypatch.setattr(bridge, "default_route", lambda: ("eno1", "192.168.1.1"))
++    monkeypatch.setattr(gpu, "run", lambda *a, **_k: asked.append(a) or (0, ""))
++    assert bridge.router_behind("eno1") == "192.168.1.1" and asked[0][-1] == "192.168.1.1"
++    asked.clear()
++    assert bridge.router_behind("wlan0") == "" and not asked, "another device is not even asked"
++    monkeypatch.setattr(gpu, "run", lambda *_a, **_k: (1, ""))
++    assert bridge.router_behind("eno1") == ""
++
++
++def test_fedoras_page_fails_in_the_way_the_caller_wants(monkeypatch):
++    def nobody(_url):
++        raise urllib.error.URLError("no way there")
++    monkeypatch.setattr(drivers, "_open", nobody)
++    for fn in (drivers.latest, drivers.releases):
++        with pytest.raises(gpu.GpuError, match="does not answer"):
++            fn()
++    with pytest.raises(OSError):                # fetch() says it in its own words
++        drivers.address("0.1.302")
++
++
++def test_a_size_of_the_memory_keeps_its_unit_when_it_is_the_same():
++    root = ET.fromstring("<domain><memory unit='GiB'>4</memory></domain>")
++    details.put_mib(root, "memory", 4096)
++    assert root.find("memory").get("unit") == "GiB" and root.findtext("memory") == "4"
++    details.put_mib(root, "memory", 2048)
++    assert root.find("memory").get("unit") == "MiB" and root.findtext("memory") == "2048"
++    details.put_mib(root, "currentMemory", 1024)
++    assert root.findtext("currentMemory") == "1024", "also one that was not there"
++
++
++def test_exchanged_elements_stand_where_the_old_ones_were():
++    root = ET.fromstring("<d><a/><b n='1'/><c/><b n='2'/></d>")
++    new = ET.fromstring("<x><b n='3'/><b n='4'/></x>")
++    details.exchange(root, ("b",), new)
++    assert [(e.tag, e.get("n")) for e in root] == [("a", None), ("b", "3"), ("b", "4"), ("c", None)]
++    details.exchange(root, ("z",), ET.fromstring("<x><z/></x>"))
++    assert root[-1].tag == "z" and len(new) == 2
++
++
++def test_a_device_goes_back_without_its_old_place():
++    d = gpu.without_place(ET.fromstring("<video><model type='vga'/><address type='pci'/></video>"))
++    assert [e.tag for e in d] == ["model"]
+diff --git a/virtmenu/advice.py b/virtmenu/advice.py
+index e6def59..533a911 100644
+--- a/virtmenu/advice.py
++++ b/virtmenu/advice.py
+@@ -415,7 +415,7 @@ class AdvicePages:
+                 self.advice.fill(d.tips)
+             return
+         uri = subject[1] if subject[0] == "vm" else None
+-        memory, threads = round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2 ** 30), os.cpu_count() or 2
++        memory, threads = ai.memory_here(), os.cpu_count() or 2
+ 
+         def work():
+             return about_vm(self.hosts[uri], subject[2], self.hosts[uri].local, memory, threads) if uri else about_computer() if gpu.URI in self.hosts else []
+diff --git a/virtmenu/ai_pages.py b/virtmenu/ai_pages.py
+index 2bfa8a0..3ae5308 100644
+--- a/virtmenu/ai_pages.py
++++ b/virtmenu/ai_pages.py
+@@ -90,7 +90,7 @@ class AiPages:
+         """What this computer is made of, read from the computer itself: [(what, value)]."""
+         name, bios = compat.board()
+         cpu = compat.processor()[0]
+-        memory = round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2 ** 30)
++        memory = ai.memory_here()
+         lines = [("Motherboard", name + (f"  (BIOS {bios})" if bios else "") if name else "its maker left the name out"),
+                  ("Processor", f"{cpu or 'unknown'}, {os.cpu_count()} threads"), ("Memory", f"{memory} GiB")]
+         for c in gpu.gpus(gpu.scan()):
+@@ -282,7 +282,7 @@ class AiPages:
+             GLib.timeout_add(300, tick)
+             p.add_row(row(button("Stop", lambda: job.update(stop=True))))
+             return
+-        memory = round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2 ** 30)
++        memory = ai.memory_here()
+         f = p.add_row(Form())
+         size = self.cfg["ai_model"]
+         f.combo("size", "Model", [(k, f"{t}: {n}, {b / 1e9:.1f} GB" + ("" if k in have else " to download") + f", needs {m} GiB of memory")
+diff --git a/virtmenu/assistant.py b/virtmenu/assistant.py
+index 46cf78f..dc77fe5 100644
+--- a/virtmenu/assistant.py
++++ b/virtmenu/assistant.py
+@@ -4,7 +4,6 @@ It only ever fills in a form. The model answers in a fixed shape, plan() checks
+ the rules of the system to install, and the person creates the VM. The model never runs on a graphics card, since
+ that card may belong to a VM, and nothing leaves this computer.
+ """
+-import hashlib
+ import http.client
+ import json
+ import os
+@@ -18,7 +17,7 @@ import time
+ import urllib.error
+ import urllib.request
+ 
+-from . import debug, distro
++from . import debug, distro, own_files
+ 
+ FOLDER = os.path.expanduser("~/.local/share/virtmenu/ai")
+ ENGINE = "llama-server"
+@@ -56,11 +55,15 @@ class AiError(Exception):
+ 
+ # ------------------------------------------------ this computer
+ 
++def memory_here():
++    """This computer's memory in GiB, as a whole number."""
++    return round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2 ** 30)
++
++
+ def facts(devs, names, isos, networks, free_disk):
+     """What the model and plan() need to know. devs: gpu.scan()."""
+-    pages = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+     cards = [d for d in devs.values() if d.is_gpu]
+-    return dict(memory=round(pages / 2 ** 30), threads=os.cpu_count() or 2, disk=int(free_disk / 2 ** 30), names=sorted(names),
++    return dict(memory=memory_here(), threads=os.cpu_count() or 2, disk=int(free_disk / 2 ** 30), names=sorted(names),
+                 isos=list(isos), networks=list(networks),
+                 cards=[dict(addr=d.addr, name=d.name, host=bool(d.displays or d.boot_vga)) for d in cards])
+ 
+@@ -258,16 +261,9 @@ def download(size, progress, stopped):
+     part, problem = path(size) + ".part", None
+     for server in ("registry-1.docker.io", "mirror.gcr.io"):
+         try:
+-            sha, done = hashlib.sha256(), 0
+             with _open(server, digest) as r, open(part, "wb") as f:
+-                while chunk := r.read(1 << 20):
+-                    if stopped():
+-                        raise AiError("Stopped.")
+-                    f.write(chunk)
+-                    sha.update(chunk)
+-                    done += len(chunk)
+-                    progress(done, total)
+-            if sha.hexdigest() != digest:
++                sha = own_files.download(r, f, stopped, progress, total, AiError)
++            if sha != digest:
+                 raise OSError("the file arrived damaged")
+             os.rename(part, path(size))
+             debug.log.info("Assistant: downloaded %s from %s", title, server)
+diff --git a/virtmenu/backup.py b/virtmenu/backup.py
+index 4452566..0425667 100644
+--- a/virtmenu/backup.py
++++ b/virtmenu/backup.py
+@@ -27,7 +27,7 @@ import xml.etree.ElementTree as ET
+ 
+ import libvirt
+ 
+-from . import core, debug
++from . import core, debug, own_files
+ from .core import HostError, _try
+ from .debug import log
+ 
+@@ -55,22 +55,12 @@ class WentOff(HostError):
+ 
+ # -- settings and what happened -----------------------------------------------
+ 
+-def _read(path, otherwise):
+-    try:
+-        with open(path, encoding="utf-8") as f:
+-            found = json.load(f)
+-        return found if isinstance(found, type(otherwise)) else otherwise
+-    except (OSError, ValueError):
+-        return otherwise
++_read = own_files.read_json
+ 
+ 
+ def _write(path, what):
+-    """Written beside the old file and then exchanged, so that a reader never sees half of it."""
+-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+-    with open(tmp, "w", encoding="utf-8") as f:
+-        json.dump(what, f, indent=1)
+-    os.replace(tmp, path)
++    """Several backups and the window can write at once, in one program or in several, so each has a name of its own for the new file."""
++    own_files.write_json(path, what, folder_mode=0o700, aside=f".{os.getpid()}.{threading.get_ident()}.tmp")
+ 
+ 
+ def settings():
+diff --git a/virtmenu/bridge.py b/virtmenu/bridge.py
+index f32f3cf..726d20e 100644
+--- a/virtmenu/bridge.py
++++ b/virtmenu/bridge.py
+@@ -81,6 +81,13 @@ def add(*args):
+     return m[1]
+ 
+ 
++def router_behind(dev):
++    """The router's address when this computer's own way out goes through dev and the router answers now, or "". Asked before a change to the network,
++    to see afterwards whether the way out still works. With "" there is nothing to compare with."""
++    route, gateway = default_route()
++    return gateway if route == dev and gpu.run("ping", "-c", "1", "-W", "2", gateway)[0] == 0 else ""
++
++
+ def works(had_address, gateway):
+     """Has the bridge taken over what the wired connection did?"""
+     if had_address and not has_address(NAME):
+@@ -102,9 +109,7 @@ def create():
+     if state == "no":
+         raise GpuError(why)
+     dev, old = wired()
+-    route, gateway = default_route()
+-    if route != dev or gpu.run("ping", "-c", "1", "-W", "2", gateway)[0]:
+-        gateway = ""                            # nothing to compare with afterwards
++    gateway = router_behind(dev)
+     had_address = has_address(dev)
+     keep = [x for p in MOVE for v in [value(old, p)] if v for x in (p, v)]
+     mtu = value(old, "802-3-ethernet.mtu")
+diff --git a/virtmenu/builder.py b/virtmenu/builder.py
+index c0f402d..fcf9df2 100644
+--- a/virtmenu/builder.py
++++ b/virtmenu/builder.py
+@@ -24,7 +24,7 @@ from xml.sax.saxutils import escape
+ 
+ import libvirt
+ 
+-from . import debug, distro, drivers, gpu, guest, vital
++from . import debug, distro, drivers, gpu, guest, own_files, vital
+ from .core import HostError
+ 
+ FOLDER = os.path.expanduser("~/.local/share/virtmenu/builds")
+@@ -40,6 +40,12 @@ STATUS = "/var/lib/virtmenu-setup"              # in the VM: what it is doing
+ DONE, FAILED = "done", "failed: "
+ 
+ 
++def picture_of(plan):
++    """The memory that the helper of this VM writes its picture to, only to look at it. Raises OSError, ValueError or TypeError while there is none."""
++    from .picture_memory import Memory
++    return Memory(gpu.P(gpu.frame_path(plan)), plan["window"]["mib"] << 20, look_only=True)
++
++
+ class BuildError(Exception):
+     pass
+ 
+@@ -101,22 +107,15 @@ def image_of(system, progress=lambda done, total: None, stopped=lambda: False):
+             raise BuildError(f"Ubuntu does not list {name} any more.")
+         if os.path.exists(target) and _sha(target) == want[1]:
+             return target
+-        sha, done = hashlib.sha256(), 0
+         try:
+             with _get(site + name) as r, open(f"{work}/image", "wb") as out:
+                 total = int(r.headers.get("Content-Length") or 0)
+                 if shutil.disk_usage(CACHE).free < total * 1.1:
+                     raise BuildError(f"The download needs {total * 1.1 / 1e9:.1f} GB of free space in your home folder.")
+-                while chunk := r.read(1 << 20):
+-                    if stopped():
+-                        raise BuildError("Stopped.")
+-                    out.write(chunk)
+-                    sha.update(chunk)
+-                    done += len(chunk)
+-                    progress(done, total)
++                sha = own_files.download(r, out, stopped, progress, total, BuildError)
+         except OSError as e:
+             raise BuildError(f"The download failed: {e}") from e
+-        if sha.hexdigest() != want[1]:
++        if sha != want[1]:
+             raise BuildError("The downloaded image is damaged or not Ubuntu's, so it was thrown away. Try again.")
+         os.replace(f"{work}/image", target)
+     return target
+@@ -494,11 +493,7 @@ def path_of(uuid):
+ 
+ def save(spec):
+     """Write down how far the build is, so that it can go on after a restart of the computer. Only the person can read the file."""
+-    os.makedirs(FOLDER, mode=0o700, exist_ok=True)
+-    tmp = path_of(spec["uuid"]) + ".tmp"
+-    with open(tmp, "w", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+-        json.dump(spec, f, indent=1)
+-    os.replace(tmp, path_of(spec["uuid"]))
++    own_files.write_json(path_of(spec["uuid"]), spec, mode=0o600, folder_mode=0o700, aside=".tmp")
+ 
+ 
+ def forget(spec):
+@@ -719,9 +714,8 @@ class Build:
+     @staticmethod
+     def shared_answer(plan):
+         """Without the private network: does the helper write to the shared memory?"""
+-        from .picture_memory import Memory
+         try:
+-            m = Memory(gpu.P(gpu.frame_path(plan)), plan["window"]["mib"] << 20, look_only=True)
++            m = picture_of(plan)
+             before = m.state()
+             time.sleep(2)
+             now = m.state()
+@@ -731,7 +725,6 @@ class Build:
+ 
+     def do_check(self):
+         """Has the helper in the VM found something to show? The first start installs the card's driver, so this takes time."""
+-        from .picture_memory import Memory
+         plan = gpu.load_plans().get(self.spec["uuid"])
+         dom, end = self.host.dom(self.spec["uuid"]), time.monotonic() + 1500
+         seen = None
+@@ -743,8 +736,7 @@ class Build:
+                 seen = version
+                 self.say("The helper answers. Waiting for the card's picture")
+                 try:
+-                    m = Memory(gpu.P(gpu.frame_path(plan)), plan["window"]["mib"] << 20, look_only=True)
+-                    s = m.state()
++                    s = picture_of(plan).state()
+                     if s is None or not s[6]:
+                         return                  # the picture itself starts when a window looks at it
+                 except (OSError, ValueError, TypeError):
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index d3d77fb..d5897be 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
+ 
+ import libvirt
+ 
+-from . import bootlog, discs, display, distro, drivers, firmware, gpu, in_vm, patient, qemu_line, sound, vm_order
++from . import bootlog, discs, display, distro, drivers, firmware, gpu, in_vm, own_files, patient, qemu_line, sound, vm_order
+ from .debug import log
+ from .gpu import HELPER_DISC, _hostdev_addr  # importing gpu also registers the qemu XML namespace
+ 
+@@ -84,6 +84,11 @@ def only_for_one(root):
+     return out
+ 
+ 
++def now_and_later(dom):
++    """The flags for a change that counts for the definition of a VM, and also at once when the VM runs."""
++    return libvirt.VIR_DOMAIN_AFFECT_CONFIG | (libvirt.VIR_DOMAIN_AFFECT_LIVE if dom.isActive() else 0)
++
++
+ def has_crashed(dom):
+     """Whether QEMU itself broke down at the last run. A crash of the system inside does not count."""
+     return dom.state() == [libvirt.VIR_DOMAIN_SHUTOFF, libvirt.VIR_DOMAIN_SHUTOFF_CRASHED]
+@@ -103,9 +108,9 @@ def shown(state):
+     return {"paused": "suspended", "suspended": "asleep"}.get(state, state)
+ 
+ 
+-CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
++CONFIG = os.path.join(own_files.config_dir(),
+                       "virtmenu", "config.json")
+-DELETED = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "virtmenu", "deleted")
++DELETED = os.path.join(own_files.state_dir(), "virtmenu", "deleted")
+ OWN_HELPERS = "virtmenu-backup-"                # what backup.py needs for a moment: a paused helper that reads disks, and storage pools. They are no VMs or pools of the person
+ DEFAULTS = dict(advice=True, advice_screens=False, connections=["qemu:///system"], remotes=[], firmware="uefi", screens="both",
+                 cpu="host-passthrough", disk_format="qcow2", interval=2, confirm=True,
+@@ -147,16 +152,11 @@ _known = {}                                     # the settings as this program l
+ 
+ def _in_file():
+     """What the file has now. {} when there is none, or none that can be read."""
+-    try:
+-        with open(CONFIG, encoding="utf-8") as f:
+-            found = json.load(f)
+-        return found if isinstance(found, dict) else {}
+-    except (OSError, ValueError):
+-        return {}
++    return own_files.read_json(CONFIG, {})
+ 
+ 
+ def save_config(cfg):
+-    """Save the settings. The file is written beside the old one and then exchanged, so that a crash never leaves half a file.
++    """Save the settings.
+ 
+     Two Virt Menus can run at once, one here and one on the monitors of a VM (in_vm.py). So each writes only what it changed itself since it last read or
+     wrote, and leaves the rest as the file has it. Otherwise the one that saves last would take back what the other one has saved."""
+@@ -173,11 +173,7 @@ def save_config(cfg):
+         _known.clear()
+         _known.update(copy.deepcopy(cfg))
+         cfg = now
+-    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+-    tmp = f"{CONFIG}.{os.getpid()}.tmp"
+-    with open(tmp, "w", encoding="utf-8") as f:
+-        json.dump(cfg, f, indent=1)
+-    os.replace(tmp, CONFIG)
++    own_files.write_json(CONFIG, cfg, aside=f".{os.getpid()}.tmp")
+ 
+ 
+ def tool(args, stdin=None, timeout=None):
+@@ -409,7 +405,7 @@ class Host:
+         """Give a VM a title, or none with "". That works while it runs, too, and then both the running VM and its definition get it. Its name,
+         by which libvirt, its files and the person's own scripts know it, stays."""
+         d = self.dom(uuid)
+-        both = libvirt.VIR_DOMAIN_AFFECT_CONFIG | (libvirt.VIR_DOMAIN_AFFECT_LIVE if d.isActive() else 0)
++        both = now_and_later(d)
+         d.setMetadata(libvirt.VIR_DOMAIN_METADATA_TITLE, title or None, None, None, both)
+         self.known_hw.pop(uuid, None)           # another computer is not asked every time, but now something is new
+ 
+@@ -768,7 +764,7 @@ class Host:
+         used = {t.get("dev") for t in self.xml(uuid).findall("devices/disk/target")}
+         dev = next(f"sd{c}" for c in "abcdefghijklmnopqrstuvwxyz" if f"sd{c}" not in used)
+         d = self.dom(uuid)
+-        flags = libvirt.VIR_DOMAIN_AFFECT_CONFIG | (libvirt.VIR_DOMAIN_AFFECT_LIVE if d.isActive() else 0)
++        flags = now_and_later(d)
+         disk = ET.Element("disk", type="block" if block else "file", device="cdrom")
+         ET.SubElement(disk, "driver", name="qemu", type="raw")
+         ET.SubElement(disk, "source", {"dev" if block else "file": path}, **OPTIONAL.get(path in (drivers.disc(), HELPER_DISC), {}))
+@@ -1120,7 +1116,7 @@ class Host:
+     def change_media(self, uuid, target, path):
+         """Put a disc in a drive, or eject it with an empty path, now and for the next start."""
+         d = self.dom(uuid)
+-        flags = libvirt.VIR_DOMAIN_AFFECT_CONFIG | (libvirt.VIR_DOMAIN_AFFECT_LIVE if d.isActive() else 0)
++        flags = now_and_later(d)
+         disk = next(x for x in self.xml(uuid).findall("devices/disk")
+                     if x.find("target").get("dev") == target)
+         target_ = disk.find("target")
+@@ -1232,16 +1228,13 @@ class Host:
+         have = {t.get("dev") for t in self.xml(uuid).iterfind("devices/disk/target")}
+         return next(prefix + c for c in "abcdefghijklmnopqrstuvwxyz" if prefix + c not in have)
+ 
+-    def _both(self, d):
+-        return libvirt.VIR_DOMAIN_AFFECT_CONFIG | (libvirt.VIR_DOMAIN_AFFECT_LIVE if d.isActive() else 0)
+-
+     def plug_stick(self, uuid, path):
+         """Give the VM an image as a USB stick, at once when it runs."""
+         d, disk = self.dom(uuid), ET.Element("disk", type="block" if path.startswith("/dev/") else "file", device="disk")
+         ET.SubElement(disk, "driver", name="qemu", type=discs.image_format(path) if self.local else "raw")
+         ET.SubElement(disk, "source", {"dev" if disk.get("type") == "block" else "file": path})
+         ET.SubElement(disk, "target", dev=self._next_target(uuid, "sd"), bus="usb", removable="on")
+-        d.attachDeviceFlags(ET.tostring(disk, encoding="unicode"), self._both(d))
++        d.attachDeviceFlags(ET.tostring(disk, encoding="unicode"), now_and_later(d))
+ 
+     def unplug_stick(self, uuid, target):
+         """Unplug a virtual USB stick and wait until the VM has let go of it. Its file could be damaged if it was used elsewhere before that."""
+diff --git a/virtmenu/debug.py b/virtmenu/debug.py
+index 52ab58b..f7f8c76 100644
+--- a/virtmenu/debug.py
++++ b/virtmenu/debug.py
+@@ -16,9 +16,9 @@ import threading
+ import time
+ import traceback
+ 
+-from . import __version__
++from . import __version__, own_files
+ 
+-FOLDER = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "virtmenu")
++FOLDER = os.path.join(own_files.state_dir(), "virtmenu")
+ LOG = os.path.join(FOLDER, "virtmenu.log")
+ log = logging.getLogger("virtmenu")
+ 
+diff --git a/virtmenu/details.py b/virtmenu/details.py
+index 498493a..af96d0e 100644
+--- a/virtmenu/details.py
++++ b/virtmenu/details.py
+@@ -73,28 +73,28 @@ def take_part(root, tags, kinds=()):
+     return out
+ 
+ 
++def exchange(parent, tags, new):
++    """Take the elements with these names out of parent and put copies of those in new where the first of them was, or at the end."""
++    old = [e for e in parent if e.tag in tags]
++    at = list(parent).index(old[0]) if old else len(parent)
++    for e in old:
++        parent.remove(e)
++    for i, e in enumerate(new):
++        parent.insert(at + i, copy.deepcopy(e))
++
++
+ def put_part(root, tags, new, kinds=()):
+     """Replace the elements with these names, and the devices of these kinds, by those in new."""
+     if kinds and new.tag == "domain" and new.find("devices") is not None:
+         devs, inner = root.find("devices"), new.find("devices")
+         if any(e.tag not in kinds for e in inner):
+             raise core.HostError("Only these devices belong here: " + ", ".join(kinds) + ".")
+-        old = [e for e in devs if e.tag in kinds]
+-        at = list(devs).index(old[0]) if old else len(devs)
+-        for e in old:
+-            devs.remove(e)
+-        for i, e in enumerate(inner):
+-            devs.insert(at + i, copy.deepcopy(e))
++        exchange(devs, kinds, inner)
+         new = copy.deepcopy(new)
+         new.remove(new.find("devices"))
+     if new.tag != "domain" or any(e.tag not in tags for e in new):
+         raise core.HostError("Only these elements belong here: " + ", ".join(tags) + ". The others are in the whole definition, under Overview.")
+-    old = [e for e in root if e.tag in tags]
+-    at = list(root).index(old[0]) if old else len(root)
+-    for e in old:
+-        root.remove(e)
+-    for i, e in enumerate(new):
+-        root.insert(at + i, copy.deepcopy(e))
++    exchange(root, tags, new)
+     return root
+ 
+ 
+@@ -110,6 +110,16 @@ def mib(root, tag="memory"):
+     return int(e.text) * {"b": 1, "bytes": 1, "KB": 1000, "MB": 10 ** 6, "M": 1 << 20, "MiB": 1 << 20, "G": 1 << 30, "GiB": 1 << 30}.get(e.get("unit", "KiB"), 1 << 10) >> 20
+ 
+ 
++def put_mib(root, tag, mebibytes):
++    """Set one of the two sizes of a VM's memory. One that has this size already stays as it is written, or it would show as a change of its unit."""
++    e = root.find(tag)
++    if e is None:
++        e = ET.SubElement(root, tag)
++    if e.text is None or mib(root, tag) != mebibytes:
++        e.set("unit", "MiB")
++        e.text = str(mebibytes)
++
++
+ def system_of(root):
+     """(key of assistant.SYSTEMS, title) of what runs in a VM, as far as its definition says."""
+     ids = [e.get("id") or "" for e in root.iter() if e.tag.endswith("}os")]
+diff --git a/virtmenu/drivers.py b/virtmenu/drivers.py
+index 020c512..773e59a 100644
+--- a/virtmenu/drivers.py
++++ b/virtmenu/drivers.py
+@@ -14,6 +14,7 @@ import tempfile
+ import time
+ import urllib.request
+ 
++from . import own_files
+ from .gpu import GpuError, P, log
+ 
+ SITE = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/"
+@@ -67,13 +68,20 @@ def _open(url):
+     return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "virtmenu"}), timeout=60)
+ 
+ 
+-def latest():
+-    """(version, address) of Fedora's newest stable release."""
++def _page(url, plain=False):
++    """The text of one of Fedora's download pages. plain: when nobody answers, raise the OSError as it is, for a caller that has its own way to say it."""
+     try:
+-        with _open(SITE) as r:
+-            page = r.read(1 << 20).decode("utf-8", "replace")
++        with _open(url) as r:
++            return r.read(1 << 20).decode("utf-8", "replace")
+     except OSError as e:
++        if plain:
++            raise
+         raise GpuError(f"Fedora's download site does not answer: {e}") from e
++
++
++def latest():
++    """(version, address) of Fedora's newest stable release."""
++    page = _page(SITE)
+     names = re.findall(r'href="(virtio-win-([\d.]+)\.iso)"', page)
+     if not names:
+         raise GpuError("Fedora's download page looks different than expected. Nothing was downloaded.")
+@@ -83,19 +91,14 @@ def latest():
+ 
+ def releases():
+     """Versions that Fedora offers, newest first."""
+-    try:
+-        with _open(ARCHIVE) as r:
+-            page = r.read(1 << 20).decode("utf-8", "replace")
+-    except OSError as e:
+-        raise GpuError(f"Fedora's download site does not answer: {e}") from e
++    page = _page(ARCHIVE)
+     found = {m for m in re.findall(r'href="virtio-win-(0\.1\.\d+)-\d+/"', page) if key(m) > key(OLDEST)}
+     return sorted(found, key=key, reverse=True)
+ 
+ 
+ def address(version):
+     """Where Fedora keeps one release."""
+-    with _open(ARCHIVE) as r:
+-        page = r.read(1 << 20).decode("utf-8", "replace")
++    page = _page(ARCHIVE, plain=True)
+     builds = re.findall(rf'href="(virtio-win-{re.escape(version)}-(\d+)/)"', page)
+     if not builds:
+         raise GpuError(f"Fedora does not offer version {version}.")
+@@ -134,11 +137,7 @@ def main_release(have):
+ def seen():
+     """What the last look into each VM's disk found, or {} before the first one. Looking takes a while and needs root, so the lists show what was
+     seen."""
+-    try:
+-        with open(P(SEEN), encoding="utf-8") as f:
+-            return json.load(f)
+-    except (OSError, ValueError):
+-        return {}
++    return own_files.read_json(P(SEEN), {})
+ 
+ 
+ def remember(uuid, **what):
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index b63244d..7711a0c 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -31,7 +31,7 @@ import tempfile
+ import time
+ import xml.etree.ElementTree as ET
+ 
+-from . import distro
++from . import distro, own_files
+ from .distro import HOST
+ 
+ ROOT = os.environ.get("VIRTMENU_ROOT", "").rstrip("/")   # tests point this at a fake tree
+@@ -100,15 +100,7 @@ def read(path, default=""):
+ 
+ def write(path, text, mode=None):
+     """Write a file so that it is there completely or not at all, also when the power fails. The start of the computer can depend on it."""
+-    os.makedirs(os.path.dirname(P(path)), exist_ok=True)
+-    tmp = P(path) + ".tmp"
+-    with open(tmp, "w", encoding="utf-8") as f:
+-        f.write(text)
+-        f.flush()
+-        os.fsync(f.fileno())
+-    if mode is not None:
+-        os.chmod(tmp, mode)
+-    os.replace(tmp, P(path))
++    own_files.write_text(P(path), text, mode, sync=True, aside=".tmp")
+ 
+ 
+ def log(msg):
+@@ -741,6 +733,13 @@ def _child(parent, tag):
+     return ET.SubElement(parent, tag) if el is None else el
+ 
+ 
++def without_place(device):
++    """A device that goes back into a definition, without the address that it had there: another device may have that by now. libvirt gives it a new one."""
++    for a in device.findall("address"):
++        device.remove(a)
++    return device
++
++
+ def usb_model(h):
+     """(vendor, product) of a USB device in a VM's XML, or None for anything else."""
+     v, p = h.find("source/vendor"), h.find("source/product")
+@@ -778,22 +777,15 @@ def strip_domain(xml, plan):
+         for v in devices.findall("video"):
+             devices.remove(v)
+         for v in saved["video"]:
+-            v = ET.fromstring(v)
+-            for a in v.findall("address"):      # another device may have its slot by now
+-                v.remove(a)
+-            devices.append(v)
++            devices.append(without_place(ET.fromstring(v)))
+     if saved.get("hidden"):
+         feats = root.find("features")
+-        kvm = feats.find("kvm") if feats is not None else None
+-        if kvm is not None and kvm.find("hidden") is not None:
+-            kvm.remove(kvm.find("hidden"))
+-            if not len(kvm):
+-                feats.remove(kvm)
+-        hv = feats.find("hyperv") if feats is not None else None
+-        if hv is not None and hv.find("vendor_id") is not None:
+-            hv.remove(hv.find("vendor_id"))
+-            if not len(hv):
+-                feats.remove(hv)
++        for group, setting in (("kvm", "hidden"), ("hyperv", "vendor_id")):
++            of = feats.find(group) if feats is not None else None
++            if of is not None and of.find(setting) is not None:
++                of.remove(of.find(setting))
++                if not len(of):                 # nothing else is in it, so it goes, too
++                    feats.remove(of)
+     return ET.tostring(root, encoding="unicode")
+ 
+ 
+@@ -1147,10 +1139,7 @@ def remove_window(root, devices, plan, saved):
+         for b in devices.findall("memballoon"):
+             devices.remove(b)
+     for text in saved.get("tablet", []) + saved.get("memballoon", []):
+-        el = ET.fromstring(text)
+-        for a in el.findall("address"):
+-            el.remove(a)
+-        devices.append(el)
++        devices.append(without_place(ET.fromstring(text)))
+     if saved.get("spice_added"):
+         for g in devices.findall("graphics"):
+             if g.get("type") == "spice":
+diff --git a/virtmenu/jobs.py b/virtmenu/jobs.py
+index e3b9569..3d06a4d 100644
+--- a/virtmenu/jobs.py
++++ b/virtmenu/jobs.py
+@@ -4,9 +4,8 @@ The model only says which job a sentence means. The pages, the words that the pe
+ so the model can neither invent a setting nor change one. The person approves each change.
+ """
+ import re
+-import xml.etree.ElementTree as ET
+ 
+-from .details import mib
++from .details import mib, put_mib
+ 
+ # job: (what the model reads, the page, what the person reads, only for VMs on this computer)
+ # The model reads only the first text of each job, so that text has to tell the job apart from its neighbours: "bad-sound" and "sound", for example,
+@@ -156,12 +155,7 @@ def resize(root, kind, new):
+     if kind == "memory":
+         most, now = mib(root), mib(root, "currentMemory")
+         for tag, value in (("memory", new if most == now else max(most, new)), ("currentMemory", new)):
+-            e = root.find(tag)
+-            if e is None:
+-                e = ET.SubElement(root, tag)
+-            if e.text is None or mib(root, tag) != value:
+-                e.set("unit", "MiB")
+-                e.text = str(value)
++            put_mib(root, tag, value)
+         return
+     v = root.find("vcpu")
+     most = new if not v.get("current") else max(int(v.text), new)
+diff --git a/virtmenu/later.py b/virtmenu/later.py
+index b188d68..cd46fa3 100644
+--- a/virtmenu/later.py
++++ b/virtmenu/later.py
+@@ -5,7 +5,7 @@ import time
+ 
+ from gi.repository import GLib, Gtk
+ 
+-from . import debug
++from . import debug, own_files
+ from .ui import Options
+ 
+ FOLDER = os.path.expanduser("~/.local/share/virtmenu/drafts")
+@@ -19,12 +19,7 @@ def path_of(uuid):
+ 
+ def keep(d):
+     """Write one down. Only the person's own account can read it."""
+-    os.makedirs(FOLDER, mode=0o700, exist_ok=True)
+-    tmp = path_of(d["uuid"]) + ".tmp"
+-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+-    with os.fdopen(fd, "w", encoding="utf-8") as f:
+-        json.dump(d, f, indent=1)
+-    os.replace(tmp, path_of(d["uuid"]))
++    own_files.write_json(path_of(d["uuid"]), d, mode=0o600, folder_mode=0o700, aside=".tmp")
+ 
+ 
+ def drop(uuid):
+diff --git a/virtmenu/nested.py b/virtmenu/nested.py
+index ffd9096..cb70864 100644
+--- a/virtmenu/nested.py
++++ b/virtmenu/nested.py
+@@ -195,9 +195,7 @@ def turn_off(root):
+         # The person may have given it to the VM again meanwhile.
+         if gpu._hostdev_addr(h) in there:
+             continue
+-        for a in h.findall("address"):              # another device may have its place by now
+-            h.remove(a)
+-        devices.append(h)
++        devices.append(gpu.without_place(h))
+     features = root.find("features")
+     if features is not None and features.find("ioapic") is not None:
+         if old["ioapic"]:
+diff --git a/virtmenu/net_change.py b/virtmenu/net_change.py
+index ab97cac..d8484b6 100644
+--- a/virtmenu/net_change.py
++++ b/virtmenu/net_change.py
+@@ -315,9 +315,7 @@ def direct(dev, who, text=""):
+     """Root: restart a device whose settings another program has, or change them while it runs. As with every other network, the old state comes
+     back when this computer's own connection does not survive it."""
+     old, routes = settings_now(dev), gpu.run("ip", "-4", "route", "show", "dev", dev)[1].splitlines()
+-    route, gateway = bridge.default_route()
+-    if route != dev or gpu.run("ping", "-c", "1", "-W", "2", gateway)[0]:
+-        gateway = ""                            # nothing to compare with afterwards
++    gateway = bridge.router_behind(dev)
+ 
+     def back(all_of_them):
+         """The routes that went away with the device or its address. After a change, set_now() has already dealt with the way to the router."""
+@@ -568,9 +566,7 @@ def net_remove(dev, anyway=False):
+             log(f"{card} connects by itself now." if not code else f"{card} is not connected: {out}\nTo connect it by hand, run in a terminal:\n{by_hand}\nIf that does not help, restart this computer.")
+         return
+     plugged, made, moved = plugs(dev, uuid), [], []
+-    route, gateway = bridge.default_route()
+-    if route != dev or gpu.run("ping", "-c", "1", "-W", "2", gateway)[0]:
+-        gateway = ""                            # nothing to compare with afterwards
++    gateway = bridge.router_behind(dev)
+     starts = {u: bridge.value(u, "connection.autoconnect") for u in [uuid, *plugged]}
+     log(f"Removing {dev}." + (" The network stops for a few seconds." if cards else ""))
+     try:
+@@ -628,9 +624,7 @@ def net_restart(dev, text=""):
+     soft = new is not None and own_keyring(uuid)
+     if found["foreign"] and new is not None:
+         log(f"{dev} was made outside of NetworkManager. From now on NetworkManager looks after it.")
+-    route, gateway = bridge.default_route()
+-    if route != dev or gpu.run("ping", "-c", "1", "-W", "2", gateway)[0]:
+-        gateway = ""                            # nothing to compare with afterwards
++    gateway = bridge.router_behind(dev)
+     had = bridge.has_address(dev)
+     if new is not None:
+         put(uuid, new)
+diff --git a/virtmenu/notebook.py b/virtmenu/notebook.py
+index 32bd7f6..ea2ce5f 100644
+--- a/virtmenu/notebook.py
++++ b/virtmenu/notebook.py
+@@ -16,7 +16,7 @@ import os
+ import re
+ import uuid
+ 
+-from . import core
++from . import core, own_files
+ from .debug import log
+ 
+ FILE = os.path.join(os.path.dirname(core.CONFIG), "notebook.json")
+@@ -86,11 +86,7 @@ def _change():
+         fcntl.flock(lock, fcntl.LOCK_EX)
+         now = _load()
+         yield now
+-        with open(os.open(FILE + ".new", os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+-            json.dump(now, f, indent=1, ensure_ascii=False)
+-            f.flush()
+-            os.fsync(f.fileno())                # these words can't be made again, so they have to be on the disk before the old file goes
+-        os.replace(FILE + ".new", FILE)
++        own_files.write_json(FILE, now, plain=False, mode=0o600, sync=True)         # these words can't be made again, so they have to be on the disk before the old file goes
+ 
+ 
+ # -- one computer -----------------------------------------------------------
+diff --git a/virtmenu/own_files.py b/virtmenu/own_files.py
+new file mode 100644
+index 0000000..4d84cb1
+--- /dev/null
++++ b/virtmenu/own_files.py
+@@ -0,0 +1,69 @@
++"""Reading and writing the program's own files, in one place for all parts of it. No GTK, no libvirt and nothing else of Virt Menu here, so that
++everything can use it, also the parts that run as root or in the background."""
++import hashlib
++import json
++import os
++
++
++def config_dir():
++    """Where the person's programs keep their settings."""
++    return os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
++
++
++def state_dir():
++    """Where the person's programs keep what they note down by themselves, such as logs."""
++    return os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
++
++
++def read_json(path, otherwise):
++    """What a file of ours has. otherwise: what to give when the file is missing or damaged, or has another kind of thing in it than otherwise is.
++    The program must start and work all the same, so this never fails.
++
++    Files where the person has to hear of damage don't come through here, such as the notes (notebook.py): those must not be saved over."""
++    try:
++        with open(path, encoding="utf-8") as f:
++            found = json.load(f)
++        return found if isinstance(found, type(otherwise)) else otherwise
++    except (OSError, ValueError):
++        return otherwise
++
++
++def write_text(path, text, mode=None, folder_mode=0o777, sync=False, aside=".new"):
++    """Write a file beside the old one and then exchange the two, so that a crash or a full disk never leaves half a file and nobody reads one.
++
++    mode: the rights of the file, for example 0o600 when only its owner may read it. It has them before anything is in it. None: the usual rights.
++    folder_mode: the rights of its folder, when that has to be made first.
++    sync: wait until it is on the disk before the old one goes, for what cannot be made again or what the start of the computer depends on.
++    aside: what the name of the new file ends with until the exchange. Where two programs may write the same file at once, it has to be another one
++    for each of them. Elsewhere it stays the same, so that what a crash leaves behind is used up by the next time and does not pile up."""
++    os.makedirs(os.path.dirname(path), mode=folder_mode, exist_ok=True)
++    new = path + aside
++    with open(new, "w", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o666 if mode is None else mode)) as f:
++        if mode is not None:
++            os.fchmod(f.fileno(), mode)         # one that a crash left there keeps its own rights otherwise
++        f.write(text)
++        if sync:
++            f.flush()
++            os.fsync(f.fileno())
++    os.replace(new, path)
++
++
++def write_json(path, what, plain=True, **how):
++    """The same for anything that JSON can hold. plain: write letters such as é as numbers, which every program can read. how: see write_text()."""
++    write_text(path, json.dumps(what, indent=1, ensure_ascii=plain), **how)
++
++
++def download(source, out, stopped, progress, total, stop):
++    """Copy a download into an open file, piece by piece, and return its SHA-256 as text, to compare it with what it should be.
++
++    stopped: asked before each piece whether the person has stopped it. stop: the exception for that, which is another one in each part of the program.
++    progress: called after each piece with how much is there and total."""
++    sha, done = hashlib.sha256(), 0
++    while chunk := source.read(1 << 20):
++        if stopped():
++            raise stop("Stopped.")
++        out.write(chunk)
++        sha.update(chunk)
++        done += len(chunk)
++        progress(done, total)
++    return sha.hexdigest()
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index 7f25301..ed4c6ca 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
+ 
+ from gi.repository import GLib
+ 
+-from . import gpu, share_options
++from . import gpu, own_files, share_options
+ 
+ PORT = 48055                                    # within the range that gpu.link_firewall opens. The same for all VMs
+ HELLO = b"VMSHARE1"
+@@ -39,7 +39,7 @@ SILENT = 3.0                                    # seconds without a sign of life
+ # ------------------------------------------------ what is chosen
+ 
+ def config_dir():
+-    return os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
++    return own_files.config_dir()
+ 
+ 
+ def config_path():
+@@ -61,19 +61,11 @@ def autostart_path():
+ 
+ def read(path):
+     """A settings file as a dictionary. A missing or damaged one counts as empty, because the program must start all the same."""
+-    try:
+-        with open(path, encoding="utf-8") as f:
+-            data = json.load(f)
+-        return data if isinstance(data, dict) else {}
+-    except (OSError, ValueError):
+-        return {}
++    return own_files.read_json(path, {})
+ 
+ 
+ def write(path, text):
+-    os.makedirs(os.path.dirname(path), exist_ok=True)
+-    with open(path + ".new", "w", encoding="utf-8") as f:
+-        f.write(text)
+-    os.replace(path + ".new", path)
++    own_files.write_text(path, text)
+ 
+ 
+ def load():
+diff --git a/virtmenu/virtual_screen.py b/virtmenu/virtual_screen.py
+index 7c8e2ac..bbb6b33 100644
+--- a/virtmenu/virtual_screen.py
++++ b/virtmenu/virtual_screen.py
+@@ -87,9 +87,7 @@ def change(root, want, before=()):
+         for d in mine:
+             store.remove(d)
+         for d in mine or [ET.fromstring(x) for x in default]:
+-            for a in d.findall("address"):          # another device may have its place by now
+-                d.remove(a)
+-            devices.append(d)
++            devices.append(gpu.without_place(d))
+ 
+     def is_server(d):
+         return d.tag == "graphics" and d.get("type") in SERVERS + ("egl-headless", qemu_line.GRAPHICS)
+diff --git a/virtmenu/vm_order.py b/virtmenu/vm_order.py
+index 7a968d0..58be0cd 100644
+--- a/virtmenu/vm_order.py
++++ b/virtmenu/vm_order.py
+@@ -5,35 +5,27 @@ the end. Only for those that were there before Virt Menu began with this, the fi
+ estimate. The person can correct it with a right click on a VM.
+ """
+ import glob
+-import json
+ import os
+ import subprocess
+ import threading
+ 
++from . import own_files
+ from .debug import log
+ 
+-FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "virtmenu", "vm-order.json")     # {connection: [the VMs' UUIDs, the oldest first]}
++FILE = os.path.join(own_files.config_dir(), "virtmenu", "vm-order.json")     # {connection: [the VMs' UUIDs, the oldest first]}
+ LOGS, DEFINITIONS = "/var/log/libvirt/qemu", "/etc/libvirt/qemu"
+ _lock = threading.Lock()                        # several connections are looked at at the same time
+ 
+ 
+ def _load():
+     """The orders of all connections. A missing or damaged file means that nothing is known yet."""
+-    try:
+-        with open(FILE, encoding="utf-8") as f:
+-            data = json.load(f)
+-        return data if isinstance(data, dict) else {}
+-    except (OSError, ValueError):
+-        return {}
++    return own_files.read_json(FILE, {})
+ 
+ 
+ def _save(data):
+-    """Write to another file first, so that a full disk or a crash cannot leave half an order behind."""
++    """Write the orders down. When that fails, it is only noted in the log."""
+     try:
+-        os.makedirs(os.path.dirname(FILE), exist_ok=True)
+-        with open(FILE + ".tmp", "w", encoding="utf-8") as f:
+-            json.dump(data, f, indent=1)
+-        os.replace(FILE + ".tmp", FILE)
++        own_files.write_json(FILE, data, aside=".tmp")
+     except OSError as e:                        # the lists still work, only the order may be another one the next time
+         log.warning("The order of the VMs could not be saved: %s", e)
+ 
+diff --git a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+index dedb982..c63c483 100644
+--- a/virtmenu/vm_pages.py
++++ b/virtmenu/vm_pages.py
+@@ -13,7 +13,7 @@ from . import assistant as ai
+ from . import bootlog, bridge, builder, core, debug, devices, discs, drivers, firmware, gpu, in_vm, made, networks, possible, qemu_line, room, share, sound, virtual_screen
+ from .advice import better, from_records, tip
+ from .cards import ask_card
+-from .details import device_keys, kind_of, mib, put_part, system_of, take_part, thread_count
++from .details import device_keys, kind_of, mib, put_mib, put_part, system_of, take_part, thread_count
+ from .distro import HOST
+ from .draft import OVERVIEW, Draft, driver_tick
+ from .gpu_pages import UsbPicker
+@@ -396,7 +396,7 @@ class VmPages:
+     def manual_draft(self, uri, given, said=""):
+         """A new VM that gets its system from an installer that the person clicks through. Each part has settings and its XML."""
+         h = self.hosts[uri]
+-        memory, threads = round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2 ** 30), os.cpu_count() or 2
++        memory, threads = ai.memory_here(), os.cpu_count() or 2
+         names = {v["real"] for v in self.data[uri]["vms"]}
+         nets = self.network_choices(uri)
+         pools = [("", "Default storage", "", True)] + [(q["name"], q["name"], "", False) for q in self.data[uri]["pools"] if q["active"] and q["name"] != "default"]
+@@ -807,7 +807,7 @@ class VmPages:
+         local = self.hosts[uri].local
+         key, title = system_of(root)
+         facts = dict(threads=(os.cpu_count() or 2) if local else 64, disk=65536,
+-                     memory=round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2 ** 30) if local else 128)
++                     memory=ai.memory_here() if local else 128)
+         cards = [h for h in root.findall("devices/hostdev") if h.get("type") == "pci"]
+         s = dict(system=key, title=title or "a system", source="disc", cards=cards, size=0, memory=mib(root), vcpus=int(root.findtext("vcpu")))
+         return facts, {k: rows for k, _title, rows, _unit in possible.choices(s, facts)}
+@@ -887,12 +887,7 @@ class VmPages:
+ 
+             def alter(r):
+                 for tag, val in (("memory", a["memmax"]), ("currentMemory", a["mem"])):
+-                    m = r.find(tag)
+-                    if m is None:
+-                        m = ET.SubElement(r, tag)
+-                    if mib(r, tag) != val:
+-                        m.set("unit", "MiB")
+-                        m.text = str(val)
++                    put_mib(r, tag, val)
+                 set_shared_memory(r, a["shared"])
+             self.approve_settings(uri, uuid, "Memory", alter)
+         p.add_row(row(button("Save", save, "suggested-action")))

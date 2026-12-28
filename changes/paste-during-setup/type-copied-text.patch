@@ -1,0 +1,710 @@
+diff --git a/README.md b/README.md
+index 70e4c01..0b93ca4 100644
+--- a/README.md
++++ b/README.md
+@@ -338,6 +338,12 @@ It has no paid signature, so Windows may warn about it.
+ - **Copy and paste** works for text with Direct Access, SPICE and VNC. Virt Menu's helper in the VM does it, or SPICE's agent if the VM has that. Copy on
+   Ubuntu, click into the VM's screen and paste. The other way round, copy in the VM and click outside its screen. A VM can neither see nor change what is
+   copied here while you do not work in it. **Copy and paste…** under **More** says whether it works for the VM, and what is missing if not.
++- **Ctrl+V during an installation:** Windows Setup, an Ubuntu installer, a BIOS screen and a sign-in have nothing that takes copied text. As long as that is so,
++  Ctrl+V in the VM's screen types the text on the VM's own keyboard, about 16 characters a second. Esc stops it. Once the helper or SPICE's agent answers in the VM,
++  normal copy and paste takes over by itself. After Ctrl+C or Ctrl+X in the VM, Ctrl+V belongs to the VM until you copy something on Ubuntu again.
++  Virt Menu asks first when the text has several lines, is long, or has characters that the VM's keyboard does not have. A Windows product key is typed without its dashes,
++  which Setup adds. **Type the copied text…** under **More** does the same for screens where Ctrl+V means something else, and has the choice of the VM's keyboard layout.
++  The text is never written to a log.
+ - **Add Drivers** and **Add Deskflow** are below the screen of every VM, always in the same place.
+   *Add Drivers* puts Red Hat's newest virtio drivers into a Windows VM. Linux has its own. *Add Deskflow* puts Virt Menu's own helper in. It does the work of Deskflow,
+   so that program itself is not installed. An older helper, or the same one, is written over without a question. Virt Menu asks only before it shuts the VM down,
+diff --git a/tests/test_typist.py b/tests/test_typist.py
+new file mode 100644
+index 0000000..5662c8b
+--- /dev/null
++++ b/tests/test_typist.py
+@@ -0,0 +1,221 @@
++"""Copied text that is typed into a VM: the right keys for it, when that happens, and that nothing of it gets into the log."""
++import logging
++import time
++from types import SimpleNamespace as Thing
++
++import pytest
++
++gi = pytest.importorskip("gi")
++gi.require_version("Gtk", "3.0")
++from gi.repository import Gdk, GLib, Gtk  # noqa: E402
++
++from virtmenu import copying, share, typist  # noqa: E402
++
++CONTROL = Gdk.ModifierType.CONTROL_MASK
++KEY = "ABCDE-12345-FGHIJ-67890-KLMNO"
++
++
++def typed(text, layout="us", caps=False):
++    return typist.strokes(text, typist.table(layout), caps)
++
++
++def test_capitals_and_signs_get_shift():
++    assert typed("aA1!") == ([[30], [42, 30], [2], [42, 2]], [])
++    assert typed("<\\|") == ([[42, 51], [43], [42, 43]], [])                # not from the key that American keyboards lack
++
++
++def test_everything_on_an_american_keyboard_can_be_typed():
++    assert not typed("".join(map(chr, range(32, 127))) + "\n\t")[1]
++
++
++def test_another_keyboard_in_the_vm_has_other_keys():
++    assert typed("zy@", "de") == ([[21], [44], [100, 16]], [])
++    assert typed("é^", "de")[0] == [[13], [18], [41], [57]]                 # keys that wait for a letter, or for Space
++    assert typed("'\"", "us+intl")[0] == [[40], [57], [42, 40], [57]]
++    assert typed("<", "fr")[0] == [[86]]                                    # not AltGr and W, which only Linux knows
++    assert typist.table("nosuchlayout") == {}
++
++
++def test_what_the_keyboard_does_not_have_is_named_once():
++    assert typed("a€b€", "us")[1] == ["€"]
++
++
++def test_caps_lock_turns_shift_around_for_letters_only():
++    assert typed("aA1", caps=True)[0] == [[42, 30], [30], [2]]
++
++
++def test_line_ends_and_unseen_characters():
++    assert typist.tidy("a\r\nb\rc\n\n") == "a\nb\nc"
++    assert typist.tidy("\ufeffa\u00a0b\u200b") == "a b"
++    assert typist.tidy(None) == ""
++
++
++def test_stopping_ends_it_between_two_letters():
++    sent = []
++    dom = Thing(sendKey=lambda _set, _ms, codes, n, _f: sent.append(codes[:n]))
++    assert typist.press(dom, [[42, 30], [48]]) and sent == [[42, 30], [48]]
++    assert not typist.press(dom, [[1], [2], [3]], lambda: len(sent) == 3) and sent[2:] == [[1]]
++
++
++# ------------------------------------------------ when it happens
++
++class Window:
++    """As much of the main window as the Typist wants."""
++
++    def __init__(self):
++        self.sent, self.said, self.asked = [], [], []
++        dom = Thing(sendKey=lambda _s, _m, codes, _n, _f: self.sent.append(codes))
++        self.hosts = {"here": Thing(dom=lambda _uuid: dom)}
++        self.cfg, self.takes, self.front = {"vm_keyboards": {"vm": "us"}}, False, True
++        self.copying = Thing(receives=lambda _view: self.takes)
++        self.view = Thing(node="gpuview|x", title="win", desk=Thing(uuid="vm", uri="here"), pane=Thing(grab=lambda: None), in_destruction=lambda: False)
++
++    visible_view = lambda self: self.view
++    showing_screen = lambda self: True
++    typing_in_vm = lambda self: self.front
++    get_focus = lambda self: None
++    is_active = lambda self: self.front
++    get_display = lambda self: Gdk.Display.get_default()
++    say = lambda self, text: self.said.append(text)
++    message = lambda self, *text: self.said.append(text[0])
++
++    def bg(self, work, done, doing):
++        self.said.append(doing)
++        done(work())
++
++
++@pytest.fixture
++def two(monkeypatch):
++    if not Gdk.Display.get_default():
++        pytest.skip("needs a display")
++    monkeypatch.setattr(typist, "EACH", 0)
++    app = Window()
++    t = typist.Typist(app)
++    t.clipboard = Thing(request_text=lambda fn: fn(None, app.text))
++    monkeypatch.setattr(t, "question", lambda _view, text: app.asked.append(text))
++    monkeypatch.setattr(t, "caps", lambda: False)
++    app.text = "ab"
++    return app, t
++
++
++def hit(t, name, state=CONTROL):
++    """Press and release a key. Returns whether the VM was kept from it."""
++    ev = Thing(keyval=Gdk.keyval_from_name(name), state=state, hardware_keycode=len(name) + ord(name[0]))
++    down = t.key(ev)
++    assert t.key_up(ev) == down                  # the VM hears of both or of neither
++    return down
++
++
++def settle(seconds=0.25):
++    end = time.monotonic() + seconds
++    while time.monotonic() < end:
++        GLib.MainContext.default().iteration(False)
++
++
++def test_ctrl_v_types_while_nothing_in_the_vm_takes_text(two):
++    app, t = two
++    assert hit(t, "v")
++    assert hit(t, "x", Gdk.ModifierType(0))       # until it is typed, no other key may come in between
++    settle()
++    assert app.sent == [[30], [48]] and not app.asked
++    assert not hit(t, "x", Gdk.ModifierType(0))
++
++
++def test_ctrl_v_belongs_to_the_vm_otherwise(two):
++    app, t = two
++    app.takes = True                            # the helper answers
++    assert not hit(t, "v")
++    app.takes = False
++    assert not hit(t, "v", CONTROL | Gdk.ModifierType.SHIFT_MASK) and not hit(t, "v", Gdk.ModifierType(0))
++    app.front = False                           # the keys go to a field of Virt Menu
++    assert not hit(t, "v")
++    app.front, app.view.node = True, "rdpview|x"
++    assert not hit(t, "v")
++    settle()
++    assert not app.sent
++
++
++def test_the_newest_copy_counts(two):
++    app, t = two
++    assert not hit(t, "c")                      # copied in the VM
++    assert not hit(t, "v")
++    t.newer_there.clear()                       # what the clipboard's signal does
++    assert hit(t, "v")
++    settle()
++
++
++def test_without_copied_text_the_vm_gets_its_ctrl_v(two):
++    app, t = two
++    app.text = None
++    hit(t, "v")
++    settle()
++    assert app.sent == [[29, 47]]
++
++
++def test_esc_while_waiting_types_nothing(two):
++    app, t = two
++    hit(t, "v")
++    assert hit(t, "Escape", Gdk.ModifierType(0))
++    settle()
++    assert not app.sent and hit(t, "v")         # and it works again
++    settle()
++    assert app.sent
++
++
++def test_a_vm_that_is_left_meanwhile_gets_nothing(two):
++    app, t = two
++    hit(t, "v")
++    app.front = False
++    settle()
++    assert not app.sent and not t.waiting
++
++
++def test_lines_and_unknown_signs_are_asked_about(two):
++    app, t = two
++    for app.text in ("a\nb", "€", "x" * (typist.LONG + 1)):
++        hit(t, "v")
++        settle()
++    assert len(app.asked) == 3 and not app.sent
++    app.text = "dir\n"                          # one line that was copied with its end
++    hit(t, "v")
++    settle()
++    assert len(app.asked) == 3 and [28] not in app.sent
++
++
++def test_a_product_key_goes_without_its_dashes(two):
++    app, t = two
++    app.text = f" {KEY}\n"
++    hit(t, "v")
++    settle()
++    assert len(app.sent) == 25 and [12] not in app.sent
++
++
++def test_nothing_of_the_text_is_said_or_logged(two, caplog):
++    app, t = two
++    caplog.set_level(logging.DEBUG)
++    app.text = "Geheim77"
++    hit(t, "v")
++    settle()
++    assert app.sent and "Geheim77" not in caplog.text + " ".join(app.said)
++
++
++def test_the_menu_entry_with_remote_desktop_only_explains(two):
++    app, t = two
++    app.view.node = "rdpview|x"
++    t.asked(app.view)
++    app.view.node = "vncview|x"
++    t.asked(app.view)
++    assert app.said == ["Remote Desktop pastes by itself."] and app.asked == ["ab"] and not app.sent
++
++
++def test_who_takes_copied_text(monkeypatch):
++    d = copying.Doorkeeper.__new__(copying.Doorkeeper)
++    d.guests, d.shared, d.address = {}, False, lambda _uuid: "10.213.77.3"
++    view = Thing(pane=None, desk=Thing(uri=copying.gpu.URI, uuid="vm"))
++    assert not d.receives(view)
++    d.guests["10.213.77.3"] = Thing(alive=lambda: True)
++    assert d.receives(view)
++    d.shared = True                             # the other program has the connections. That it runs does not mean that this VM has a helper
++    for vms, takes in (({}, False), ({"other": None}, False), ({"vm": None}, True), ({"10.213.77.3": None}, True)):
++        monkeypatch.setattr(share, "running", lambda vms=vms: {"vms": vms})
++        assert d.receives(view) == takes
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index ba4e55f..a96812c 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -13,7 +13,7 @@ gi.require_version("Gtk", "3.0")
+ gi.require_version("Gdk", "3.0")
+ from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+ 
+-from . import __version__, copying, core, debug, full_screen, gpu, patient, room, share, usb, watch  # noqa: E402
++from . import __version__, copying, core, debug, full_screen, gpu, patient, room, share, typist, usb, watch  # noqa: E402
+ from .advice import AdvicePages, AdvicePanel  # noqa: E402
+ from .ai_pages import AiPages  # noqa: E402
+ from .bootlog_pages import BootPages  # noqa: E402
+@@ -120,7 +120,7 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+         self.go_on_with_builds()
+         self.watch_logs()
+         self.watch_boots()
+-        self.copying = copying.Doorkeeper(self)
++        self.copying, self.typist = copying.Doorkeeper(self), typist.Typist(self)
+         for wait in (1500, 5000):               # nobody can have asked for full screen yet, so it can only be the desktop's idea
+             GLib.timeout_add(wait, self.is_out)
+ 
+@@ -211,6 +211,8 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+ 
+     def _key(self, w, ev):
+         """The keys of the whole window. While a VM's screen has the keyboard, they belong to the VM, except F11, which leads out of full screen."""
++        if self.typist.key(ev):                 # Ctrl+V, while nothing in the VM takes copied text
++            return True
+         if ev.keyval == Gdk.KEY_F11 and ev.state & Gdk.ModifierType.CONTROL_MASK and self.full:
+             # Not Ctrl+. for this, because Ubuntu's own programs open their emoji picker with that, and the VM would never get it. As with F11
+             # alone, a key that stays down counts once, or the VMs would race past.
+@@ -254,7 +256,7 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+         """F11 was let go, so the next press is a new one, however soon it comes."""
+         if ev.keyval == Gdk.KEY_F11:
+             self.f11_at = self.f11_seen = -10.0
+-        return False
++        return self.typist.key_up(ev)
+ 
+     def _quit(self, *_):
+         """Keep what is not finished, close the screens and stop the AI."""
+diff --git a/virtmenu/copying.py b/virtmenu/copying.py
+index 17b8ed0..c6b60c7 100644
+--- a/virtmenu/copying.py
++++ b/virtmenu/copying.py
+@@ -215,6 +215,20 @@ class Doorkeeper:
+ 
+     # -- what the person can ask
+ 
++    def receives(self, view):
++        """Whether something in the VM takes copied text now. If not, typist.py types it. Nothing has to be set up or turned off after an
++        installation, because this is asked anew at each Ctrl+V."""
++        if spice_agent(view.pane):
++            return True
++        if view.desk.uri != gpu.URI:            # the helper reaches only the computer that its VM runs on
++            return False
++        address = self.address(view.desk.uuid)
++        if self.shared:                         # the program that shares the mouse has the connections, and notes which helpers answer
++            there = share.running().get("vms", {})
++            return view.desk.uuid in there or bool(address) and address in there
++        guest = self.guests.get(address) if address else None
++        return bool(guest and guest.alive())
++
+     def state(self, view):
+         """Whether copy and paste works in this display, in words."""
+         kind, uri, uuid = view.node.split("view|")[0], view.desk.uri, view.desk.uuid
+@@ -222,7 +236,10 @@ class Doorkeeper:
+             return "It works. Remote Desktop does it by itself."
+         if spice_agent(view.pane):
+             return "It works, for text and pictures. SPICE's agent in the VM does it."
++        # The same sentence for every VM in which nothing takes the text yet, because then the same thing helps everywhere. See typist.py.
++        typed = ("Until then, Ctrl+V in the VM's screen types the copied text as key presses. That also works in Windows Setup, an installer and at a sign-in.\n\n")
+         agent = ("Or install SPICE's agent in the VM. Windows: spice-guest-tools from spice-space.org. Ubuntu: sudo apt install spice-vdagent")
++        agent = typed + agent
+         if uri != gpu.URI:
+             return "It does not work yet. This VM is on another computer, and there it needs SPICE's agent in the VM.\n\n" + agent
+         address = self.address(uuid)
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 9549a2e..43bb9f5 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -178,7 +178,8 @@ class ScreenView(Gtk.Box):
+         items += [None] if items else []
+         items += [("Identify", lambda: self.app.identify(self))] if self.node.split("view|")[0] in ("gpu", "spice", "vnc", "rdp") else []
+         items += [("Take a screenshot", self.screenshot)] if p.can_screenshot else []
+-        items += [("Copy and paste…", lambda: self.app.message("Copy and paste with this VM", self.app.copying.state(self), Gtk.MessageType.INFO))] if self.desk else []
++        items += [("Copy and paste…", lambda: self.app.message("Copy and paste with this VM", self.app.copying.state(self), Gtk.MessageType.INFO)),
++                  ("Type the copied text…", lambda: self.app.typist.asked(self))] if self.desk else []
+         items += [("Lend USB devices to the VM", p.usb_dialog)] if getattr(p, "session", None) else []
+         return items
+ 
+diff --git a/virtmenu/share_keys.py b/virtmenu/share_keys.py
+index d05c0ca..ec5dafe 100644
+--- a/virtmenu/share_keys.py
++++ b/virtmenu/share_keys.py
+@@ -30,7 +30,7 @@ def library():
+     xkb = ctypes.CDLL("libxkbcommon.so.0")
+     p, i, u = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32
+     for name, result, *args in (
+-            ("xkb_context_new", p, i), ("xkb_keymap_new_from_buffer", p, p, ctypes.c_char_p, ctypes.c_size_t, i, i), ("xkb_state_new", p, p),
++            ("xkb_context_new", p, i), ("xkb_context_unref", None, p), ("xkb_keymap_new_from_names", p, p, p, i), ("xkb_keymap_new_from_buffer", p, p, ctypes.c_char_p, ctypes.c_size_t, i, i), ("xkb_state_new", p, p),
+             ("xkb_state_unref", None, p), ("xkb_keymap_unref", None, p), ("xkb_state_key_get_one_sym", u, p, u), ("xkb_state_update_key", i, p, u, i),
+             ("xkb_state_update_mask", i, p, u, u, u, u, u, u), ("xkb_state_mod_name_is_active", i, p, ctypes.c_char_p, i), ("xkb_keysym_to_utf32", u, u)):
+         f = getattr(xkb, name)
+diff --git a/virtmenu/typist.py b/virtmenu/typist.py
+new file mode 100644
+index 0000000..2bb1e73
+--- /dev/null
++++ b/virtmenu/typist.py
+@@ -0,0 +1,357 @@
++"""Types what was copied on this computer into a VM, as key presses on the VM's own keyboard.
++
++Copy and paste (copying.py) needs a program in the VM that takes the text. Windows Setup, an Ubuntu installer, a BIOS screen and a sign-in have
++none. But every one of them has a keyboard, and libvirt can press its keys. So as long as nothing in the VM takes copied text, Ctrl+V in the VM's
++screen types it. Once the helper or SPICE's agent answers there, Ctrl+V is an ordinary key again and normal copy and paste does the work.
++"Type the copied text…" under More does the same on request, for screens where Ctrl+V means something else.
++
++The text can be a password or a product key. So it is never written to the log, no error may carry any of it, and the person only sees how much
++there is of it. It goes over only when the person asks for it with a key or the menu, never just because something was copied.
++"""
++import ctypes
++import re
++import threading
++import time
++import unicodedata
++
++import gi
++
++gi.require_version("Gdk", "3.0")
++gi.require_version("Gtk", "3.0")
++from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
++
++from . import copying, core, share_keys  # noqa: E402
++from .ui import Form, label  # noqa: E402
++
++# ------------------------------------------------ from text to keys
++
++CTRL, SHIFT, ALTGR, V = 29, 42, 100, 47         # Linux key numbers, which are the same whatever is printed on the keys
++ENTER, TAB, SPACE = 28, 15, 57
++# The keys that type something, on every PC keyboard. American keyboards lack the one beside the left Shift, and Windows takes it for another one
++# than Linux does there. So it is only used for what the others do not type, alone or with Shift.
++TYPING, EXTRA = (*range(2, 14), *range(16, 28), *range(30, 42), *range(43, 54), SPACE), 86
++# What can be held with which keys, in the order of preference. AltGr comes last, because that is where Linux and Windows differ most: a French
++# keyboard has < on the extra key in both, but with AltGr only in Linux.
++WAYS = ((TYPING, ()), (TYPING, (SHIFT,)), ((EXTRA,), ()), ((EXTRA,), (SHIFT,)), ((*TYPING, EXTRA), (ALTGR,)), ((*TYPING, EXTRA), (SHIFT, ALTGR)))
++# A key that waits for a letter types its own sign when Space follows. Only signs for which Windows and Linux agree about that are here.
++ALONE = {0x300: "`", 0x302: "^", 0x303: "~", 0x301: "'", 0x308: '"'}
++# What web pages and mails put into a text for the looks. It cannot be seen, and nobody wants it typed.
++UNSEEN = dict.fromkeys((0x200b, 0x200c, 0x200d, 0x2060, 0xfeff, 0xad)) | dict.fromkeys((0xa0, 0x202f, 0x2009), " ")
++KEY = re.compile(r"[A-Za-z0-9]{5}(-[A-Za-z0-9]{5}){4}")     # a Windows product key
++
++# How long a key is down, and how long until the next one goes down, in milliseconds. QEMU's keyboard keeps only 16 events until the VM's system
++# fetches them and drops the rest, so faster would lose letters in a VM that is busy.
++DOWN, EACH = 25, 60
++LONG = 500                                      # from so many characters on it takes half a minute, so the person is asked first
++
++
++class Names(ctypes.Structure):
++    """What libxkbcommon wants to know of a keyboard layout: struct xkb_rule_names."""
++    _fields_ = [(n, ctypes.c_char_p) for n in ("rules", "model", "layout", "variant", "options")]
++
++
++def table(layout):
++    """{character: [the keys of one press, ...]} of a keyboard layout such as "us" or "us+intl", or {} if there is no such layout.
++
++    libxkbcommon is asked what every key types, alone and with Shift and AltGr. A character that takes two presses, first a key that waits for a
++    letter and then the letter, is in the table too."""
++    xkb = share_keys.library()
++    name, _, variant = layout.partition("+")
++    context = xkb.xkb_context_new(0)
++    keymap = context and xkb.xkb_keymap_new_from_names(context, ctypes.byref(Names(b"evdev", b"pc105", name.encode(), variant.encode(), b"")), 0)
++    out, waiting = {"\n": [[ENTER]], "\t": [[TAB]]}, {}
++    for keys, held in WAYS if keymap else ():
++        state = xkb.xkb_state_new(keymap)
++        for code in held:
++            xkb.xkb_state_update_key(state, code + 8, 1)        # 8: X11 counts keys from there, see glass.py
++        for code in keys:
++            sym = xkb.xkb_state_key_get_one_sym(state, code + 8)
++            if sym in share_keys.SPECIAL:
++                waiting.setdefault(share_keys.SPECIAL[sym], [*held, code])
++            elif (letter := xkb.xkb_keysym_to_utf32(sym)) >= 0x20 and letter != 0x7f:
++                out.setdefault(chr(letter), [[*held, code]])
++        xkb.xkb_state_unref(state)
++    if keymap:
++        xkb.xkb_keymap_unref(keymap)
++    if context:
++        xkb.xkb_context_unref(context)
++    if not keymap:
++        return {}
++    for mark, first in waiting.items():
++        if mark in ALONE:
++            # Also instead of a press with AltGr: with the international American keyboard Linux has ' there, but Windows another sign.
++            if len(first) < len(out.get(ALONE[mark], [[0] * 9])[0]):
++                out[ALONE[mark]] = [first, [SPACE]]
++        for letter in [c for c in out if c.isalpha()]:
++            both = unicodedata.normalize("NFC", letter + chr(mark))
++            if len(both) == 1 and len(out[letter]) == 1:
++                out.setdefault(both, [first, *out[letter]])
++    return out
++
++
++def tidy(text):
++    """The text as it is typed. Every kind of line end is one Enter, and what cannot be seen goes. So do line ends after the text: they often come
++    along when a line is copied, and Enter at the end would send off a form or run a command that the person still wanted to look at."""
++    return unicodedata.normalize("NFC", re.sub(r"\r\n?|[\u2028\u2029\v\f]", "\n", text or "").translate(UNSEEN)).rstrip("\n")
++
++
++def strokes(text, keys, caps=False):
++    """(the presses for this text, the characters that this keyboard cannot type). keys: from table(). caps: Caps Lock is on in the VM, which turns
++    the meaning of Shift around for letters."""
++    out, missing = [], []
++    for c in text:
++        presses = keys.get(c.swapcase() if caps and len(c.swapcase()) == 1 and c.swapcase().swapcase() == c else c)
++        if presses:
++            out += presses
++        elif c not in missing:
++            missing.append(c)
++    return out, missing
++
++
++def press(dom, presses, stopped=lambda: False):
++    """Press these keys one after the other. Returns whether all of them were pressed. Not for the window's thread, because it takes its time.
++
++    Shift goes down and comes up again with each letter that needs it, so nothing stays down in the VM when this is stopped."""
++    for codes in presses:
++        if stopped():
++            return False
++        began = time.monotonic()
++        dom.sendKey(core.libvirt.VIR_KEYCODE_SET_LINUX, DOWN, codes, len(codes), 0)
++        # libvirt does not wait until the key is up again. Without a pause QEMU would collect the presses, and stopping would come too late.
++        time.sleep(max(0, EACH / 1000 - (time.monotonic() - began)))
++    return True
++
++
++# ------------------------------------------------ which keyboard
++
++def layout_here():
++    """The keyboard layout of this computer, such as "us" or "de+nodeadkeys". GNOME says which one is in use now. Elsewhere it is the one that was
++    chosen when the system was installed."""
++    schema = "org.gnome.desktop.input-sources"
++    source = Gio.SettingsSchemaSource.get_default()
++    if source and source.lookup(schema, True):
++        kept = Gio.Settings.new(schema)
++        there = [tuple(s) for s in kept.get_value("sources").unpack()]
++        # mru-sources has the one in use first, but can also name some that were removed since.
++        for kind, name in [s for s in map(tuple, kept.get_value("mru-sources").unpack()) if s in there] + there:
++            if kind == "xkb" and name:
++                return name
++    found = {}
++    try:
++        with open("/etc/default/keyboard", encoding="utf-8") as f:
++            found = dict(re.findall(r'^XKB(LAYOUT|VARIANT)="?([^"\n]*)"?', f.read(), re.M))
++    except OSError:
++        pass
++    name, variant = (found.get(k, "").split(",")[0].strip() for k in ("LAYOUT", "VARIANT"))
++    return (name or "us") + (f"+{variant}" if variant else "")
++
++
++def layouts():
++    """[(layout, its name)] to choose from: one for each language, by name, and the American one with waiting keys, which Windows offers as well."""
++    out, part = [("us+intl", "English (US, international)")], ""
++    try:
++        with open("/usr/share/X11/xkb/rules/evdev.lst", encoding="utf-8") as f:
++            for line in f:
++                if line.startswith("!"):
++                    part = line[1:].strip()
++                elif part == "layout" and len(words := line.split(None, 1)) == 2 and words[0] != "custom":
++                    out.append((words[0], words[1].strip()))
++    except OSError:
++        out.append(("us", "English (US)"))
++    return sorted(out, key=lambda x: x[1])
++
++
++# ------------------------------------------------ the window's side
++
++class Typist:
++    """Watches for Ctrl+V in a VM's screen, asks where that is needed, and types."""
++
++    def __init__(self, app):
++        self.app = app
++        self.busy = ""                          # the VM that is typed into now
++        self.stop = threading.Event()           # set to end that early
++        self.waiting = False                    # Ctrl+V came, and the keys are not up yet
++        self.eaten = set()                      # keys whose press the VM did not get, so it must not hear that they come up either
++        self.newer_there = set()                # the VMs in which something was copied after the last time that something was copied here
++        self.clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
++        self.clipboard.connect("owner-change", lambda *_: self.newer_there.clear())
++
++    # -- the keys, which the window sees before the VM does
++
++    def key(self, ev):
++        """A key goes down. True if it is ours, so that the VM does not get it."""
++        view = self.app.visible_view()
++        if ev.keyval == Gdk.KEY_F11 or not self.reaches(view):
++            return False
++        uuid, state = view.desk.uuid, ev.state & Gtk.accelerator_get_default_mod_mask()
++        letter = Gdk.keyval_to_lower(ev.keyval)
++        if self.busy == uuid or self.waiting:
++            # A key of the person among the typed ones would mix up the text, and a held Ctrl would turn it into commands.
++            if ev.keyval == Gdk.KEY_Escape:
++                self.stop.set()
++        elif state == Gdk.ModifierType.CONTROL_MASK and letter == Gdk.KEY_v and uuid not in self.newer_there and not self.app.copying.receives(view):
++            self.waiting = True
++            self.stop.clear()
++            GLib.timeout_add(30, self.when_up, view)
++        else:
++            if state == Gdk.ModifierType.CONTROL_MASK and letter in (Gdk.KEY_c, Gdk.KEY_x, Gdk.KEY_Insert):
++                # The person copies inside the VM. The next Ctrl+V means that text and is left to the VM, until something is copied here again.
++                self.newer_there.add(uuid)
++            return False
++        self.eaten.add(ev.hardware_keycode)
++        return True
++
++    def key_up(self, ev):
++        """A key comes up. True if the VM never heard that it went down."""
++        if ev.hardware_keycode in self.eaten:
++            self.eaten.discard(ev.hardware_keycode)
++            return True
++        return False
++
++    def reaches(self, view):
++        """Whether the keys go to a VM's screen that leaves the copying to us. A terminal pastes by itself, and so does Remote Desktop. The text
++        that stands in for the picture while a VM starts is a terminal, too, if the VM's system listens there."""
++        if not self.app.showing_screen() or not self.app.typing_in_vm() or not view.desk or view.node.split("view|")[0] not in copying.KINDS:
++            return False
++        w = self.app.get_focus()
++        while w and w is not view:
++            if getattr(w, "speaks", False):
++                return False
++            w = w.get_parent()
++        return True
++
++    def when_up(self, view):
++        """Called again and again until the person has let go of Ctrl. The VM knows that Ctrl is down, and with that the letters would be commands."""
++        held = Gdk.Keymap.get_for_display(self.app.get_display()).get_modifier_state() & Gtk.accelerator_get_default_mod_mask()
++        if held:
++            return True
++        if not self.app.is_active() or view is not self.app.visible_view() or not self.reaches(view):
++            self.waiting = False                # the person went elsewhere with Ctrl down. Only the VM whose screen is in use gets the text
++            return False
++        # The display hands on that Ctrl came up a moment after the window hears of it.
++        GLib.timeout_add(100, lambda: self.fetch(view, False) and False)
++        return False
++
++    # -- what is typed
++
++    def asked(self, view):
++        """The menu entry. It is there for every display, and only a click on it tells that Remote Desktop has a better way."""
++        if view.node.split("view|")[0] == "rdp":
++            # The VM's own keyboard belongs to its own screen, which Remote Desktop locks. The text would land in the sign-in there.
++            self.app.message("Remote Desktop pastes by itself.", "Press Ctrl+V in the VM. To type into the VM's own screen instead, for example to sign in there, open "
++                             "Direct Access, SPICE or VNC above the display and choose this entry again.", Gtk.MessageType.INFO)
++        else:
++            self.stop.clear()                   # an Esc from an earlier time does not count
++            self.fetch(view, True)
++
++    def fetch(self, view, ask):
++        """Get the copied text. ask: the person chose the menu entry, and gets the question in any case."""
++        def got(_clipboard, text):
++            self.waiting = False
++            if self.stop.is_set() or view.in_destruction():
++                self.stop.clear()
++            elif tidy(text):
++                self.begin(view, tidy(text), ask)
++            elif ask:
++                self.app.message("There is no copied text.", "Copy the text on this computer first. Pictures and files cannot be typed.", Gtk.MessageType.INFO)
++            else:
++                self.run(view, [[CTRL, V]], "Handing Ctrl+V to the VM")         # nothing to type, so it was meant for the VM
++        self.clipboard.request_text(got)
++
++    def begin(self, view, text, ask):
++        """Type it, after a question if that is needed: several lines, because Enter can set something off, a long text, or characters that the
++        keyboard does not have."""
++        if KEY.fullmatch(text.strip()):         # a product key, perhaps copied with a space beside it
++            text = text.strip()
++        plain = text.replace("-", "") if KEY.fullmatch(text) else text         # Windows Setup puts the dashes in by itself
++        presses, missing = strokes(plain, table(self.layout(view.desk.uuid)), self.caps())
++        if ask or missing or "\n" in plain or len(plain) > LONG:
++            self.question(view, text)
++        else:
++            self.run(view, presses)
++
++    def caps(self):
++        return Gdk.Keymap.get_for_display(self.app.get_display()).get_caps_lock_state()
++
++    def layout(self, uuid):
++        """The VM's keyboard layout. Unless the person chose one, it is taken to be the same as here, as for everything else that is typed there."""
++        return self.app.cfg.get("vm_keyboards", {}).get(uuid) or layout_here()
++
++    def question(self, view, text):
++        """Ask before typing. The choices are the same for every VM and text, and what is special about this text is said below them."""
++        uuid, kept = view.desk.uuid, self.app.cfg.get("vm_keyboards", {})
++        dlg = Gtk.Dialog(title="Type the copied text", transient_for=self.app, modal=True)
++        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
++        go = dlg.add_button("Type it", Gtk.ResponseType.OK)
++        go.get_style_context().add_class("suggested-action")
++        dlg.set_default_response(Gtk.ResponseType.OK)
++        form, lines = Form(), text.count("\n") + 1
++        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=18)
++        box.add(label(f"Virt Menu presses the keys for the {len(text)} copied characters on the keyboard of {view.title}. Click the field in the VM first."))
++        names, here = layouts(), layout_here()
++        there = form.combo("layout", "The VM's keyboard", [("", f"The same as here ({dict(names).get(here, here)})"), *names], kept.get(uuid, ""),
++                           "If wrong signs come out, choose the keyboard that is set in the VM. Setup programs often start with English (US).")
++        special = label("")
++        special.set_max_width_chars(70)
++        special.set_line_wrap(True)
++        dash = Gtk.CheckButton(label="Type the dashes of the product key, too", no_show_all=True)
++        dash.set_visible(bool(KEY.fullmatch(text)))
++        for w in (form, dash, special):
++            box.add(w)
++        dlg.get_content_area().add(box)
++        presses = []
++
++        def look(*_):
++            """Work out the keys for what is chosen now, and say what is special."""
++            plain = text if dash.get_active() or not dash.get_visible() else text.replace("-", "")
++            presses[:], missing = strokes(plain, table(form["layout"] or here), self.caps())
++            notes = [f"It has {lines} lines. Enter is pressed after each but the last, which can run a command or send off a form."] if lines > 1 else []
++            if len(presses) > LONG:
++                notes.append(f"It takes about {round(len(presses) * EACH / 1000)} seconds. Esc in the VM's screen stops it.")
++            if missing:
++                # Not through App.message(), which would write them to the log.
++                shown = "  ".join(c if c.isprintable() else f"U+{ord(c):04X}" for c in missing[:12]) + (" …" if len(missing) > 12 else "")
++                notes.append(f"This keyboard cannot type: {shown}\nChoose another one, or copy the text without them.")
++            if dash.get_visible() and not dash.get_active():
++                notes.append("Windows adds the dashes by itself.")
++            special.set_text("\n\n".join(notes))
++            special.set_visible(bool(notes))
++            go.set_sensitive(not missing)
++        there.connect("changed", look)
++        dash.connect("toggled", look)
++
++        def answered(_d, said):
++            chosen = form["layout"]
++            if said == Gtk.ResponseType.OK:
++                look()                          # Caps Lock may have changed while the question was open
++                self.app.cfg["vm_keyboards"] = {k: v for k, v in {**kept, uuid: chosen}.items() if v}
++                self.app.save()
++            dlg.destroy()
++            if said == Gtk.ResponseType.OK:
++                self.run(view, list(presses))
++        dlg.connect("response", answered)
++        dlg.show_all()
++        look()
++        go.grab_focus()
++
++    def run(self, view, presses, doing=""):
++        """Press the keys in the background."""
++        if self.busy:
++            self.app.say("Virt Menu is still typing. Esc in the VM's screen stops it.")
++            return
++        uuid, host = view.desk.uuid, self.app.hosts[view.desk.uri]
++        self.busy = uuid
++        self.stop.clear()
++
++        def work():
++            try:
++                return press(host.dom(uuid), presses, self.stop.is_set)
++            finally:
++                self.busy = ""
++
++        def done(whole):
++            if not whole:
++                self.app.say("Stopped typing. What was typed so far is in the VM.")
++        self.app.bg(work, done, doing or f"Typing the copied text into {view.title} (Esc stops it)")
++        if view.pane:
++            view.pane.grab()                    # the menu or the question had the keyboard

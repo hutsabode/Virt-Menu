@@ -1,0 +1,853 @@
+diff --git a/README.md b/README.md
+index a630517..29b007c 100644
+--- a/README.md
++++ b/README.md
+@@ -32,10 +32,11 @@ If the VM's system shows the same picture on several monitors, the arrow beside
+ 
+ - Four buttons stay at the bottom of the menu: **All VMs**, **This VM**, **Networking** and **Computer**. **This VM** shows the screen of the VM that has the cursor, without starting it. **Computer** has a menu of its own inside the left window. Opening a branch there closes the others.
+ - **Everything opens in the left window**, the one with the border: pages, screens of VMs, questions, warnings, forms and the choice of files. It has the same size and place whatever it shows, and longer pages scroll. The list of VMs and the column beside it stay as they are. Under the pages of Networking and Computer is the information about the VM that has the cursor.
+-- **Below the left window** is the line to ask the AI and the advice, on every page. A click on **Advice** folds it away, which makes the left window higher everywhere.
++- **Below the left window** is the advice, on every page except that of the AI. A click on **Advice** folds it away, which makes the left window higher everywhere.
+ - **Ways out:** the arrow at the top left goes back one step and names where it leads, and **Close** beside it goes straight back to the information about the chosen VM. Esc is the arrow, except while a VM's screen has the keyboard. In a field, the first Esc only leaves the field. On a question, Esc is **Cancel**. When something that you typed or edited would be lost, Virt Menu asks first.
+ - **Between the list and those four** are four more buttons, on every screen. **Create** makes a virtual machine, and asks on which computer when you have several connections. **Input** is the mouse and keyboard for all VMs.
+   **RemoteDesktop** lists the connections you saved, and **RDP/VNC/SPICE** makes a new one.
++- **AI**, the last button, gives the AI the whole left side. The two columns on the right stay.
+ - **The list of VMs** has the oldest on top and the newest at the bottom. For VMs that were there before Virt Menu 1.23, that order is an
+   estimate from their files. Right-click a VM and pick **Higher in the list** or **Lower in the list** to correct it.
+ - **Every list looks and works the same**: it lies in an opening of the panel, a click highlights the whole line, and the buttons for the chosen line are at its right.
+@@ -179,8 +180,9 @@ and does the hand-over alone. One script for all VMs is never touched.
+ 
+ ## The AI
+ 
+-The line above the advice takes questions and changes, such as "give it more memory" or "which BIOS settings
+-does passthrough need?". Everything else works without it.
++The button **AI** below the list of VMs opens its page. It takes questions and changes, such as "give it more memory" or "which BIOS settings
++does passthrough need?". They are about the VM that has the cursor in the list. Each VM has a conversation of its own, and a click on another VM shows that one.
++The conversations are kept until you close Virt Menu. Everything else works without the AI.
+ 
+ - On a VM's pages it does what you ask: it opens the right page ("the monitor stays dark", "how do I turn on RDP?"), or shows a change of memory or processors side by
+   side. Nothing is saved before you approve it. In the list of all VMs, name the VM: "give win11 more memory". The AI only decides which page or change you mean.
+diff --git a/tests/test_advice_width.py b/tests/test_advice_width.py
+index a026fc0..8441241 100644
+--- a/tests/test_advice_width.py
++++ b/tests/test_advice_width.py
+@@ -22,19 +22,10 @@ def test_no_text_changes_its_height():
+     p = panel()
+     high = p.get_preferred_height_for_width(500)
+     p.fill([tip("bad", "A long text. " * 40), tip("caution", "Another. " * 40)])
+-    p.show_answers([("win11", "why?", "Because. " * 80)])
+     p.say("Saved. " * 30)
+     assert p.get_preferred_height_for_width(500) == high
+ 
+ 
+-def test_an_answer_opens_it():
+-    p = panel()
+-    p.title.set_active(False)
+-    assert not p.scroll.get_visible()
+-    p.show_answers([("win11", "why?", None)])
+-    assert p.scroll.get_visible() and p.answers.get_visible()
+-
+-
+ def test_a_question_about_a_vm_is_no_wish_for_another_one():
+     assert NEW_VM.search("create a new VM with Windows 11") and NEW_VM.search("I want another virtual machine")
+     assert not NEW_VM.search("I need Windows drivers") and not NEW_VM.search("give this VM more memory")
+diff --git a/tests/test_ai_room.py b/tests/test_ai_room.py
+new file mode 100644
+index 0000000..b03cdf2
+--- /dev/null
++++ b/tests/test_ai_room.py
+@@ -0,0 +1,55 @@
++"""Each VM has a talk of its own with the AI, and an answer goes to the one where the question was asked."""
++import pytest
++
++gi = pytest.importorskip("gi")
++gi.require_version("Gtk", "3.0")
++gi.require_version("Gdk", "3.0")
++
++from virtmenu.advice import KEPT, AdvicePages  # noqa: E402
++
++ONE, TWO = ("vm", "u", "1"), ("vm", "u", "2")
++
++
++class Pages(AdvicePages):
++    """As much of the window as the talks need."""
++    def __init__(self):
++        self.talks, self.advised, self.current, self.drafts, self.said, self.shown = {}, ONE, "ask", {"ai": 1}, [], 0
++        self.ai_room = type("Room", (), dict(show_talk=lambda _s: setattr(self, "shown", self.shown + 1)))()
++        self.say = self.said.append
++
++    def vm(self, _uri, uuid):
++        return dict(name="vm" + uuid)
++
++    def vm_of(self, _node):
++        return None
++
++    def chosen(self):
++        return "vm|u|1"
++
++
++def test_an_answer_stays_with_its_vm():
++    p = Pages()
++    p.ai_asked(ONE, "why?")
++    assert p.talk_about(ONE) == (("why?", None),) and p.talk_about(TWO) == ()
++    p.advised = TWO                                 # the cursor went on while the AI was thinking
++    p.ai_said("Because.")
++    assert p.talk_about(ONE) == (("why?", "Because."),) and p.talk_about(TWO) == () and "vm1" in p.said[0]
++    p.ai_said("Nobody asked.")
++    assert p.talk_about(ONE) == (("why?", "Because."),)
++
++
++def test_a_long_talk_keeps_the_newest():
++    p = Pages()
++    for i in range(KEPT + 5):
++        p.ai_asked(ONE, str(i))
++        p.ai_said("x")
++    assert len(p.talk_about(ONE)) == KEPT and p.talk_about(ONE)[-1][0] == str(KEPT + 4)
++
++
++def test_from_a_new_vm_the_questions_are_about_that_one():
++    p = Pages()
++    assert p.advice_subject() == ONE
++    p.current = "ask|ai"
++    assert p.advice_subject() == ("draft", "ai")
++    p.drafts = {}                                   # it was given up
++    assert p.advice_subject() == ONE
+diff --git a/tests/test_menu.py b/tests/test_menu.py
+index 7f09531..618a6fc 100644
+--- a/tests/test_menu.py
++++ b/tests/test_menu.py
+@@ -154,7 +154,7 @@ def test_what_has_a_button_below_the_list_is_not_in_it():
+     m.hosts, m.data = {"qemu:///system": None}, {"qemu:///system": dict(vms=[dict(uuid="u", name="v", state="running")])}
+     m.cfg, m.here_row, m.drafts_kept, m.mesh_rows = {"remotes": [dict(name="pc", host="h", type="rdp")]}, lambda _u: [], lambda _u: [], lambda: []
+     assert [r[0] for r in m.rows_run()] == ["vms|qemu:///system", f"vm|{AT}", "sep-run"]
+-    assert [text for _key, text, _tip in menu.TOOLS] == ["Create", "Input", "RemoteDesktop", "RDP/VNC/SPICE"]
++    assert [text for _key, text, _tip in menu.TOOLS] == ["Create", "Input", "RemoteDesktop", "RDP/VNC/SPICE", "AI"]
+     assert {menu.area_of(key) for key, *_x in menu.TOOLS} | {menu.area_of(page) for page in menu.TOOL_PAGES} == {"run"}
+ 
+ 
+diff --git a/virtmenu/advice.py b/virtmenu/advice.py
+index f889a2a..842ffb9 100644
+--- a/virtmenu/advice.py
++++ b/virtmenu/advice.py
+@@ -15,7 +15,7 @@ from .ui import button, clear, label, row
+ LEVELS = {"bad": ("✗", "bad", "problem"), "todo": ("▸", "caution", "thing to do"), "caution": ("!", "caution", "warning"),
+           "tip": ("★", "", "suggestion"), "known": ("•", "", "known issue"), "good": ("✓", "good", "check passed"), "note": ("•", "dim-label", "")}
+ QUIET = ("known", "good", "note")               # nothing to do about them
+-KEPT = 20                       # how many questions to the AI stay in sight
++KEPT = 100                      # how many questions about one VM stay on the AI's page
+ # While a VM is chosen, "I need Windows drivers" is about that VM. Only words such as these ask for another one.
+ NEW_VM = re.compile(r"\b(create|make|build|install|set ?up|want|need)\b.*\b(a|an|another|new)\b.*\b(vm|virtual machine)\b", re.I)
+ MARKS = {compat.YES: "good", compat.LIMITED: "caution", compat.NO: "bad", compat.UNKNOWN: "caution"}
+@@ -224,7 +224,7 @@ def explain(line, link, full):
+ 
+ 
+ class AdvicePanel(Gtk.Box):
+-    """What is below the left window on every page, without a frame of its own: the line to ask the AI, its answers, and the advice.
++    """What is below the left window on every page, without a frame of its own: the advice. Only the page of the AI has all the room.
+ 
+     It has the same height on every page, whatever it has to say, because the left window above it must always have the same size. Longer texts
+     scroll. Only the person's own click on "Advice" changes the height, and that counts for all pages."""
+@@ -232,9 +232,7 @@ class AdvicePanel(Gtk.Box):
+         """Build the panel. Everything in it may get narrower than its text, because it has to stay as wide as the left window above it."""
+         super().__init__(orientation=Gtk.Orientation.VERTICAL)
+         self.app, self.tips = app, []
+-        self.asking = Gtk.Box(margin_start=12, margin_end=8, margin_top=2, margin_bottom=2)
+-        self.pack_start(self.asking, False, False, 0)
+-        self.title = Gtk.ToggleButton(relief=Gtk.ReliefStyle.NONE, tooltip_text="Show or hide the advice and the AI's answers", active=app.cfg["advice"])
++        self.title = Gtk.ToggleButton(relief=Gtk.ReliefStyle.NONE, tooltip_text="Show or hide the advice", active=app.cfg["advice"])
+         self.arrow, self.head = Gtk.Image(), label("")
+         self.head.set_line_wrap(False)
+         inner = Gtk.Box(spacing=8)
+@@ -250,10 +248,9 @@ class AdvicePanel(Gtk.Box):
+         self.pack_start(top, False, False, 0)
+         self.said = label("")
+         self.said.set_selectable(True)
+-        self.answers = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, no_show_all=True)
+         self.lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+         both = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+-        for w in (self.said, self.answers, self.lines):
++        for w in (self.said, self.lines):
+             both.pack_start(w, False, False, 0)
+         self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, margin_start=28, margin_end=16, margin_bottom=6, no_show_all=True)
+         self.scroll.add(both)
+@@ -284,19 +281,6 @@ class AdvicePanel(Gtk.Box):
+         if text:
+             self.scroll.get_vadjustment().set_value(0)
+ 
+-    def show_answers(self, asked):
+-        """What the AI was asked and what it said, the newest on top: [(about, question, answer or None while it thinks)]. The advice comes after that."""
+-        clear(self.answers)
+-        for about, question, answer in asked:
+-            q, a = label((f"{about}:  " if about else "") + question, "dim-label"), label(answer if answer is not None else "…")
+-            a.set_selectable(True)
+-            for w in (q, a):
+-                w.show()
+-                self.answers.pack_start(w, False, False, 0)
+-        self.answers.set_visible(bool(asked))
+-        self.title.set_active(True)             # the person asked, so the answer has to be seen
+-        self.scroll.get_vadjustment().set_value(0)
+-
+     def fill(self, tips):
+         """Show these tips, the most important first. When nothing changed, the lines stay, so that a text that is being read or copied does not
+         vanish."""
+@@ -355,14 +339,13 @@ class AdvicePages:
+     """What the panel says about the open page."""
+     advised = None                              # what the panel is about: a new VM, a VM, or this computer
+     shaped_for = None                           # the display and the size of its picture that the page was last laid out for
+-    asked_ai = ()                               # what was asked and answered: [(about, question, answer or None while it thinks)], the newest first
+     asked = 0                                   # counts, so that a slow answer about another page is dropped
+ 
+     def advice_subject(self):
+         """What the advice and the AI are about now: a new VM, a VM, or this computer. On a VM's page it is that VM, and everywhere else the one that has the
+         cursor in the list."""
+         kind, *args = (self.current or "home").split("|")
+-        if kind == "part":
++        if kind == "part" or kind == "ask" and args and args[0] in self.drafts:     # the AI was opened from a new VM
+             return "draft", args[0]
+         if kind == "building":
+             return "vm", gpu.URI, args[0]
+@@ -372,8 +355,8 @@ class AdvicePages:
+         return ("vm", *node.split("|")[1:3]) if node.startswith("vm|") else ("computer",)
+ 
+     def place_advice(self):
+-        """It is there on every page, but not in full screen."""
+-        self.advice.set_visible(not self.full)
++        """It is there on every page, but not in full screen, and not beside the AI, which has the whole left side."""
++        self.advice.set_visible(not self.full and not self.on_ask())
+         self.fit_around()
+ 
+     def fit_around(self):
+@@ -394,7 +377,7 @@ class AdvicePages:
+         if subject != self.advised:
+             self.advised = subject
+             self.advice.say("")
+-        self.ask_line()
++        self.ai_room.follow()
+         self.asked += 1
+         n = self.asked
+         extra = [tip("caution", "Problems were found in the messages of the system.", "problems")] if self.problems else []
+@@ -417,74 +400,50 @@ class AdvicePages:
+ 
+     # -- asking ----------------------------------------------------------
+ 
+-    def ask_line(self):
+-        """The line to ask the AI, at the same place on every page. It says what a question is about now. What is being typed stays when that changes."""
+-        size, subject = self.model(), self.advised
+-        if self.asks_with != size:              # the AI was set up or removed meanwhile
+-            self.asks_with = size
+-            clear(self.advice.asking)
+-            if size:
+-                line = self.wide_ask_box("", lambda: None)
+-            else:                               # one line that is cut short when it must. Wrapped, it could make the whole window higher than the monitor
+-                what = label("It answers questions and changes settings, on this computer only.", "dim-label")
+-                what.set_line_wrap(False)
+-                what.set_ellipsize(Pango.EllipsizeMode.END)
+-                line = row(button("Set up the AI", lambda: self.go("ai")), what)
+-                line.set_child_packing(what, True, True, 0, Gtk.PackType.START)
+-            self.advice.asking.pack_start(line, True, True, 0)
+-            self.advice.asking.show_all()
+-        v = self.vm(*subject[1:]) if subject[0] == "vm" else None
+-        example = ("Ask the AI, or say what to change in the new VM" if subject[0] == "draft" else
+-                   f"Ask the AI about {v['name']}, or say what to do, for example: give it more memory" if v else "Ask the AI about this computer, or say which VM you want")
+-        for w in self.ask_entries():
+-            w.set_placeholder_text(example)
+-
+-    asks_with = None                            # the size of the model that the line was made for, "" for the button to set one up
+-
+-    def ask_entries(self, box=None):
+-        """The entries in the line to ask, which is one or none."""
+-        for w in (box or self.advice.asking).get_children():
+-            if isinstance(w, Gtk.Entry):
+-                yield w
+-            elif isinstance(w, Gtk.Box):
+-                yield from self.ask_entries(w)
+-
+-    def ai_asked(self, about, question):
+-        """Note a question. about: the name of the VM that it is about, or ''."""
+-        self.asked_ai = ((about, question, None), *self.asked_ai)[:KEPT]
+-        self.advice.show_answers(self.asked_ai)
+-
+-    def ai_said(self, question, answer):
+-        """The answer to a question that was noted. It also counts when the cursor has moved on: it says which VM it is about."""
+-        self.asked_ai = tuple((a, q, answer) if q == question and old is None else (a, q, old) for a, q, old in self.asked_ai)
+-        self.advice.show_answers(self.asked_ai)
+-
+-    def wide_ask_box(self, example, done):
+-        """The line to talk to the AI, as wide as the room that there is."""
+-        box = self.ask_box(example, done)
+-        # The entry asks for 60 letters, which is right on a page of its own. Here that would make the panel wider than a small picture,
+-        # so it asks for little and gets all the room that is left.
+-        for line in [box, *box.get_children()]:
+-            for entry in (w for w in (line.get_children() if isinstance(line, Gtk.Box) else ()) if isinstance(w, Gtk.Entry)):
+-                entry.set_width_chars(12)
+-                line.set_child_packing(entry, True, True, 0, Gtk.PackType.START)
+-        return box
++    def on_ask(self):
++        """Whether the page of the AI is open."""
++        return (self.current or "").split("|")[0] == "ask"
++
++    def page_ask(self, _which=None):
++        """The page of the AI, see AiRoom. It places itself, as displays do, because it is kept while other pages are open. _which: the new VM that it
++        was opened from, if any, see advice_subject()."""
++        self.ai_room.open()
++        self.stack.set_visible_child(self.ai_room)
++        self.ai_room.entry.grab_focus()
++
++    def talk_about(self, subject):
++        """The talk with the AI about a VM, a new VM or this computer: [(question, answer or None while it thinks)], the oldest first."""
++        return self.talks.get(tuple(subject or ("computer",)), ())
++
++    def ai_asked(self, subject, question):
++        """Note a question in the talk that it belongs to."""
++        self.talks[tuple(subject)] = (*self.talk_about(subject), (question, None))[-KEPT:]
++        self.ai_room.show_talk()
++
++    def ai_said(self, answer):
++        """Put the answer to the question that waits for one. There is never more than one, see AiRoom.ask(). It stays in the talk where it was asked,
++        also when the cursor has gone to another VM by now, and a line at the bottom of the window then says so."""
++        for subject, talk in self.talks.items():
++            if any(a is None for _q, a in talk):
++                self.talks[subject] = tuple((q, answer if a is None else a) for q, a in talk)
++                v = self.vm(*subject[1:]) if subject[0] == "vm" else None
++                if self.on_ask() and subject != self.advised:
++                    self.say(f"The AI has answered about {v['name'] if v else 'the new VM' if subject[0] == 'draft' else 'this computer'}.")
++        self.ai_room.show_talk()
+ 
+     def ask_here(self, text, done, failed):
+         """Ask about what is on the page. Only for a new VM, or when one is asked for, the AI may choose settings."""
+         subject = self.advised
+-        if subject[0] != "draft":               # a new VM has its own talk with the AI
+-            v = self.vm(*subject[1:]) if subject[0] == "vm" else None
+-            self.ai_asked(v["name"] if v else "", text)
+-            inner_done, inner_failed = done, failed
+-
+-            def done():
+-                self.ai_said(text, self.last_said or "See the page that opened.")
+-                inner_done()
+-
+-            def failed(e):
+-                self.ai_said(text, "No answer came.")
+-                inner_failed(e)
++        self.ai_asked(subject, text)
++        inner_done, inner_failed = done, failed
++
++        def done():
++            self.ai_said(self.last_said or "See the page that opened.")
++            inner_done()
++
++        def failed(e):
++            self.ai_said("No answer came.")
++            inner_failed(e)
+         self.last_said = ""
+         wants = re.search(r"\b(create|make|build|install|set ?up|want|need)\b.*\b(vm|virtual machine|windows|ubuntu|debian|fedora|mint|arch|linux|mac ?os)\b", text, re.I)
+         why = re.search(r"\b(warnings?|advice|suggestions?|explain|this mean|do first)\b", text, re.I)
+@@ -525,7 +484,8 @@ class AdvicePages:
+             if self.advised != subject and job not in jobs.JOBS and answer:
+                 self.last_said = answer         # it is kept, with the name of its VM
+             elif self.advised != subject:
+-                self.say("The AI's answer was not used, because you went to another page.")
++                self.last_said = "Not done, because you chose another VM or page meanwhile. Ask again to do it."
++                self.say(self.last_said)
+             elif job not in jobs.JOBS:
+                 self.say_here(subject, answer or "I can't do that. I can open the right page for this VM, and change its memory or processors, for example: give it more memory.")
+             elif self.vm(*at):
+@@ -553,6 +513,7 @@ class AdvicePages:
+         self.go(node)
+         if self.advised != ("vm", *at):         # the page before had changes that the person wants to keep
+             return
++        self.advice.say(words)                  # the answer is on the AI's page, which is not open now, so it is said here, too
+         if change:
+             def saved(_result):
+                 self.go(self.current)
+@@ -562,7 +523,7 @@ class AdvicePages:
+     last_said = ""                              # the AI's last answer, for ai_said()
+ 
+     def say_here(self, subject, text):
+-        """An answer has come. For a new VM it is shown with that one, and otherwise ask_here() puts it below the question."""
++        """An answer has come. ask_here() puts it below the question. For a new VM it is also shown with that one."""
+         self.last_said = text
+         if subject[0] == "draft" and subject[1] in self.drafts:
+             self.drafts[subject[1]].say(text)
+diff --git a/virtmenu/ai_pages.py b/virtmenu/ai_pages.py
+index 96a94d7..c4a32bd 100644
+--- a/virtmenu/ai_pages.py
++++ b/virtmenu/ai_pages.py
+@@ -3,7 +3,6 @@ import json
+ import os
+ import re
+ import shutil
+-import time
+ import xml.etree.ElementTree as ET
+ 
+ from gi.repository import GLib, Gtk
+@@ -85,51 +84,6 @@ class AiPages:
+         have = ai.have() if ai.engine() else []
+         return "" if not have else self.cfg["ai_model"] if self.cfg["ai_model"] in have else have[0]
+ 
+-    def ask_box(self, example, done):
+-        """A line to talk to the assistant. done() is called after an answer that did not change the new VM."""
+-        entry = Gtk.Entry(placeholder_text=example, width_chars=60)
+-        status, spin = label("", "dim-label"), Gtk.Spinner()
+-
+-        def ask(*_):
+-            text = entry.get_text().strip()
+-            if not text or not send.get_sensitive():
+-                return
+-            send.set_sensitive(False)
+-            entry.set_sensitive(False)
+-            spin.start()
+-            began = time.monotonic()
+-
+-            def tick():
+-                if not status.get_parent() or send.get_sensitive():
+-                    return False
+-                status.set_text(f"Thinking… {int(time.monotonic() - began)} s. The first answer takes the longest, often a minute.")
+-                return True
+-            tick()
+-            GLib.timeout_add(1000, tick)
+-
+-            def over():
+-                ready()
+-                entry.set_text("")
+-                done()
+-            self.ask_here(text, over, failed)
+-
+-        def ready():
+-            if send.get_parent():
+-                send.set_sensitive(True)
+-                entry.set_sensitive(True)
+-                spin.stop()
+-                status.set_text("")
+-
+-        def failed(e):
+-            ready()
+-            self.message("The AI did not answer.", str(e))
+-        send = button("Ask", ask)
+-        entry.connect("activate", ask)
+-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+-        box.pack_start(row(entry, send, spin), False, False, 0)
+-        box.pack_start(status, False, False, 0)
+-        return box
+-
+     @staticmethod
+     def computer_lines():
+         """What this computer is made of, read from the computer itself: [(what, value)]."""
+@@ -157,6 +111,7 @@ class AiPages:
+ 
+     def forget(self):
+         self.talk = ()
++        self.talks.pop(("draft", "ai"), None)       # the next new VM starts with an empty page of the AI
+         self.drop_draft("ai")
+         self.go("build")
+ 
+@@ -199,13 +154,14 @@ class AiPages:
+             self.talk = (*self.talk, ("you", text, text if raw else ""), ("assistant", answer["reply"], json.dumps(answer) if raw else ""))
+             if filled:
+                 self.use_plan(filled[0], filled[1] + [f"I could not use the disc {w}." for w in lost], answer["reply"], now)
++                self.ai_room.ready()            # not done(), which would write over the notes that the new VM shows now
+             else:
+                 done()
+         self.bg(work, got, "Asking the AI", failed)
+ 
+     def use_plan(self, s, notes, reply, now=None):
+         """Show what was filled in as a new VM. now: what the person had there before. What the assistant did not change stays."""
+-        self.asked_ai = tuple((a, q, reply if old is None else old) for a, q, old in self.asked_ai)
++        self.ai_said(reply)
+         if now:
+             keep = {k: now[k] for k in ("user", "password", "again", "usb", "pool", "picture", "picture_size")}
+             if now["system"] == s["system"]:
+diff --git a/virtmenu/ai_room.py b/virtmenu/ai_room.py
+new file mode 100644
+index 0000000..faf7946
+--- /dev/null
++++ b/virtmenu/ai_room.py
+@@ -0,0 +1,142 @@
++"""The page of the AI: the whole left side for questions and answers. The button AI below the list of VMs opens it."""
++import time
++
++from gi.repository import GLib, Gtk, Pango
++
++from .ui import button, clear, label, row
++
++# What the page offers while nothing was asked yet. A click only writes the words into the line, so that they can be changed before they are sent.
++EXAMPLES = {"vm": ("Is this VM set up well?", "Give it more memory", "The monitor stays dark"),
++            "draft": ("Give it more memory", "Make the disk larger"),
++            "computer": ("Which BIOS settings does passthrough need?", "Create a VM with Windows 11")}
++
++
++class AiRoom(Gtk.Box):
++    """The talk with the AI about the VM that has the cursor in the list, the oldest question on top, and the line to ask at the bottom. Each VM has a
++    talk of its own, and so have this computer and a new VM, so a click on another VM changes the page.
++
++    There is one for as long as the program runs, and it is put aside while another page is open. So what is being typed and an answer that is still
++    on its way are not lost when the person looks something up on another page."""
++
++    def __init__(self, app):
++        """Build the page. The talk scrolls, so that no answer can make the window larger, and the line below it always stays in sight."""
++        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=16, margin_start=28, margin_end=28)
++        self.app, self.shown = app, None
++        head = Gtk.Box(spacing=8)
++        self.about = label("")
++        self.about.set_line_wrap(False)
++        self.about.set_ellipsize(Pango.EllipsizeMode.END)       # a long name must not set how narrow the page can get
++        self.about.set_yalign(.8)
++        head.pack_start(label("AI", "page-title"), False, False, 0)
++        head.pack_start(self.about, True, True, 0)
++        self.wipe = button("Clear", self.clear_talk, tip="Remove the questions and answers about this one")
++        self.wipe.set_no_show_all(True)
++        for w in (button("AI model…", lambda: app.go("ai"), tip="Which model answers, and how to get or remove one"), self.wipe):
++            w.set_valign(Gtk.Align.CENTER)
++            head.pack_end(w, False, False, 0)
++        self.pack_start(head, False, False, 0)
++        self.lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_end=12)
++        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
++        self.scroll.add(self.lines)
++        self.pack_start(self.scroll, True, True, 0)
++        self.status, self.spin = label("", "dim-label"), Gtk.Spinner()
++        self.status.set_line_wrap(False)
++        self.status.set_ellipsize(Pango.EllipsizeMode.END)
++        self.entry = Gtk.Entry(width_chars=12)                  # it asks for little and gets all the room that there is
++        self.entry.connect("activate", self.ask)
++        self.send = button("Ask", self.ask)
++        self.line = row(self.entry, self.send, self.spin)
++        self.line.set_child_packing(self.entry, True, True, 0, Gtk.PackType.START)
++        self.setup = button("Set up the AI", lambda: app.go("ai"), "suggested-action")
++        self.setup.set_halign(Gtk.Align.START)
++        for w in (self.status, self.line, self.setup):
++            self.pack_start(w, False, False, 0)
++        self.show_all()
++
++    def open(self):
++        """The page comes up: the newest answer is in sight, and the person can type at once."""
++        self.shown = None
++        self.follow()
++
++    def follow(self):
++        """Bring the line in step with what the questions are about now, and with whether there is a model that can answer."""
++        subject, ready = self.app.advised or ("computer",), bool(self.app.model())
++        v = self.app.vm(*subject[1:]) if subject[0] == "vm" else None
++        kind = self.kind = "vm" if v else subject[0] if subject[0] == "draft" else "computer"
++        self.about.set_text("about " + (v["name"] if v else "the new VM" if kind == "draft" else "this computer"))
++        self.entry.set_placeholder_text(f"Ask about {v['name']}, or say what to do" if v else "Ask, or say what to change in the new VM" if kind == "draft" else
++                                        "Ask about this computer, or say which VM you want")
++        self.line.set_visible(ready)
++        self.setup.set_visible(not ready)
++        if self.shown != (subject, ready):                      # not each time, or a text that is being copied would vanish
++            self.shown = subject, ready
++            self.show_talk()
++
++    kind = "computer"
++
++    def show_talk(self):
++        """Show the talk about the VM that has the cursor. The newest is at the bottom, next to the line, as in any other chat."""
++        clear(self.lines)
++        talk = self.app.talk_about(self.app.advised)
++        self.wipe.set_visible(bool(talk))
++        for question, answer in talk:
++            q, a = label(question), label(answer if answer is not None else "…")
++            q.set_markup(f"<b>{GLib.markup_escape_text(question)}</b>")
++            a.set_margin_bottom(12)
++            for w in (q, a):
++                w.set_selectable(True)
++                self.lines.pack_start(w, False, False, 0)
++        if not talk:
++            self.lines.pack_start(label("It answers questions, opens the right page and changes settings. Nothing is saved before you approve it. It runs on this computer "
++                                        "only and sends nothing to the internet.", "dim-label"), False, False, 0)
++            for text in EXAMPLES[self.kind] if self.app.model() else ():
++                b = button(text, lambda t=text: self.write(t))
++                b.set_halign(Gtk.Align.START)
++                self.lines.pack_start(b, False, False, 0)
++        self.lines.show_all()
++        # The new lines have their height only after the next layout, so going to the end has to wait for it.
++        GLib.timeout_add(60, lambda: self.scroll.get_vadjustment().set_value(self.scroll.get_vadjustment().get_upper()) and False)
++
++    def write(self, text):
++        """Put words into the line, ready to be changed or sent."""
++        self.entry.set_text(text)
++        self.entry.grab_focus()
++        self.entry.set_position(-1)
++
++    def clear_talk(self):
++        """Forget the talk about this VM. A question that the AI still works on stays, because its answer is on its way."""
++        subject = tuple(self.app.advised or ("computer",))
++        self.app.talks[subject] = tuple(x for x in self.app.talk_about(subject) if x[1] is None)
++        self.show_talk()
++
++    def ask(self, *_):
++        """Send what is in the line. One question at a time: the model runs on the processor, and two would only make both slower."""
++        text = self.entry.get_text().strip()
++        if not text or not self.send.get_sensitive():
++            return
++        self.send.set_sensitive(False)
++        self.spin.start()
++        self.entry.set_text("")                                 # the question is in the talk now, and the next one can be typed meanwhile
++        began = time.monotonic()
++
++        def tick():
++            if self.send.get_sensitive():
++                return False
++            self.status.set_text(f"Thinking… {int(time.monotonic() - began)} s. The first answer takes the longest, often a minute.")
++            return True
++        tick()
++        GLib.timeout_add(1000, tick)
++        self.app.ask_here(text, self.ready, lambda e: self.failed(text, e))
++
++    def ready(self):
++        """The answer has come, or the page that it leads to is open."""
++        self.send.set_sensitive(True)
++        self.spin.stop()
++        self.status.set_text("")
++
++    def failed(self, text, e):
++        """No answer. The question goes back into the line, unless another one is there, so that it need not be typed again."""
++        self.ready()
++        if not self.entry.get_text():
++            self.entry.set_text(text)
++        self.app.message("The AI did not answer.", str(e))
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 7aec85d..5f30fc6 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -15,6 +15,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+ 
+ from . import __version__, copying, core, debug, full_screen, gpu, patient, room, share, typist, usb, watch  # noqa: E402
+ from .advice import AdvicePages, AdvicePanel  # noqa: E402
++from .ai_room import AiRoom  # noqa: E402
+ from .ai_pages import AiPages  # noqa: E402
+ from .bootlog_pages import BootPages  # noqa: E402
+ from .build_pages import BuildPages  # noqa: E402
+@@ -110,6 +111,7 @@ class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, Host
+         self.page_nodes = {}    # the same for the menu inside the left window, see Menu.make_page_menu()
+         self.panes = {}         # node id -> live display
+         self.desks = {}         # connection and VM -> its switchable display area
++        self.talks = {}         # what a talk with the AI is about -> its questions and answers, see AdvicePages.talk_about()
+         self.drafts = {}        # "ai" or a connection -> the new VM that is put together there
+         self.current, self.timers, self.polling, self.shape, self.page_shape, self.jobs = None, [], set(), None, None, 0
+         self.start_trail()
+@@ -185,10 +187,12 @@ class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, Host
+         self.page_slot = Gtk.Box()
+         self.stack.add_named(self.make_work(), "page")
+         self.advice = AdvicePanel(self)
++        self.ai_room = AiRoom(self)
++        self.stack.add_named(self.ai_room, "ask")
+         self.notes = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)      # what is to be said about each VM's display, see VmDesk
+         self.main = PageBox(self.stack, (self.notes,), self.picture_height)
+-        self.frame = WindowFrame(self.make_layers(self.main), lambda: not self.cards and self.stack.get_visible_child_name() != "page")
+-        # The left window has the frame. The AI and the advice are below it, outside of the frame, at the same place on every page.
++        self.frame = WindowFrame(self.make_layers(self.main), lambda: not self.cards and not (self.stack.get_visible_child_name() or "").startswith(("page", "ask", "draft ")))
++        # The left window has the frame. The advice is below it, outside of the frame, at the same place on every page.
+         self.left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+         self.left.pack_start(self.frame, True, True, 0)
+         self.left.pack_start(self.advice, False, False, 0)
+diff --git a/virtmenu/build_pages.py b/virtmenu/build_pages.py
+index 4f3eed0..50a10bc 100644
+--- a/virtmenu/build_pages.py
++++ b/virtmenu/build_pages.py
+@@ -453,6 +453,7 @@ class BuildPages:
+         builder.save(spec)
+         self.forget_kept(spec["uuid"])
+         self.talk = ()
++        self.talks.pop(("draft", "ai"), None)       # the next new VM starts with an empty page of the AI
+         self.drop_draft("ai")
+         self.run_build(spec)
+ 
+diff --git a/virtmenu/draft.py b/virtmenu/draft.py
+index 8f5fbaf..c7f4bbf 100644
+--- a/virtmenu/draft.py
++++ b/virtmenu/draft.py
+@@ -5,7 +5,7 @@ from gi.repository import GLib, Gtk, Pango
+ 
+ from . import drivers
+ from .advice import tip
+-from .ui import Facts, button, label, row
++from .ui import Facts, button, label, narrow, roomy, row
+ 
+ NEEDS = "dialog-warning-symbolic"
+ OVERVIEW = "finish"                             # the part with everything, and with the whole XML
+@@ -60,7 +60,7 @@ class Draft(Gtk.Box):
+         self.about = label(intro)
+         if intro:
+             self.head.pack_start(self.about, False, False, 0)
+-        self.pack_start(self.head, False, False, 0)
++        self.pack_start(narrow(self.head), False, False, 0)
+         self.stack = Gtk.Stack(vhomogeneous=False, hhomogeneous=False)
+         self.pack_start(self.stack, True, True, 0)
+         self.pack_start(Gtk.Separator(), False, False, 0)
+@@ -74,7 +74,7 @@ class Draft(Gtk.Box):
+         self.bar.set_margin_start(28)
+         self.bar.set_margin_top(8)
+         self.bar.set_margin_bottom(10)
+-        self.pack_start(self.bar, False, False, 0)
++        self.pack_start(narrow(self.bar), False, False, 0)
+ 
+     def finish(self, text, action, hint=""):
+         """The button that makes the VM. It is there on every part, and what is still missing stands next to it."""
+@@ -197,14 +197,15 @@ class DraftPages:
+         self.drop_draft(d.which)
+         self.drafts[d.which] = d
+         self.fill_kept(d)
+-        d.show_all()
+-        self.stack.add(d)
++        d.place = roomy(d)
++        d.place.show_all()
++        self.stack.add_named(d.place, f"draft {d.which}")
+         d.appear()
+ 
+     def drop_draft(self, which):
+         d = self.drafts.pop(which, None)
+         if d is not None:
+-            d.destroy()
++            d.place.destroy()
+             self.rebuild_tree()
+ 
+     def page_part(self, which, key):
+@@ -215,6 +216,6 @@ class DraftPages:
+             return
+         d.open(key)
+         self.current = f"part|{which}|{d.now}"
+-        self.stack.set_visible_child(d)
++        self.stack.set_visible_child(d.place)
+         d.refresh(True)
+         self._mark_quietly()
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 60ee976..952632e 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -10,7 +10,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango
+ from . import core, gpu
+ from .details import COMPUTERS, KINDS, kind_of
+ from .look import AROUND, LEAST_CHARS, PAGE, lists_width
+-from .ui import ABOVE, SIDE, Facts, Page, Sunken, WindowFrame, by_mouse, button, label, vm_look, watch_cursor
++from .ui import ABOVE, SIDE, Facts, Page, Sunken, WindowFrame, by_mouse, button, label, roomy, vm_look, watch_cursor
+ 
+ AREAS = [("run", "All VMs", "Every virtual machine, new ones, remote desktops and MeshCentral computers"),
+          ("vm", "This VM", "The display and the details of one virtual machine"),
+@@ -21,7 +21,8 @@ AREAS = [("run", "All VMs", "Every virtual machine, new ones, remote desktops an
+ TOOLS = [("create", "Create", "Create a virtual machine"),
+          ("others", "Input", "Mouse and keyboard for all"),
+          ("remotes", "RemoteDesktop", "Remote desktops: the connections that you have saved"),
+-         ("newremote", "RDP/VNC/SPICE", "Connect to RDP, VNC or SPICE")]
++         ("newremote", "RDP/VNC/SPICE", "Connect to RDP, VNC or SPICE"),
++         ("ask", "AI", "Ask the AI, or tell it what to do. It gets the whole left side")]
+ # Which of them is lit on pages that have another id than the button: the pages of the grid, and a saved remote desktop.
+ TOOL_PAGES = {"square": "others", "edit": "others", "options": "others", "hotkey": "others", "remote": "remotes"}
+ STATE_ICONS = {"running": "media-playback-start-symbolic", "paused": "media-playback-pause-symbolic"}
+@@ -257,7 +258,8 @@ class Menu:
+             b.join_group(first)
+             first = first or b
+             b.connect("clicked", lambda _b, a=area: self.open_area(a))
+-        for b in (*self.tools.values(), *self.tabs.values()):
++        # AI is the last one, so that the eight others keep the places that the person knows.
++        for b in (*(b for k, b in self.tools.items() if k != "ask"), *self.tabs.values(), self.tools["ask"]):
+             b.get_style_context().add_class("menu-tool")
+             place = Gtk.FlowBoxChild(can_focus=False)   # the Tab key goes to the button itself, not to the place around it, too
+             place.add(b)
+@@ -319,7 +321,10 @@ class Menu:
+         and with several a small menu asks, because the button stands for all of them."""
+         if self._quiet:                                 # show_tools() lights a button, which GTK reports as a click
+             return
+-        if key != "create":
++        if key == "ask":                                # from a new VM, the AI is about that one
++            subject = self.advice_subject()
++            self.go(f"ask|{subject[1]}" if subject[0] == "draft" else "ask")
++        elif key != "create":
+             self.go(key)
+         elif len(self.hosts) < 2:
+             self.go(f"create|{next(iter(self.hosts))}" if self.hosts else "connections")
+@@ -675,15 +680,15 @@ class Menu:
+         return self.page_menu
+ 
+     def make_work(self):
+-        """What the left window has besides displays: the page with its menu, and under them the information and the AI, see OverviewPages.fill_under()."""
++        """What the left window has besides displays: the page with its menu, and under them the information, see OverviewPages.fill_under()."""
+         beside, work = Gtk.Box(), Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+         beside.pack_start(self.make_page_menu(), False, False, 0)
+         beside.pack_start(self.page_slot, True, True, 0)
+         work.pack_start(beside, True, True, 0)
+         work.pack_start(self.make_under(), False, False, 0)
+-        # Never more than half of the height, or a long answer of the AI would leave no page. It scrolls.
++        # Never more than half of the height, or it would leave no page. It scrolls.
+         work.connect("size-allocate", lambda _w, a: GLib.idle_add(lambda: self.under.set_max_content_height(max(a.height // 2, 60)) and False) and None)
+-        return work
++        return roomy(work)
+ 
+     def rebuild_parts(self):
+         """Fill the second column. It has everything of the VM that has the cursor in the list of all VMs, see beside_rows(), whatever page is open. For
+diff --git a/virtmenu/trail.py b/virtmenu/trail.py
+index 3a566cb..0b1eb0b 100644
+--- a/virtmenu/trail.py
++++ b/virtmenu/trail.py
+@@ -51,6 +51,8 @@ class Trail:
+         kind, *args = node.split("|")
+         if kind == "vms":
+             return "All VMs"
++        if kind == "ask":
++            return "AI"
+         v = self.vm(*args[:2]) if kind in VM_NODES else None
+         if kind == "facts":
+             text = "Details"
+@@ -73,7 +75,7 @@ class Trail:
+         kind, *args = place.node.split("|")
+         if kind in VM_NODES:
+             return bool(self.vm(*args[:2]))
+-        if kind == "part":
++        if kind == "part" or kind == "ask" and args:
+             return args[0] in self.drafts
+         if kind == "building":
+             return args[0] in self.builds or any(s["uuid"] == args[0] for s in builder.unfinished())
+diff --git a/virtmenu/ui.py b/virtmenu/ui.py
+index 1df402b..4056a5d 100644
+--- a/virtmenu/ui.py
++++ b/virtmenu/ui.py
+@@ -47,6 +47,21 @@ def row(*widgets, spacing=8):
+     return b
+ 
+ 
++def narrow(w):
++    """Let a row of buttons get narrower than it is. It then scrolls sideways, instead of making the whole window wider for everyone."""
++    out = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_width=True)
++    out.add(w)
++    return out
++
++
++def roomy(w):
++    """Keep a whole page inside the room that the left window has for it. A page that needs more scrolls, in both directions if it has to. Without
++    this, one page with a wide row would make the program's window larger, on a small monitor even larger than that."""
++    out = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
++    out.add(w)
++    return out
++
++
+ def clear(box):
+     for c in box.get_children():
+         c.destroy()
+@@ -600,7 +615,7 @@ class XmlEditor(Gtk.Box):
+         self.body.pack_start(sw, True, True, 0)
+         self._find_bar()
+         tools = self._tools()
+-        self.body.pack_start(tools, False, False, 0)
++        self.body.pack_start(narrow(tools), False, False, 0)
+         if save:
+             self.problem = label("", "bad", no_show_all=True)
+             self.body.pack_start(self.problem, False, False, 0)
+@@ -755,6 +770,8 @@ class XmlEditor(Gtk.Box):
+         self.finder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, no_show_all=True)
+         for r in rows:
+             r.show_all()
++            r = narrow(r)
++            r.show()
+             self.finder.pack_start(r, False, False, 0)
+         self.body.pack_start(self.finder, False, False, 0)
+ 
+diff --git a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+index 171e6cb..3441522 100644
+--- a/virtmenu/vm_pages.py
++++ b/virtmenu/vm_pages.py
+@@ -306,6 +306,7 @@ class VmPages:
+     def new_vm(self, uri, system, name):
+         """Put a VM together from what is usual for the system, and show all of it."""
+         self.talk = ()
++        self.talks.pop(("draft", "ai"), None)       # the next new VM starts with an empty page of the AI
+         for which in ("ai", uri) if uri == gpu.URI else (uri,):
+             if which in self.drafts:
+                 self.keep_draft(self.drafts[which])

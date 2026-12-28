@@ -1,0 +1,700 @@
+diff -ruN -x .pytest_cache a/README.md b/README.md
+--- a/README.md	2026-12-26 18:08:29.000000000 +0000
++++ b/README.md	2026-12-26 18:47:40.391931619 +0000
+@@ -531,8 +531,10 @@
+ The computers of a [MeshCentral](https://meshcentral.com) server have a list of their own. The button **MeshCentral**, at the bottom right, puts it in the place of the list of VMs, and **All VMs** or **This VM** brings the VMs back. It works like
+ that list: those that are on are green, a click chooses one, and **Launch**, or Enter, opens its screen in the window, with mouse, keyboard and full screen like a VM's.
+ 
+-- **Many computers:** each device group is a line that a click unfolds, and says how many of its computers are on. Only one is open at a time. With a single group, there are no such lines. The **Search** field above
+-  the list looks for names, groups, systems and servers in all groups. Enter goes to the first one found.
++- **Servers, groups, computers:** the list starts with your servers. A double-click on one, or Enter, shows its groups, and on a group its computers. The first line leads back, and so does Backspace. The heading says where you are.
++  Looking around connects to no computer, so nobody is told. The **Search** field above looks for names, groups, systems and servers everywhere. Enter goes to the first one found.
++- **Several servers:** as many as you like, each with its own address and sign-in. Virt Menu is connected to all of them at the same time and connects by itself at every start. The settings of each have a tick for that, and the
++  buttons **Connect** and **Disconnect**. A server that you set up on this computer is connected at once, unless its account still needs a second step.
+ - **The column beside the list** has everything else: connecting to a server, the settings of each, and setting up a server.
+ 
+ - **MeshCentral > Connect to a server**: the address, your user name and your password. A code is asked for when your account has two steps. Your password is used once. The server then gives Virt Menu a sign-in
+diff -ruN -x .pytest_cache a/tests/test_menu.py b/tests/test_menu.py
+--- a/tests/test_menu.py	2026-12-26 06:09:43.000000000 +0000
++++ b/tests/test_menu.py	2026-12-26 18:40:17.558941493 +0000
+@@ -167,8 +167,8 @@
+     assert m.vm_cells("mesh|s|n", "Shop  (till)  (off)") == ("Shop  (till)", "off", "")
+     assert m.vm_cells("here", "pc  (this computer)") == ("pc  (this computer)", "running", "")       # the bracket is no state
+     assert m.vm_cells("later|d", "win11  (not built yet, Dec 23, 14:53)") == ("win11", "not built", "")     # the date would take the names' room
+-    assert m.vm_cells("meshserver|s", "mesh.example.com  (not connected)") == ("mesh.example.com", "not connected", "")
+-    assert m.vm_cells("meshgroup|s|Shop", "Shop  (50 of 75 on)") == ("Shop", "50 of 75", "")
++    assert m.vm_cells("meshin|s", "mesh.example.com  (not connected)") == ("mesh.example.com", "not connected", "")
++    assert m.vm_cells("meshin|s|Shop", "Shop  (50 of 75 on)") == ("Shop", "50 of 75", "")
+ 
+ 
+ def test_launch_starts_only_what_is_off():
+@@ -270,7 +270,7 @@
+ def test_each_list_keeps_its_cursor():
+     """MeshCentral has a list of its own. A page about a computer brings the list that it is in, and other pages leave the list as it is."""
+     m = Parts()
+-    m.retry_mesh = lambda: None
++    m.retry_mesh = m.mesh_show = lambda *_: None
+     m.search, m.cursors, m.cfg, m.last = SimpleNamespace(set_visible=lambda _on: None), {}, {"mesh": [{"id": "s", "name": "S"}]}, {}
+     m.first_page, m.show_tab, m.moving = lambda: "vms|qemu:///system", lambda: None, 0
+     m.rebuild_tree = lambda: setattr(m, "nodes", {f"vm|{AT}": 1, "vm|qemu:///system|w": 1} if m.listing == "vms" else {"mesh|s|a": 1, "mesh|s|b": 1})
+diff -ruN -x .pytest_cache a/tests/test_mesh.py b/tests/test_mesh.py
+--- a/tests/test_mesh.py	2026-12-26 07:07:14.000000000 +0000
++++ b/tests/test_mesh.py	2026-12-26 18:47:40.391931619 +0000
+@@ -9,7 +9,7 @@
+ gi = pytest.importorskip("gi")
+ gi.require_version("Gtk", "3.0")
+ 
+-from virtmenu import identify, mesh, mesh_pages, mesh_pane  # noqa: E402
++from virtmenu import identify, mesh, mesh_list, mesh_pages, mesh_pane  # noqa: E402
+ 
+ 
+ @pytest.mark.parametrize("text, url, key", [("mesh.example.com", "https://mesh.example.com/", ""), ("https://mesh.example.com:4430/sub", "https://mesh.example.com:4430/sub/", ""),
+@@ -164,7 +164,7 @@
+ 
+ def window(servers, current="vms|x"):
+     """Just enough of the main window for the rows and the stops."""
+-    w = types.SimpleNamespace(cfg={"mesh": [{"id": i, "name": i.upper(), "skip": skip} for i, _s, skip in servers]}, current=current)
++    w = types.SimpleNamespace(cfg={"mesh": [{"id": i, "name": i.upper(), "skip": skip} for i, _s, skip in servers]}, current=current, mesh_at=())
+     w.mesh_servers = {i: s for i, s, _skip in servers if s}
+     return w
+ 
+@@ -176,20 +176,32 @@
+     return [r[:3] for r in mesh_pages.MeshPages.mesh_rows(w)]
+ 
+ 
+-def test_one_group_needs_no_branch():
+-    s = server([{"_id": "a", "name": "PC", "conn": 1, "agent": {"id": 4, "caps": 31}}])
+-    assert listed(window([("s", s, [])])) == [("mesh|s|a", None, "PC  (on)")]
+-    assert listed(window([("s", None, [])])) == [("meshserver|s", None, "S  (not connected)")]
+-    assert [r[0] for r in listed(window([]))] == ["newmesh"]
++def test_the_servers_come_first_then_the_groups_then_the_computers():
++    s = server([{"_id": "a", "name": "Till", "conn": 1, "agent": {"id": 4}, "meshid": "x"}, {"_id": "b", "name": "Office", "osdesc": "Ubuntu 26.04", "meshid": "y"}], {"x": "Shop|1", "y": "Home"})
++    w = window([("s", s, []), ("t", None, [])])
++    assert listed(w) == [("meshin|s", None, "S  (1 of 2 on)"), ("meshin|t", None, "T  (not connected)")] and w.mesh_title == "Server"
++    w.mesh_at = mesh_pages.mesh_place("meshin|s")
++    assert listed(w) == [("meshin", None, "‹  Back to all servers"), ("meshin|s|Home", None, "Home  (0 of 1 on)"), ("meshin|s|Shop|1", None, "Shop|1  (1 of 1 on)")] and w.mesh_title == "S"
++    w.mesh_at = mesh_pages.mesh_place("meshin|s|Shop|1")
++    assert listed(w) == [("meshin|s", None, "‹  Back to S"), ("mesh|s|a", None, "Till  (on)")] and w.mesh_title == "Shop|1"
++    assert mesh_pages.mesh_place("meshin") == ()
+ 
+ 
+-def test_groups_are_branches_and_the_search_goes_through_all():
++def test_the_search_goes_through_all_whatever_is_open():
+     s = server([{"_id": "a", "name": "Till", "conn": 1, "agent": {"id": 4}, "meshid": "x"}, {"_id": "b", "name": "Office", "osdesc": "Ubuntu 26.04", "meshid": "y"}], {"x": "Shop", "y": "Home"})
+     w = window([("s", s, [])])
+-    assert listed(w) == [("meshgroup|s|Home", None, "Home  (0 of 1 on)"), ("mesh|s|b", "meshgroup|s|Home", "Office  (off)"),
+-                         ("meshgroup|s|Shop", None, "Shop  (1 of 1 on)"), ("mesh|s|a", "meshgroup|s|Shop", "Till  (on)")]
++    w.mesh_at = ("s", "Home")
+     assert listed(w, "SHOP ti") == [("mesh|s|a", None, "Till  (on)")] and listed(w, "ubuntu") == [("mesh|s|b", None, "Office  (off)")]
+-    assert [r[2] for r in listed(w, "shop ubuntu")] == ["Nothing found"]
++    assert [r[2] for r in listed(w, "shop ubuntu")] == ["Nothing found"] and [r[0] for r in listed(window([]))] == ["newmesh"]
++
++
++def test_what_is_gone_leads_back_to_what_is_there():
++    s = server([{"_id": "a", "name": "PC", "conn": 1, "agent": {"id": 4}}], {"g": ""})
++    settings = [{"id": "s", "name": "S"}]
++    assert mesh_list.look(settings, {"s": s}, ("s", "Gone"))[0] == ("s",) and mesh_list.look(settings, {"s": s}, ("x", ""))[0] == ()
++    assert mesh_list.look(settings, {"s": s}, ("s", ""))[:2] == (("s", ""), mesh_list.NO_GROUP)      # a computer without a group is not lost
++    assert mesh_list.place_of({"s": s}, "s", "a") == ("s", "") and mesh_list.place_of({"s": s}, "s", "z") == () == mesh_list.place_of({}, "s", "a")
++    assert [r.kind for r in mesh_list.look(settings, {}, ("s",))[2]] == ["up", "note"]                  # says why there is nothing
+ 
+ 
+ def test_the_way_through_the_screens_stops_at_what_is_on_and_ticked():
+@@ -330,3 +342,29 @@
+     monkeypatch.setattr(mesh.socket, "gethostname", lambda: "Desk.example")
+     assert mesh.Computer({"_id": "1", "name": "My own name for it", "rname": "DESK"}).here
+     assert not mesh.Computer({"_id": "1", "name": "desk", "rname": "other"}).here and not mesh.Computer({"_id": "1"}).here
++
++
++def test_several_servers_connect_by_themselves_and_each_can_be_turned_off(monkeypatch):
++    """All at the same time. One that the person has disconnected stays so when they look at the list, and one whose keyring was locked is tried again."""
++    did = []
++    w = mesh_pages.MeshPages()
++    w.cfg, w.panes = {"mesh": [{"id": "a", "name": "A"}, {"id": "b", "name": "B", "auto": False}, {"id": "c", "name": "C"}]}, {}     # those from before 1.50 have no "auto"
++    w.connect_mesh, w.go, w.mesh_news = lambda s: did.append(s["id"]), lambda _n: None, lambda _s: None
++    w.start_mesh()
++    assert did == ["a", "c"] and w.mesh_off == {"b"}
++    w.mesh_servers = {"a": types.SimpleNamespace(connected=True, close=lambda: did.append("closed"))}
++    did.clear()
++    w.retry_mesh()
++    assert did == ["c"]
++    w.mesh_switch(w.cfg["mesh"][0], False)
++    w.mesh_switch(w.cfg["mesh"][1], True)
++    assert did == ["c", "closed", "b"] and w.mesh_off == {"a"} and not w.mesh_servers
++
++
++def test_two_servers_on_one_host_have_different_names():
++    w = mesh_pages.MeshPages()
++    w.cfg, w.mesh_secrets, w.mesh_off = {"mesh": []}, {}, set()
++    w.save = w.connect_mesh = w.go = w.bg = lambda *_a, **_k: None
++    for url in ("https://home/", "https://home:4440/"):
++        w.mesh_signed_in(None, url, "", "", "u", "p", True)
++    assert [s["name"] for s in w.cfg["mesh"]] == ["home", "home:4440"] and w.mesh_at == (w.cfg["mesh"][1]["id"],)
+diff -ruN -x .pytest_cache a/virtmenu/app.py b/virtmenu/app.py
+--- a/virtmenu/app.py	2026-12-26 18:08:29.000000000 +0000
++++ b/virtmenu/app.py	2026-12-26 18:38:56.539714424 +0000
+@@ -193,6 +193,7 @@
+         self.tree.connect("button-press-event", self.tree_clicked)
+         self.tree.connect("popup-menu", self.tree_menu_key)
+         self.tree.connect("row-activated", self._activated)
++        self.tree.connect("key-press-event", lambda _t, ev: ev.keyval == Gdk.KEY_BackSpace and self.mesh_up())
+         self.tree.connect("row-expanded", self.fold, True)
+         self.tree.connect("row-collapsed", self.fold, False)
+         self.side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+diff -ruN -x .pytest_cache a/virtmenu/details.py b/virtmenu/details.py
+--- a/virtmenu/details.py	2026-12-26 05:46:52.000000000 +0000
++++ b/virtmenu/details.py	2026-12-26 18:38:56.539477011 +0000
+@@ -471,13 +471,6 @@
+ 
+     def tree_clicked(self, tree, ev):
+         """A click in the menu. The right button opens the VM's own menu, and the row lights up so that it is clear which VM is meant."""
+-        if ev.button == 1 and ev.type.value_nick == "button-press":
+-            at = tree.get_path_at_pos(int(ev.x), int(ev.y))
+-            # A closed group of MeshCentral computers that has the cursor already. GTK reports no change then, so _selected() does not see the click.
+-            # The little arrow before the name does its own work.
+-            if at and self.store[at[0]][0] == self.pointed and self.pointed.startswith("meshgroup|") and ev.x >= tree.get_cell_area(at[0], tree.names).x:
+-                GLib.idle_add(self.unfold, self.pointed)
+-            return False
+         if ev.button != 3 or ev.type.value_nick != "button-press":
+             return False
+         at = tree.get_path_at_pos(int(ev.x), int(ev.y))
+diff -ruN -x .pytest_cache a/virtmenu/menu.py b/virtmenu/menu.py
+--- a/virtmenu/menu.py	2026-12-26 18:08:29.000000000 +0000
++++ b/virtmenu/menu.py	2026-12-26 18:41:36.357989371 +0000
+@@ -245,7 +245,8 @@
+     came = None                                 # the page that opened last, see came_to()
+     _quiet = _building = False
+     dragging = None                             # where the border was when the person took hold of it, None while nobody holds it
+-    _opened_at = _closed_at = 0                 # when a branch was unfolded and folded last
++    _opened_at = 0                              # when a branch was unfolded last
++    mesh_at, mesh_title = (), "Server"          # where the list of MeshCentral is, see mesh_list.py, and the heading of that place
+ 
+     def make_buttons(self):
+         """All buttons below the list: what one can do with VMs and other computers, see TOOLS, and at the very bottom the four screens, see AREAS.
+@@ -535,6 +536,8 @@
+         vm, kind = self.vm_of(node), node.split("|")[0]
+         # The list goes along with the page: a VM, this computer and what is not built yet are among the VMs. All other pages leave it as it is.
+         self.show_list("mesh" if kind in MESH_PAGES else "vms" if vm or kind in COMPUTERS else self.listing)
++        if kind == "mesh" and node != self.came:
++            self.mesh_show(*node.split("|", 2)[1:])
+         if kind == "mesh" and self.seeking and node not in self.nodes:
+             self.seek_no_more()
+         if node != self.came:                   # the same page again, because something on it changed, must not take the cursor away
+@@ -790,8 +793,6 @@
+                         tree.collapse_row(at)
+                 row = store.iter_next(row)
+             self._quiet = before
+-        else:
+-            self._closed_at = time.monotonic()
+         self.cfg["menu_open"] = [n for n in now if n not in names] + ([self.branch_name(store[it][0])] if opened else [])
+ 
+     def make_lists(self):
+@@ -979,9 +980,9 @@
+         self.rebuild_parts()
+         vms = self.listing == "vms"
+         listed = [(i, p, (i, text, icon, *self.vm_cells(i, text))) for i, p, text, icon in (self.rows_run() if vms else self.mesh_rows())]
+-        # The little arrows need room in front of every row. The list of VMs has branches only when there are several computers, and that of MeshCentral
+-        # when there are several groups.
+-        self.tree.set_show_expanders(len(self.hosts) > 1 if vms else any(p for _i, p, _values in listed))
++        # The little arrows need room in front of every row. The list of VMs has branches only when there are several computers, and that of MeshCentral never.
++        self.tree.set_show_expanders(vms and len(self.hosts) > 1)
++        self.tree.names.set_title("Name" if vms else self.mesh_title)
+         self.tree.as_vms(True, vms)             # only VMs can start with the computer
+         self.shape, self.nodes = self.fill_menu(self.tree, self.shape, self.nodes, listed)
+         # The page about networks has a list of its own. A menu beside it is only needed to choose between several computers.
+@@ -1024,8 +1025,8 @@
+             return v["name"], core.shown(v["state"]), "1" if v.get("boot") else "0"
+         if kind == "here":                      # its bracket says which computer it is and not how it is
+             return text, core.shown("running"), ""
+-        name, state = split_state(text) if kind in ("mesh", "later", "meshgroup", "meshserver") else (text, "")
+-        if kind == "meshgroup":                 # "50 of 75 on". The heading State says it well enough, and the names get the room
++        name, state = split_state(text) if kind in ("mesh", "later", "meshin") else (text, "")
++        if kind == "meshin":                    # "50 of 75 on". The heading State says it well enough, and the names get the room
+             state = state.removesuffix(" on")
+         # One that is not built yet also says since when. That is far longer than any other state, and would take the names' room from the whole list,
+         # so the column has just two words for it. The tip of the line has all of it.
+@@ -1075,9 +1076,8 @@
+         if ref is None:
+             tree.get_selection().unselect_all()
+             return
+-        if not tree.get_model()[ref.get_path()][0].startswith("meshgroup|"):     # the arrow keys pass these without unfolding hundreds of computers
+-            tree.expand_to_path(ref.get_path())
+-            tree.expand_row(ref.get_path(), False)
++        tree.expand_to_path(ref.get_path())
++        tree.expand_row(ref.get_path(), False)
+         tree.get_selection().select_path(ref.get_path())
+         if tree.get_cursor()[0] != ref.get_path():      # the arrow keys go on from the highlighted row, also after the list was filled anew
+             tree.set_cursor(ref.get_path(), None, False)
+@@ -1092,10 +1092,10 @@
+         if node.split("|")[0] in COMPUTERS:
+             self.point(node)
+             return
+-        if node.startswith("meshgroup|"):       # a click unfolds it. With the arrow keys, Enter does
++        if node.split("|")[0] == "meshin":          # a server or a group of MeshCentral. A click chooses it, and a second one or Enter goes in, see _activated()
+             self.point(node)
+             if by_mouse():
+-                GLib.idle_add(self.unfold, node)
++                self.say("Double-click it, or press Enter, to open it")
+             return
+         self.pointed, self.live = node, self.live and self.listing == "mesh"    # All VMs: no computer has the cursor, so there is no screen to show either
+         self.rebuild_parts()
+@@ -1103,13 +1103,6 @@
+         if node != self.current:
+             GLib.idle_add(lambda: self.go(node) and False)          # not while the list handles the click
+ 
+-    def unfold(self, node):
+-        """Open the branch of a group that was clicked. Not when it was closed just now: closing a branch takes the cursor from inside it to its first row,
+-        which looks like a click there."""
+-        if node in self.nodes and time.monotonic() - self._closed_at > 0.3:
+-            self.tree.expand_row(self.nodes[node].get_path(), False)
+-        return False
+-
+     def _page_selected(self, sel):
+         """A row was selected in the menu inside the left window. It opens its page, also with the arrow keys."""
+         model, it = sel.get_selected()
+@@ -1124,10 +1117,12 @@
+ 
+     def _activated(self, tree, path, _col):
+         """A double click on a VM edits its title, and Enter opens its screen. Both open the page of any other computer. On a branch, both fold and
+-        unfold it."""
++        unfold it. A server or a group of MeshCentral opens in place of the list."""
+         node = tree.get_model()[path][0]
+         if node.startswith("vm|") and by_mouse():
+             self.edit_in_menu(node)
++        elif node.split("|")[0] == "meshin":
++            GLib.idle_add(self.mesh_enter, node)
+         elif tree is self.tree and node.split("|")[0] in COMPUTERS:
+             GLib.idle_add(lambda: self.go(node) and False)
+         elif tree.row_expanded(path):
+diff -ruN -x .pytest_cache a/virtmenu/mesh_list.py b/virtmenu/mesh_list.py
+--- a/virtmenu/mesh_list.py	1970-01-01 00:00:00.000000000 +0000
++++ b/virtmenu/mesh_list.py	2026-12-26 18:41:11.546536073 +0000
+@@ -0,0 +1,61 @@
++"""What a list of MeshCentral computers shows: first the servers, inside a server its groups, and inside a group its computers. A double click goes in.
++
++With hundreds of computers in one list, nobody finds anything, and each step here is short enough to look through. The list on the right side and the page
++for arranging screens both use this, so that they always show the same. There is no GTK in it: each of them draws the rows in its own way.
++
++A place says how far in one is: () for the servers, (server,) for its groups, (server, group) for the computers of that group. The server is the
++made-up number that the settings have for it."""
++from collections import namedtuple
++
++# kind: "server", "group", "computer", "up" for the way back, or "note" for something that leads nowhere further in.
++# place: where a double click leads. None for a computer and a note. sid: the server that it belongs to, "" for the way back to the servers.
++# name: what the row is called. on, of: how many computers in it are on, and how many there are. computer: the mesh.Computer. note: what is wrong with the server.
++Row = namedtuple("Row", "kind place sid name on of computer note", defaults=(None, "", "", 0, 0, None, ""))
++NO_GROUP = "No group"
++
++
++def state_of(server):
++    """What is wrong with the connection to a server, in two words, or "". It is said in the list itself, because computers are missing or old then."""
++    return "" if server and server.connected else "not connected" if not server or server.problem else "connecting"
++
++
++def look(settings, servers, place=()):
++    """What stands at a place: (the place, what it is called, [Row]). settings: the servers in the settings, with "id" and "name". servers: {id: mesh.Server}.
++
++    The place that comes back can be a shorter one: a server can be taken out and a group can lose its last computer while one looks at them."""
++    known = {s["id"]: s["name"] for s in settings}
++    if not place or place[0] not in known:
++        rows = []
++        for sid, name in known.items():
++            server = servers.get(sid)
++            every = server.computers if server else ()
++            rows.append(Row("server", (sid,), sid, name, sum(c.on for c in every), len(every), None, state_of(server)))
++        return (), "", rows
++    sid, name = place[0], known[place[0]]
++    server = servers.get(sid)
++    every = server.computers if server else ()
++    inside = [c for c in every if len(place) > 1 and c.group == place[1]]
++    if inside:
++        return (sid, place[1]), place[1] or NO_GROUP, [Row("up", (sid,), sid, name), *(Row("computer", None, sid, c.name, int(c.on), 1, c) for c in inside)]
++    groups = {}
++    for c in every:                             # in the order that the server's list has
++        groups.setdefault(c.group, []).append(c)
++    rows = [Row("up", (), "", "all servers"), *(Row("group", (sid, g), sid, g or NO_GROUP, sum(c.on for c in cs), len(cs)) for g, cs in groups.items())]
++    if wrong := state_of(server):
++        rows.append(Row("note", None, sid, wrong.capitalize(), note=wrong))
++    elif not every:
++        rows.append(Row("note", None, sid, "No computers yet", note="empty"))
++    return (sid,), name, rows
++
++
++def find(settings, servers, text):
++    """The computers that have all of these words in their name, group, system or server: [Row]. It looks everywhere, whatever the place is."""
++    words = text.casefold().split()
++    return [Row("computer", None, s["id"], c.name, int(c.on), 1, c) for s in settings if servers.get(s["id"]) for c in servers[s["id"]].computers
++            if all(w in f"{c.name} {c.group} {c.system} {s['name']}".casefold() for w in words)]
++
++
++def place_of(servers, sid, node):
++    """Where a computer stands, for a list that has to go there. () when it is not known."""
++    c = servers[sid].computer(node) if servers.get(sid) else None
++    return (sid, c.group) if c else ()
+diff -ruN -x .pytest_cache a/virtmenu/mesh_pages.py b/virtmenu/mesh_pages.py
+--- a/virtmenu/mesh_pages.py	2026-12-26 07:07:14.000000000 +0000
++++ b/virtmenu/mesh_pages.py	2026-12-26 18:47:40.391350010 +0000
+@@ -12,7 +12,7 @@
+ 
+ from gi.repository import Gdk, GLib, Gtk
+ 
+-from . import keep_secret, mesh_setup
++from . import keep_secret, mesh_list, mesh_setup
+ from .cards import ask_card
+ from .debug import log
+ from .share_options_pages import note, only_when
+@@ -25,9 +25,10 @@
+     mesh = None
+ 
+ ON, OFF = "media-playback-start-symbolic", "media-playback-stop-symbolic"      # as for VMs, so that a computer that is on is green as well
++UP = "go-previous-symbolic"                    # the row that leads out of a server or a group
+ MISSING = "Virt Menu needs the package python3-websocket for this. Put it in with: sudo apt install python3-websocket"
+ SPEEDS = [(100, "Up to 10 pictures a second, for a slow connection"), (50, "Up to 20 pictures a second"), (33, "Up to 30 pictures a second"), (16, "Up to 60 pictures a second, for your own network")]
+-DEFAULTS = {"quality": 60, "pause": 50, "by_number": False, "skip": []}
++DEFAULTS = {"quality": 60, "pause": 50, "by_number": False, "skip": [], "auto": True}
+ 
+ 
+ def ask_code(app, sent):
+@@ -46,24 +47,38 @@
+     return out or None
+ 
+ 
++def mesh_row(place):
++    """The id of the row that leads to a place, see mesh_list.py. A name of a group can have any sign in it, so it stands last."""
++    return "|".join(("meshin", *place))
++
++
++def mesh_place(row):
++    return tuple(row.split("|", 2)[1:])
++
++
+ class MeshPages:
+     """The part of the main window that has to do with MeshCentral."""
+     mesh_shown = (None,) * 5                    # what the open page of a computer was made for, see mesh_state()
++    mesh_typed = {}                             # what the form for a new server starts with, once
+     mesh_servers = {}                           # number of a server in the settings -> its mesh.Server, while there is a sign-in for it
++    mesh_off = frozenset()                      # numbers of the servers that the person has disconnected, see mesh_switch()
+ 
+     # -- the connections ---------------------------------------------------
+ 
+     def start_mesh(self):
+-        """Connect to every server that was set up. The keyring may be locked and wait for a password, so it is asked in the background."""
++        """Connect to every server that was set up, to all of them at once, except those that the person wants to connect to by hand. The keyring may be locked
++        and wait for a password, so it is asked in the background."""
+         self.mesh_servers, self.mesh_secrets = {}, {}
++        self.mesh_off = {s["id"] for s in self.cfg["mesh"] if not s.get("auto", True)}     # not connected because the person wants it so
+         if mesh:
+             for s in self.cfg["mesh"]:
+-                self.connect_mesh(s)
++                if s["id"] not in self.mesh_off:
++                    self.connect_mesh(s)
+ 
+     def connect_mesh(self, s):
+         """s: the server's settings. Its name and password come from this session's memory, or from the keyring."""
+         def got(kept):
+-            if s not in self.cfg["mesh"]:       # removed meanwhile
++            if s not in self.cfg["mesh"] or s["id"] in self.mesh_off:      # removed or disconnected meanwhile
+                 return
+             old = self.mesh_servers.pop(s["id"], None)
+             if old:
+@@ -75,8 +90,28 @@
+             self.mesh_news(s["id"])
+         self.bg(lambda: self.mesh_secrets.get(s["id"]) or keep_secret.find("mesh:" + s["id"]), got)
+ 
++    def mesh_switch(self, s, on):
++        """The buttons Connect and Disconnect of one server. The others go on as they are."""
++        if on:
++            self.mesh_off.discard(s["id"])
++            self.connect_mesh(s)
++            self.go("meshes")                   # which says how it goes
++            return
++        self.mesh_off.add(s["id"])
++        for n in [n for n in self.panes if n.startswith(f"mesh|{s['id']}|")]:
++            self.panes[n].shut()
++        server = self.mesh_servers.pop(s["id"], None)
++        if server:
++            server.close()
++        self.mesh_news(s["id"])
++        self.go(f"meshserver|{s['id']}")        # has the button Connect now
++
+     def retry_mesh(self):
+-        """The person looks at the list, so a server that is waiting for its next try is tried now."""
++        """The person looks at the list, so a server that is waiting for its next try is tried now, and so is one whose sign-in the keyring did not give, for
++        example because it was still locked."""
++        for s in self.cfg["mesh"] if mesh else ():
++            if s["id"] not in self.mesh_servers and s["id"] not in self.mesh_off:
++                self.connect_mesh(s)
+         for server in self.mesh_servers.values():
+             if not server.connected and not server.refused:
+                 server.again()
+@@ -148,9 +183,9 @@
+         return server and server.computer(node)
+ 
+     @staticmethod
+-    def mesh_says(server):
+-        """Why the computers of a server are not there."""
+-        return "Virt Menu is not signed in to this server." if not server else server.problem or "Connecting…"
++    def mesh_says(server, off=False):
++        """Why the computers of a server are not there. off: the person disconnected it."""
++        return "Disconnected." if off else "Virt Menu is not signed in to this server." if not server else server.problem or "Connecting…"
+ 
+     def mesh_state(self, sid, node):
+         """What the page of a computer depends on."""
+@@ -163,7 +198,7 @@
+         """What there is about MeshCentral as a whole, for the column beside the list: [(id, label, icon)]. It is not in the list, so that the list has nothing
+         but computers."""
+         yield "meshes", "MeshCentral", "network-workgroup-symbolic"
+-        yield "newmesh", "Connect to a server", ""
++        yield "newmesh", "Connect to another server" if self.cfg["mesh"] else "Connect to a server", ""
+         for s in self.cfg["mesh"]:
+             yield f"meshserver|{s['id']}", f"Settings of {s['name']}", ""
+         yield "meshsetup", "Set up a server here", ""
+@@ -174,37 +209,66 @@
+         c = self.mesh_computer(*args) if kind == "mesh" else None
+         if c:
+             return [("State", "on" if c.on else "off, or its agent has no connection"), ("Group", c.group or "none"), ("System", c.system or "unknown"), ("Server", self.mesh_settings(args[0])["name"])]
+-        return [(s["name"], f"{sum(c.on for c in server.computers)} of {len(server.computers)} computers are on" if server and server.connected else self.mesh_says(server))
++        return [(s["name"], f"{sum(c.on for c in server.computers)} of {len(server.computers)} computers are on" if server and server.connected else self.mesh_says(server, s["id"] in self.mesh_off))
+                 for s in self.cfg["mesh"] for server in (self.mesh_servers.get(s["id"]),)]
+ 
+     def mesh_rows(self):
+-        """The rows of the list of MeshCentral computers. Those of each device group are in a branch, and only one branch is open at a time, so that hundreds
+-        of computers stay easy to look through. With only one group they need no branch. While something is typed in the search field, those that fit
+-        stand there without branches."""
+-        row = lambda s, c, top: (f"mesh|{s['id']}|{c.id}", top, f"{c.name}  ({'on' if c.on else 'off'})", ON if c.on else OFF)
+-        words, groups, found = self.seeking.casefold().split(), {}, []
+-        servers = [(s, self.mesh_servers.get(s["id"])) for s in self.cfg["mesh"]]
+-        if not servers:
++        """The rows of the list of MeshCentral computers: what stands at the place where the list is, see mesh_list.py. While something is typed in the search
++        field, those that fit stand there instead, from everywhere."""
++        settings = self.cfg["mesh"]
++        self.mesh_at, title, rows = mesh_list.look(settings, self.mesh_servers, self.mesh_at)
++        self.mesh_title = title or ("Server" if settings else "Name")
++        if not settings:
+             yield "newmesh", None, "Connect to a server", ""
+-        for s, server in servers:
+-            if not server or not server.connected:      # said in the list itself, because its computers are missing or are not up to date
+-                yield f"meshserver|{s['id']}", None, f"{s['name']}  ({'not connected' if not server or server.problem else 'connecting'})", ""
+-            for c in server.computers if server else ():
+-                groups.setdefault((s["id"], c.group), []).append((s, c))
+-                if words and all(w in f"{c.name} {c.group} {c.system} {s['name']}".casefold() for w in words):
+-                    found.append((s, c))
+-        if words:
+-            yield from (row(s, c, None) for s, c in found)
+-            if not found:
+-                yield "meshes", None, "Nothing found", ""
+             return
+-        names = [group for _sid, group in groups]
+-        for (sid, group), inside in groups.items():
+-            top = f"meshgroup|{sid}|{group}" if len(groups) > 1 else None
+-            if top:
+-                name = (group or "No group") + (f", {inside[0][0]['name']}" if names.count(group) > 1 else "")      # two servers can have groups of the same name
+-                yield top, None, f"{name}  ({sum(c.on for _s, c in inside)} of {len(inside)} on)", ""
+-            yield from (row(s, c, top) for s, c in inside)
++        if self.seeking.split():
++            self.mesh_title = "Found"
++            rows = mesh_list.find(settings, self.mesh_servers, self.seeking)
++            if not rows:
++                yield "meshes", None, "Nothing found", ""
++                return
++        for r in rows:
++            if r.kind == "computer":
++                yield f"mesh|{r.sid}|{r.computer.id}", None, f"{r.name}  ({'on' if r.on else 'off'})", ON if r.on else OFF
++            elif r.kind == "note":              # its server's settings say more, and what to do about it
++                yield f"meshserver|{r.sid}", None, r.name, ""
++            elif r.kind == "up":
++                yield mesh_row(r.place), None, f"‹  Back to {r.name}", UP
++            else:
++                yield mesh_row(r.place), None, f"{r.name}  ({r.note or f'{r.on} of {r.of} on'})", ""
++
++    def mesh_enter(self, row):
++        """A double click or Enter on a server or a group shows what is in it, and on the first row what is around it. The cursor then stands on the first
++        thing inside, or on what one came out of, so that the arrow keys go on from there. No computer hears of any of this."""
++        before, place = self.mesh_at, mesh_place(row)
++        if self.mesh_at == place:
++            return False
++        self.mesh_at = place
++        self.shape = None                       # another place is another list, also when it should have the same rows
++        self.rebuild_tree()
++        inside = [n for n in self.nodes if self.store[self.nodes[n].get_path()][2] != UP]
++        at = mesh_row(before[:len(place) + 1])
++        self.point(at if len(before) > len(place) and at in self.nodes else inside[0] if inside else next(iter(self.nodes)))
++        self._mark_quietly()
++        self.tree.grab_focus()
++        if self.pointed in inside[:1]:          # GTK scrolls just far enough for the cursor, and the way back above it would be out of sight
++            GLib.idle_add(lambda: self.tree.get_vadjustment().set_value(0) and False)
++        return False
++
++    def mesh_up(self):
++        """One step out, with the Backspace key. Returns whether there was one."""
++        if self.listing != "mesh" or not self.mesh_at or self.seeking:
++            return False
++        self.mesh_enter(mesh_row(self.mesh_at[:-1]))
++        return True
++
++    def mesh_show(self, sid, node):
++        """The list goes to where this computer stands, because its screen opens, such as with Pause."""
++        place = mesh_list.place_of(self.mesh_servers, sid, node)
++        if place and place != self.mesh_at:
++            self.mesh_at = place
++            if not self.seeking:
++                self.rebuild_tree()
+ 
+     def extra_stops(self):
+         """The computers that the way through the screens stops at, after the running VMs: [(page, name, whether it can show a screen now)]. All of
+@@ -220,16 +284,17 @@
+     def page_meshes(self):
+         """All servers, and the two ways to get one."""
+         p = Page("MeshCentral", "MeshCentral reaches computers wherever they are, through a small program on each of them. Their screens open here like those of your VMs, and "
+-                 "the key for the next VM goes through them, too.")
++                 "the key for the next VM goes through them, too. You can have as many servers as you like. Virt Menu is connected to all of them at the same time, and "
++                 "connects again by itself at every start.")
+         if not mesh:
+             p.add_row(label(MISSING, "caution"))
+             return p
+         for s in self.cfg["mesh"]:
+             server = self.mesh_servers.get(s["id"])
+             p.heading(s["name"])
+-            p.add_row(label(f"{sum(c.on for c in server.computers)} of {len(server.computers)} computers are on." if server and server.connected else self.mesh_says(server)))
+-            p.add_row(row(button("Settings", lambda s=s: self.go(f"meshserver|{s['id']}"))))
+-        p.add_row(row(button("Connect to a server", lambda: self.go("newmesh"), "suggested-action"), button("Set up a server on this computer", lambda: self.go("meshsetup"))))
++            p.add_row(label(f"{sum(c.on for c in server.computers)} of {len(server.computers)} computers are on." if server and server.connected else self.mesh_says(server, s["id"] in self.mesh_off)))
++            p.add_row(row(*([button("Connect", lambda s=s: self.mesh_switch(s, True), "suggested-action")] if s["id"] in self.mesh_off else []), button("Settings", lambda s=s: self.go(f"meshserver|{s['id']}"))))
++        p.add_row(row(button("Connect to another server" if self.cfg["mesh"] else "Connect to a server", lambda: self.go("newmesh"), "suggested-action"), button("Set up a server on this computer", lambda: self.go("meshsetup"))))
+         return p
+ 
+     def page_newmesh(self):
+@@ -238,13 +303,15 @@
+     def mesh_form(self, s, intro=""):
+         """The sign-in. s: the settings of a server that is there already, None for a new one."""
+         p = Page(f"Sign in to {s['name']}" if s else "Connect to a MeshCentral server", intro or "Virt Menu signs in with your password once. The server then gives it a sign-in of its own, "
+-                 "which you can take back on the server's page under My Account. Your password is not kept.")
++                 "which you can take back on the server's page under My Account. Your password is not kept. From then on Virt Menu connects by itself."
++                 + (f" Your other {'servers stay' if len(self.cfg['mesh']) > 1 else 'server stays'} connected." if self.cfg["mesh"] and not s else ""))
+         if not mesh:
+             p.add_row(label(MISSING, "caution"))
+             return p
+         f = p.add_row(Form())
+-        f.entry("url", "Address", s["url"] if s else "", "For example mesh.example.com")
+-        f.entry("user", "User name")
++        known, self.mesh_typed = {} if s else self.mesh_typed, {}
++        f.entry("url", "Address", s["url"] if s else known.get("url", ""), "For example mesh.example.com")
++        f.entry("user", "User name", known.get("user", ""))
+         f.entry("password", "Password", secret=True)
+         go = p.add_row(row(button("Sign in", lambda: self.mesh_sign_in(s, f.answers(), go), "suggested-action")))
+         for key in ("url", "user", "password"):
+@@ -296,7 +363,9 @@
+     def mesh_signed_in(self, s, url, key, mark, user, password, token):
+         """It worked: keep what is needed for the next time. token: whether the sign-in is one of our own and not the person's password."""
+         if s is None:
+-            s = {"id": secrets.token_hex(4), "name": urllib.parse.urlsplit(url).hostname, **DEFAULTS, "skip": []}
++            at = urllib.parse.urlsplit(url)     # with the port only if there is one of this name already, or they could not be told apart
++            name = at.netloc if any(x["name"] == at.hostname for x in self.cfg["mesh"]) else at.hostname
++            s = {"id": secrets.token_hex(4), "name": name, **DEFAULTS, "skip": []}
+             self.cfg["mesh"].append(s)
+         s.update(url=url, mark=mark)
+         self.save()
+@@ -308,6 +377,8 @@
+         if not token:
+             log.info("MeshCentral gives no tokens, so the password itself is in the keyring")
+             self.message("Your password itself is in the keyring.", "This server gives no login tokens, so Virt Menu had to keep the password. The keyring of your desktop protects it.", Gtk.MessageType.INFO)
++        self.mesh_off.discard(s["id"])
++        self.mesh_at = (s["id"],)               # the list shows what the new server has
+         self.connect_mesh(s)
+         self.go("meshes")
+ 
+@@ -316,6 +387,13 @@
+         s, server = self.mesh_settings(sid), self.mesh_servers.get(sid)
+         if not s:
+             return self.page_meshes()
++        if server is None and sid in self.mesh_off and mesh:
++            p = Page(s["name"], f"{s['url']}\n{self.mesh_says(None, True)}")
++            f = p.add_row(Form())
++            f.check("auto", "Connect by itself when Virt Menu starts", s.get("auto", True))
++            f.rows["auto"][1].connect("toggled", lambda b: (s.update(auto=b.get_active()), self.save()))
++            p.add_row(row(button("Connect", lambda: self.mesh_switch(s, True), "suggested-action"), button("Remove this server", lambda: self.remove_mesh(s), "destructive-action")))
++            return p
+         if not server or server.refused:        # without python3-websocket there is never one, and the form says so
+             p = self.mesh_form(s, server.problem if server else "")
+             p.add_row(row(button("Remove this server", lambda: self.remove_mesh(s), "destructive-action")))
+@@ -328,9 +406,11 @@
+         f.check("by_number", "Send letters as keys, not as characters", s.get("by_number"), "Some games need this. The other computer then goes by its own keyboard layout, "
+                 "so letters can come out wrong if it is not the same as yours.")
+ 
++        f.check("auto", "Connect by itself when Virt Menu starts", s.get("auto", True), "Without the tick, you connect with the button on this page.")
++
+         def save():
+             a = f.answers()
+-            s.update(name=a["name"].strip() or s["name"], quality=a["quality"], pause=int(a["pause"]), by_number=a["by_number"])
++            s.update(auto=a["auto"], name=a["name"].strip() or s["name"], quality=a["quality"], pause=int(a["pause"]), by_number=a["by_number"])
+             self.save()
+             self.rebuild_tree()
+             for node, view in self.panes.items():       # what is open gets it at once
+@@ -358,7 +438,7 @@
+         p.add_row(row(button("All", lambda: every(True)), button("None", lambda: every(False))))
+         p.heading("This server")
+         page = lambda: Gtk.show_uri_on_window(self, s["url"], Gdk.CURRENT_TIME)
+-        p.add_row(row(button("Open its web page", page, tip="To add computers, among other things"), button("Remove this server", lambda: self.remove_mesh(s), "destructive-action")))
++        p.add_row(row(button("Open its web page", page, tip="To add computers, among other things"), button("Disconnect", lambda: self.mesh_switch(s, False), tip="Until the next start, or until you press Connect here"), button("Remove this server", lambda: self.remove_mesh(s), "destructive-action")))
+         return p
+ 
+     def remove_mesh(self, s):
+@@ -397,7 +477,7 @@
+             self.open_mesh(sid, c)
+             return None
+         if not c:
+-            return Page("MeshCentral", "This computer is not on the server any more." if server and server.connected and server.listed else self.mesh_says(server))
++            return Page("MeshCentral", "This computer is not on the server any more." if server and server.connected and server.listed else self.mesh_says(server, sid in self.mesh_off))
+         if c.on:
+             p = Page(c.name, "Its agent says that it can't show a screen. That is so for computers without a desktop, and for some kinds of Linux desktop.")
+             p.add_row(row(button("Try anyway", lambda: self.open_mesh(sid, c), "suggested-action")))
+@@ -548,12 +628,44 @@
+                     if a["store"] == "existing":        # the password exactly as typed: it was made elsewhere, and a form cuts off spaces at its ends
+                         who["database"].update(host=a["db_host"], port=a["db_port"], user=a["db_user"], password=f.fields["db_password"]())
+                 who = json.dumps(who).encode()  # over standard input, where no other program can read it
+-                self.root_steps("Setting up MeshCentral", [(["mesh-setup", "install", name, "--stdin", *more], who)], lambda _out: done(name, a["two_step"] != "off"))
++                self.root_steps("Setting up MeshCentral", [(["mesh-setup", "install", name, "--stdin", *more], who)], lambda _out: done(name, a))
+ 
+-        def done(name, second):
+-            Gtk.show_uri_on_window(self, f"https://{name}/", Gdk.CURRENT_TIME)
+-            self.message("Your MeshCentral server is running.", f"Its page opens in your browser. Sign in there once{', and set up the second step if it asks for one' if second else ''}. Then connect Virt Menu to {name}.", Gtk.MessageType.INFO)
+-            self.go("newmesh")
++        def done(name, a):
++            """Virt Menu connects by itself to the server that it has just set up. That only fails when something is left to do there, such as the second step."""
++            url = mesh and mesh.address(name)[0]
++            there = next((s for s in self.cfg["mesh"] if s["url"] == url), None)
++            if there:                           # it was changed and not made, and has started anew
++                self.mesh_off.discard(there["id"])
++                self.connect_mesh(there)
++                self.message("Your MeshCentral server is running.", "Virt Menu connects to it again by itself.", Gtk.MessageType.INFO)
++                self.go("meshes")
++                return
++
++            def by_hand(why=""):
++                if why:
++                    log.info("MeshCentral: the new server has to be connected by hand: %s", why)
++                Gtk.show_uri_on_window(self, f"https://{name}/", Gdk.CURRENT_TIME)
++                self.message("Your MeshCentral server is running.", f"Its page opens in your browser. Sign in there once{', and set up the second step if it asks for one' if a['two_step'] != 'off' else ''}. "
++                             f"Then connect Virt Menu to {name}.", Gtk.MessageType.INFO)
++                self.mesh_typed = {"url": name, "user": a["user"]}
++                self.go("newmesh")
++
++            def signed_in(got):
++                if isinstance(got, mesh.MeshError):
++                    by_hand(got)
++                    return
++                self.mesh_signed_in(None, url, "", "", *got)
++                self.message("Your MeshCentral server is running.", f"Virt Menu is connected to {name}, and connects by itself from now on. To add computers, open its web page from its settings.", Gtk.MessageType.INFO)
++
++            def work():
++                try:
++                    return mesh.first_time(url, "", "", a["user"], a["password"])
++                except mesh.MeshError as e:
++                    return e
++            if mesh and a["user"] and a["password"]:
++                self.bg(work, signed_in, "Connecting to the new server", failed=by_hand)
++            else:
++                by_hand()
+ 
+         def take_away():
+             if self.ask("Take the MeshCentral server off this computer?", "Its site and program go away. Its accounts and its list of computers stay, and a new setup goes on with them.",

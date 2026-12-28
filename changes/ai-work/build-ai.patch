@@ -1,0 +1,14 @@
+--- a/build-ai.sh	2026-12-23 20:38:06.243075402 +0000
++++ b/build-ai.sh	2026-12-23 20:38:06.245313129 +0000
+@@ -13,9 +13,10 @@
+ ln "$model" "$b/$sum.gguf" 2>/dev/null || cp "$model" "$b/$sum.gguf"
+ chmod 644 "$b/$sum.gguf"
+ install -m 755 /usr/bin/llama-server "$b/"
+-for f in $lib/llama/libllama.so.0 $lib/libggml.so.0 $lib/libggml-base.so.0 $lib/ggml/libggml-cpu-*.so $lib/ggml/*/libggml-cpu-*.so; do
++for f in $lib/llama/libllama.so.0 $lib/llama/libmtmd.so.0 $lib/libgomp.so.1 $lib/libggml.so.0 $lib/libggml-base.so.0 $lib/ggml/libggml-cpu-*.so $lib/ggml/*/libggml-cpu-*.so; do
+     [ ! -e "$f" ] || install -m 644 "$f" "$b/"
+ done
++LD_LIBRARY_PATH="$b" ldd "$b/llama-server" "$b"/*.so* | grep "not found" && { echo "The engine lacks a library." >&2; exit 1; }
+ for p in llama.cpp-tools libggml0; do cp "/usr/share/doc/$p/copyright" "$d/usr/share/doc/virtmenu-ai/copyright.$p"; done
+ cat > "$d/usr/share/doc/virtmenu-ai/copyright" <<C
+ Qwen3.5 4B, a language model by Alibaba Cloud (Qwen team), unchanged, in the GGUF file published by Docker as ai/qwen3.5.

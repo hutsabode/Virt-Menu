@@ -1,0 +1,405 @@
+diff --git a/README.md b/README.md
+index bc83846..de2ff61 100644
+--- a/README.md
++++ b/README.md
+@@ -58,6 +58,8 @@ If the VM's system shows the same picture on several monitors, the arrow beside
+ - Channels, controllers and other parts that hardly anyone changes have a page of their own, **More hardware**.
+ - **Arrange** and **Set Screens** are the last two buttons there. *Arrange* opens *Arrange all screens* from any page, also while your monitors show the arrangement. *Set Screens* puts everything on the
+   monitors as you arranged it, like *Show* on that page, and says there what is missing. It is lit while they show it, and a second click ends that.
++  Each of this computer's monitors that shows a screen then has a bar at its upper edge. It shows for a few seconds at first, and drops down when the mouse goes to the middle of that edge. *Take it off this
++  monitor* there brings back the desktop on that one monitor, while the others go on. *End all*, or F11, ends everything. The arrangement stays as it is.
+   When you come from a VM's screen, *Arrange* begins with that VM: it goes on this computer's main monitor by itself, unless it is on a monitor already, which is chosen then. If something else was there, *Put … back* undoes it.
+ - **All VMs** says how much memory the running VMs hold. They give it back when they are shut down.
+ - When a VM needs more memory than is free, Virt Menu asks before it starts. It can start with less, for this time only. The VM's setting stays as it is.
+diff --git a/virtmenu/full_screen.py b/virtmenu/full_screen.py
+index b576e00..47af0df 100644
+--- a/virtmenu/full_screen.py
++++ b/virtmenu/full_screen.py
+@@ -70,3 +70,48 @@ def say(monitors):
+             os.unlink(path)
+     except OSError as e:
+         log.warning("Full screen could not be told to the program that shares the mouse: %s", e)
++
++
++class Upward:
++    """How a bar at the upper edge of a monitor finds out what the pointer does. Both bars use it: the one of a VM's full screen, see screens.py, and those of the arranged screens, see
++    wall_windows.py. With a monitor above, nothing stops the pointer at the edge. Someone who throws the mouse at the top is then past it at once, and with Wayland the X server doesn't even
++    hear where the pointer went."""
++    LEFT = 60                                   # pixels from the edge where a fast pointer was last seen before it went up through it
++    reach = 0                                   # how far from the middle of the edge the bar can be called
++    root = None                                 # the X server's own view of the screen, see pointer_here()
++
++    def went_up(self, before, now, here):
++        """Whether the pointer has just left through the middle of the upper edge. before, now: from the middle of that edge, at the last look and
++        at this one. Over a Wayland program or the empty desktop above, the X server hears nothing more, so the place stays the same and it says
++        that the pointer is not here. It has gone up then if it was last seen near the edge, or on its way up so fast that the next step would have
++        led there. It counts only once."""
++        if before and now[1] != before[1]:
++            self.rise = before[1] - now[1]      # how far up it went between two looks, the last time that it moved
++        gone, self.gone = self.gone, not here or now[1] < 0
++        if before is None or gone or not self.gone or abs(before[0]) > self.reach:
++            return False
++        return now[1] < 0 <= before[1] or not here and 0 <= now[1] <= max(self.LEFT, self.rise * 2)
++
++    rise = 0
++    gone = False                                # whether the pointer was somewhere else at the last look
++
++    def pointer_here(self):
++        """Whether the X server has the pointer over any window. With Wayland it stops hearing of the pointer when that goes to a window
++        of a Wayland program or to an empty desktop, for example on the next monitor, and then it goes on telling the place where the pointer left.
++        That can be right at the edge, and the bar would think that it is still called. It then names no window, though, which GTK does not tell."""
++        try:
++            if self.root is None:
++                from Xlib import display
++                self.root = display.Display().screen().root
++            return bool(self.root.query_pointer().child)
++        except Exception as e:                  # an X server that says no, or none at all. Then GTK's answer has to do
++            if self.root is not False:
++                log.info("The bar of full screen cannot ask the X server for the pointer: %s", e)
++            self.root = False
++            return True
++
++    def stop_asking(self):
++        """Close the connection of pointer_here()."""
++        root, self.root = self.root, False
++        if root:
++            root.display.close()
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 84f236f..1809c19 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -7,7 +7,7 @@ import time
+ import cairo
+ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+ 
+-from . import beyond, card_vnc, core, debug, displays, flip, gpu, in_vm, keep_secret, like_here, rdp_inside
++from . import beyond, card_vnc, core, debug, displays, flip, full_screen, gpu, in_vm, keep_secret, like_here, rdp_inside
+ from .displays import Pane
+ from .here import HERE
+ from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
+@@ -747,7 +747,7 @@ class Drop:
+         return self.out
+ 
+ 
+-class FullScreenTab(Gtk.Window):
++class FullScreenTab(Gtk.Window, full_screen.Upward):
+     """A bar with angled ends across almost all of the top, which drops down when the pointer comes near the middle of the edge.
+ 
+     It is a window of its own because RDP and Direct Access are drawn over normal widgets. For the mouse it is the only way out of full
+@@ -766,7 +766,6 @@ class FullScreenTab(Gtk.Window):
+     """
+     NEAR, STEP = 6, 40                          # pixels from the edge, milliseconds per check
+     WIDER = 16                                  # the same where another monitor begins behind the edge, because nothing stops the pointer there
+-    LEFT = 60                                   # pixels from the edge where a fast pointer was last seen before it went up through it
+     OVER = 30                                   # pixels around the bar that still belong to it
+     SLIDE = 180                                 # milliseconds
+     GAP = 8                                     # pixels around and between the parts
+@@ -799,7 +798,6 @@ class FullScreenTab(Gtk.Window):
+         self.add(self.slide)
+         self.slide.show()
+         self.screen_width = self.width = self.height = self.reach = 0
+-        self.root = None                        # the X server's own view of the screen, see pointer_here()
+         self.last = None                        # where the pointer was at the last look
+         self.pages = 0                          # how many looks in a row found a page and not a display
+         self.drop = Drop(time.monotonic(), greet)
+@@ -990,41 +988,11 @@ class FullScreenTab(Gtk.Window):
+         buttons = [(-self.reach, self.reach)] + ([(half - self.SLANT - self.GAP - choices - self.OVER, half + self.OVER)] if choices else [])
+         return "bar" if near(x, buttons) else "beside"
+ 
+-    def went_up(self, before, now, here):
+-        """Whether the pointer has just left through the middle of the upper edge. before, now: from the middle of that edge, at the last look and
+-        at this one. Over a Wayland program or the empty desktop above, the X server hears nothing more, so the place stays the same and it says
+-        that the pointer is not here. It has gone up then if it was last seen near the edge, or on its way up so fast that the next step would have
+-        led there. It counts only once."""
+-        if before and now[1] != before[1]:
+-            self.rise = before[1] - now[1]      # how far up it went between two looks, the last time that it moved
+-        gone, self.gone = self.gone, not here or now[1] < 0
+-        if before is None or gone or not self.gone or abs(before[0]) > self.reach:
+-            return False
+-        return now[1] < 0 <= before[1] or not here and 0 <= now[1] <= max(self.LEFT, self.rise * 2)
+-
+-    rise = 0
+-    gone = False                                # whether the pointer was somewhere else at the last look
+-
+     def monitor_above(self, x, top):
+         """Whether another monitor begins right above this place, so that the pointer can go on there: one of this computer's, or one of a VM's on the desk."""
+         d = self.get_display()
+         return self.app.desk_above(x, top - 1) or any(g.x <= x < g.x + g.width and g.y <= top - 1 < g.y + g.height for g in (d.get_monitor(i).get_geometry() for i in range(d.get_n_monitors())))
+ 
+-    def pointer_here(self):
+-        """Whether the X server has the pointer over any window. With Wayland it stops hearing of the pointer when that goes to a window
+-        of a Wayland program or to an empty desktop, for example on the next monitor, and then it goes on telling the place where the pointer left.
+-        That can be right at the edge, and the bar would think that it is still called. It then names no window, though, which GTK does not tell."""
+-        try:
+-            if self.root is None:
+-                from Xlib import display
+-                self.root = display.Display().screen().root
+-            return bool(self.root.query_pointer().child)
+-        except Exception as e:                  # an X server that says no, or none at all. Then GTK's answer has to do
+-            if self.root is not False:
+-                debug.log.info("The bar of full screen cannot ask the X server for the pointer: %s", e)
+-            self.root = False
+-            return True
+-
+     def f11(self):
+         """FreeRDP takes the whole keyboard, so ask the X server whether F11 is down."""
+         pane = self.view.pane
+@@ -1035,10 +1003,8 @@ class FullScreenTab(Gtk.Window):
+ 
+     def close_tab(self):
+         GLib.source_remove(self.timer)
+-        root, self.root = self.root, False
+         self.destroy()                          # before the connection is closed, which fails when the X server has ended it already
+-        if root:
+-            root.display.close()
++        self.stop_asking()
+ 
+ 
+ class Screens:
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index 46670a2..420657f 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -513,6 +513,8 @@ class WallPages:
+             if not m or key not in current():
+                 return ""
+             on = self.wall.on or (one and (one[1] in self.spread.elsewhere or self.covers_all()))
++            if on and not one and (m.mine, current()[key]) in self.wall.aside:
++                return "You took it off this monitor in the bar there. It comes back with End and Show."
+             said = self.lent_said(m.owner, m.number) if m.owner else ""
+             return said or ("" if on else "It is not shown yet. Press " + ("Full screen." if one else "Show."))
+ 
+@@ -1016,6 +1018,8 @@ class WallPages:
+ 
+         def start(again=False):
+             rows.taken = None                   # a screen that still waited for its monitor would go to the first one that is clicked after the showing
++            if not again:
++                self.wall.aside.clear()         # Show means all of it, also what was taken off a monitor in the bar there
+             if self.wall.on and not again:
+                 self.wall.end(why="the button End")
+                 draw()
+diff --git a/virtmenu/wall_windows.py b/virtmenu/wall_windows.py
+index f91d336..e7b944b 100644
+--- a/virtmenu/wall_windows.py
++++ b/virtmenu/wall_windows.py
+@@ -6,7 +6,8 @@ display, and the others draw further screens out of it, as in spread.py.
+ 
+ The keyboard goes where the mouse is. With several VMs in sight at once, a click just to say which one is meant would be easy to forget, and the keys would go to the wrong VM.
+ 
+-There must always be a way out. F11 ends it on every monitor, and so does the button in the bar that drops down from the middle of each upper edge."""
++There must always be a way out. F11 ends it on every monitor, and so does a button in the bar that drops down from the middle of the upper edge of each monitor. Another one there frees
++only that monitor."""
+ import time
+ 
+ import gi
+@@ -23,7 +24,7 @@ from .ui import button, label  # noqa: E402
+ 
+ LOOK, STEP = 300, 40                            # milliseconds between two looks at whether all is right, and at where the pointer is
+ AGAIN = 5, 60                                   # seconds until a display that ended is opened again: at first, and at most
+-EDGE, SPREAD = 8, 0.2                           # how near the upper edge the pointer calls the bar, and how far from the middle, as a part of the width
++EDGE, WIDER, SPREAD = 8, 16, 0.2                # how near the upper edge the pointer calls the bar, the same where a monitor above lets it run on, and how far from the middle, as a part of the width
+ 
+ 
+ class Off(RuntimeError):
+@@ -147,67 +148,69 @@ class WallWindow(Gtk.Window):
+         self.destroy()
+ 
+ 
+-class Bar(Gtk.Window):
+-    """The way out for the mouse: it drops from the middle of the upper edge of whichever monitor the pointer is on."""
++class Bar(Gtk.Window, full_screen.Upward):
++    """The way out for the mouse. Each of this computer's monitors that shows something has a bar of its own, which drops from the middle of its upper edge. It takes away the screen on this one
++    monitor, or ends everything. It shows by itself for a few seconds at first, because nobody looks for what they have never seen."""
++    GREET = 6                                   # seconds
+ 
+-    def __init__(self, owner):
++    def __init__(self, owner, w):
+         super().__init__(type=Gtk.WindowType.POPUP)
+         from .screens import Drop
+-        self.owner, self.on, self.last = owner, None, None
++        self.owner, self.area, self.last = owner, w.area, None
++        self.reach = w.area[2] * SPREAD
+         self.get_style_context().add_class("full-tab")
+         self.name = Gtk.Label(max_width_chars=40, ellipsize=Pango.EllipsizeMode.MIDDLE)
+-        box = Gtk.Box(spacing=10, margin=8)
+-        for w in (self.name, button("End (F11)", lambda: owner.end(why="End in the bar"), "suggested-action"), button("Back to the arrangement", owner.back), button("Layout", owner.move)):
+-            box.pack_start(w, False, False, 4)
++        monitor, buttons = w.monitor, Gtk.Box(spacing=8)
++        for b in (button("Take it off this monitor", lambda: GLib.idle_add(owner.take_off, monitor), "suggested-action",
++                         tip="This monitor shows its own desktop again. The others go on, and the arrangement stays as it is"),
++                  button("End all (F11)", lambda: owner.end(why="End in the bar")), button("Back to the arrangement", owner.back), button("Layout", owner.move)):
++            buttons.pack_start(b, False, False, 0)
++        box = Gtk.Box(spacing=12, margin=8)
++        box.pack_start(self.name, False, False, 4)
++        box.pack_start(buttons, False, False, 0)
+         self.add(box)
+         box.show_all()
+-        self.drop = Drop(time.monotonic(), 0)
+-
+-    def look(self, x, y, moved):
+-        """Where the pointer is now. The rules for coming and going are those of the bar of full screen, see Drop."""
+-        now, w = time.monotonic(), self.owner.window_at(x, y)
+-        if self.last and self.last[0] is not w and self.last[0] and moved:
+-            gone, bx, by = self.last            # it went up through the edge, on to a monitor above, faster than the bar could come. Thrown up means called
+-            if self._middle(gone, bx) and by - gone.area[1] < 80 and y < gone.area[1]:
+-                self.drop.call(now)
+-                self.on, w = gone, gone
+-        self.last = w, x, y
+-        calling = bool(w) and self._middle(w, x) and 0 <= y - w.area[1] <= EDGE
+-        inside = self.get_mapped() and self._holds(x, y)
+-        if calling and not self.get_mapped():
+-            self.on = w
+-        above = bool(w) and self.owner.monitor_above(w)
+-        if above and calling and self.owner.app.mouse_away():       # it only seems to rest at the edge: the mouse is on a VM's monitor above
+-            calling = inside = False
+-        self.drop.look(now, "bar" if inside else "edge" if calling else "away", above)
+-        show = self.drop.out and self.on is not None and self.on in self.owner.windows.values()
+-        if show and not self.get_mapped():
+-            self.name.set_text(" ".join([self.owner.title_of(self.on.source), *self.owner.trouble[:1]]))     # the page with its notes is covered now
++        if buttons.get_preferred_width()[1] + 340 > w.area[2]:      # the name goes above the buttons on a narrow monitor, such as one that stands upright
++            box.set_orientation(Gtk.Orientation.VERTICAL)
++        self.drop = Drop(time.monotonic(), self.GREET)
++
++    def look(self, x, y, here, source):
++        """Where the pointer is now, and whether the X server still hears of it. The rules for coming and going are those of the bar of full screen, see Drop."""
++        now, middle, top = time.monotonic(), self.area[0] + self.area[2] // 2, self.area[1]
++        above = self.owner.monitor_above(self.area)
++        before, self.last = self.last, (x, y)
++        if above and self.went_up(before and (before[0] - middle, before[1] - top), (x - middle, y - top), here):
++            self.drop.call(now)
++        edge = here and abs(x - middle) <= self.reach and 0 <= y - top <= (WIDER if above else EDGE)
++        if edge and above and self.owner.app.mouse_away():          # it only seems to rest at the edge: the mouse is on a VM's monitor above
++            edge = False
++        self.drop.look(now, "bar" if here and self.get_mapped() and self._holds(x, y) else "edge" if edge else "away", above)
++        if self.drop.out and not self.get_mapped():
++            self.name.set_text(" ".join([self.owner.title_of(source), *self.owner.trouble[:1]]))     # the page with its notes is covered now
+             wide = self.get_preferred_width()[1]
+-            self.move(self.on.area[0] + (self.on.area[2] - wide) // 2, self.on.area[1])
++            self.resize(wide, 1)                # as high as it needs to be
++            self.move(middle - wide // 2, top)
+             self.show()
+             self.get_window().raise_()
+-        elif not show and self.get_mapped():
++        elif not self.drop.out and self.get_mapped():
+             self.hide()
+ 
+-    @staticmethod
+-    def _middle(w, x):
+-        return abs(x - w.area[0] - w.area[2] / 2) < w.area[2] * SPREAD
+-
+     def _holds(self, x, y):
+         (left, top), (wide, high) = self.get_position(), self.get_size()
+-        return left - 30 <= x < left + wide + 30 and top - 10 <= y < top + high + 30
++        return left - 30 <= x < left + wide + 30 and top <= y < top + high + 30
+ 
+ 
+ class Wall:
+     """Keeps the windows and loans as the arrangement says, until somebody ends it."""
+ 
+     def __init__(self, app):
+-        self.app, self.windows, self.wanted, self.loans, self.bar = app, {}, [], [], None
++        self.app, self.windows, self.wanted, self.loans, self.bars = app, {}, [], [], {}         # bars: {monitor: Bar}
+         self.lent = {}                          # {(VM that owns the monitor, its number there): (source, the lend.Loan)}, the same loans as in self.loans
+         self.timers, self.at, self.there = [], None, {}
+         self.hopes, self.given, self.trouble = False, set(), []     # see renew(): whether loans are wanted, what was given back on purpose, and what is in the way now
+         self.next, self.tries = 0, 0
++        self.aside = set()                      # {(this computer's monitor, source)} of what was taken off in the bar, until the next Show
++        self.asks = full_screen.Upward()        # whether the pointer is still over a window that the X server knows
+ 
+     @property
+     def on(self):
+@@ -215,6 +218,7 @@ class Wall:
+ 
+     def show(self, windows, loans):
+         """windows, loans: as wall.plan() returns them. Returns what could not be shown, as sentences."""
++        windows = [one for one in windows if one not in self.aside]
+         # What stays the same goes on, so that a change on one monitor is not seen on the others. Above all a MeshCentral computer would tell whoever sits there of each new connection, or ask
+         before, self.lent, self.loans = self.lent, {}, []
+         stay = self.staying(windows)
+@@ -243,7 +247,6 @@ class Wall:
+                 self.app.leave_full("the arranged screens")
+             self.wanted = sorted(windows, key=lambda one: one[0] not in stay or not stay[one[0]].view)   # a display that is open stays the one that others of its VM draw from, see look()
+             self.there = {s: self.available(s) for _m, s in windows}
+-            self.bar = Bar(self)
+             log.info("Arranged screens: %s", "; ".join(f"{m} {'still shows' if m in stay else 'shows'} {self.title_of(s)}" for m, s in windows))
+             self.look()
+             self.timers = [GLib.timeout_add(STEP, self.pointer)]
+@@ -336,9 +339,13 @@ class Wall:
+         for w in sorted((w for m, w in self.windows.items() if m not in stay), key=lambda w: w.leader is None):     # those that draw from another one's display first
+             w.close_down()
+         self.windows = {m: w for m, w in self.windows.items() if m in stay}
+-        if self.bar:
+-            self.bar.destroy()
+-            self.bar = None
++        for m in [m for m in self.bars if m not in stay]:
++            self.bars.pop(m).destroy()
++        if not self.windows:
++            self.asks.stop_asking()
++            self.asks = full_screen.Upward()
++        if not quiet:
++            self.aside = set()
+         for loan in self.loans:
+             loan.stop()
+         self.loans, self.lent, self.hopes, self.given, self.trouble = [], {}, False, set(), []
+@@ -349,6 +356,22 @@ class Wall:
+             if not self.app.closed:
+                 self.app.present_with_time(now_of(self.app))
+ 
++    def take_off(self, monitor):
++        """Only this monitor is free again. The arrangement keeps what belongs there, for the next Show. Otherwise a look at the desktop would cost the person a part of their arrangement."""
++        source = next((s for m, s in self.wanted if m == monitor), None)
++        if source is None:
++            return False
++        log.info("Arranged screens: %s is taken off %s in its bar", self.title_of(source), monitor)
++        self.aside.add((monitor, source))
++        found = self.app.wall_pieces()
++        loans = wall.plan(found, wall.shown(self.app.cfg["wall"], found))[1] if self.hopes or self.loans else []
++        rest = [one for one in self.wanted if one[0] != monitor]
++        if rest or loans:
++            self.show(rest, loans)              # what stays the same goes on, also where another window drew from the display of this one
++        else:
++            self.end(why="the last screen was taken off")
++        return False
++
+     def back(self):
+         self.end(why="Back to the arrangement in the bar")
+         self.app.go("wall")
+@@ -406,6 +429,12 @@ class Wall:
+             if shared and w.view.pane and hasattr(w.view.pane, "show_again"):
+                 self._pick(w.view.pane, what[3])
+         self.there = {s: self.available(s) for _m, s in self.wanted}
++        for m, bar in list(self.bars.items()):
++            if m not in self.windows or bar.area != self.windows[m].area:       # its monitor was unplugged or moved
++                self.bars.pop(m).destroy()
++        for m, w in self.windows.items():
++            if m not in self.bars:
++                self.bars[m] = Bar(self, w)
+ 
+     @staticmethod
+     def screen_of(pane, screen):
+@@ -429,8 +458,11 @@ class Wall:
+             # keyboard when the mouse stands still after the click on Show
+             if (moved or self.app.is_active() and w and w.get_mapped()) and w and not held and not locked and not w.is_active():
+                 w.active()
+-            if self.bar and not locked:
+-                self.bar.look(x, y, moved)
++            if self.bars and not locked:
++                here = moved or self.asks.pointer_here()        # a pointer that moves is there for sure
++                for m, bar in self.bars.items():
++                    if m in self.windows and self.windows[m].get_mapped():
++                        bar.look(x, y, here, self.windows[m].source)
+         except Exception:
+             if not self.failed:
+                 log.exception("The bar of the arranged screens")
+@@ -442,9 +474,9 @@ class Wall:
+     def window_at(self, x, y):
+         return next((w for w in self.windows.values() if 0 <= x - w.area[0] < w.area[2] and 0 <= y - w.area[1] < w.area[3]), None)
+ 
+-    def monitor_above(self, w):
++    def monitor_above(self, area):
+         """Whether a monitor begins right above, this computer's or a VM's on the desk, so that the pointer doesn't stop at the edge."""
+-        x, y = w.area[0] + w.area[2] // 2, w.area[1] - 1
++        x, y = area[0] + area[2] // 2, area[1] - 1
+         return self.app.desk_above(x, y) or any(ax <= x < ax + aw and ay <= y < ay + ah for _n, (ax, ay, aw, ah) in monitors_of(self.app.get_display()).values())
+ 
+     # -- what a source is

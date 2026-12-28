@@ -1,0 +1,1380 @@
+diff --git a/README.md b/README.md
+index 9f96ffd..e707332 100644
+--- a/README.md
++++ b/README.md
+@@ -128,6 +128,18 @@ cannot install by itself starts its own installer.
+ - The compatibility list is `/usr/lib/virtmenu/virtmenu/guests.json`. A copy in
+   `~/.config/virtmenu/compat.json` is used instead of it for the check before a build.
+ 
++### Hardware for the new VM
++
++*Graphics card and hardware* lists the graphics cards and, under *Other hardware*, the drives, network cards, USB controllers and sound of this computer. It is the same for every VM.
++
++- **Whole groups:** the motherboard wires some devices together. Such an IOMMU group can only go to a VM as a whole, so one tick takes all of it, and unticking one takes all of it back. Each line names its
++  group, and below the list stands what goes along. The parts of a graphics card, such as its sound, always go with it.
++- **Vital hardware:** the AI warns at once when the VM would take something that Ubuntu needs: a disk in use, the only network connection, every keyboard or mouse, a part of the chipset, or the graphics card
++  of its screen. The warning comes from checks of this computer and not from the model, so it is there without a model, too. It is in the advice and on the AI's page.
++- **You decide:** nothing is grey. Before something grave, Virt Menu asks *Do it anyway?*, and then does it.
++- A disk that Ubuntu uses for other files is unmounted when the VM starts, and mounted again afterwards. While files on it are open, the VM does not start, and the message names the folder. With the disk
++  that Ubuntu itself runs from, the computer freezes when the VM starts.
++
+ ### Old and unusual systems
+ 
+ - Choose **DOS or early Windows** or **An older system** in the list, or any other system. The entry only sets the hardware, so any disc goes with it.
+diff --git a/tests/test_gpu.py b/tests/test_gpu.py
+index 7790d4c..a09ecdb 100644
+--- a/tests/test_gpu.py
++++ b/tests/test_gpu.py
+@@ -203,7 +203,7 @@ def test_card_brings_audio_and_ignores_bridge(k):
+     assert addrs == ["0000:01:00.0", "0000:01:00.1"] and not errors
+ 
+ 
+-def test_group_shared_with_system_disk_is_refused(k):
++def test_group_shared_with_system_disk_is_warned_about(k):
+     nvidia(k, boot=True)
+     k.add("0000:02:00.0", "144d:a80a", 0x0108, 1, "nvme")
+     dev = f"{k.root}/sys/bus/pci/devices/0000:02:00.0/nvme/nvme0/nvme0n1"
+@@ -215,8 +215,9 @@ def test_group_shared_with_system_disk_is_refused(k):
+     os.symlink(dev, f"{k.root}/sys/class/block/nvme0n1")
+     k.put("sys/class/block/dm-0/dev", "252:0")
+     k.put("proc/self/mountinfo", "22 1 252:0 / / rw - ext4 /dev/mapper/root rw")
+-    _, errors, _ = gpu.review(plan(["0000:01:00.0"]))
+-    assert "nvme0n1" in errors[0] and "ACS" in errors[1]
++    whole, errors, warnings = gpu.review(plan(["0000:01:00.0"]))
++    assert "0000:02:00.0" in whole and not errors               # it is the person's decision, after a plain warning
++    assert any("nvme0n1" in w and "freezes" in w and isinstance(w, gpu.Risk) for w in warnings) and any("ACS" in w for w in warnings)
+ 
+ 
+ @pytest.mark.parametrize("cpu,table,fixable", [
+diff --git a/tests/test_made.py b/tests/test_made.py
+index 9d8946f..7c4d87b 100644
+--- a/tests/test_made.py
++++ b/tests/test_made.py
+@@ -25,6 +25,6 @@ def test_a_vm_that_has_everything():
+ @pytest.mark.parametrize("change,what", [
+     (dict(name="b"), ["Name", "Disk"]), (dict(memory=8192), ["Memory"]), (dict(vcpus=4), ["Processor"]), (dict(size=30), ["Disk"]), (dict(folder="/q"), ["Disk"]),
+     (dict(network="network=default"), ["Network"]), (dict(network="none"), ["Network"]), (dict(firmware="uefi"), ["Firmware"]), (dict(machine="pc"), ["Chipset"]),
+-    (dict(tpm=False), ["TPM 2.0"]), (dict(graphics="vnc"), ["Screen"]), (dict(cards=["0000:01:00.0"]), ["Graphics cards"]), (dict(usb=[]), ["USB devices"])])
++    (dict(tpm=False), ["TPM 2.0"]), (dict(graphics="vnc"), ["Screen"]), (dict(cards=["0000:01:00.0"]), ["Passed-through hardware"]), (dict(usb=[]), ["USB devices"])])
+ def test_a_choice_that_got_lost_is_named(change, what):
+     assert wrong(dict(WANT, **change)) == what
+diff --git a/tests/test_pick_hardware.py b/tests/test_pick_hardware.py
+new file mode 100644
+index 0000000..9acd214
+--- /dev/null
++++ b/tests/test_pick_hardware.py
+@@ -0,0 +1,66 @@
++"""The list of hardware on the page of a new VM: a tick takes the whole IOMMU group."""
++import os
++
++import pytest
++
++pytest.importorskip("gi")
++import gi  # noqa: E402
++
++gi.require_version("Gtk", "3.0")
++gi.require_version("GtkSource", "4")
++from gi.repository import Gtk  # noqa: E402
++
++if not Gtk.init_check()[0]:
++    pytest.skip("needs a display", allow_module_level=True)
++pytest.importorskip("libvirt")
++from test_gpu import Kernel, intel, nvidia  # noqa: E402
++from virtmenu import gpu  # noqa: E402
++from virtmenu.advice import NOTICED, AdvicePages  # noqa: E402
++from virtmenu.pick_hardware import HardwarePicker  # noqa: E402
++
++CARD, NVME, NIC, WIFI = "0000:01:00.0", "0000:02:00.0", "0000:05:00.0", "0000:06:00.0"
++
++
++@pytest.fixture
++def devs(tmp_path, monkeypatch):
++    monkeypatch.setattr(gpu, "ROOT", str(tmp_path))
++    k = Kernel(tmp_path)
++    intel(k)
++    nvidia(k)
++    k.add(NVME, "144d:a80a", 0x0108, 9, "nvme", label="Samsung")
++    k.add(NIC, "8086:15f3", 0x0200, 9, "igc", label="I225")
++    k.add(WIFI, "14c3:0608", 0x0280, 10, "mt7921e", label="Wi-Fi")
++    os.makedirs(tmp_path / "sys/block", exist_ok=True)
++    return gpu.scan()
++
++
++def test_one_click_takes_and_gives_back_the_group(devs):
++    clicks = []
++    p = HardwarePicker(devs, changed=lambda: clicks.append(1))
++    assert not p.more.get_expanded() and p.along.get_text() == ""
++    p.ticks[NVME].set_active(True)
++    assert sorted(p.others()) == [NVME, NIC] and p.cards() == [] and clicks == [1]
++    assert "Group 9" in p.along.get_text() and p.more.get_expanded()
++    p.ticks[WIFI].set_active(True)
++    p.ticks[CARD].set_active(True)
++    assert p.cards() == [CARD] and p.names() == "RTX 4090, I225, Wi-Fi, Samsung"
++    p.ticks[NIC].set_active(False)              # any of the group takes all of it out, and nothing else
++    assert p.chosen() == [CARD, WIFI]
++
++
++def test_what_was_chosen_before_is_completed(devs):
++    p = HardwarePicker(devs, [NIC, "0000:99:00.0"], held={CARD: "win11"})
++    assert sorted(p.others()) == [NVME, NIC] and p.more.get_expanded()
++    assert "win11 has it now" in p.ticks[CARD].get_label() and all(w.get_sensitive() for w in p.ticks.values())
++
++
++def test_the_warning_in_the_talk():
++    class App(AdvicePages):
++        talks, advised = {("draft", "ai"): (("one", "1"), ("two", None))}, None
++    a = App()
++    a.ai_noticed(("draft", "ai"), "careful")
++    assert a.talks["draft", "ai"] == (("one", "1"), (NOTICED, "careful"), ("two", None))        # a question that waits stays the last
++    a.ai_noticed(("draft", "ai"), "other")
++    assert [x for x in a.talks["draft", "ai"] if x[0] == NOTICED] == [(NOTICED, "other")]
++    a.ai_noticed(("draft", "ai"), "")
++    assert a.talks["draft", "ai"] == (("one", "1"), ("two", None))
+diff --git a/tests/test_vital.py b/tests/test_vital.py
+new file mode 100644
+index 0000000..d966cae
+--- /dev/null
++++ b/tests/test_vital.py
+@@ -0,0 +1,218 @@
++"""Whole IOMMU groups for new VMs, and the warnings about hardware that Ubuntu needs itself. On the simulated PCI tree of test_gpu.py."""
++import os
++
++import pytest
++
++pytest.importorskip("libvirt")
++from test_gpu import DOM, UUID, Kernel, intel, nvidia, plan  # noqa: E402
++from virtmenu import builder, gpu, usb, vital  # noqa: E402
++
++NVME, NIC, HUB, SMBUS = "0000:02:00.0", "0000:05:00.0", "0000:00:14.0", "0000:00:1f.4"
++
++
++class Conn:
++    """A libvirt with one VM that is off."""
++    xml = DOM
++
++    def lookupByUUIDString(self, _u):
++        return self
++
++    def name(self):
++        return "win11"
++
++    def isActive(self):
++        return False
++
++    def listAllDomains(self):
++        return []
++
++    def XMLDesc(self, _f=0):
++        return self.xml
++
++    def defineXML(self, xml):
++        self.xml = xml
++
++
++@pytest.fixture
++def k(tmp_path, monkeypatch):
++    kern = Kernel(tmp_path)
++    for name, by in (("ROOT", str(tmp_path)), ("run", kern.run), ("sysfs", kern.sysfs), ("holders", lambda nodes: {}), ("link_network", lambda conn, plans: None)):
++        monkeypatch.setattr(gpu, name, by)
++    monkeypatch.setattr(gpu.time, "sleep", lambda s: None)
++    kern.usb = []
++    monkeypatch.setattr(usb, "plugged", lambda: kern.usb)
++    return kern
++
++
++def disk(k, addr, name, folder, dev="259:1"):
++    """A drive behind this device, in use at this folder."""
++    at = f"{k.root}/sys/bus/pci/devices/{addr}/nvme/{name}"
++    os.makedirs(at, exist_ok=True)
++    for kind in ("block", "class/block"):
++        os.makedirs(f"{k.root}/sys/{kind}", exist_ok=True)
++        os.symlink(at, f"{k.root}/sys/{kind}/{name}")
++    k.put(f"sys/bus/pci/devices/{addr}/nvme/{name}/dev", dev)
++    old = gpu.read("/proc/self/mountinfo")
++    k.put("proc/self/mountinfo", f"{old}\n22 1 {dev} / {folder} rw - ext4 /dev/{name} rw")
++
++
++def net(k, name, addr=None, lower=()):
++    """A network connection: a card, or a bridge on others."""
++    os.makedirs(f"{k.root}/sys/class/net/{name}", exist_ok=True)
++    if addr:
++        os.symlink(f"{k.root}/sys/bus/pci/devices/{addr}", f"{k.root}/sys/class/net/{name}/device")
++    for x in lower:
++        os.makedirs(f"{k.root}/sys/class/net/{name}/lower_{x}")
++
++
++def routes(k, *names):
++    k.put("proc/net/route", "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU\n" + "".join(f"{n} 00000000 0100A8C0 0003 0 0 100 00000000 0 0 0\n{n} 0000A8C0 00000000 0001 0 0 100 00FFFFFF 0 0 0\n" for n in names))
++
++
++def stick(k, port, addr, *kinds, vendor="046d", product="c52b", mounted=(), deep=False):
++    """A USB device on the USB controller at this address."""
++    os.makedirs(f"{k.root}/sys/bus/usb/devices", exist_ok=True)
++    os.makedirs(f"{k.root}/sys/bus/pci/devices/{addr}/usb1/{port}", exist_ok=True)
++    os.symlink(f"{k.root}/sys/bus/pci/devices/{addr}/usb1/{port}", f"{k.root}/sys/bus/usb/devices/{port}")
++    k.usb.append(dict(vendor=vendor, product=product, name=f"Device {port}", port=port, kinds=list(kinds), online=False,
++                      drives=dict(names=[], mounted=list(mounted), deep=deep) if mounted or deep else None))
++
++
++def two_cards(k):
++    intel(k)
++    nvidia(k)
++
++
++def find(addrs, usb=()):
++    devs = gpu.scan()
++    return {x.key: x for x in vital.losses(devs, gpu.expand(devs, addrs)[0], usb)}
++
++
++def test_a_drive_brings_its_whole_group(k):
++    two_cards(k)
++    k.add(NVME, "144d:a80a", 0x0108, 9, "nvme", label="Samsung")
++    k.add(NIC, "8086:15f3", 0x0200, 9, "igc", label="I225")
++    k.add("0000:00:1c.0", "8086:7ab8", 0x0604, 9, "pcieport")
++    devs = gpu.scan()
++    assert gpu.expand(devs, [NVME]) == ([NVME, NIC], [])        # not the bridge
++    said = gpu.together(devs, [NVME])
++    assert len(said) == 1 and "Group 9" in said[0] and "Samsung" in said[0] and "I225" in said[0]
++    assert {d.addr for d in gpu.others(devs)} == {NVME, NIC}
++    spec = dict(uuid=UUID, settings=dict(name="w"), devices=[NVME])
++    p = builder.card_plan(spec, devs)
++    assert p["devices"] == [NVME, NIC] and not p["no_video"] and p["vital"] == []
++    assert ("card", "Pass the other hardware through") in builder.steps(dict(spec, system="ubuntu26.04"))
++
++
++def test_a_card_with_parts_in_other_groups(k):
++    intel(k)
++    k.add("0000:01:00.0", "10de:2684", 0x0300, 1, "nvidia", label="RTX")
++    k.add("0000:01:00.1", "10de:22ba", 0x0403, 2, "snd_hda_intel", label="RTX sound")
++    assert gpu.together(gpu.scan(), ["0000:01:00.0"]) == ["Goes along as a part of the same card: RTX sound (0000:01:00.1)."]
++
++
++def test_no_groups_while_the_iommu_is_off(k):
++    k.add(NVME, "144d:a80a", 0x0108, None, "nvme")
++    assert "IOMMU is off" in gpu.together(gpu.scan(), [NVME])[0]
++    assert gpu.together(gpu.scan(), []) == []
++
++
++def test_ubuntus_own_disk(k):
++    two_cards(k)
++    k.add(NVME, "144d:a80a", 0x0108, 9, "nvme")
++    disk(k, NVME, "nvme0n1", "/")
++    x = find([NVME])["disk"]
++    assert x.grave and "freezes" in x.text and "nvme0n1" in x.text
++    assert "Careful" in vital.words([x]) and "a disk" in vital.headline([x]) and vital.words([]) == vital.headline([]) == ""
++
++
++def test_a_disk_with_files_is_unmounted_and_comes_back(k):
++    two_cards(k)
++    k.add(NVME, "144d:a80a", 0x0108, 9, "nvme")
++    disk(k, NVME, "nvme1n1", "/my\\040films")
++    x = find([NVME])["disk"]
++    assert not x.grave and "/my films" in x.text
++    p = dict(uuid=UUID, vm="w", devices=[NVME], vital=[NVME])
++    gpu.detach(p)
++    assert ("umount", "/my films") in k.calls and gpu.current_driver(NVME) == "vfio-pci"
++    assert k.calls.index(("umount", "/my films")) < k.calls.index((f"/sys/bus/pci/devices/{NVME}/driver_override", "vfio-pci"))
++    gpu.attach(UUID)
++    assert ("mount", "/my films") in k.calls and gpu.current_driver(NVME) == "nvme"
++
++
++def test_open_files_stop_the_start_and_nothing_is_forced(k):
++    two_cards(k)
++    k.add(NVME, "144d:a80a", 0x0108, 9, "nvme")
++    disk(k, NVME, "nvme1n1", "/films")
++    k.fail_on = lambda *c: c == ("umount", "/films")
++    with pytest.raises(gpu.GpuError, match="/films is on nvme1n1"):
++        gpu.detach(dict(uuid=UUID, vm="w", devices=[NVME], vital=[NVME]))
++    assert gpu.current_driver(NVME) == "nvme"
++
++
++def test_root_takes_vital_hardware_only_when_it_was_agreed(k):
++    two_cards(k)
++    k.add(NVME, "144d:a80a", 0x0108, 9, "nvme")
++    disk(k, NVME, "nvme0n1", "/")
++    with pytest.raises(gpu.GpuError, match="nobody has agreed"):
++        gpu.prepare(plan([NVME]), Conn())
++    agreed = gpu.prepare(dict(plan([NVME]), vital=[NVME]), Conn())[0]
++    assert agreed["devices"] == [NVME] and agreed["vital"] == [NVME]
++    with pytest.raises(gpu.GpuError, match="needs it now"):     # it became vital after the setup
++        gpu.detach(dict(uuid=UUID, vm="w", devices=[NVME]))
++    with pytest.raises(gpu.GpuError, match="not valid"):
++        gpu.check_plan_input(dict(plan([NVME]), vital=["; rm"]))
++
++
++def test_the_only_network_card(k):
++    two_cards(k)
++    k.add(NIC, "8086:15f3", 0x0200, 9, "igc", label="I225")
++    k.add("0000:06:00.0", "14c3:0608", 0x0280, 10, "mt7921e", label="Wi-Fi")
++    net(k, "eno1", NIC)
++    net(k, "br0", lower=["eno1"])
++    routes(k, "br0")
++    x = find([NIC])["network"]                  # through the bridge that VMs use
++    assert x.grave and "I225" in x.text and "no internet" in x.text
++    assert "network" not in find(["0000:06:00.0"])
++    net(k, "wlan0", "0000:06:00.0")
++    routes(k, "br0", "wlan0")
++    x = find([NIC])["network"]
++    assert not x.grave and "still has wlan0" in x.text
++
++
++def test_every_keyboard_behind_a_usb_controller(k):
++    two_cards(k)
++    k.add(HUB, "8086:7ae0", 0x0c03, 9, "xhci_hcd")
++    k.add("0000:07:00.0", "1b21:3242", 0x0c03, 10, "xhci_hcd")
++    stick(k, "1-1", HUB, "keyboard", "mouse")
++    assert find([HUB])["control"].grave
++    assert "control" not in find(["0000:07:00.0"]) and "control" in find([], [dict(vendor="046d", product="c52b")])
++    assert "control" not in find([HUB, "0000:01:00.0", "0000:00:02.0"])         # every card goes, so the keyboard belongs with them
++    stick(k, "2-1", "0000:07:00.0", "keyboard", "mouse", product="ffff")
++    assert "control" not in find([HUB])         # another one stays
++
++
++def test_chipset_and_screen_and_order(k):
++    nvidia(k, boot=True)
++    k.add("0000:00:1f.3", "8086:7ad0", 0x0403, 11, "snd_hda_intel", label="Sound")
++    k.add(SMBUS, "8086:7aa3", 0x0c05, 11, "i801_smbus", label="SMBus")
++    found = find(["0000:00:1f.3"])
++    assert list(found) == ["chipset"] and "SMBus" in found["chipset"].text
++    _all, errors, warnings = gpu.review(plan(["0000:00:1f.3"]))
++    assert not errors and any("chipset" in w and isinstance(w, gpu.Risk) for w in warnings) and any("ACS" in w for w in warnings)
++    assert list(find(["0000:00:1f.3", "0000:01:00.0"])) == ["chipset", "screen"]        # the gravest first
++    assert not any(isinstance(w, gpu.Risk) and "screen" in w for w in gpu.review(plan(["0000:01:00.0"]))[2])
++
++
++def test_a_usb_drive_that_ubuntu_runs_from(k):
++    two_cards(k)
++    k.add(HUB, "8086:7ae0", 0x0c03, 9, "xhci_hcd")
++    stick(k, "1-2", HUB, "storage", vendor="0781", product="5581", mounted=[("sda1", "/home")])
++    assert "/home" in find([], [dict(vendor="0781", product="5581")])["disk"].text
++    k.usb[0]["drives"]["mounted"] = [("sda1", "/media/me/STICK")]
++    assert find([], [dict(vendor="0781", product="5581")]) == {}
++
++
++def test_nothing_vital_is_no_warning(k):
++    two_cards(k)
++    assert find(["0000:01:00.0"]) == {}
+diff --git a/virtmenu/advice.py b/virtmenu/advice.py
+index 830689e..54ad3a1 100644
+--- a/virtmenu/advice.py
++++ b/virtmenu/advice.py
+@@ -15,6 +15,7 @@ from .ui import button, clear, label, row
+ LEVELS = {"bad": ("✗", "bad", "problem"), "todo": ("▸", "caution", "thing to do"), "caution": ("!", "caution", "warning"),
+           "tip": ("★", "", "suggestion"), "known": ("•", "", "known issue"), "good": ("✓", "good", "check passed"), "note": ("•", "dim-label", "")}
+ QUIET = ("known", "good", "note")               # nothing to do about them
++NOTICED = "What this new VM would take away from Ubuntu"        # stands in the place of the question above a warning by itself
+ KEPT = 100                      # how many questions about one VM stay on the AI's page
+ # While a VM is chosen, "I need Windows drivers" is about that VM. Only words such as these ask for another one.
+ NEW_VM = re.compile(r"\b(create|make|build|install|set ?up|want|need)\b.*\b(a|an|another|new)\b.*\b(vm|virtual machine)\b", re.I)
+@@ -443,6 +444,15 @@ class AdvicePages:
+         self.talks[tuple(subject)] = (*self.talk_about(subject), (question, None))[-KEPT:]
+         self.ai_room.show_talk()
+ 
++    def ai_noticed(self, subject, text):
++        """Put a warning that nobody asked for into the talk. The one before it goes, because it was about a choice that is not there any more. A question
++        that waits for its answer stays the last one. text: "" when there is nothing to warn about now."""
++        talk = [x for x in self.talk_about(subject) if x[0] != NOTICED]
++        at = next((i for i, (_q, a) in enumerate(talk) if a is None), len(talk))
++        self.talks[tuple(subject)] = (*talk[:at], *([(NOTICED, text)] if text else []), *talk[at:])[-KEPT:]
++        if tuple(self.advised or ()) == tuple(subject):
++            self.ai_room.show_talk()
++
+     def ai_said(self, answer):
+         """Put the answer to the question that waits for one. There is never more than one, see AiRoom.ask(). It stays in the talk where it was asked,
+         also when the cursor has gone to another VM by now, and a line at the bottom of the window then says so."""
+diff --git a/virtmenu/ai_pages.py b/virtmenu/ai_pages.py
+index c4a32bd..b5fbfdc 100644
+--- a/virtmenu/ai_pages.py
++++ b/virtmenu/ai_pages.py
+@@ -163,7 +163,7 @@ class AiPages:
+         """Show what was filled in as a new VM. now: what the person had there before. What the assistant did not change stays."""
+         self.ai_said(reply)
+         if now:
+-            keep = {k: now[k] for k in ("user", "password", "again", "usb", "pool", "picture", "picture_size")}
++            keep = {k: now[k] for k in ("user", "password", "again", "usb", "devices", "pool", "picture", "picture_size")}
+             if now["system"] == s["system"]:
+                 keep.update(key=now["key"], edition=now["edition"], name=now["name"] if s["name"].rstrip("-0123456789") == now["name"].rstrip("-0123456789") else s["name"])
+             if (now["network"] == "none") == (s["network"] == "none"):
+@@ -180,7 +180,7 @@ class AiPages:
+ 
+     def by_hand(self, s, said=""):
+         """Go on in the parts of a VM that is created by hand."""
+-        given = {k: s[k] for k in ("name", "source", "os", "memory", "vcpus", "size", "network", "firmware", "tpm", "system", "site", "title", "cards", "pool", "usb")
++        given = {k: s[k] for k in ("name", "source", "os", "memory", "vcpus", "size", "network", "firmware", "tpm", "system", "site", "title", "cards", "devices", "pool", "usb")
+                  if s.get(k)}
+         self.start_draft(self.manual_draft(gpu.URI, given, said))
+         self.after_filling(gpu.URI)
+diff --git a/virtmenu/build_pages.py b/virtmenu/build_pages.py
+index 50a10bc..e25a765 100644
+--- a/virtmenu/build_pages.py
++++ b/virtmenu/build_pages.py
+@@ -15,6 +15,7 @@ from .draft import OVERVIEW, Draft, driver_tick
+ from .gpu_pages import UsbPicker, as_root
+ from .host_pages import MACS
+ from .later import put
++from .pick_hardware import HardwarePicker
+ from .ui import Form, Page, button, label, pretty, row
+ from .vm_pages import CUTS, with_edits
+ 
+@@ -51,7 +52,6 @@ class BuildPages:
+         """A new VM that installs itself, as a list of parts with their possibilities."""
+         data = self.data[URI]
+         devs = gpu.scan()
+-        cards = [c for c in gpu.gpus(devs) if not c.critical]
+         facts = dict(self.facts(), **self.free_now(URI))
+         held = self.using(URI)
+         memory, threads, free = facts["memory"], facts["threads"], facts["disk"]
+@@ -115,13 +115,12 @@ class BuildPages:
+         d.networks = networks.add_to(forms["network"], self, URI, network, nets, lambda: refresh(True))
+         voice = part("sound", "audio-card-symbolic", "Sound").options("sound", "Sound", sound.rows(), given.get("sound"))
+         self.survey_sound(lambda: d.alive and (voice.fill(sound.rows()), refresh(True)))
+-        card = part("card", "video-display-symbolic", "Graphics card")
+-        for c in cards:
+-            card.check("card " + c.addr, c.name + (f" ({held['cards'][c.addr]} has it now)" if c.addr in held["cards"] else " (Ubuntu's screen uses it now)" if c.displays or c.boot_vga else ""), c.addr in (given.get("cards") or ())).get_style_context().add_class("framed")
+-        if not cards:
+-            card.attach(label("There is no graphics card that a VM could have."), 0, 42, 2, 1)
+-        card.attach(label("Tick one, several or all. Without a tick the VM gets a simple virtual screen. A card's sound goes with it.", "dim-label"),
+-                    0, 43, 2, 1)
++        card = part("card", "video-display-symbolic", "Graphics card and hardware")
++        hardware = HardwarePicker(devs, [*(given.get("cards") or ()), *(given.get("devices") or ())], held["cards"])
++        card.attach(hardware, 0, 0, 2, 1)
++        card.attach(label("Tick one, several or all. What the motherboard wires together always goes together. Without a graphics card the VM gets a simple virtual screen.", "dim-label"),
++                    0, 1, 2, 1)
++        card.n = 2                              # the fields go below the list
+         card.combo("size", "Largest resolution", [(f"{w}x{x}", f"{w} x {x}") for w, x in gpu.SIZES], given.get("picture_size", "3840x2160"))
+         card.check("picture", "Direct Access: show the card's picture in Virt Menu", given.get("picture", True), "Adds the picture helper that All Shot uses, too. Needs another "
+                    "graphics card for Ubuntu.")
+@@ -134,7 +133,7 @@ class BuildPages:
+             a = {}
+             for f in forms.values():
+                 a.update({k: f[k] for k in f.fields if k != "size"})
+-            a["cards"] = [k[5:] for k in a if k.startswith("card ") and a[k]]
++            a["cards"], a["devices"] = hardware.cards(), hardware.others()
+             a["usb"] = usb.chosen()
+             return dict(a, memory=a["memory"] // 1024, size=disk["size"], picture_size=card["size"], card=(a["cards"] or [""])[0])
+ 
+@@ -143,7 +142,7 @@ class BuildPages:
+             key = sysf["system"]
+             win = key == "windows11"
+             s = dict(system=key if key in ai.SYSTEMS else "other", title=dict(MACS).get(key, ""), source="disc" if win or key.startswith("macos") else "",
+-                     cards=[c.addr for c in cards if card["card " + c.addr]], size=size.value or 0, memory=ram.value or 0, vcpus=vcpus.value or 0)
++                     cards=hardware.cards(), size=size.value or 0, memory=ram.value or 0, vcpus=vcpus.value or 0)
+             facts.update(self.free_now(URI))
+             for k, _title, rows, _unit in possible.choices(s, facts, nets):
+                 dict(vcpus=vcpus, memory=ram, size=size, network=network)[k].fill(rows)
+@@ -279,7 +278,7 @@ class BuildPages:
+             for k in ("account", "cpu", "memory", "disk", "network", "usb", "firmware"):
+                 d.parts[k]["visible"] = (files and k != "account") or not mac
+             d.parts["usb"]["visible"] = not mac
+-            chosen = [devs[c] for c in a["cards"]]
++            chosen, more = [devs[c] for c in a["cards"]], a["devices"]
+             whole, parts = compat.check(a["system"] if a["system"] in compat.load()["systems"] else "ubuntu26.04", chosen, memory, threads, free)
+             title = dict(systems)[a["system"]]
+             words = {compat.YES: f"{title} runs on this computer.", compat.LIMITED: f"{title} runs on this computer, with limits.",
+@@ -298,17 +297,20 @@ class BuildPages:
+             only = len(gpu.gpus(devs)) == len(chosen)
+             blocked = gpu.along(devs, a["cards"])[1]
+             usb.suggest(bool(chosen) and only)
+-            if chosen:
+-                plan = builder.card_plan(dict(uuid=state["uuid"], settings=dict(name=a["name"]), card=a["card"], cards=a["cards"], usb=a["usb"],
+-                                              picture=a["picture"] and not only, size=a["picture_size"]), devs)
++            d.warn_vital(devs, [*a["cards"], *more], a["usb"])
++            if chosen or more:
++                plan = builder.card_plan(dict(uuid=state["uuid"], settings=dict(name=a["name"]), card=a["card"], cards=a["cards"], devices=more, usb=a["usb"],
++                                              picture=bool(chosen) and a["picture"] and not only, size=a["picture_size"]), devs)
+                 _all, errors, warnings = gpu.review(plan, devs)
+                 tips += [tip("bad", t, "part|ai|card", "Graphics card") for t in errors if t not in blocked] + [tip("bad" if isinstance(t, gpu.Risk) else "caution", t) for t in warnings]
+-                tips += about_options(True) + from_records(a["cards"], a["system"] if a["system"] in ai.SYSTEMS else "macos")
++                tips += about_options(True)
++            if chosen:
++                tips += from_records(a["cards"], a["system"] if a["system"] in ai.SYSTEMS else "macos")
+             if chosen and only:
+                 tips.append(tip("caution", ("That is every graphics card" if len(chosen) > 1 else "This is the only graphics card") + ", so Ubuntu's desktop closes while "
+                                 "the VM runs. The picture cannot be shown in Virt Menu then, and you start the VM yourself at the end."))
+             card.show_rows(bool(chosen) and not only, "size", "picture")
+-            tips += self.tight(URI, a["memory"], a["cards"], devs)
++            tips += self.tight(URI, a["memory"], a["cards"] + more, devs)
+             if memory - 2 < a["memory"] <= memory:
+                 tips.append(tip("caution", f"This computer has {memory} GiB, and Ubuntu needs some of it as well. With so much for the VM, Ubuntu can become very slow or stop "
+                                 "programs.", "part|ai|memory", "Memory"))
+@@ -326,7 +328,7 @@ class BuildPages:
+             d.set("disk", f"{a['size']} GiB, {made.BUSES[a['bus']]}" + (", driver disc" if a["driver_disc"] else ""))
+             d.set("network", dict(nets).get(a["network"], a["network"]).split(": ")[-1])
+             d.set("sound", "" if mac else sound.NAMES[a["sound"]])
+-            d.set("card", ", ".join(c.name for c in chosen) or "none")
++            d.set("card", hardware.names())
+             d.set("usb", ", ".join(u["name"] for u in a["usb"]) or "none")
+             d.set("firmware", "UEFI, Secure Boot, TPM" if win else "UEFI")
+             for k in state["xml"]:
+@@ -404,7 +406,7 @@ class BuildPages:
+         several = any(c.addr not in a["cards"] for c in gpu.gpus(gpu.scan()))
+         spec = builder.new_spec(s, a["system"], a["user"], a["password"], card=a["card"], picture=bool(a["card"] and a["picture"] and several),
+                                 size=a["picture_size"], desktop=a["desktop"])
+-        spec["cards"], spec["usb"] = a["cards"], [dict(vendor=u["vendor"], product=u["product"]) for u in a["usb"]]
++        spec["cards"], spec["devices"], spec["usb"] = a["cards"], a["devices"], [dict(vendor=u["vendor"], product=u["product"]) for u in a["usb"]]
+         key_note = []
+         if win:
+             image = next((i for i in discs.windows_images(a["iso"]) if str(i["n"]) == a["edition"]), None)
+@@ -559,7 +561,7 @@ class BuildPages:
+                 return False
+             if not shown and j and not j["running"] and j["states"].get(builder.steps(spec)[-1][0]) == "done":
+                 shown.append(True)
+-                self.made_rows(result, URI, uuid, dict(s, cards=spec.get("cards") or [], usb=spec.get("usb") or []))
++                self.made_rows(result, URI, uuid, dict(s, cards=[*(spec.get("cards") or []), *(spec.get("devices") or [])], usb=spec.get("usb") or []))
+             return True
+         p.after_show = [look, read_back]
+         self.every(0.5, look)
+@@ -599,7 +601,7 @@ class BuildPages:
+         """Add a VM for macOS, from the person's own VM, an XML file, or new. a: the answers from the form."""
+         h = self.hosts[URI]
+         if a["mac_from"] == "vm" and a["mac_vm"]:
+-            self.after_mac(a["mac_vm"], a["cards"])
++            self.after_mac(a["mac_vm"], a["cards"] + a["devices"])
+             return
+ 
+         def work():
+@@ -630,12 +632,12 @@ class BuildPages:
+             def added(uuid):
+                 self.data[URI] = h.snapshot()
+                 self.rebuild_tree()
+-                self.after_mac(uuid, a["cards"])
++                self.after_mac(uuid, a["cards"] + a["devices"])
+             self.bg(add, added, "Adding the VM")
+         self.bg(work, show, "Working out the plan")
+ 
+     def after_mac(self, uuid, cards):
+-        """The rest is the normal way: its hardware, with the chosen cards ticked."""
++        """The rest is the normal way: its hardware, with what was chosen ticked. cards: graphics cards and all other devices."""
+         if "ai" in self.drafts:
+             self.forget_kept(self.drafts["ai"].uuid)
+         self.drop_draft("ai")
+diff --git a/virtmenu/builder.py b/virtmenu/builder.py
+index a793a70..4e34750 100644
+--- a/virtmenu/builder.py
++++ b/virtmenu/builder.py
+@@ -24,7 +24,7 @@ from xml.sax.saxutils import escape
+ 
+ import libvirt
+ 
+-from . import debug, drivers, gpu, guest
++from . import debug, drivers, gpu, guest, vital
+ from .core import HostError
+ 
+ FOLDER = os.path.expanduser("~/.local/share/virtmenu/builds")
+@@ -406,11 +406,11 @@ def steps(spec):
+         out.append(("image", "Download Ubuntu and check that it is genuine"))
+     out += [("disk", "Make the disk"), ("vm", "Create the VM"),
+             ("install", "Windows installs itself" if win else "Ubuntu sets itself up"), ("clean", "Take the installation discs out")]
+-    if spec.get("card") or spec.get("usb"):
+-        what = [t for k, t in (("card", "the graphics card"), ("usb", "the USB devices")) if spec.get(k)]
++    if spec.get("card") or spec.get("usb") or spec.get("devices"):
++        what = [t for k, t in (("card", "the graphics card"), ("devices", "the other hardware"), ("usb", "the USB devices")) if spec.get(k)]
+         if len(spec.get("cards") or ()) > 1:
+             what[0] = "the graphics cards"
+-        out.append(("card", f"Pass {' and '.join(what)} through"))
++        out.append(("card", f"Pass {vital.listed(what)} through"))
+         if spec.get("restart"):
+             out.append(("restart", "Restart this computer"))
+     # A build that an older version began has no "by_hand". Its plan says it.
+@@ -457,15 +457,18 @@ class Draft:
+ def card_plan(spec, devs=None):
+     """The passthrough plan for the chosen cards and USB devices, or None. Raises GpuError when it cannot work."""
+     usb = [dict(vendor=u["vendor"], product=u["product"]) for u in spec.get("usb") or ()]
+-    if not spec.get("card"):
++    more = list(spec.get("devices") or ())      # drives, network cards and other hardware that is no graphics card
++    if not spec.get("card") and not more:
+         return dict(uuid=spec["uuid"], vm=spec["settings"]["name"], mode="switch", devices=[], usb=usb, no_video=False, hide_kvm=False) if usb else None
+     devs = gpu.scan() if devs is None else devs
+-    cards = spec.get("cards") or [spec["card"]]
+-    if any(c not in devs for c in cards):
+-        raise gpu.GpuError("A chosen graphics card is not in this computer any more.")
+-    others = [d for d in gpu.gpus(devs) if d.addr not in cards]
++    cards = spec.get("cards") or ([spec["card"]] if spec.get("card") else [])
++    if any(c not in devs for c in cards + more):
++        raise gpu.GpuError("A chosen device is not in this computer any more.")
++    whole = gpu.expand(devs, cards + more)[0]   # the whole IOMMU group of each. A group is handed over completely or not at all
++    others = [d for d in gpu.gpus(devs) if d.addr not in whole]
+     # Without a card for Ubuntu nobody would see the VM's virtual screen, so its desktop must not start there
+-    plan = dict(uuid=spec["uuid"], vm=spec["settings"]["name"], mode="switch", devices=list(cards), usb=usb, no_video=not others, hide_kvm=False)
++    plan = dict(uuid=spec["uuid"], vm=spec["settings"]["name"], mode="switch", devices=whole, usb=usb, no_video=bool(cards) and not others, hide_kvm=False,
++                vital=gpu.vital_now(devs, whole))       # the build screen warns about these and asks before anything is made
+     if spec.get("picture"):
+         w, h = map(int, spec.get("size", "3840x2160").split("x"))
+         plan["window"] = {"mib": gpu.frame_mib(w, h), "size": f"{w}x{h}", "private": bool(spec.get("private"))}
+diff --git a/virtmenu/draft.py b/virtmenu/draft.py
+index c7f4bbf..a507c38 100644
+--- a/virtmenu/draft.py
++++ b/virtmenu/draft.py
+@@ -3,7 +3,7 @@ import time
+ 
+ from gi.repository import GLib, Gtk, Pango
+ 
+-from . import drivers
++from . import drivers, gpu, vital
+ from .advice import tip
+ from .ui import Facts, button, label, narrow, roomy, row
+ 
+@@ -44,6 +44,7 @@ class Draft(Gtk.Box):
+         self.app, self.which, self.node = app, which, node
+         self.parts, self.now, self.shown, self.alive, self.intro = {}, None, 0, True, intro
+         self.tips, self.words = [], ""          # for the advice panel
++        self.vital = self.head_line = ""        # the warning about what Ubuntu needs itself, while there is one, in full and in one line
+         self.uuid, self.uri, self.given = "", "", {}        # who it is, for keeping it in a file
+         self.as_kept, self.settled = None, time.monotonic() + 2.5       # until then, fields are filled in by the program
+         self.connect("destroy", lambda *_: setattr(self, "alive", False))
+@@ -160,6 +161,22 @@ class Draft(Gtk.Box):
+         if self.app.advice_subject() == ("draft", self.which):
+             self.app.advice.say(text)
+ 
++    def warn_vital(self, devs, addrs, usb):
++        """Say at once when the choices take something that Ubuntu needs itself. addrs: the ticked PCI devices. usb: the ticked USB devices.
++
++        It stands on the AI's page, too, so that it can be asked about. It comes from the program's own checks and not from the model, so it is there
++        without one, and the model can't get it wrong. It is said once for each choice, or it would cover up the AI's other answers all the time."""
++        found = vital.losses(devs, gpu.expand(devs, addrs)[0], usb)
++        text, head = vital.words(found), vital.headline(found)
++        if text != self.vital:
++            was, self.vital, self.head_line = self.head_line, text, head
++            if text:
++                self.say(head)
++            elif self.words == was:             # the AI may have said something else since, and that stays
++                self.say("Ubuntu keeps everything that it needs.")
++            self.app.ai_noticed(("draft", self.which), text)
++        return found
++
+     def open(self, key):
+         keys = self.visible()
+         self.now = key if key in keys else keys[0]
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index 3b7404a..3f338d8 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -76,7 +76,7 @@ class GpuError(Exception):
+ 
+ class Risk(str):
+     """A warning about something that probably goes wrong. The window asks "Do it anyway?" and then does it, because the person decides and not the program.
+-    What Linux itself cannot do, such as giving away the disk that it runs from, is an error instead."""
++    That goes for hardware that Ubuntu itself needs, too, see vital.py. Only what does not exist, such as a device that is not there, is an error."""
+ 
+ 
+ 
+@@ -161,10 +161,15 @@ class Dev:
+ 
+     @functools.cached_property
+     def critical(self):
+-        """Why Ubuntu cannot live without it, or "". This looks through every mounted disk, and most of those who ask for the devices never want to
++        """What Ubuntu needs it for, or "". It can go to a VM all the same, when the person has agreed, see vital.py. This looks through every mounted disk, and most of those who ask for the devices never want to
+         know it, so it is worked out on the first question."""
+         return why_critical(self)
+ 
++    @property
++    def chipset(self):
++        """Whether it is one of the small parts of the motherboard that everything else relies on. A plain bridge is none, because it never goes to a VM."""
++        return self.cls >> 8 == 0x06 and not self.is_bridge or self.cls in (0x0c05, 0x0580, 0x0500)
++
+     @property
+     def slot(self):
+         return self.addr.rsplit(".", 1)[0]
+@@ -259,8 +264,8 @@ def scan():
+ 
+ 
+ def why_critical(d):
+-    """Reason the host cannot live without this device, or an empty string."""
+-    if d.cls >> 8 == 0x06 and not d.is_bridge or d.cls in (0x0c05, 0x0580, 0x0500):
++    """What the host needs this device for, in a few words, or an empty string."""
++    if d.chipset:
+         return "it is part of the motherboard chipset"
+     if d.cls >> 8 in (0x01, 0x0c):
+         used = mounted_disk(d.addr)
+@@ -269,36 +274,52 @@ def why_critical(d):
+     return ""
+ 
+ 
+-def mounted_disk(addr):
+-    """Name of an in-use disk behind this PCI device, or an empty string."""
+-    in_use, zfs = set(), False
++# When a disk with one of these goes away, Ubuntu cannot go on. Everything else can be closed first, such as a disk with films or the folder /boot.
++SYSTEM_PLACES = ("/", "/usr", "/var", "swap")
++
++
++def disk_use(addr):
++    """What Ubuntu uses the disks behind this PCI device for: (name of the disk, [folders, or "swap"]). ("", []) when it uses none.
++    The list is empty when only ZFS is known to be in use: it does not tell which disks it is spread over."""
++    in_use, zfs = {}, False                     # what the kernel calls it -> where it is used
++
++    def note(name, place):
++        in_use.setdefault(name, []).append(place)
+     for line in read("/proc/self/mountinfo").splitlines():
+         left, _, right = line.partition(" - ")
+-        in_use.add(left.split()[2])
++        # A space in the name of a folder is written as \040
++        folder = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), left.split()[4])
++        note(left.split()[2], folder)
+         f = right.split()
+         if len(f) > 1:
+-            in_use.add(f[1])
++            note(f[1], folder)
+             zfs = zfs or f[0] == "zfs"
+     for line in read("/proc/swaps").splitlines()[1:]:
+-        in_use.add(line.split()[0])
++        note(line.split()[0], "swap")
+ 
+-    def busy(name, seen):
++    def places(name, seen):
++        """Where this disk, its partitions and what is built on top of them, such as an encrypted drive, are in use."""
+         if name in seen:
+-            return False
++            return []
+         seen.add(name)
+         base = f"/sys/class/block/{name}"
+         dm = read(base + "/dm/name")
+-        if {read(base + "/dev") or "-", f"/dev/{name}", f"/dev/mapper/{dm}"} & in_use:
+-            return True
++        out = [p for n in (read(base + "/dev") or "-", f"/dev/{name}", f"/dev/mapper/{dm}") for p in in_use.get(n, ())]
+         kids = [os.path.basename(p) for p in glob.glob(P(base + "/holders/*"))]
+         kids += [os.path.basename(os.path.dirname(p)) for p in glob.glob(P(base + "/*/partition"))]
+-        return any(busy(k, seen) for k in kids)
++        return out + [p for k in kids for p in places(k, seen)]
+ 
+-    for disk in glob.glob(P("/sys/block/*")):
++    first, found = "", []
++    for disk in sorted(glob.glob(P("/sys/block/*"))):           # one controller can have several disks
+         name = os.path.basename(disk)
+-        if f"/{addr}/" in os.path.realpath(disk) + "/" and (zfs or busy(name, set())):
+-            return name
+-    return ""
++        if f"/{addr}/" in os.path.realpath(disk) + "/" and ((at := places(name, set())) or zfs):
++            first, found = first or name, found + at
++    return first, sorted(set(found))
++
++
++def mounted_disk(addr):
++    """Name of an in-use disk behind this PCI device, or an empty string."""
++    return disk_use(addr)[0]
+ 
+ 
+ def gpus(devs):
+@@ -315,7 +336,7 @@ def expand(devs, addrs):
+     """Add what has to travel with the chosen devices.
+ 
+     Returns (addresses, errors). The IOMMU isolates whole groups, so everything
+-    in a group moves together or not at all.
++    in a group moves together or not at all. That one of them is vital to Ubuntu is no error, see vital.py.
+     """
+     want, errors = set(addrs), []
+     for a in addrs:
+@@ -328,16 +349,7 @@ def expand(devs, addrs):
+         g = devs[a].group
+         if g is not None:
+             want |= {o.addr for o in devs.values() if o.group == g and not o.is_bridge}
+-    for a in sorted(want):
+-        d = devs[a]
+-        if d.critical:
+-            extra = "" if a in addrs else " The motherboard wires it together with your choice (they share an IOMMU group)."
+-            errors.append(f"{d.name} ({a}) cannot be passed through: {d.critical}.{extra}")
+-        elif d.is_bridge:
+-            errors.append(f"{d.name} ({a}) is a bridge and cannot be passed through.")
+-    if errors and any("share an IOMMU group" in e for e in errors):
+-        errors.append("Moving the card to another motherboard slot, or turning on ACS in the "
+-                      "BIOS, usually gives it a group of its own.")
++    errors += [f"{devs[a].name} ({a}) is a bridge and cannot be passed through." for a in sorted(want) if devs[a].is_bridge]
+     return sorted(want), errors
+ 
+ 
+@@ -348,6 +360,38 @@ def along(devs, addrs):
+     return ("Goes along, because the motherboard wires it together with your choice: " + ", ".join(dict.fromkeys(extra)) + ".") if extra else "", errors
+ 
+ 
++def others(devs):
++    """The hardware besides graphics cards that a person may want to give to a VM, such as drives, network cards and USB controllers. The parts of a
++    graphics card are not among them, because they go with it anyway, and neither are the small parts of the motherboard."""
++    slots = {(d.slot, d.vendor) for d in gpus(devs)}
++    return [d for d in devs.values() if not d.is_gpu and not d.is_bridge and not d.is_vf and (d.slot, d.vendor) not in slots
++            and d.cls >> 8 not in (0x05, 0x06, 0x08, 0x10, 0x11) and d.cls != 0x0c05]
++
++
++def together(devs, addrs):
++    """What else goes to the VM with the chosen devices and why, in plain words: [sentence]. One for each IOMMU group with more than one device in it,
++    and one for the parts of a graphics card that have groups of their own."""
++    whole, groups, out = expand(devs, addrs)[0], {}, []
++    for a in whole:
++        groups.setdefault(devs[a].group, []).append(a)
++    alone = groups.pop(None, [])                # no groups are known while the IOMMU is off
++    for g, members in sorted(groups.items(), key=lambda x: int(x[0])):
++        if len(members) > 1:
++            out.append(f"Group {g} goes to the VM as a whole, because the motherboard wires it together: " + ", ".join(f"{devs[a].name} ({a})" for a in members) + ".")
++    shown = {a for m in groups.values() if len(m) > 1 for a in m}
++    parts = [a for a in whole if a not in shown and a not in addrs]
++    if parts:
++        out.append("Goes along as a part of the same card: " + ", ".join(f"{devs[a].name} ({a})" for a in parts) + ".")
++    if alone:
++        out.append("The IOMMU is off, so this computer does not show yet which devices are wired together. Look again when it is on: more devices may have to go along.")
++    return out
++
++
++def vital_now(devs, addrs):
++    """Those of the devices that Ubuntu is using now for itself. A setup names the ones that the person has agreed to under "vital"."""
++    return [a for a in addrs if a in devs and devs[a].critical]
++
++
+ def pick_host_gpu(devs):
+     """Which GPU Ubuntu should keep when there are several."""
+     found = gpus(devs)
+@@ -648,9 +692,16 @@ def review(plan, devs=None, plans=None, users=None):
+         if d.integrated:
+             warn.append(f"{d.name} is built into the processor. Passing it through often needs a "
+                         "matching video BIOS file and may not work.")
++    # What Ubuntu needs itself. The screen is not repeated: what happens to the desktop is said above, with what to do about it.
++    from . import vital
++    lost = [x for x in vital.losses(devs, addrs, plan.get("usb") or ()) if x.key != "screen"]
++    warn += [Risk(x.text) if x.grave else x.text for x in lost]
++    if any(x.grave and x.addr and x.addr not in plan["devices"] for x in lost):
++        warn.append("Some of that is not your choice, but shares an IOMMU group with it. Moving the card to another motherboard slot, or turning on ACS in the BIOS, "
++                    "usually gives it a group of its own.")
+     for d in chosen:
+-        if d.cls >> 8 == 0x02:
+-            warn.append(f"Ubuntu loses the network connection on {d.name}.")
++        if d.cls >> 8 == 0x02 and not any(x.key == "network" for x in lost):
++            warn.append(f"Ubuntu cannot use {d.name} while the VM runs.")
+         if d.cls == 0x0c03 and not any(d.slot == g.slot for g in chosen_gpus):
+             warn.append(f"Everything plugged into {d.name} goes to the VM.")
+     return addrs, errors, warn
+@@ -1384,7 +1435,7 @@ def check_plan_input(plan):
+     """The plan crosses from the user's session to root, so trust nothing in it."""
+     ok = (isinstance(plan, dict) and plan.get("mode") in ("boot", "switch")
+           and UUID_RE.match(str(plan.get("uuid", "")))
+-          and all(ADDR_RE.match(str(a)) for a in plan.get("devices", []))
++          and all(ADDR_RE.match(str(a)) for k in ("devices", "vital") for a in plan.get(k, []))
+           and all(re.match(r"^[0-9a-f]{4}\Z", str(u.get(k))) for u in plan.get("usb", [])
+                   for k in ("vendor", "product"))
+           and all(ADDR_RE.match(a) and re.match(rf"^{ROM_DIR}/[\w.-]+\Z", str(r))
+@@ -1392,7 +1443,7 @@ def check_plan_input(plan):
+           and (not plan.get("window") or plan["window"].get("mib") in (32, 64, 128, 256, 512)))
+     if not ok:
+         raise GpuError("The setup request is not valid.")
+-    out = {k: plan[k] for k in ("uuid", "devices", "usb", "rom", "no_video", "hide_kvm") if k in plan}
++    out = {k: plan[k] for k in ("uuid", "devices", "usb", "rom", "no_video", "hide_kvm", "vital") if k in plan}
+     out["mode"] = "switch"                      # "boot" comes from a build that an older version began
+     if plan.get("window"):
+         size = str(plan["window"].get("size", ""))
+@@ -1414,6 +1465,10 @@ def prepare(plan, conn):
+     plan["devices"], errors, _ = review(plan, devs, plans)
+     if errors:
+         raise GpuError("\n".join(errors))
++    # The window showed what is vital before it asked for this. Something can have changed since, for example a disk that is in use only now.
++    if unasked := [a for a in vital_now(devs, plan["devices"]) if a not in plan.get("vital", ())]:
++        raise GpuError("Ubuntu needs this hardware itself, and nobody has agreed to give it away: " + "; ".join(f"{devs[a].name} ({a}): {devs[a].critical}" for a in unasked) +
++                       ". Nothing was changed. Look at the warnings again, then decide.")
+     if not plan["devices"] and not plan.get("usb"):
+         raise GpuError("Nothing is selected.")
+     plan["known"] = {a: identity(devs[a]) for a in plan["devices"]}
+@@ -2018,20 +2073,21 @@ def detach(plan):
+     for a in addrs:
+         if a not in devs:
+             raise GpuError(f"The device {a} is no longer in this computer. Run the setup again.")
+-        if devs[a].critical:
+-            raise GpuError(f"{devs[a].name} cannot be handed over: {devs[a].critical}.")
++        if devs[a].critical and a not in plan.get("vital", ()):         # it was not vital when the person set this up
++            raise GpuError(f"{devs[a].name} was not handed over, because Ubuntu needs it now: {devs[a].critical}. To give it to the VM all the same, set up passthrough again and agree there.")
+     wait_for_others(uuid, addrs)
+     devs = scan()                               # another VM may have given it back just now
+     # attach() gives everything back to the driver that is noted here. A card that Ubuntu leaves alone stays with vfio-pci instead, also when Ubuntu got hold
+     # of it once or has not been restarted since the setup. Otherwise the desktop would open it after this VM, and close at the next start.
+     stay = left_alone(devs)
+     state = dict(uuid=uuid, vm=plan["vm"], drivers={a: "vfio-pci" if a in stay else devs[a].driver for a in addrs},
+-                 modules=[], services=[])
++                 modules=[], services=[], folders=[])
+     save_state(uuid, state)
+     try:
+         code, out = run("modprobe", "vfio-pci")
+         if code:
+             raise GpuError(f"The vfio-pci driver did not load: {out}")
++        close_disks(state, uuid, addrs)
+         live_gpus = [devs[a] for a in addrs if devs[a].is_gpu and devs[a].driver not in ("", "vfio-pci")]
+         why = desktop_uses(devs, addrs) if live_gpus else ""
+         if live_gpus and not why:
+@@ -2068,6 +2124,23 @@ def detach(plan):
+     log(f"The hardware now belongs to {plan['vm']}.")
+ 
+ 
++def close_disks(state, uuid, addrs):
++    """Unmount what Ubuntu has open on disks that go to the VM, so that no file is damaged. Raises GpuError when something still uses one. What Ubuntu
++    itself runs from can't be unmounted. The person agreed to lose it, so all that can be done is to write everything to the disk first."""
++    run("sync")
++    for a in addrs:
++        disk, places = disk_use(a)
++        if set(places) & set(SYSTEM_PLACES):
++            log(f"Ubuntu itself runs from {disk}, and it goes to {state['vm']} as agreed. This computer will probably freeze.")
++            continue
++        for folder in sorted(places, reverse=True):             # a folder inside another one comes first
++            code, out = run("umount", folder)
++            if code:
++                raise GpuError(f"{folder} is on {disk}, which goes to {state['vm']}, but something still uses it. Close the files and programs that are open there, then start the VM again. {out}")
++            state["folders"].append(folder)
++            save_state(uuid, state)
++
++
+ NVIDIA_MODULES = ("nvidia_drm", "nvidia_uvm", "nvidia_modeset", "nvidia")
+ 
+ 
+@@ -2137,6 +2210,11 @@ def attach(uuid):
+                 attempt(sysfs, "/sys/bus/pci/drivers_probe", a)
+             if current_driver(a) != drv:
+                 log(f"{a} did not return to {drv}. Restart this computer if something is missing.")
++    if state.get("folders"):                    # a setup from an older version has no such list
++        run("udevadm", "settle", "--timeout=10")                # the disk needs a moment to turn up again
++        for folder in reversed(state["folders"]):               # the outer folder first
++            if run("mount", folder)[0]:
++                log(f"{folder} was not opened again, because /etc/fstab does not name it. Open the disk in Files.")
+     consoles(True)
+     start_services(state)
+     os.unlink(path)
+diff --git a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+index c56f042..5f71d00 100644
+--- a/virtmenu/gpu_pages.py
++++ b/virtmenu/gpu_pages.py
+@@ -7,7 +7,7 @@ import time
+ 
+ from gi.repository import Gdk, GLib, Gtk
+ 
+-from . import boards, compare, compat, compendium, core, debug, explain, gpu, in_vm, intent, patient, share, usb
++from . import boards, compare, compat, compendium, core, debug, explain, gpu, in_vm, intent, patient, share, usb, vital
+ from .cards import ask_card
+ from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
+ from .ui import Form, Page, Table, button, clear, label, row
+@@ -251,7 +251,7 @@ class GpuPages:
+             text = f"{d.name}\n{d.addr}, group {d.group or 'none'}, {driver}"
+             text += ", built into the processor" if d.integrated else ""
+             text += f", monitor on {', '.join(d.displays)}" if d.displays else ""
+-            text += f"\nCannot be used: {d.critical}" if d.critical else ""
++            text += f"\n{said[0].upper() + said[1:]}" if (said := vital.note(d)) else ""
+             if style == "single" and d.is_gpu:
+                 c = Gtk.RadioButton.new_with_label_from_widget(group, text)
+                 group = group or c
+@@ -272,15 +272,12 @@ class GpuPages:
+         if not gpu.gpus(devs):
+             cards.add(label("None found."))
+ 
+-        gpu_slots = {(d.slot, d.vendor) for d in gpu.gpus(devs)}
+-        others = [d for d in devs.values() if not d.is_gpu and not d.is_bridge and not d.is_vf
+-                  and (d.slot, d.vendor) not in gpu_slots and d.cls >> 8 not in (0x05, 0x06, 0x08, 0x10, 0x11)
+-                  and d.cls != 0x0c05]
++        others = gpu.others(devs)
+         kinds = {}
+         for d in others:
+             kinds.setdefault(d.kind, []).append(d)
+         ex = Gtk.Expander(label="Other hardware: USB controllers, network cards, drives, sound",
+-                          expanded=style == "custom")
++                          expanded=style == "custom" or any(d.addr in picked for d in others))
+         obox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=8)
+         ex.add(obox)
+         for kind in sorted(kinds):
+@@ -325,7 +322,8 @@ class GpuPages:
+                 size = (old.get("window") or {}).get("size", "2560x1440")
+                 # Whether the picture needs the private network is asked when the setup starts. A VM that was set up without it stays so.
+                 window = {"window": {"mib": gpu.frame_mib(*map(int, size.split("x"))), "size": size, "private": bool((old.get("window") or {}).get("link"))}}
+-            d = dict(**window, uuid=f["vm"], vm=vm.get_active_text(), mode="switch", hide_kvm=o["hide_kvm"], devices=picked_now)
++            d = dict(**window, uuid=f["vm"], vm=vm.get_active_text(), mode="switch", hide_kvm=o["hide_kvm"], devices=picked_now,
++                     vital=gpu.vital_now(devs, gpu.expand(devs, picked_now)[0]))        # the page warns about these, and asks before it goes on
+             turns = takes_turns(d, devs)
+             return dict(d, no_video=without_screen(old, root, turns, style), usb=usb_along(old, root, turns, style, picked_now, devs))
+ 
+diff --git a/virtmenu/later.py b/virtmenu/later.py
+index 599fd96..b188d68 100644
+--- a/virtmenu/later.py
++++ b/virtmenu/later.py
+@@ -105,7 +105,7 @@ class LaterPages:
+         """Everything that was chosen, as plain data for a file. Passwords are left out, because the file is not encrypted."""
+         a = d.answers()
+         given = {k: v for k, v in d.given.items() if k not in SECRET and k != "kept"}
+-        given.update(cards=a["cards"], usb=a["usb"], name=a["name"])
++        given.update(cards=a["cards"], devices=a["devices"], usb=a["usb"], name=a["name"])
+         return dict(version=VERSION, uuid=d.uuid, which=d.which, uri=d.uri, name=a["name"] or "vm", given=given, xml=dict(d.edits),
+                     forms={k: values(f) for k, f in d.forms.items()}, customize=bool(a.get("customize")))
+ 
+diff --git a/virtmenu/made.py b/virtmenu/made.py
+index aad5c32..b0f7a9a 100644
+--- a/virtmenu/made.py
++++ b/virtmenu/made.py
+@@ -68,7 +68,7 @@ def compare(want, root, disks=(), names=None, networks=None):
+         add("Sound", sound.NAMES.get(sound.current(root), "other"), sound.current(root) == want["sound"], "sound")
+     cards = want.get("cards") or []
+     if cards or now["cards"]:
+-        add("Graphics cards", ", ".join(names.get(c, c) for c in now["cards"]) or "none passed through yet", set(cards) <= set(now["cards"]), "card")
++        add("Passed-through hardware", ", ".join(names.get(c, c) for c in now["cards"]) or "none passed through yet", set(cards) <= set(now["cards"]), "card")
+     usb = [(u["vendor"], u["product"]) for u in want.get("usb") or ()]
+     if usb or now["usb"]:
+         add("USB devices", ", ".join(":".join(u) for u in now["usb"]), set(usb) == set(now["usb"]), "overview")
+diff --git a/virtmenu/pick_hardware.py b/virtmenu/pick_hardware.py
+new file mode 100644
+index 0000000..476db36
+--- /dev/null
++++ b/virtmenu/pick_hardware.py
+@@ -0,0 +1,90 @@
++"""The list of this computer's hardware on the page of a new VM, for both ways to build one: graphics cards, and below them everything else that is
++wired in, such as drives, network cards and USB controllers."""
++from gi.repository import Gtk
++
++from . import gpu, vital
++from .ui import label
++
++
++class HardwarePicker(Gtk.Box):
++    """One tick for each device. The motherboard wires some devices together, and such an IOMMU group can only go to a VM as a whole. So a tick takes
++    the whole group: the others in the list get their tick by themselves, and what is not in the list is named below it.
++
++    Nothing is grey. What Ubuntu needs itself can be ticked, too, and the page then warns about it, see Draft.warn_vital()."""
++
++    def __init__(self, devs, chosen=(), held=None, changed=lambda: None):
++        """devs: from gpu.scan(). chosen: the addresses that are ticked at first. held: {address: VM} for what a running VM has. changed: called
++        once after each click, however many ticks it moved."""
++        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
++        self.devs, self.held, self.changed, self.quiet, self.ticks = devs, held or {}, changed, False, {}
++        cards, rest = gpu.gpus(devs), gpu.others(devs)
++        for d in cards:
++            self._add(d, self, " (Ubuntu's screen uses it now)" if d.displays or d.boot_vga else "")
++        if not cards:
++            self.pack_start(label("There is no graphics card that a VM could have."), False, False, 0)
++        # Few people need these, and there can be many, so they are folded. They open by themselves when one of them is ticked already.
++        self.more = Gtk.Expander(label="Other hardware: USB controllers, network cards, drives, sound")
++        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=12, margin_top=6)
++        for kind in sorted({d.kind for d in rest}):
++            box.pack_start(label(kind, "section"), False, False, 0)
++            for d in rest:
++                if d.kind == kind:
++                    # The address, because a computer often has several with the same name. The group shows before the click what goes together
++                    self._add(d, box, f" ({d.addr}{f', group {d.group}' if d.group else ''})" + (f", {said}" if (said := vital.note(d)) else ""))
++        self.more.add(box)
++        if rest:
++            self.pack_start(self.more, False, False, 0)
++        self.along = label("")                  # which groups go as a whole, and what else comes along
++        self.pack_start(self.along, False, False, 0)
++        # In the order of the list, so that a group which is chosen already is completed: it may have changed since the choice was kept
++        for a in chosen:
++            if a in self.ticks:
++                self._tick(a, True)
++        self._say()
++
++    def _add(self, d, box, more):
++        text = d.name + (f" ({self.held[d.addr]} has it now)" if d.addr in self.held else more)
++        w = self.ticks[d.addr] = Gtk.CheckButton(label=text)
++        w.get_child().set_line_wrap(True)       # a long name must not make the whole window wider
++        w.get_child().set_xalign(0)
++        w.get_style_context().add_class("framed")
++        w.connect("toggled", self._toggled, d.addr)
++        box.pack_start(w, False, False, 0)
++
++    def _tick(self, addr, on):
++        """Tick or untick a device and everything that has to share its place. When one leaves, the whole group leaves, because the rest could not go
++        to the VM without it."""
++        whole = lambda a: set(gpu.expand(self.devs, [a])[0])
++        same = whole(addr) if on else {addr} | {a for a, w in self.ticks.items() if w.get_active() and whole(a) & whole(addr)}
++        self.quiet = True                       # the ticks below are ours and no clicks
++        for a in same & set(self.ticks) | {addr}:
++            self.ticks[a].set_active(on)
++        self.quiet = False
++
++    def _toggled(self, w, addr):
++        if self.quiet:
++            return
++        self._tick(addr, w.get_active())
++        self._say()
++        self.changed()
++
++    def _say(self):
++        self.along.set_text("\n".join(gpu.together(self.devs, self.chosen())))
++        if any(not self.devs[a].is_gpu for a in self.chosen()):
++            self.more.set_expanded(True)        # what is ticked has to be seen
++
++    def chosen(self):
++        """The ticked addresses."""
++        return [a for a, w in self.ticks.items() if w.get_active()]
++
++    def cards(self):
++        """Those of them that are graphics cards."""
++        return [a for a in self.chosen() if self.devs[a].is_gpu]
++
++    def others(self):
++        """And those that are not."""
++        return [a for a in self.chosen() if not self.devs[a].is_gpu]
++
++    def names(self):
++        """All of them in a few words, for the overview."""
++        return ", ".join(self.devs[a].name for a in self.chosen()) or "none"
+diff --git a/virtmenu/vital.py b/virtmenu/vital.py
+new file mode 100644
+index 0000000..003b554
+--- /dev/null
++++ b/virtmenu/vital.py
+@@ -0,0 +1,181 @@
++"""What Ubuntu itself loses when a VM takes hardware: its own disk, its screen, its network, its keyboard and mouse, or a part of the chipset.
++
++Nothing here draws anything and nothing is refused. The program says plainly what will happen, and the person decides. The answers come from what
++the kernel says about this computer and not from the AI's model, so that the warning is reliable and is also there when no model is installed.
++
++This runs as root as well, see gpu.prepare(), so it uses the standard library only until a question about USB devices comes up.
++"""
++import glob
++import os
++from collections import namedtuple
++
++from . import gpu
++
++# key: what kind of loss it is, so that a warning which is on the screen already is not given twice. text: for the person.
++# grave: Ubuntu probably stops working or cannot be controlled any more. The window then asks "Do it anyway?" before it goes on.
++# addr: the device that it is about, or "" when it is about several.
++Loss = namedtuple("Loss", "key text grave addr")
++
++
++def listed(names):
++    """A, B and C."""
++    names = list(dict.fromkeys(names))          # two equal cards are named once
++    return " and ".join(filter(None, [", ".join(names[:-1]), names[-1]])) if names else ""
++
++
++def behind(path, addrs):
++    """Whether something in /sys hangs on one of these PCI devices. The kernel's real path of a device names every device on the way to it."""
++    real = os.path.realpath(gpu.P(path)) + "/"
++    return any(f"/{a}/" in real for a in addrs)
++
++
++# ---------------------------------------------------------------- the disks
++
++def about_disk(d):
++    """The loss of the disks behind this device, or None when Ubuntu uses none of them."""
++    disk, places = gpu.disk_use(d.addr)
++    if not disk:
++        return None
++    if set(places) & set(gpu.SYSTEM_PLACES):
++        where = listed([{"swap": "its swap space"}.get(p, p) for p in places if p in gpu.SYSTEM_PLACES])
++        return Loss("disk", f"{d.name} ({d.addr}) holds Ubuntu itself: the disk {disk} is in use as {where}. When the VM starts, this computer freezes at once, files that are open "
++                    "can be damaged, and the VM does not get to run either. Never let such a VM start together with the computer, because it would then freeze at every start.", True, d.addr)
++    if not places:                              # ZFS spreads over disks without saying so in the list of mounts
++        return Loss("disk", f"Ubuntu may be using the disk {disk} on {d.name} ({d.addr}). It is part of a combined or ZFS drive, and Virt Menu cannot see what is on it. If Ubuntu needs "
++                    "it, this computer can freeze when the VM starts, and files can be damaged.", True, d.addr)
++    return Loss("disk", f"Ubuntu uses the disk {disk} on {d.name} ({d.addr}) as {listed(places)}. Virt Menu closes it there before the VM starts and opens it again afterwards. While files "
++                "on it are open, the VM does not start. A VM whose own disk is kept there cannot start either.", False, d.addr)
++
++
++def note(d):
++    """A few words for the line of a device in a list, or "" when Ubuntu does not depend on it."""
++    if not d.critical:
++        return ""
++    _disk, places = ("", []) if d.chipset else gpu.disk_use(d.addr)
++    if places and not set(places) & set(gpu.SYSTEM_PLACES):
++        return f"Ubuntu uses it as {listed(places)}"
++    return f"vital to Ubuntu: {d.critical}"
++
++
++# ---------------------------------------------------------------- the network
++
++def uplinks():
++    """{network connection: the real cards below it} for every way that leads out of this computer, by the kernel's list of routes."""
++    names = set()
++    for line in gpu.read("/proc/net/route").splitlines()[1:]:
++        f = line.split()
++        if len(f) > 7 and f[1] == f[7] == "00000000":           # to everywhere, with an empty mask
++            names.add(f[0])
++    for line in gpu.read("/proc/net/ipv6_route").splitlines():
++        f = line.split()
++        if len(f) > 9 and f[0] == "0" * 32 and f[1] == "00" and f[9] != "lo":
++            names.add(f[9])
++
++    def cards(name, seen):
++        """A bridge, a bond or a VPN is no card. The kernel names what is below it."""
++        if name in seen:
++            return set()
++        seen.add(name)
++        base = f"/sys/class/net/{name}"
++        below = [os.path.basename(p)[len("lower_"):] for p in glob.glob(gpu.P(base + "/lower_*"))]
++        return {name} if os.path.exists(gpu.P(base + "/device")) else {c for b in below for c in cards(b, seen)}
++    return {n: cards(n, set()) for n in sorted(names)}
++
++
++def about_network(devs, addrs, ports):
++    """The loss of Ubuntu's way to the network. ports: the USB devices that go to the VM, by the port they are in."""
++    ways = {n: c for n, c in uplinks().items() if c}            # a way without a card, such as a VPN, needs one of the others
++    taken = {c for cs in ways.values() for c in cs if behind(f"/sys/class/net/{c}/device", [*addrs, *ports])}
++    lost = [n for n, cs in ways.items() if cs <= taken]
++    if not lost:
++        return []
++    who = [devs[a] for a in addrs if any(behind(f"/sys/class/net/{c}/device", [a]) for c in taken)]
++    name, addr = listed([d.name for d in who]) or "a USB device", who[0].addr if len(who) == 1 else ""
++    if len(lost) < len(ways):
++        return [Loss("network", f"Ubuntu loses the network connection {listed(lost)} on {name}. It still has {listed([n for n in ways if n not in lost])}.", False, addr)]
++    return [Loss("network", f"Ubuntu's only network connection is on {name}. While the VM runs, Ubuntu has no internet, the other VMs that use its network have none either, and nobody "
++                 "can reach this computer from another one.", True, addr)]
++
++
++# ---------------------------------------------------------------- keyboard, mouse and other USB devices
++
++# Where a desktop opens the drives that a person plugs in. What is in use anywhere else belongs to the system.
++OPENED = ("/media/", "/run/media/", "/mnt/")
++
++
++def usb_here():
++    """The USB devices of this computer, see usb.plugged(). Nothing when they cannot be read, because a warning must never stop the page."""
++    from . import usb                           # not at the top: it needs libvirt, which root's program loads only when it uses it
++    try:
++        return usb.plugged()
++    except (OSError, ValueError):
++        return []
++
++
++def usb_behind(port, addrs):
++    """Whether the USB device in this port belongs to a USB controller that goes to the VM."""
++    return behind(f"/sys/bus/usb/devices/{port}", addrs)
++
++
++def about_usb(devs, addrs, usb, screen_left):
++    """(losses, ports that go to the VM). usb: [{vendor, product}] that go as single devices. screen_left: Ubuntu keeps a graphics card."""
++    here, models = usb_here(), {(u["vendor"], u["product"]) for u in usb}
++    single = [d for d in here if (d["vendor"], d["product"]) in models]
++    gone = [d for d in here if d in single or usb_behind(d["port"], addrs)]
++    out = []
++    # Without a screen for Ubuntu, the keyboard and mouse belong with the VM: that is how the person controls it. A laptop has its own besides.
++    if screen_left and not gpu.is_laptop():
++        none = [k for k in ("keyboard", "mouse") if any(k in d["kinds"] for d in here) and all(d in gone for d in here if k in d["kinds"])]
++        if none:
++            out.append(Loss("control", f"The VM gets every {' and every '.join(none)} of this computer, so you cannot control Ubuntu while it runs. They come back when the VM is shut down "
++                            "from inside it.", True, ""))
++    radio = [d["name"] for d in gone if "Bluetooth" in d["kinds"]]
++    if radio:
++        out.append(Loss("bluetooth", f"{listed(radio)} goes to the VM. Everything that is connected to Ubuntu by Bluetooth loses the connection, such as a keyboard, a mouse or headphones.",
++                        False, ""))
++    for d in single:                            # drives behind a whole USB controller are found by about_disk()
++        drives = d["drives"] or {}
++        folders = [f for _part, f in drives.get("mounted", ()) if not f.startswith(OPENED)]
++        if folders or drives.get("deep"):
++            out.append(Loss("disk", f"Ubuntu needs the drive in {d['name']} itself" + (f" and uses it as {listed(folders)}" if folders else ": an encrypted or combined drive or swap space on "
++                            "it is open") + ". Files on it can be damaged when the VM takes it.", True, ""))
++    return out, [d["port"] for d in single]
++
++
++# ---------------------------------------------------------------- all of it
++
++def losses(devs, addrs, usb=()):
++    """Everything vital that Ubuntu loses to a VM with this hardware: [Loss], the gravest first. addrs: all PCI devices that go, with their whole
++    groups, see gpu.expand(). usb: single USB devices as [{vendor, product}]."""
++    addrs = [a for a in addrs if a in devs]
++    out = []
++    for a in addrs:
++        d = devs[a]
++        if d.chipset:
++            out.append(Loss("chipset", f"{d.name} ({a}) is part of the motherboard's chipset. Without it, Ubuntu can lose sensors, power control or other devices, or freeze, and the VM may "
++                            "not start with it.", True, a))
++        elif d.critical and (loss := about_disk(d)):
++            out.append(loss)
++    cards, left = [devs[a] for a in addrs if devs[a].is_gpu], [d for d in gpu.gpus(devs) if d.addr not in addrs]
++    if cards and not left:                      # the usual thing with a single card, so it is said but not asked
++        out.append(Loss("screen", f"{listed([d.name for d in cards])} {'is' if len(cards) == 1 else 'are'} all that Ubuntu has for its screen. Its desktop and every open program close "
++                        "when the VM starts, and the desktop comes back when the VM stops.", False, ""))
++    more, ports = about_usb(devs, addrs, usb, bool(left))
++    out += about_network(devs, addrs, ports) + more
++    return sorted(out, key=lambda x: not x.grave)
++
++
++SHORT = {"disk": "a disk that is in use", "network": "a network connection", "control": "the keyboard or mouse", "chipset": "a part of the motherboard's chipset",
++         "bluetooth": "Bluetooth", "screen": "the graphics card of its screen"}
++
++
++def headline(found):
++    """One line for the top of the advice. The lines below it have the details, so they are not repeated there."""
++    return f"Careful: this VM takes something that Ubuntu needs: {listed([SHORT[x.key] for x in found])}. The advice below says what happens. You can still go on." if found else ""
++
++
++def words(found):
++    """All of it as one text for the AI's page, or "" when nothing vital goes."""
++    if not found:
++        return ""
++    return "\n".join(["Careful: this VM takes something that Ubuntu needs. You can still go on.", *("•  " + x.text for x in found)])
+diff --git a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+index e255117..6a820cc 100644
+--- a/virtmenu/vm_pages.py
++++ b/virtmenu/vm_pages.py
+@@ -18,6 +18,7 @@ from .draft import OVERVIEW, Draft, driver_tick
+ from .gpu_pages import UsbPicker
+ from .graphs import VM_GRAPHS, Graphs, vm_sampler
+ from .host_pages import MACS, isos
++from .pick_hardware import HardwarePicker
+ from .ui import Facts, Form, Lines, Options, Page, Sunken, Table, XmlEditor, XmlPage, add_line, beside, button, clear, edit_title, label, menu_button, row
+ 
+ 
+@@ -467,16 +468,12 @@ class VmPages:
+         ext.path("floppy", "Floppy image", "", browse=h.local)
+         ext.check("floppy_drive", "Give it an empty floppy drive", False, "Only needed without a floppy image. A DOS computer always has one.")
+         ext.path("stick", "USB stick image", "", browse=h.local)
+-        ticks, usb = {}, None
++        devs, hardware, usb = {}, None, None
+         if uri == gpu.URI:
+-            cards = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+             devs, held = gpu.scan(), self.using(uri)
+-            for c in (c for c in gpu.gpus(devs) if not c.critical):
+-                ticks[c.addr] = Gtk.CheckButton(label=c.name + (f" ({held['cards'][c.addr]} has it now)" if c.addr in held["cards"] else " (Ubuntu's screen uses it now)" if c.displays or c.boot_vga else ""), active=c.addr in (given.get("cards") or ()))
+-                ticks[c.addr].get_style_context().add_class("framed")
+-                cards.pack_start(ticks[c.addr], False, False, 0)
+-            d.add_part("card", "video-display-symbolic", "Graphics card", "Tick one, several or all. The system is installed on the virtual screen first. The last page then "
+-                       "offers to pass the cards through, because that also changes files of Ubuntu." if ticks else "There is no graphics card that a VM could have.", cards)
++            hardware = HardwarePicker(devs, [*(given.get("cards") or ()), *(given.get("devices") or ())], held["cards"])
++            d.add_part("card", "video-display-symbolic", "Graphics card and hardware", "Tick one, several or all. What the motherboard wires together always goes together. The system is "
++                       "installed on the virtual screen first. The last page then offers to pass the hardware through, because that also changes files of Ubuntu.", hardware)
+             usb = UsbPicker(given.get("usb") or (), held=held["usb"])
+             d.add_part("usb", "media-removable-symbolic", "USB devices", "Tick what belongs to the VM while it runs.", usb)
+         go = d.finish("Create this VM", lambda: make())
+@@ -508,7 +505,7 @@ class VmPages:
+                 a.update(f.answers())
+             a["tpm"] = a["tpm"] and a["hardware"] == "current"
+             a.update(cpu=self.cfg["cpu"], format=self.cfg["disk_format"], virt="auto", uuid=state["uuid"], customize=custom.get_active(),
+-                     cards=[c for c, w in ticks.items() if w.get_active()], usb=usb.chosen() if usb else [],
++                     cards=hardware.cards() if hardware else [], devices=hardware.others() if hardware else [], usb=usb.chosen() if usb else [],
+                      extra_iso=[a["drivers"]] if a["drivers"] else [],
+                      os="" if a["os"] == "Detect automatically" or given.get("foreign") and a["hardware"] != "current" else a["os"])
+             return a
+@@ -577,12 +574,12 @@ class VmPages:
+             d.set("firmware", {"uefi": "UEFI", "secure": "UEFI, Secure Boot"}.get(a["firmware"], "BIOS") + (", TPM" if a["tpm"] else "") + {"older": ", older hardware", "dos": ", hardware for DOS"}.get(a["hardware"], ""))
+             d.set("extras", ", ".join([os.path.basename(a[k]) for k in ("drivers", "floppy", "stick") if a[k]] + ["floppy drive"] * (a["floppy_drive"] and not a["floppy"])) or "none")
+             if usb:
+-                d.set("card", ", ".join(devs[c].name for c in a["cards"]) or "none")
++                d.set("card", hardware.names())
+                 d.set("usb", ", ".join(u["name"] for u in a["usb"]) or "none")
+             for k in state["xml"]:
+                 d.set(k, (d.parts[k]["value"] + ", XML edited").lstrip(", "))
+             tips = [t for w, what in ((vcpus, "Processor threads"), (ram, "Memory"), (size, "Disk")) for t in better(w, what)]
+-            tips += self.tight(uri, a["memory"] / 1024, a["cards"], devs if ticks else {})
++            tips += self.tight(uri, a["memory"] / 1024, a["cards"] + a["devices"], devs)
+             if h.local and not os.path.exists("/dev/kvm"):
+                 tips.append(tip("bad", "Hardware virtualization is off, so VMs will be very slow. " + (gpu.NO_SVM if gpu.in_vm() else "Turn on VT-x or SVM in the BIOS setup.")))
+             starts = state.get("starts") if m == "iso" else None
+@@ -599,9 +596,12 @@ class VmPages:
+                 tips.append(tip("caution", "Windows 11 asks for both UEFI with Secure Boot and a TPM 2.0, and refuses to install without them.", f"part|{uri}|firmware", "Firmware"))
+             if a["firmware"] == "secure":
+                 tips.append(tip("note", "Secure Boot only starts systems that are signed for it. If the disc does not start, choose UEFI or BIOS.", f"part|{uri}|firmware", "Firmware"))
++            if a["cards"] or a["devices"]:
++                tips.append(tip("note", "The system is installed on the virtual screen first. After that you pass the hardware through."))
+             if a["cards"]:
+-                tips.append(tip("note", "The system is installed on the virtual screen first. After that you pass the cards through."))
+                 tips += from_records(a["cards"], key)
++            if hardware:
++                tips += [tip("bad" if x.grave else "caution", x.text, f"part|{uri}|card" if x.addr else None, "Look at it") for x in d.warn_vital(devs, hardware.chosen(), a["usb"])]
+             d.update(wrong, tips)
+             self.keep_draft(d)
+             return True
+@@ -621,7 +621,8 @@ class VmPages:
+                 self.forget_kept(state["uuid"])
+                 self.drop_draft(uri)
+                 self.rebuild_tree()
+-                self.wanted[new] = a
++                # From here on it is all hardware to hand over, and the page for that tells graphics cards from the rest by itself
++                self.wanted[new] = dict(a, cards=a["cards"] + a["devices"])
+                 self.go(f"made|{uri}|{new}")
+ 
+             def begin():
+@@ -638,7 +639,7 @@ class VmPages:
+     @staticmethod
+     def as_settings(system, a):
+         """What was chosen for a system with its own installer, for the build that does the installation."""
+-        return dict({k: a[k] for k in ("name", "memory", "vcpus", "size", "network", "pool", "cards", "usb", "uuid", "bus", "driver_disc")}, system=system,
++        return dict({k: a[k] for k in ("name", "memory", "vcpus", "size", "network", "pool", "cards", "devices", "usb", "uuid", "bus", "driver_disc")}, system=system,
+                     source=a["source"] if a["method"] == "iso" else "")
+ 
+     def with_xml(self, d, key, page, state, answers, whole):

@@ -1,0 +1,650 @@
+diff --git a/README.md b/README.md
+index a630517..ff1cd15 100644
+--- a/README.md
++++ b/README.md
+@@ -353,6 +353,9 @@ It has no paid signature, so Windows may warn about it.
+   Ctrl+F11, in full screen and in the window. Another key, and a tick box that gives the wheel's click back to the VMs: **Computer > Virt Menu itself > Next VM**. After the last VM comes this computer itself: Virt Menu gets out of the way, and the same key on the
+   desktop leads back to the first VM. For that, the key and Ctrl+F11 are shortcuts of GNOME while Virt Menu runs and isn't in front. A tick box on the same page
+   leaves this computer out.
++  A second tick box there takes the click with the wheel on this computer's desktop, too, while Virt Menu runs but isn't in front. Other programs then don't get
++  that click, but moving, scrolling and the other buttons never pass through Virt Menu. A small service (`virtmenu-wheel`) does it, so the first time asks for your
++  password. `sudo virtmenu-gpu wheel off` removes the service.
+   VMs that have no screen to show, for example because their displays are off, are passed over.
+   **Screenshot** in the same bar (in the window: **More > Take a screenshot**) saves what you see as a file in your Pictures folder, without the bar,
+   and copies it, so that you can paste it. It works with every display.
+diff --git a/debian/postinst b/debian/postinst
+index 5e5f81d..188f377 100755
+--- a/debian/postinst
++++ b/debian/postinst
+@@ -11,6 +11,10 @@ if [ "$1" = configure ]; then
+     if [ -n "${2:-}" ] && [ -f /etc/virtmenu/plans.json ]; then
+         /usr/sbin/virtmenu-gpu migrate || echo "virtmenu: open Direct Access for your VM once to finish the update."
+     fi
++    # The service for the wheel runs on with the old program otherwise. Where nobody turned it on, there is none and nothing happens.
++    if [ -d /run/systemd/system ]; then
++        systemctl try-restart virtmenu-wheel.service 2>/dev/null || true
++    fi
+     # Picture memory that VMs of earlier versions left behind.
+     /usr/sbin/virtmenu-gpu free || true
+     # The person installing this wants to manage VMs without a password each time.
+diff --git a/debian/prerm b/debian/prerm
+index 4c2b6cd..b98c24a 100755
+--- a/debian/prerm
++++ b/debian/prerm
+@@ -7,5 +7,9 @@ if [ "$1" = remove ] && { [ -s /etc/virtmenu/reserved.json ] || { [ -s /etc/virt
+         exit 1
+     fi
+ fi
++# Its program goes with the package. On an update it stays.
++if [ "$1" = remove ] && [ -e /etc/systemd/system/virtmenu-wheel.service ]; then
++    /usr/sbin/virtmenu-gpu wheel off || true
++fi
+ rm -rf /usr/lib/virtmenu/virtmenu/__pycache__
+ exit 0
+diff --git a/tests/test_wheel.py b/tests/test_wheel.py
+new file mode 100644
+index 0000000..5acd525
+--- /dev/null
++++ b/tests/test_wheel.py
+@@ -0,0 +1,150 @@
++"""The click with the wheel on this computer's desktop: the service that takes it from the mouse, and Virt Menu's end of the line."""
++import os
++import selectors
++import socket
++import threading
++import time
++
++import pytest
++
++from virtmenu import gpu, wheel_root as w
++
++
++class Mouse:
++    """The kernel's table of one mouse. Its events come through a pipe."""
++
++    def __init__(self, path, key=w.BTN_MIDDLE):
++        self.path, self.key = path, key
++        os.mkfifo(path)
++        self.end = os.open(path, os.O_RDWR | os.O_NONBLOCK)
++
++    def press(self, value, code=w.NOTHING):
++        os.write(self.end, w.EVENT.pack(0, 0, w.EV_KEY, code, value))
++
++
++@pytest.fixture
++def desk(tmp_path, monkeypatch):
++    """A place with mice instead of /dev/input. desk(name) plugs one in."""
++    mice = {}
++
++    def table(fd):
++        return mice[os.readlink(f"/proc/self/fd/{fd}")]
++
++    def change(fd, key):
++        table(fd).key = key
++    monkeypatch.setattr(w, "key_of_button", lambda fd: table(fd).key)
++    monkeypatch.setattr(w, "change", change)
++    monkeypatch.setattr(w, "new", lambda _path: False)
++    monkeypatch.setattr(w.glob, "glob", lambda _p: list(mice))
++
++    def plug(name, key=w.BTN_MIDDLE):
++        path = str(tmp_path / name)
++        mice[path] = Mouse(path, key)
++        return mice[path]
++    yield plug
++    for m in mice.values():
++        os.close(m.end)
++
++
++def test_only_a_mouse_with_the_usual_button_is_taken(desk):
++    mouse, keyboard, own = desk("event1"), desk("event2", None), desk("event3", 0x113)
++    mice = w.Mice(selectors.DefaultSelector())
++    mice.take()
++    assert (mouse.key, keyboard.key, own.key) == (w.NOTHING, None, 0x113)
++    assert mice.give() and mouse.key == w.BTN_MIDDLE
++
++
++def test_a_click_counts_at_its_end_and_is_given_back_after_it(desk):
++    mouse = desk("event1")
++    mice = w.Mice(selectors.DefaultSelector())
++    mice.take()
++    mouse.press(1)
++    mouse.press(1, 0x110)                       # the left button at the same time is none of our business
++    assert mice.clicks(mouse.path) == 0
++    assert not mice.give() and mouse.key == w.NOTHING       # still down
++    mouse.press(0)
++    assert mice.clicks(mouse.path) == 1
++    assert mice.give() and mouse.key == w.BTN_MIDDLE
++
++
++def test_what_a_killed_service_left_is_put_back(desk):
++    left, own = desk("event1", w.NOTHING), desk("event2", 0x113)
++    w.put_back()
++    assert (left.key, own.key) == (w.BTN_MIDDLE, 0x113)
++
++
++def test_a_mouse_that_was_just_plugged_in_waits(tmp_path):
++    path = tmp_path / "event1"
++    path.touch()
++    assert w.new(path)
++    assert w.new(tmp_path / "gone")
++
++
++def test_the_service_from_connection_to_connection(desk, tmp_path, monkeypatch):
++    mouse, path = desk("event1"), str(tmp_path / "socket")
++    monkeypatch.setattr(w.signal, "signal", lambda *_: None)            # only the main thread may do that
++    monkeypatch.setattr(w, "AGAIN", .05)
++    threading.Thread(target=w.serve, args=(os.getuid(), path), daemon=True).start()
++
++    def until(true):
++        end = time.monotonic() + 5
++        while not true() and time.monotonic() < end:
++            time.sleep(.02)
++        assert true()
++
++    def connect():
++        s = socket.socket(socket.AF_UNIX)
++        s.settimeout(5)
++        s.connect(path)
++        return s
++    until(lambda: os.path.exists(path) and os.stat(path).st_mode & 0o777 == 0o600)
++    until(lambda: mouse.key == w.BTN_MIDDLE)
++    s = connect()
++    until(lambda: mouse.key == w.NOTHING)
++    mouse.press(1)
++    mouse.press(0)
++    assert s.recv(9) == b"w"
++    s.close()                                   # the same as a Virt Menu that crashed
++    until(lambda: mouse.key == w.BTN_MIDDLE)
++    first, second = connect(), connect()
++    assert first.recv(9) == b""                 # the one that came last has it
++    until(lambda: mouse.key == w.NOTHING)
++    second.close()
++    until(lambda: mouse.key == w.BTN_MIDDLE)
++
++
++def test_the_unit_is_for_the_person_who_asked(tmp_path, monkeypatch):
++    ran = []
++    monkeypatch.setattr(gpu, "ROOT", str(tmp_path))
++    monkeypatch.setattr(gpu, "run", lambda *cmd, **_: ran.append(cmd[1]) or (0, ""))
++    monkeypatch.setenv("PKEXEC_UID", "1000")
++    gpu.wheel(True)
++    unit = tmp_path / gpu.WHEEL_UNIT[1:]
++    assert "wheel_root.py serve 1000\n" in unit.read_text() and ran == ["daemon-reload", "enable", "restart"]
++    gpu.wheel(False)
++    assert not unit.exists()
++
++
++def test_virt_menus_end_of_the_line(tmp_path, monkeypatch):
++    here = pytest.importorskip("virtmenu.here")
++    monkeypatch.setattr(w, "SOCKET", str(tmp_path / "socket"))
++    clicks = []
++    line = here.WheelHere(lambda: clicks.append(1))
++    line.want(True)                             # no service: nothing happens, and the next look may ask again
++    assert line.line is None and not line.ready()
++    door = socket.socket(socket.AF_UNIX)
++    door.bind(w.SOCKET)
++    door.listen(1)
++    assert line.ready()
++    line.want(True)
++    other, _who = door.accept()
++    turn = here.GLib.MainContext.default().iteration
++    other.send(b"ww")
++    turn(True)
++    assert clicks == [1]
++    other.close()
++    turn(True)
++    assert line.line is None
++    line.want(True)
++    line.want(False)
++    assert line.line is None
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index 95f2531..becc225 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -110,6 +110,7 @@ DEFAULTS = dict(advice=True, connections=["qemu:///system"], remotes=[], firmwar
+                 scaling="fit", lists_at="far", ai_model="normal", text_size=2, list_chars=40, window=None, display="console", bridge_offered=False,
+                 next_key=None, next_wheel=True,     # the ways to the next VM, see flip.py. None: the Pause key
+                 next_here=True,                  # whether this computer is a stop on that way, see here.py
++                next_wheel_here=False,           # whether the wheel's click counts on this computer's desktop, too, see WheelHere there
+                 mesh=[])                         # the MeshCentral servers, see mesh_pages.py
+ 
+ 
+diff --git a/virtmenu/flip.py b/virtmenu/flip.py
+index cf1cdfa..52bfeed 100644
+--- a/virtmenu/flip.py
++++ b/virtmenu/flip.py
+@@ -124,14 +124,29 @@ class Flip:
+              "mouse it stays the game's.")
+         f.check("next_here", f"This computer ({here.computer()}) is one of the stops", c["next_here"], "It comes after the last VM and shows the desktop. Virt Menu gets out of the way for that.")
+         note(f, "next_here", self.way_back_words())
++        f.check("next_wheel_here", "The wheel's click works on this desktop, too", c["next_wheel_here"], "The way on from this computer to the first VM, without the keyboard.")
++        note(f, "next_wheel_here", "While Virt Menu runs but isn't in front, no other program on this computer gets this click: no links in new tabs, no closing of tabs, no "
++             "pasting. Moving, scrolling and the other buttons stay as they are. When Virt Menu closes, the click is back. This computer has to be one of the stops. A small "
++             "service does this, so the first time asks for your password.")
+ 
+         def save():
+-            c.update(f.answers())
++            answers = f.answers()
++            here_too = answers.pop("next_wheel_here")
++            c.update(answers)
++            c["next_wheel_here"] = here_too and self.wheel_here.ready()
+             self.save()
+-            self.say(f"Saved. {ways(c)} goes to the next VM" + (", and so does a click with the wheel" if c["next_wheel"] else ""))
++
++            def said(_out=None):
++                c["next_wheel_here"] = here_too
++                self.save()
++                self.say(f"Saved. {ways(c)} goes to the next VM" + (", and so does a click with the wheel" if c["next_wheel"] else ""))
++            if here_too and not c["next_wheel_here"]:       # the service is missing. Without the password the box stays off, and the rest is saved
++                self.root_steps("Taking the wheel's click from the desktop", [(["wheel", "on"], None)], said)
++            else:
++                said()
+ 
+         def usual():
+-            c.update(next_key=dict(PAUSE), next_wheel=True, next_here=True)
++            c.update(next_key=dict(PAUSE), next_wheel=True, next_here=True, next_wheel_here=False)
+             self.save()
+             self.go("next")
+         p.add_row(row(button("Save", save, "suggested-action"), button("Pause and the wheel, as at first", usual)))
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index 4424f48..cfad3c7 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -1955,6 +1955,51 @@ def let_go(addrs, pids=()):
+                 raise GpuError(f"{unit} did not start again: {out}")
+ 
+ 
++WHEEL_UNIT = "/etc/systemd/system/virtmenu-wheel.service"
++# Python is called the same way as in virtmenu-gpu: -I keeps everything out that a person's own settings could bring in. ExecStopPost also runs after the
++# service was killed, so that the click never stays taken. The rest takes away from the service what it does not need: it reads mice, and that is all.
++WHEEL_SERVICE = """[Unit]
++Description=Hands the click with the mouse wheel to Virt Menu while it asks for it
++
++[Service]
++ExecStart=/usr/bin/python3 -I {program} serve {uid}
++ExecStopPost=/usr/bin/python3 -I {program} back
++Restart=on-failure
++RestartSec=2
++RuntimeDirectory=virtmenu-wheel
++DevicePolicy=closed
++DeviceAllow=char-input rw
++CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE
++NoNewPrivileges=yes
++PrivateNetwork=yes
++PrivateTmp=yes
++ProtectHome=yes
++ProtectSystem=strict
++RestrictAddressFamilies=AF_UNIX
++
++[Install]
++WantedBy=multi-user.target
++"""
++
++
++def wheel(on):
++    """Set up the service of wheel_root.py for the person who asks, or remove it. It does nothing until Virt Menu connects to it."""
++    if not on:
++        run("systemctl", "disable", "--now", "virtmenu-wheel.service")
++        if os.path.exists(P(WHEEL_UNIT)):
++            os.unlink(P(WHEEL_UNIT))
++            run("systemctl", "daemon-reload")
++        return
++    # pkexec and sudo say who asked. Without either, it is root's own Virt Menu.
++    uid = int(os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID") or 0)
++    write(WHEEL_UNIT, WHEEL_SERVICE.format(program=os.path.join(os.path.dirname(os.path.abspath(__file__)), "wheel_root.py"), uid=uid), 0o644)
++    # restart and not start: the service may run already, for somebody else or in an older version
++    for step in (["daemon-reload"], ["enable", "virtmenu-wheel.service"], ["restart", "virtmenu-wheel.service"]):
++        code, out = run("systemctl", *step)
++        if code:
++            raise GpuError(f"The service for the wheel did not start: {out}")
++
++
+ def left_alone(devs):
+     """The addresses that our udev rule really keeps from Ubuntu now. The file says it and not idle_cards(), because the person can skip or edit it.
+     Nothing, when this start of the computer goes without the rule, or when Ubuntu would have no other card."""
+@@ -2191,6 +2236,8 @@ USAGE = """usage: virtmenu-gpu COMMAND
+                   save settings for a network card or a remembered Wi-Fi network that is not connected now
+   mesh-setup install|check NAME, mesh-setup remove [--data]
+                   set up a MeshCentral server here, behind the nginx that runs already, or take it away
++  wheel on|off    let Virt Menu have the click with the wheel on this computer's
++                  desktop, for the person who asks, or never again
+   restore         return handed-over hardware to Ubuntu right now
+ """
+ 
+@@ -2266,6 +2313,9 @@ def main(argv):
+         elif cmd == "share-port" and args and args[0] in ("on", "off") and all(re.fullmatch(r"\d{4,5}", a) and 1024 <= int(a) <= 65535 for a in args[1:]):
+             share_port(args[0] == "on", *map(int, args[1:2]))
+             print("READY")
++        elif cmd == "wheel" and args in (["on"], ["off"]):
++            wheel(args[0] == "on")
++            print("READY")
+         elif cmd == "share-off" and args and UUID_RE.match(args[0]):
+             share_unlink(args[0], connect())
+             print("READY")
+diff --git a/virtmenu/here.py b/virtmenu/here.py
+index a6eafa2..8d25fef 100644
+--- a/virtmenu/here.py
++++ b/virtmenu/here.py
+@@ -8,7 +8,7 @@ it. GNOME takes a shortcut of its own for that, which calls this window over D-B
+ - The shortcuts are there only while Virt Menu runs and is not in front. In front it sees the key itself, and with it how long it stays down.
+ - A key that already does something on this desktop is left alone, and the page Next VM says so.
+ - What a crash left behind is taken away at the next start.
+-The wheel is not taken on the desktop: there it belongs to the programs."""
++The click with the wheel belongs to the desktop's programs there. The person can have it taken from them, see WheelHere and wheel_root.py."""
+ import os
+ import socket
+ import time
+@@ -18,7 +18,7 @@ import gi
+ gi.require_version("Gtk", "3.0")
+ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+ 
+-from . import flip, identify, share_options  # noqa: E402
++from . import flip, identify, share, share_options, wheel_root  # noqa: E402
+ from .debug import log  # noqa: E402
+ 
+ HERE = "here"                                   # stands for this computer among the pages of the other stops
+@@ -109,6 +109,60 @@ class Shortcuts:
+         Gio.Settings.sync()                     # or the end of the program could come before it is written
+ 
+ 
++class WheelHere:
++    """The click with the wheel on the desktop, while Virt Menu is not in front. The service of wheel_root.py takes it away from the mouse for as long as we are
++    connected, and sends a byte for each click. If Virt Menu ends in whatever way, the connection ends with it, and the click is back with the desktop."""
++
++    def __init__(self, clicked):
++        """clicked: what to do at each click."""
++        self.clicked, self.line, self.watch, self.said = clicked, None, 0, False
++
++    @staticmethod
++    def ready():
++        """Whether the service runs, and for this person."""
++        try:
++            return os.stat(wheel_root.SOCKET).st_uid == os.getuid()
++        except OSError:
++            return False
++
++    def want(self, on):
++        """Take the click, or give it back. Asked at every look, so a service that started again is found by itself."""
++        if on and not self.line:
++            line = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC | socket.SOCK_NONBLOCK)
++            try:
++                line.connect(wheel_root.SOCKET)
++            except OSError as why:
++                line.close()
++                if not self.said:               # once, and not at every look
++                    log.warning("The click with the wheel cannot be taken from the desktop: %s", why)
++                self.said = True
++                return
++            self.line, self.said = line, False
++            self.watch = GLib.io_add_watch(line.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR, self.heard)
++        elif not on and self.line:
++            GLib.source_remove(self.watch)
++            self.close()
++
++    def close(self):
++        self.line.close()
++        self.line, self.watch = None, 0
++
++    def heard(self, _fd, _what):
++        """A click, or the end of the service. Several clicks at once count as one: they came while this window was busy, and the person saw nothing move."""
++        try:
++            data = self.line.recv(64)
++        except BlockingIOError:
++            return True
++        except OSError:
++            data = b""
++        if not data:
++            log.info("The service for the wheel ended")
++            self.close()
++            return False
++        self.clicked()
++        return True
++
++
+ class Here:
+     """The part of the main window that goes to this computer's screen and comes back from it."""
+     shortcuts = bus_name = None
+@@ -116,6 +170,7 @@ class Here:
+     def start_here(self):
+         """Listen for the shortcut's call, and put it on the desktop whenever Virt Menu is not in front."""
+         self.shortcuts = Shortcuts()
++        self.wheel_here = WheelHere(self.from_desktop)
+ 
+         def called(_bus, _who, _path, _interface, _method, _args, answer):
+             answer.return_value(None)
+@@ -133,6 +188,7 @@ class Here:
+         GLib.source_remove(self.looking)
+         self.closed = True
+         self.shortcuts.put([])
++        self.wheel_here.want(False)
+         Gio.bus_unown_name(self.bus_name)
+ 
+     def in_front(self):
+@@ -160,6 +216,8 @@ class Here:
+             want = self.cfg["next_here"] and not self.in_front()
+             if want != self.shortcuts.there:
+                 self.shortcuts.put([k for k, other in self.wanted_shortcuts() if not other] if want else [])
++            # While the mouse is on another computer or in a VM of the shared mouse, the click belongs there.
++            self.wheel_here.want(want and self.cfg["next_wheel_here"] and not share.running().get("inside"))
+         except Exception:                       # the next look can work. GLib would end the timer
+             if not self.look_failed:
+                 log.exception("The shortcuts for the way back from the desktop")
+diff --git a/virtmenu/wheel_root.py b/virtmenu/wheel_root.py
+new file mode 100644
+index 0000000..3197356
+--- /dev/null
++++ b/virtmenu/wheel_root.py
+@@ -0,0 +1,213 @@
++"""Takes the click with the wheel away from this computer's desktop, and tells Virt Menu about it. This part runs as root, as a service.
++
++With Wayland no program sees the clicks that go to another one, and GNOME has no shortcuts for mouse buttons. So this works one layer below, in the
++kernel, which has a table for each USB and Bluetooth mouse: which button of the device is which button of the system. While Virt Menu wants the click,
++the table says that the button under the wheel is a key that means nothing. No program reacts to that one, and only this service listens for it.
++
++The other way would be to read the whole mouse and pass on everything but this click. Then every movement would go through this program, and an error
++here would leave the person without a mouse. This way, moving, scrolling and all other buttons never come near it. All that can get stuck is the click
++itself, and three things put it back: the end of the connection to Virt Menu, however that ends, the end of this service, and its next start. The
++table is also new each time the mouse is plugged in or the computer starts.
++
++Only the standard library is used, and nothing of the rest of Virt Menu, because it runs as root. What it gives away is small: a connection says
++"take the click", and every click then sends one byte. Only the person who turned this on may connect."""
++import errno
++import fcntl
++import glob
++import os
++import selectors
++import signal
++import socket
++import struct
++import sys
++import time
++
++SOCKET = "/run/virtmenu-wheel/socket"
++EV_KEY, BTN_MIDDLE = 1, 0x112
++NOTHING = 240                                   # KEY_UNKNOWN: a key that is there and means nothing. Desktops drop keys that come from a mouse
++BUTTON_3 = b"\x03\x00\x09\x00"                  # the third button of a mouse, as every USB and Bluetooth mouse calls it: page 9, number 3
++ENTRY = struct.Struct("=BBHI32s")               # struct input_keymap_entry: flags, length of the code, index, key, code
++READ = 2 << 30 | ENTRY.size << 16 | ord("E") << 8 | 4       # EVIOCGKEYCODE_V2 and EVIOCSKEYCODE_V2 in linux/input.h
++WRITE = 1 << 30 | ENTRY.size << 16 | ord("E") << 8 | 4
++EVENT = struct.Struct("@llHHi")                 # struct input_event: two numbers of the time, type, code, value
++AGAIN = 1.0                                     # seconds between two looks for a mouse that was plugged in
++SETTLED = 3.0                                   # seconds that a mouse has to be there before its click is taken, see new()
++
++
++def key_of_button(fd):
++    """Which key the button under the wheel is now, or None when this device has no such button or no such table."""
++    try:
++        return ENTRY.unpack(fcntl.ioctl(fd, READ, ENTRY.pack(0, 4, 0, 0, BUTTON_3)))[3]
++    except OSError:
++        return None
++
++
++def change(fd, key):
++    fcntl.ioctl(fd, WRITE, ENTRY.pack(0, 4, 0, key, BUTTON_3))
++
++
++def new(path):
++    """Whether this device was plugged in just now. The desktop looks once, at the beginning, at what a mouse can do. It has to see the mouse as it is: with its
++    button, or the click would stay lost after we gave it back, and without our key, or it would take the mouse for a keyboard."""
++    try:
++        return abs(time.time() - os.stat(path).st_ctime) < SETTLED
++    except OSError:                             # gone already
++        return True
++
++
++def put_back():
++    """Give the click back on every mouse on which it was left taken."""
++    for path in glob.glob("/dev/input/event*"):
++        try:
++            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
++        except OSError:                         # just unplugged
++            continue
++        try:
++            if key_of_button(fd) == NOTHING:
++                change(fd, BTN_MIDDLE)
++        except OSError:
++            pass
++        finally:
++            os.close(fd)
++
++
++class Mice:
++    """The mice whose click is taken now."""
++
++    def __init__(self, watch):
++        """watch: the selector that waits for their events."""
++        self.watch, self.open, self.held, self.others = watch, {}, set(), set()
++
++    def take(self):
++        """Take the click of every mouse that is there. Called again and again, for those that are plugged in later."""
++        there = set(glob.glob("/dev/input/event*"))
++        self.others &= there
++        for path in there - self.others - set(self.open):
++            if new(path):
++                continue
++            try:
++                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
++            except OSError:
++                continue
++            try:
++                if key_of_button(fd) != BTN_MIDDLE:     # no mouse, or the person has given this button another meaning
++                    raise OSError(errno.ENODEV, "not for us")
++                change(fd, NOTHING)
++            except OSError:
++                os.close(fd)
++                self.others.add(path)
++                continue
++            self.open[path] = fd
++            self.watch.register(fd, selectors.EVENT_READ, path)
++
++    def clicks(self, path):
++        """How many clicks came to their end on this mouse. The end counts and not the beginning, so that nothing of the click is left over."""
++        fd, done = self.open[path], 0
++        try:
++            data = os.read(fd, EVENT.size * 64)
++        except BlockingIOError:
++            return 0
++        except OSError:                         # unplugged
++            self.drop(path)
++            return 0
++        for _s, _us, kind, code, value in EVENT.iter_unpack(data):
++            if kind == EV_KEY and code == NOTHING:
++                if value == 1:
++                    self.held.add(path)
++                elif value == 0 and path in self.held:
++                    self.held.discard(path)
++                    done += 1
++        return done
++
++    def drop(self, path):
++        fd = self.open.pop(path)
++        self.held.discard(path)
++        self.watch.unregister(fd)
++        os.close(fd)
++
++    def give(self):
++        """Give the click back, except on a mouse whose wheel is still down: the rest of that click would come out as a new one. True when none is left."""
++        for path in [p for p in self.open if p not in self.held]:
++            try:
++                change(self.open[path], BTN_MIDDLE)
++            except OSError:                     # unplugged
++                pass
++            self.drop(path)
++        self.others.clear()
++        return not self.open
++
++
++def serve(uid, path=SOCKET):
++    """Wait for Virt Menu, and take the click for as long as it is connected. uid: whose Virt Menu may do that."""
++    put_back()
++    watch = selectors.DefaultSelector()
++    mice, who, looked = Mice(watch), None, 0.0
++    door = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
++    try:
++        os.unlink(path)
++    except FileNotFoundError:
++        pass
++    door.bind(path)
++    os.chmod(path, 0o600)
++    os.chown(path, uid, -1)
++    door.listen(4)
++    watch.register(door, selectors.EVENT_READ, "door")
++    # systemd ends a service with this signal. As an exception it goes through the "finally" below.
++    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
++    try:
++        while True:
++            # Without a connection nothing is open, and this sleeps until somebody comes.
++            found = watch.select(AGAIN if who or mice.open else None)
++            clicks = 0
++            for key, _what in found:
++                if key.data == "door":
++                    new = door.accept()[0]
++                    asks = struct.unpack("3i", new.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
++                    if asks not in (uid, 0):
++                        new.close()
++                        continue
++                    if who:                     # a second Virt Menu: the one that came last is in use
++                        watch.unregister(who)
++                        who.close()
++                    who = new
++                    who.setblocking(False)
++                    watch.register(who, selectors.EVENT_READ, "who")
++                    looked = 0.0
++                elif key.data == "who":
++                    if key.fileobj is not who:
++                        continue
++                    try:
++                        gone = not who.recv(64)
++                    except BlockingIOError:
++                        gone = False
++                    except OSError:
++                        gone = True
++                    if gone:
++                        watch.unregister(who)
++                        who.close()
++                        who = None
++                elif key.data in mice.open:
++                    clicks += mice.clicks(key.data)
++            if who and clicks:
++                try:
++                    who.send(b"w" * clicks)
++                except OSError:                 # it is just going, which the next turn finds out
++                    pass
++            if not who:
++                mice.give()
++            elif time.monotonic() - looked >= AGAIN:
++                looked = time.monotonic()
++                mice.take()
++    finally:
++        mice.held.clear()
++        mice.give()
++        put_back()
++
++
++if __name__ == "__main__":
++    if sys.argv[1:2] == ["serve"]:
++        serve(int(sys.argv[2]), *sys.argv[3:4])
++    elif sys.argv[1:] == ["back"]:
++        put_back()
++    else:
++        sys.exit("usage: wheel_root.py serve UID | back")

@@ -1,0 +1,764 @@
+diff --git a/README.md b/README.md
+index ed96315..a410691 100644
+--- a/README.md
++++ b/README.md
+@@ -457,8 +457,9 @@ It has no paid signature, so Windows may warn about it.
+   **More > Identify** (in full screen: **Identify** in the bar at the top) puts a label on each screen for five seconds: the VM's name, the number
+   of the screen, its monitor, graphics card and resolution. The monitor's name needs helper 2.6.1.
+   **Next VM** in the same bar goes to the next running VM, in the order of your list and round again. It begins with the VM that is highlighted in the list, if another one shows, and the highlight goes along. So do the Pause key, a click with the wheel, and
+-  Ctrl+F11, in full screen and in the window. Another key, and a tick box that gives the wheel's click back to the VMs: **Computer > Virt Menu itself > Next VM**. After the last VM comes this computer itself: Virt Menu gets out of the way, and the same key on the
+-  desktop leads back to the first VM. For that, the key and Ctrl+F11 are shortcuts of GNOME while Virt Menu runs and isn't in front. A tick box on the same page
++  Ctrl+F11, in full screen and in the window. Another key, and a tick box that gives the wheel's click back to the VMs: **Computer > Virt Menu itself > Next VM**. After the last VM comes this computer itself: its own screen shows in the window, like that of a VM. The desktop asks once which monitors Virt Menu may show.
++  With several monitors it is one that Virt Menu is not on, or the picture would contain itself again and again. The arrow beside **Full screen** chooses another one. It is there to look at: clicks and keys in it do nothing.
++  In full screen, the monitor's own desktop comes back in its place, and the same key there leads on to the first VM. For that, the key and Ctrl+F11 are shortcuts of GNOME while Virt Menu runs and isn't in front. A tick box on the same page
+   leaves this computer out.
+   While VMs fill monitors in windows of their own, such as on a second monitor, the same keys, the wheel and **Next** in the bar there go through the running VMs on a monitor that no VM has under **Arrange**. A VM that
+   has a monitor of its own there is left out. If every monitor has a VM, the others show where the key was pressed, one after the other, and then that monitor's own VM comes back.
+diff --git a/debian/control b/debian/control
+index ea2c11f..024ab2d 100644
+--- a/debian/control
++++ b/debian/control
+@@ -7,7 +7,7 @@ Priority: optional
+ Depends: python3 (>= 3.12), python3-gi, python3-gi-cairo, liblz4-1, python3-xlib, python3-libvirt, python3-websocket, gir1.2-gtk-3.0, gir1.2-gtk-vnc-2.0, gir1.2-spiceclientgtk-3.0, gir1.2-vte-2.91, gir1.2-gtksource-4, gir1.2-nm-1.0, gir1.2-secret-1, qemu-system-gui, freerdp3-x11, libvirt-daemon-system, libvirt-clients, virtinst, qemu-system-x86, qemu-system-modules-spice, qemu-system-modules-opengl, qemu-utils, ovmf, swtpm-tools, virtiofsd, pkexec, polkitd, pciutils, openssh-client, libosinfo-bin, python3-opengl, libarchive-tools, openssl, acl, mtools, dosfstools, libguestfs0t64, python3-guestfs, ntfs-3g, 7zip, xorriso, gpgv, ubuntu-keyring, libei1, libxkbcommon0, python3-openssl, iproute2, xdg-desktop-portal, udisks2, pipewire-bin
+ Conflicts: virtmenu-looking-glass
+ Replaces: virtmenu-looking-glass
+-Recommends: virtmenu-drivers, tigervnc-standalone-server, llama.cpp-tools, network-manager, iputils-ping, gstreamer1.0-plugins-good, spice-client-glib-usb-acl-helper, dnsmasq-base
++Recommends: virtmenu-drivers, tigervnc-standalone-server, llama.cpp-tools, network-manager, iputils-ping, gstreamer1.0-plugins-good, spice-client-glib-usb-acl-helper, dnsmasq-base, gir1.2-gstreamer-1.0, gstreamer1.0-plugins-base, gstreamer1.0-pipewire
+ Description: menu-driven virtual machine manager with GPU passthrough
+  Creates and runs KVM virtual machines from a tree of menus, and shows their
+  SPICE, VNC and RDP screens inside the same resizable window. Sets up single
+diff --git a/rpm/virtmenu.spec b/rpm/virtmenu.spec
+index 8f85c04..814013d 100644
+--- a/rpm/virtmenu.spec
++++ b/rpm/virtmenu.spec
+@@ -32,6 +32,9 @@ Requires:       (gtksourceview4 or typelib-1_0-GtkSource-4)
+ Requires:       (NetworkManager-libnm or typelib-1_0-NM-1_0)
+ Requires:       (libsecret or typelib-1_0-Secret-1)
+ Requires:       freerdp
++Recommends:     (gstreamer1 or typelib-1_0-Gst-1_0)
++Recommends:     (gstreamer1-plugins-base or gstreamer-plugins-base)
++Recommends:     (pipewire-gstreamer or gstreamer-plugin-pipewire)
+ Requires:       (libvirt-daemon-kvm or libvirt-daemon-qemu)
+ Requires:       libvirt-daemon-config-network
+ Requires:       libvirt-client
+diff --git a/tests/test_desk_pane.py b/tests/test_desk_pane.py
+new file mode 100644
+index 0000000..218f1bc
+--- /dev/null
++++ b/tests/test_desk_pane.py
+@@ -0,0 +1,67 @@
++"""This computer's own screen as a picture in the window: which monitor it shows, and when the desktop's sharing rests."""
++import pytest
++
++gi = pytest.importorskip("gi")
++gi.require_version("Gtk", "3.0")
++pytest.importorskip("virtmenu.mesh_pane")
++from gi.repository import GLib, Gtk  # noqa: E402
++
++from virtmenu import desk_pane  # noqa: E402
++
++
++class Fake:
++    """Takes the place of desk_cast.Cast: no desktop is asked."""
++    def __init__(self, on, word=""):
++        self.on, self.word, self.shown, self.closed = on, word, [], False
++
++    def start(self):
++        return self
++
++    def show(self, numbers):
++        self.shown.append(list(numbers))
++
++    def close(self):
++        self.closed = True
++
++
++def pane(places, kept=None):
++    if not Gtk.init_check([])[0]:
++        pytest.skip("needs a display")
++    p = desk_pane.DeskPane(lambda _why: None, "fit", "old", (kept if kept is not None else []).append, Fake)
++    p.cast.on("word", "new")
++    p.cast.on("ready", places)
++    return p
++
++
++TWO = {0: (0, 1080, 1920, 1080), 1: (0, 0, 2560, 1080)}
++
++
++def test_the_word_is_kept_and_used_the_next_time():
++    kept = []
++    p = pane(TWO, kept)
++    assert kept == ["new"] and p.cast.word == "old"
++    first = p.cast
++    p._sleep()
++    assert first.closed and p.cast is None
++    p._open()
++    assert p.cast.word == "new"
++
++
++def test_one_monitor_or_all_in_one_picture():
++    p = pane(TWO)
++    assert p.names() == [(None, "All screens"), (0, "Screen 1"), (1, "Screen 2")]
++    assert p.source_size() == (1920, 1080)
++    p.show_only(1)
++    assert p.source_size() == (2560, 1080) and p.chosen
++    p.show_only(None)
++    assert p.source_size() == (2560, 2160)
++    p.cast.on("ready", TWO)                         # after a rest it goes on as it was
++    assert p.alone is None
++
++
++def test_a_picture_has_its_own_size_on_an_enlarged_desktop():
++    p = pane({0: (0, 0, 10, 5)})
++    p.cast.on("picture", (0, 20, 10, 80, bytes(800)))
++    assert p.source_size() == (20, 10) and p.names() == [(0, "Screen 1")]
++    p.close()
++    assert p.cast.closed
+diff --git a/tests/test_menu.py b/tests/test_menu.py
+index 0f5ef62..7d62099 100644
+--- a/tests/test_menu.py
++++ b/tests/test_menu.py
+@@ -187,7 +187,7 @@ def test_launch_starts_only_what_is_off():
+     did.clear()
+     m.pointed = "here"
+     m.launch_chosen()
+-    assert did == ["here"]
++    assert did == ["desk"], "this computer runs already, so its screen opens"
+     m.current, m.go = "create|x", did.append            # a page with changes that the person does not want to leave
+     did.clear()
+     m.vm = lambda _uri, uuid: dict(name="v", uuid=uuid, state="shut off")
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index 14bab9e..5d80223 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -119,6 +119,7 @@ DEFAULTS = dict(advice=True, advice_screens=False, connections=["qemu:///system"
+                 joins=[],                       # the VMs whose virtual screen shall join their desktop when they run next, see more_screens.py
+                 stood={},                        # {VM: [[screen, area]]}: how the screens stood on its desktop before full screen arranged them like this computer's
+                 wall={},                         # the page that arranges the screens of all VMs on all monitors, see wall.py
++                desk_word="",                    # the desktop's word for the permission to show this computer's own screen, see desk_cast.py
+                 mesh=[],                         # the MeshCentral servers, see mesh_pages.py
+                 lend_ok={},                      # by uuid: what the person agreed to show on this VM's monitors, see lend_pages.py
+                 in_vms={})                       # the VMs that may show a Virt Menu of their own, by uuid: the code and whether it opens by itself, see in_vm.py
+diff --git a/virtmenu/desk_cast.py b/virtmenu/desk_cast.py
+new file mode 100644
+index 0000000..48570f4
+--- /dev/null
++++ b/virtmenu/desk_cast.py
+@@ -0,0 +1,153 @@
++"""The picture of this computer's own monitors, the way its desktop offers it to programs: the ScreenCast portal.
++
++On Wayland no program can look at the screen by itself, and that is a good thing. So the desktop asks the person once which monitors Virt Menu may show. With its answer comes a word that stands
++for this permission. Virt Menu keeps it in its settings, and shows it the next time, so that nobody is asked again. The desktop's own settings can take the permission back.
++
++The pictures come through PipeWire, which GStreamer reads. There is no GTK in this file, so that the pictures can be tested without a window."""
++import os
++import secrets
++
++import gi
++
++from gi.repository import Gio, GLib
++
++from .debug import log
++
++try:
++    gi.require_version("Gst", "1.0")
++    from gi.repository import Gst
++except (ImportError, ValueError):               # the package was put in by force, without what it needs
++    Gst = None
++
++NAME, PATH, CAST = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.ScreenCast"
++MONITORS, POINTER_IN_IT, UNTIL_TAKEN_BACK = 1, 2, 2         # the portal's numbers: whole monitors, the pointer is a part of the picture, and the permission stays
++PARTS = {"pipewiresrc": "gstreamer1.0-pipewire", "videorate": "gstreamer1.0-plugins-base", "videoconvert": "gstreamer1.0-plugins-base", "appsink": "gstreamer1.0-plugins-base"}     # and the packages that have them
++FASTEST = 30                                    # pictures a second. More would only cost time, because the real thing is right beside it
++
++
++def missing():
++    """The packages that the pictures need and this computer doesn't have, by their names on Ubuntu. Virt Menu does everything else without them."""
++    if Gst is None:
++        return ["gir1.2-gstreamer-1.0", *sorted(set(PARTS.values()))]
++    Gst.init(None)
++    return sorted({package for part, package in PARTS.items() if not Gst.ElementFactory.find(part)})
++
++
++class Cast:
++    """on(what, got) hears: "ready" with {number: (x, y, width, height)}, "picture" with (number, width, height, bytes in a row, bytes), "word" with the text to keep, and "over" with why.
++    A picture comes in GStreamer's thread, everything else in the window's."""
++
++    def __init__(self, on, word=""):
++        Gst.init(None)                          # without this, the first line of parts ends the whole program. A second time does nothing
++        self.on, self.word = on, word
++        self.bus, self.session, self.closed, self.watches, self.lines, self.fd = Gio.bus_get_sync(Gio.BusType.SESSION), None, False, [], [], -1
++        self.me = self.bus.get_unique_name()[1:].replace(".", "_")
++
++    # -- the desktop's question
++
++    def start(self):
++        # Without this, the question would come from an unknown program. Desktops from before it existed say no, which is fine
++        self.bus.call(NAME, PATH, "org.freedesktop.host.portal.Registry", "Register", GLib.Variant("(sa{sv})", ("virtmenu", {})), None, Gio.DBusCallFlags.NONE, -1, None, lambda *_: self.closed or self._ask(
++            "CreateSession", "", (), {"session_handle_token": GLib.Variant("s", self._token())}, self._created))
++        return self
++
++    @staticmethod
++    def _token():
++        return "virtmenu" + secrets.token_hex(6)
++
++    def _ask(self, method, kinds, args, options, then):
++        """A call whose answer comes later, as a signal. then: called with the results after a yes."""
++        token = self._token()
++
++        def answered(_bus, _sender, _path, _interface, _signal, values):
++            self.bus.signal_unsubscribe(watch)
++            code, results = values.unpack()
++            if self.closed:
++                return
++            if code:
++                self._over("You said no to the desktop's question, so there is no picture. Connect again asks once more." if code == 1 else "The desktop ended its question.")
++            else:
++                then(results)
++        watch = self.bus.signal_subscribe(NAME, "org.freedesktop.portal.Request", "Response", f"{PATH}/request/{self.me}/{token}", None, Gio.DBusSignalFlags.NONE, answered)
++
++        def sent(bus, result):
++            try:
++                bus.call_finish(result)
++            except GLib.Error as e:
++                self._over(f"This desktop can't show its screen to programs: {e.message}")
++        self.bus.call(NAME, PATH, CAST, method, GLib.Variant(f"({kinds}a{{sv}})", (*args, {"handle_token": GLib.Variant("s", token), **options})), None, Gio.DBusCallFlags.NONE, -1, None, sent)
++
++    def _created(self, results):
++        self.session = results["session_handle"]
++        self.watches.append(self.bus.signal_subscribe(NAME, "org.freedesktop.portal.Session", "Closed", self.session, None, Gio.DBusSignalFlags.NONE, lambda *_: self._over("The desktop ended it.")))
++        options = {"types": GLib.Variant("u", MONITORS), "multiple": GLib.Variant("b", True), "cursor_mode": GLib.Variant("u", POINTER_IN_IT), "persist_mode": GLib.Variant("u", UNTIL_TAKEN_BACK)}
++        if self.word:
++            options["restore_token"] = GLib.Variant("s", self.word)
++        self._ask("SelectSources", "o", (self.session,), options, lambda _r: self._ask("Start", "os", (self.session, ""), {}, self._started))
++
++    def _started(self, results):
++        self.on("word", results.get("restore_token", ""))       # a new one each time, and the old one is worth nothing any more
++        streams = results.get("streams", [])
++        try:
++            answer, fds = self.bus.call_with_unix_fd_list_sync(NAME, PATH, CAST, "OpenPipeWireRemote", GLib.Variant("(oa{sv})", (self.session, {})), None, Gio.DBusCallFlags.NONE, 5000, None, None)
++            self.fd = fds.get(answer.unpack()[0])
++        except GLib.Error as e:
++            self._over(f"The desktop doesn't hand over the picture: {e.message}")
++            return
++        self.play([(node, about.get("position", (0, 0)), about.get("size", (0, 0))) for node, about in streams])
++
++    # -- the pictures
++
++    def play(self, streams):
++        """streams: [(number in PipeWire, (x, y), (width, height))]."""
++        places = {n: (*at, *size) for n, (_node, at, size) in enumerate(streams)}
++        log.info("This computer's picture: %s", "; ".join(f"screen {n + 1}, {w} x {h} at {x}, {y}" for n, (x, y, w, h) in places.items()) or "no monitor")
++        for n, (node, _at, _size) in enumerate(streams):
++            # Each line gets a copy of the number of the file, because each closes its own
++            line = Gst.parse_launch(f"pipewiresrc {f'fd={os.dup(self.fd)} ' if self.fd >= 0 else ''}path={node} do-timestamp=true keepalive-time=1000 ! videorate drop-only=true max-rate={FASTEST} ! "
++                                    "videoconvert ! video/x-raw,format=BGRx ! appsink name=out emit-signals=true max-buffers=1 drop=true sync=false")
++            line.get_by_name("out").connect("new-sample", self._picture, n)
++            bus = line.get_bus()
++            bus.add_signal_watch()
++            bus.connect("message::error", lambda _b, m: self._over(f"The picture stopped: {m.parse_error()[0].message}"))
++            self.lines.append(line)
++        self.on("ready", places)
++
++    def show(self, numbers):
++        """Only these screens send their pictures now. The others are let go, and cost nothing. They are not just halted: a halted line waits for the next picture before it goes on, and on a
++        monitor where nothing moves, there is none. A new connection gets one at once."""
++        for n, line in enumerate(self.lines):
++            line.set_state(Gst.State.PLAYING if n in numbers else Gst.State.NULL)
++
++    def _picture(self, sink, n):
++        sample = sink.emit("pull-sample")
++        if sample and not self.closed:
++            how, data = sample.get_caps().get_structure(0), sample.get_buffer()
++            ok, there = data.map(Gst.MapFlags.READ)
++            if ok:
++                w, h = how.get_value("width"), how.get_value("height")
++                self.on("picture", (n, w, h, len(there.data) // h, bytes(there.data)))
++                data.unmap(there)
++        return Gst.FlowReturn.OK
++
++    def _over(self, why):
++        if not self.closed:
++            log.info("This computer's picture ended: %s", why)
++            self.close()
++            self.on("over", why)
++
++    def close(self):
++        self.closed = True
++        for line in self.lines:
++            line.set_state(Gst.State.NULL)
++            line.get_bus().remove_signal_watch()
++        self.lines = []
++        for watch in self.watches:
++            self.bus.signal_unsubscribe(watch)
++        self.watches = []
++        if self.fd >= 0:
++            os.close(self.fd)
++            self.fd = -1
++        if self.session:
++            self.bus.call(NAME, self.session, "org.freedesktop.portal.Session", "Close", None, None, Gio.DBusCallFlags.NONE, -1, None, None)
++            self.session = None
+diff --git a/virtmenu/desk_pane.py b/virtmenu/desk_pane.py
+new file mode 100644
+index 0000000..71fab1e
+--- /dev/null
++++ b/virtmenu/desk_pane.py
+@@ -0,0 +1,197 @@
++"""This computer's own screen in Virt Menu's window, like the screen of a VM. When its turn comes in Next VM, the window so stays where it is.
++
++It is a picture to look at. Clicks and keys in it do nothing, because the real screen is right there, and a click in the picture would have to move the same mouse away from it.
++
++A monitor that Virt Menu is on contains this window, and in it itself again and again. So with several monitors it begins with one that the window is not on. The person can choose any of them, or all,
++with the arrow beside Full screen, also the one with the endless mirror."""
++import threading
++
++import cairo
++import gi
++
++gi.require_version("Gtk", "3.0")
++gi.require_version("Gdk", "3.0")
++from gi.repository import Gdk, GLib, Gtk  # noqa: E402
++
++from . import distro  # noqa: E402
++from .desk_cast import Cast, missing  # noqa: E402
++from .displays import ACTUAL, FIT, Pane  # noqa: E402
++from .mesh_pane import other_monitor  # noqa: E402
++from .ui import monitors  # noqa: E402
++
++REST = 10000                                    # milliseconds out of sight until the desktop's sharing ends. Its sign in the panel says that somebody looks, which is not so then
++LOOK = 1000                                     # milliseconds between two looks at where the window is. There is no signal for that which also covers full screen
++
++
++class DeskPane(Pane):
++    """The picture of one monitor of this computer, or of all."""
++    can_send_keys = False
++    modes = (FIT, ACTUAL)
++    on_monitors = staticmethod(lambda: None)    # ScreenView puts its own here
++
++    def __init__(self, on_end, mode, word="", keep=lambda _word: None, cast=Cast):
++        """word: the desktop's word for a permission that it gave before. keep: called with the next one. cast: what gets the pictures, for the tests."""
++        super().__init__(on_end, mode)
++        self.places, self.pictures, self.lock, self.alone, self.chosen, self.keep = {}, {}, threading.Lock(), None, False, keep
++        self.note.set_text("The desktop asks which monitors Virt Menu may show. Choose all of them. It asks only once.")
++        self.area = Gtk.DrawingArea(can_focus=True)
++        self.area.connect("draw", self._draw)
++        self.area.connect("map", lambda _a: self._rest())
++        self.area.connect("unmap", lambda _a: self._rest())
++        self.word, self.make, self.resting = word, cast, None
++        self.waits = False                      # whether a new picture waits to be drawn
++        self.cast = None
++        if lack := missing() if cast is Cast else []:
++            GLib.idle_add(self.end, f"This needs {', '.join(distro.package(x) for x in lack)}. Put it in with: {distro.how_to_install(*lack)}")
++            return
++        self._open()
++        GLib.timeout_add(LOOK, self._step_aside)
++
++    def _open(self):
++        self.cast = self.make(self._heard, self.word).start()
++
++    # -- what comes
++
++    def _heard(self, what, got):
++        if what == "picture":                   # in GStreamer's thread. It is only put down here, and the window draws it when it gets to it
++            n, w, h, row, data = got
++            with self.lock:
++                fresh = n not in self.pictures or self.pictures[n].get_width() != w or self.pictures[n].get_height() != h
++                self.pictures[n] = cairo.ImageSurface.create_for_data(bytearray(data), cairo.Format.RGB24, w, h, row)
++            if not self.waits:
++                self.waits = True
++                GLib.idle_add(self._new, fresh)
++        elif self.ended:
++            return
++        elif what == "ready":
++            self.places = got
++            if not got:
++                self.end("No monitor was chosen.")
++                return
++            if self.alone not in got and not (self.chosen and self.alone is None):       # not after a rest, when it goes on as it was
++                self.alone = next(iter(got))
++            self.show_widget(self.area)
++            self._step_aside()
++            self._rest()
++            self.on_monitors()
++        elif what == "word":
++            self.word = got
++            self.keep(got)
++        elif what == "over":
++            self.end(got)
++
++    def _new(self, fresh):
++        self.waits = False
++        if fresh:
++            self.reshape()
++        self.area.queue_draw()
++        return False
++
++    def _wanted(self):
++        return [n for n in self.places if self.alone in (None, n)]
++
++    def _rest(self):
++        """Pictures come only of what shows, and only while it can be seen. Out of sight for longer, the sharing ends, and with it the desktop's sign that the screen is seen. It begins again
++        by itself, and the desktop doesn't ask, because of the word."""
++        if self.ended:
++            return
++        seen = self.area.get_mapped()
++        if self.resting:
++            GLib.source_remove(self.resting)
++            self.resting = None
++        if seen and self.cast is None:
++            self._open()
++        elif self.cast and self.places:
++            self.cast.show(self._wanted() if seen else [])
++            if not seen:
++                self.resting = GLib.timeout_add(REST, self._sleep)
++
++    def _sleep(self):
++        self.resting = None
++        if self.cast:
++            self.cast.close()
++            self.cast = None
++        return False
++
++    def _step_aside(self):
++        """Go on to a monitor that the window is not on, unless the person has chosen one."""
++        if self.ended:
++            return False
++        window = self.area.get_toplevel().get_window() if self.area.get_mapped() else None
++        if window and len(self.places) > 1 and not self.chosen:
++            ours = [(g.x, g.y, g.width, g.height) for g in (m.get_geometry() for m in monitors(window.get_display()))]
++            now = window.get_display().get_monitor_at_window(window).get_geometry()
++            other = other_monitor(self.places, ours, ours.index((now.x, now.y, now.width, now.height)))
++            if other is not None and other != self.alone:
++                self._change(other)
++                self.on_monitors()
++        return True
++
++    def _change(self, number):
++        self.alone = number
++        self._rest()
++        self.reshape()
++        self.area.queue_draw()
++
++    # -- what shows
++
++    def _parts(self):
++        """[(number, x, y, width, height)] of what shows, counted from its own upper left corner, and the size of the whole."""
++        parts = [(n, *self.places[n]) for n in self._wanted()]
++        if len(parts) == 1:                     # the real size of its picture, which is another one than its place on an enlarged desktop
++            n, _x, _y, w, h = parts[0]
++            p = self.pictures.get(n)
++            return [(n, 0, 0, *((p.get_width(), p.get_height()) if p else (w, h)))]
++        left, top = min((x for _n, x, _y, _w, _h in parts), default=0), min((y for _n, _x, y, _w, _h in parts), default=0)
++        return [(n, x - left, y - top, w, h) for n, x, y, w, h in parts]
++
++    def source_size(self):
++        with self.lock:
++            parts = self._parts()
++        return (max(x + w for _n, x, _y, w, _h in parts), max(y + h for _n, _x, y, _w, h in parts)) if parts else None
++
++    def _draw(self, _w, cr):
++        size, a = self.source_size(), self.area.get_allocation()
++        if not size or min(size) < 1:
++            return True
++        by = 1 / self.get_scale_factor() if self.mode == ACTUAL else min(a.width / size[0], a.height / size[1])
++        cr.translate((a.width - size[0] * by) / 2, (a.height - size[1] * by) / 2)
++        cr.scale(by, by)
++        with self.lock:
++            for n, x, y, w, h in self._parts():
++                p = self.pictures.get(n)
++                if p:
++                    cr.save()
++                    cr.translate(x, y)
++                    cr.scale(w / p.get_width(), h / p.get_height())
++                    cr.set_source_surface(p, 0, 0)
++                    cr.get_source().set_filter(cairo.Filter.GOOD)       # thin lines in text vanish without it
++                    cr.paint()
++                    cr.restore()
++        return True
++
++    def names(self):
++        """[(number or None, name)] of the screens to choose from, see ScreenView.screens()."""
++        return [*([(None, "All screens")] if len(self.places) > 1 else []), *((n, f"Screen {n + 1}") for n in self.places)]
++
++    def show_only(self, number):
++        """What the person chose. From then on nothing is chosen for them."""
++        self.chosen = True
++        self._change(number)
++
++    def screenshot(self):
++        with self.lock:
++            p = self.pictures.get(self.alone if self.alone is not None else next(iter(self.places), None))
++            return Gdk.pixbuf_get_from_surface(p, 0, 0, p.get_width(), p.get_height()) if p else None
++
++    def grab(self):
++        self.area.grab_focus()
++
++    def close(self):
++        super().close()
++        self.ended = True
++        if self.resting:
++            GLib.source_remove(self.resting)
++            self.resting = None
++        if self.cast:
++            self.cast.close()
+diff --git a/virtmenu/distro.py b/virtmenu/distro.py
+index 07bac5e..1ea060c 100644
+--- a/virtmenu/distro.py
++++ b/virtmenu/distro.py
+@@ -58,6 +58,9 @@ PACKAGES = {
+     "qemu-system-gui": ("qemu-audio-pipewire qemu-audio-jack", "qemu-audio-pipewire qemu-audio-jack"),
+     "tigervnc-standalone-server": ("tigervnc-x11-server", "xorg-x11-Xvnc"),
+     "llama.cpp-tools": ("llama-cpp", "llamacpp"),
++    "gir1.2-gstreamer-1.0": ("gstreamer1", "typelib-1_0-Gst-1_0"),
++    "gstreamer1.0-plugins-base": ("gstreamer1-plugins-base", "gstreamer-plugins-base"),
++    "gstreamer1.0-pipewire": ("pipewire-gstreamer", "gstreamer-plugin-pipewire"),
+     "python3-websocket": ("python3-websocket-client", "python3-websocket-client"),
+     "pipewire-jack": ("pipewire-jack-audio-connection-kit", "pipewire-libjack-0_3"),
+ }
+@@ -69,9 +72,9 @@ def package(name):
+     return name if way == "debian" else PACKAGES.get(name, (name, name))[way == "suse"]
+ 
+ 
+-def how_to_install(name):
+-    """The command that a person types to install it."""
+-    return f"sudo {dict(debian='apt', fedora='dnf', suse='zypper')[family()]} install {package(name)}"
++def how_to_install(*names):
++    """The command that a person types to install them."""
++    return f"sudo {dict(debian='apt', fedora='dnf', suse='zypper')[family()]} install {' '.join(package(x) for x in names)}"
+ 
+ 
+ def install_command(name):
+diff --git a/virtmenu/flip.py b/virtmenu/flip.py
+index 0d39a76..a5a5523 100644
+--- a/virtmenu/flip.py
++++ b/virtmenu/flip.py
+@@ -137,7 +137,7 @@ class Flip:
+         f.check("next_wheel", "Clicking the wheel goes to the next VM", c["next_wheel"], "Turning the wheel scrolls as always. The key works with and without this.")
+         note(f, "next_wheel", "The VMs then don't get this click. There it opens links in a new tab, closes tabs and pastes in Linux. In a game that has locked the "
+              "mouse it stays the game's.")
+-        f.check("next_here", f"This computer ({here.computer()}) is one of the stops", c["next_here"], "It comes after the last VM and shows the desktop. Virt Menu gets out of the way for that.")
++        f.check("next_here", f"This computer ({here.computer()}) is one of the stops", c["next_here"], "It comes after the last VM. Its screen shows in Virt Menu's window, and the desktop asks once whether it may. In full screen the monitor's own desktop comes back in its place.")
+         note(f, "next_here", self.way_back_words())
+         f.check("next_wheel_here", "The wheel's click works on this desktop, too", c["next_wheel_here"], "The way on from this computer to the first VM, without the keyboard.")
+         note(f, "next_wheel_here", "While Virt Menu runs but isn't in front, no other program on this computer gets this click: no links in new tabs, no closing of tabs, no "
+diff --git a/virtmenu/here.py b/virtmenu/here.py
+index 43aea4f..92a3b7f 100644
+--- a/virtmenu/here.py
++++ b/virtmenu/here.py
+@@ -227,6 +227,7 @@ class Here:
+         return True
+ 
+     look_failed = closed = False
++    away = False                                # whether the window got out of the way for the desktop, see to_desktop()
+     leaving = -10.0                             # when the window last began to get out of the way
+ 
+     def stops(self):
+@@ -246,6 +247,8 @@ class Here:
+     def stop_of(self, node):
+         """The stop that a page or a display belongs to. Everything of a VM counts as its screen, whatever kind of page or display it is."""
+         vm = node.split("|")[1:3]
++        if node == "desk":                      # its picture in the window, see desk_pane.py
++            return HERE
+         return "|".join(["screen", *vm]) if len(vm) == 2 and self.vm(*vm) else node
+ 
+     def marked_stop(self):
+@@ -265,7 +268,8 @@ class Here:
+             self._mark_quietly()
+ 
+     def to_desktop(self):
+-        """This computer's turn. The window goes out of the way with everything that belongs to it, and stays in full screen if it was."""
++        """The window goes out of the way with everything that belongs to it, and stays in full screen if it was. That is for the button, and for a full screen that covers the only monitor.
++        Otherwise this computer's turn is a picture in the window, because the person doesn't want it minimized."""
+         if in_vm.SHOWN_IN:
+             self.say("This computer's own desktop shows only on its own monitors.")
+             return
+@@ -274,6 +278,7 @@ class Here:
+         if self.full:
+             self.full.away()                    # the bar is a window of its own, and would stay
+         self.iconify()
++        self.away = True
+         # The desktop needs a moment to take the keyboard away from here. The shortcuts do not wait for that, or a quick second press would be lost.
+         self.leaving = time.monotonic()
+         self.look_front()
+@@ -295,7 +300,10 @@ class Here:
+             self.next_vm("the desktop's shortcut")
+         else:
+             self.time_the_way(time.monotonic())
+-            self.next_vm("the desktop's shortcut", HERE)
++            away, going = self.away, self.round
++            self.next_vm("the desktop's shortcut", HERE if away else None)
++            if not away and not going:          # the window was only behind others, and still shows what it did
++                self.come_back()
+ 
+     def time_the_way(self, began):
+         """Write into the log how long it takes until the window is back with the keyboard. That depends on the desktop and the VM's display, so only
+@@ -324,7 +332,7 @@ class Here:
+         While GNOME shows its overview (the Super key, or the pointer in the top left corner), it leaves every window where it is, so the overview is
+         closed first. That takes a moment, so this looks again a little later. tries: how often it still may, so that a desktop that refuses is not
+         asked for ever."""
+-        self.leaving = -10.0
++        self.leaving, self.away = -10.0, False
+         self.close_overview()
+         gdk = self.get_window()
+         self.deiconify()
+diff --git a/virtmenu/here_pages.py b/virtmenu/here_pages.py
+index c4e87c7..2185fad 100644
+--- a/virtmenu/here_pages.py
++++ b/virtmenu/here_pages.py
+@@ -4,7 +4,7 @@ It gets the same things as a VM as far as they make sense. Its hardware and sett
+ leads there and nothing is there twice. What a VM has and a real computer cannot have, such as clone and delete, is left out.
+ 
+ Its power buttons reach the real computer. Everything on it stops with it, the VMs and Virt Menu included, so each says so and asks first."""
+-from . import core, gpu
++from . import core, desk_pane, gpu, in_vm
+ from .here import HERE, computer
+ from .ui import Page, button, label, make_menu, open_menu, row
+ 
+@@ -48,16 +48,35 @@ class HerePages:
+     def page_here(self):
+         """Like the page of a VM: its screen first, then its power, then its hardware and settings."""
+         p = Page(computer(), "This is the computer that the VMs run on.")
+-        p.add_row(row(button("Show its screen", self.to_desktop, "suggested-action"), *self.here_buttons()))
+-        p.add_row(label("Its screen is the desktop itself, so Virt Menu gets out of the way for it.", "dim-label"))
++        p.add_row(row(button("Show its screen", lambda: self.go("desk"), "suggested-action"), button("Go to the desktop", self.to_desktop, tip="Virt Menu gets out of the way"), *self.here_buttons()))
++        p.add_row(label("Its screen shows here like that of a VM. With several monitors it is one that Virt Menu is not on, or the picture would contain itself again and again.", "dim-label"))
+         p.heading("Hardware and settings")
+         for text, page in self.here_links():
+             p.add_row(row(button(text, lambda at=page: self.go(at))))
+         return p
+ 
++    def page_desk(self):
++        """This computer's own screen, as a picture in the window."""
++        if in_vm.SHOWN_IN:                      # the desktop's permission is one for the person who sits there
++            self.say("This computer's own desktop shows only on its own monitors.")
++            return self.page_here()
++
++        def keep(word):
++            self.cfg["desk_word"] = word
++            self.save()
++
++        def again():
++            """Without the word, the desktop asks anew."""
++            keep("")
++            view.start()
++        view = self.show_view("desk", computer(), lambda on_end, mode: desk_pane.DeskPane(on_end, mode, self.cfg["desk_word"], keep), [("Go to the desktop", self.to_desktop)])
++        view.pane_items = [None, ("Choose again which monitors Virt Menu may show…", again)]
++        view.dress()
++        return None
++
+     def here_menu(self, event=None, widget=None, rect=None):
+         """Its right-click menu. rect: where it opens without a mouse."""
+-        entries = [("Show its screen", self.to_desktop), *((text, lambda at=page: self.go(at)) for text, page in self.here_links()),
++        entries = [("Show its screen", lambda: self.go("desk")), ("Go to the desktop", self.to_desktop), *((text, lambda at=page: self.go(at)) for text, page in self.here_links()),
+                    *((text + "…", lambda w=what: self.here_power(w)) for what, (text, _why) in POWER.items())]
+         m = make_menu(entries, widget)
+         open_menu(m, None if rect else event, widget, rect)
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 43b4990..3644413 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -324,6 +324,8 @@ class Menu:
+             self.say("Click a VM in the list first. Then Launch starts it and opens its screen." if self.listing == "vms" else "Click a computer in the list first. Then Launch opens its screen.")
+         elif node.startswith("vm|"):
+             self.launch_vm(*self.vm_of(node))
++        elif node == "here":
++            self.go("desk")                             # it runs already, so there is only its screen to open
+         else:                                           # this computer, one of MeshCentral, or a VM that is not built yet: its page has what fits it
+             self.go(node)
+ 
+@@ -372,7 +374,7 @@ class Menu:
+     def computer_of(self, node):
+         """The row in the list of all VMs for the computer that a page is about, or None."""
+         vm, kind = self.vm_of(node), node.split("|")[0]
+-        node = {"herenotes": "here", "meshnotes": node.replace("meshnotes|", "mesh|", 1)}.get(kind, node)      # the notes on a computer are about that one
++        node = {"herenotes": "here", "desk": "here", "meshnotes": node.replace("meshnotes|", "mesh|", 1)}.get(kind, node)      # the notes on a computer are about that one
+         return f"vm|{'|'.join(vm)}" if vm and self.vm(*vm) else node if node.split("|")[0] in COMPUTERS and node in self.nodes else None
+ 
+     def point(self, node):
+@@ -572,7 +574,7 @@ class Menu:
+         """A page opens. When it is about a computer, the cursor in the list of VMs goes there. Otherwise it stays where it is."""
+         vm, kind = self.vm_of(node), node.split("|")[0]
+         # The list goes along with the page: a VM, this computer and what is not built yet are among the VMs. All other pages leave it as it is.
+-        self.show_list("mesh" if kind in MESH_PAGES else "vms" if vm or kind in COMPUTERS or kind == "herenotes" else self.listing)
++        self.show_list("mesh" if kind in MESH_PAGES else "vms" if vm or kind in COMPUTERS or kind in ("herenotes", "desk") else self.listing)
+         if kind in ("mesh", "meshnotes") and node != self.came:
+             self.mesh_show(*node.split("|", 2)[1:])
+         if kind == "mesh" and self.seeking and node not in self.nodes:
+@@ -942,7 +944,7 @@ class Menu:
+ 
+     def shows_display(self):
+         """Whether the open page is the display of a VM or a remote desktop."""
+-        return (self.current or "").split("|")[0] in ("screen", "view", "terminal", "remote", "mesh")
++        return (self.current or "").split("|")[0] in ("screen", "view", "terminal", "remote", "mesh", "desk")
+ 
+     def fit_side(self, *_):
+         """Give the menu its width. It depends on the text and on the person's wish only, not on the window or on the VM that is shown. So
+@@ -1083,7 +1085,7 @@ class Menu:
+         kind, *args = (node or "home").split("|")
+         at = "|".join(args[:2])
+         near = [node, {"picture": f"virtual|{at}", "net": f"nets|{args[0]}" if args else None, "newnet": f"nets|{args[0]}" if args else None, "netxml": f"net|{at}", "poolxml": f"pool|{at}", "awake": "gpu-status",
+-                       "images": "gpu-status", "inbackup": "allbackups", "herenotes": "here", "meshnotes": f"mesh|{at}"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
++                       "images": "gpu-status", "inbackup": "allbackups", "herenotes": "here", "desk": "here", "meshnotes": f"mesh|{at}"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
+         return next((nodes[n] for n in near if n in nodes), None)
+ 
+     def row_text(self, node):
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index c6cf9a6..60a6da1 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -1276,7 +1276,8 @@ class Screens:
+         it is passed over and named."""
+         old, here = self.full.view if self.full else self.visible_view(), self.current
+         old = old if isinstance(old, ScreenView) else None      # in the window, a page can be open. The way then starts with the VM that has the highlight in the list
+-        at, back = at or (self.stop_of(old.node) if old else ""), at == HERE
++        back = at == HERE                       # from the desktop, for which the window had got out of the way
++        at = at or (self.stop_of(old.node) if old else "")
+         debug.log.info("Next VM, asked for by %s, from %s. Highlighted: %s", asked, at or "a page", self.marked_stop())
+         place = None if stops or back else self.mesh_place_now()
+         if place is not None:                   # the person is in MeshCentral, whose computers have a round of their own in each group
+@@ -1290,13 +1291,13 @@ class Screens:
+         self.unlabel()
+         passed = []
+         for page, name in after(stops, at, self.marked_stop()):
+-            if page == HERE:
++            if page == HERE and (self.full or in_vm.SHOWN_IN):      # the picture would show itself without end, and nothing else, so the real desktop comes
+                 if passed:
+                     self.go(here)               # so that the window shows this again when the person brings it back by hand
+                 self.to_desktop()
+                 self.mark_stop(HERE)
+                 return
+-            self.go(page)
++            self.go("desk" if page == HERE else page)
+             view = self.visible_view()
+             if isinstance(view, ScreenView) and (back or view is not old):      # from the desktop, the VM that the window still shows can be the next one
+                 break
+diff --git a/virtmenu/spread.py b/virtmenu/spread.py
+index e7bcfeb..cd59c4c 100644
+--- a/virtmenu/spread.py
++++ b/virtmenu/spread.py
+@@ -485,7 +485,7 @@ class Spread:
+         out = Now({m: area for m, (_n, area) in monitors.items()}, self.main_of_all(monitors), self.main_monitor(), bool(self.beside(*who)), uuid in self.elsewhere,
+                   app.wall.arranged, tuple(m for m, s in app.wall.wanted if (m, s) not in app.wall.extra and mine(s)), tuple(m for m, s in app.wall.under.items() if mine(s)),
+                   {p.mine for p in found if p.mine and p.key in arranged} | {m for m, _s in app.wall.wanted}, windows, kind != "terminalview" and (not single or spice),
+-                  mesh or view.node.split("|")[1] == gpu.URI, hasattr(pane, "spread_over"), bool(in_vm.SHOWN_IN), fresh and bool(app.cards_of_vms()))
++                  mesh or view.node.split("|")[1:2] == [gpu.URI], hasattr(pane, "spread_over"), bool(in_vm.SHOWN_IN), fresh and bool(app.cards_of_vms()))
+         if len(monitors) == 1:                  # only then do the cards matter
+             guests = app.wall_guests()
+             # What is arranged there gives way, and comes back afterwards. Anything else that somebody opened there stays
+@@ -633,13 +633,13 @@ class Spread:
+     @staticmethod
+     def single(view):
+         """Whether this display can't be shown a second time, because its connection serves one window. Then the display itself goes to the other monitor, see ScreenView.lend()."""
+-        return view.node.startswith(("remote|", "spiceview|")) or hasattr(view.pane, "spread_over") or isinstance(view.pane, SpicePane)
++        return view.node.startswith(("remote|", "spiceview|", "desk")) or hasattr(view.pane, "spread_over") or isinstance(view.pane, SpicePane)
+ 
+     @staticmethod
+     def who(view):
+-        """(connection, VM), (server, computer), or ("remote", its number) for a saved remote desktop."""
++        """(connection, VM), (server, computer), ("remote", its number) for a saved remote desktop, or ("desk", "") for this computer's own screen."""
+         parts = view.node.split("|")
+-        return tuple(parts[1:3]) if len(parts) > 2 else tuple(parts)
++        return tuple(parts[1:3]) if len(parts) > 2 else (parts[0], *(parts[1:] or [""]))
+ 
+     def beside(self, *who):
+         """The monitors that show the full screen of this VM or computer in windows of their own. who: (connection, VM) or (server, computer)."""

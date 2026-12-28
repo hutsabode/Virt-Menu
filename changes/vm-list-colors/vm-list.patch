@@ -1,0 +1,711 @@
+diff --git a/README.md b/README.md
+index b816742..834c27c 100644
+--- a/README.md
++++ b/README.md
+@@ -30,7 +30,8 @@ The virtual screen can be turned off, so that the VM uses only its card, and com
+ - **The list of VMs** has the oldest on top and the newest at the bottom. For VMs that were there before Virt Menu 1.23, that order is an
+   estimate from their files. Right-click a VM and pick **Higher in the list** or **Lower in the list** to correct it.
+ - **Every list looks and works the same**: it lies in an opening of the panel, a click highlights the whole line, and the buttons for the chosen line are at its right.
+-- **Click a VM** in the list to see its display. A list of its hardware comes up between the list of VMs and the display. It names the real things, with the cards and USB devices of this computer that the VM gets at the top. **Double-click** it, or press Enter, for a screen of its own, with **Display** and **Details** at the top. **Display** has every way to see
++- **In the lists of VMs** the names are blue. A VM that runs is green on a green bar for as long as it runs. Where the highlighted line is on a running VM, it is red instead of your desktop's colour.
++- **Click a VM** in the list to see its display. A list of its hardware comes up between the list of VMs and the display. It names the real things, with the cards and USB devices of this computer that the VM gets at the top. **Double-click** it to give it another title, which every list and page then shows instead of its name. Enter saves it, Esc leaves it as it was, and an empty title brings the name back. The name itself does not change, so this also works while the VM runs. Press Enter on a VM, or choose **This VM**, for a screen of its own, with **Display** and **Details** at the top. **Display** has every way to see
+   and use the VM. **Details** has its hardware, passthrough and tools. The menu is the same for every VM. The arrow at the top left goes back to the screen you were on before, step by step, and names it.
+ - **Details** groups the parts by kind: **Disks**, **Network**, **Cards and USB**, **Display and sound** and **Other devices**. Click a group for all its parts on one page, as
+   **Settings** or as **XML**. Under **Disks** you see what is in each CD drive, and change or eject it, also while the VM runs.
+diff --git a/tests/test_lists.py b/tests/test_lists.py
+index 01fcb1f..1e7ff94 100644
+--- a/tests/test_lists.py
++++ b/tests/test_lists.py
+@@ -91,3 +91,51 @@ def test_the_edge_is_painted_over_a_highlighted_line():
+         assert at(5, high // 2)[2] < 250         # in the shadow of the left edge
+     finally:
+         Gtk.StyleContext.remove_provider_for_screen(screen, css)
++
++
++@pytest.mark.parametrize("accent", ((0.91, 0.33, 0.13), (0.0, 0.45, 0.9), (0.4, 0.46, 0.42), (0.08, 0.33, 0.62), (0.2, 0.55, 0.25)))
++@pytest.mark.parametrize("colours", (DARK, LIGHT))
++def test_the_names_of_vms_can_be_read_on_every_line(colours, accent):
++    css = look.sheet(*colours[:3], accent, (1, 1, 1))
++    c = {k: look.rgb(v) for k, v in re.findall(r"@define-color (vm_\w+) (#\w+)", css)}
++    assert look.contrast(c["vm_off"], colours[2]) >= 6.9 and look.contrast(c["vm_on"], c["vm_bar"]) >= 6.9
++    assert look.contrast(c["vm_both_on"], c["vm_both"]) >= 5
++    assert c["vm_off"][2] == max(c["vm_off"]) and c["vm_on"][1] == max(c["vm_on"])       # blue and green in every theme
++
++
++@needs_screen
++def test_a_running_vm_keeps_its_bar_and_other_lines_have_none():
++    css = Gtk.CssProvider()
++    css.load_from_data(look.sheet(*DARK).encode())
++    screen = Gtk.Window().get_screen()
++    Gtk.StyleContext.add_provider_for_screen(screen, css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
++    try:
++        view, cell = Gtk.TreeView(), Gtk.CellRendererText()
++        got = []
++        for chosen, running in ((False, True), (True, True), (False, False), (False, None)):       # one cell for all lines, as GTK does it
++            ui.vm_look(view, cell, "a & b", chosen, running)
++            marks = cell.get_property("attributes")
++            got.append((cell.get_property("cell-background-set"), len(marks.get_attributes()) if marks else 0))
++            assert cell.get_property("text") == "a & b"
++        assert got == [(True, 2), (False, 1), (False, 1), (False, 0)]        # colour and bold; bold, the rest is in the style; colour; nothing
++    finally:
++        Gtk.StyleContext.remove_provider_for_screen(screen, css)
++
++
++@pytest.mark.parametrize("accent, red", (((0.91, 0.33, 0.13), True), ((0.0, 0.45, 0.9), True), ((0.7, 0.3, 0.67), True), ((0.01, 0.52, 0.36), True), ((0.85, 0.2, 0.31), False)))
++def test_the_cursor_on_a_running_vm_is_red_unless_every_cursor_is(accent, red):
++    colour, text = look.over_running(accent)
++    assert (colour == look.RED) == red and look.contrast(text, colour) >= 5
++    assert sum(abs(x - y) for x, y in zip(colour, accent)) > 0.3
++
++
++@needs_screen
++def test_the_cursor_changes_when_the_vm_under_it_starts_or_stops():
++    table = ui.Table(["Name"], [(["a"], dict(on=True)), (["b"], dict(on=False))], running=lambda v: v["on"])
++    marked = lambda: table.view.get_style_context().has_class("cursor-on-running")
++    table.select(0)
++    assert marked()
++    table.select(1)
++    assert not marked()
++    table.store[1][1] = dict(on=True)
++    assert marked()
+diff --git a/tests/test_titles.py b/tests/test_titles.py
+new file mode 100644
+index 0000000..16ca82b
+--- /dev/null
++++ b/tests/test_titles.py
+@@ -0,0 +1,57 @@
++"""The title of a VM: what the lists show, and how a double click changes it."""
++from types import SimpleNamespace
++
++import pytest
++
++core = pytest.importorskip("virtmenu.core")
++from virtmenu import share  # noqa: E402
++
++LIVE, CONFIG = core.libvirt.VIR_DOMAIN_AFFECT_LIVE, core.libvirt.VIR_DOMAIN_AFFECT_CONFIG
++
++
++class Dom:
++    """A VM with a definition that has a title or none."""
++    def __init__(self, title="", on=False):
++        self.title, self.on, self.asked = title, on, None
++
++    UUIDString, name = lambda self: "u", lambda self: "win11-2"
++    isActive, isPersistent, autostart = lambda self: self.on, lambda self: True, lambda self: 0
++    state = lambda self: [1, 1] if self.on else [5, 1]
++
++    def XMLDesc(self, _flags):
++        return f"<domain><name>win11-2</name><uuid>u</uuid>{'<title>' + self.title + '</title>' if self.title else ''}<devices/></domain>"
++
++    def setMetadata(self, what, text, _key, _uri, flags):
++        self.title, self.asked = text or "", (what, text, flags)
++
++
++def host(dom, monkeypatch):
++    h = core.Host("qemu:///system")
++    none = lambda: []
++    h.conn = SimpleNamespace(isAlive=lambda: True, listAllDomains=lambda: [dom], listAllNetworks=none, listAllStoragePools=none, lookupByUUIDString=lambda _u: dom)
++    h.describe = lambda _root, _local: ([], [])
++    monkeypatch.setattr(core.vm_order, "in_order", lambda _uri, vms, _ages: vms)
++    return h
++
++
++@pytest.mark.parametrize("on", (False, True))
++def test_the_title_is_shown_and_an_empty_one_brings_the_name_back(on, monkeypatch):
++    dom = Dom(on=on)
++    h = host(dom, monkeypatch)
++    names = lambda: [(v["name"], v["real"]) for v in h.snapshot()["vms"]]
++    assert names() == [("win11-2", "win11-2")]
++    h.set_title("u", "Gaming PC")
++    assert names() == [("Gaming PC", "win11-2")]
++    assert dom.asked == (core.libvirt.VIR_DOMAIN_METADATA_TITLE, "Gaming PC", CONFIG | (LIVE if on else 0))
++    h.set_title("u", "")
++    assert dom.asked[1] is None and names() == [("win11-2", "win11-2")]
++
++
++def test_the_grid_of_shared_screens_follows_the_title(monkeypatch):
++    config, saved = {"vms": {"u": {"name": "win11-2"}}}, []
++    monkeypatch.setattr(share, "load", lambda: config)
++    monkeypatch.setattr(share, "save", saved.append)
++    share.renamed("other", "x")
++    assert not saved
++    share.renamed("u", "Gaming PC")
++    assert saved[0]["vms"]["u"]["name"] == "Gaming PC"
+diff --git a/virtmenu/ai_pages.py b/virtmenu/ai_pages.py
+index 7c14b05..139e0b4 100644
+--- a/virtmenu/ai_pages.py
++++ b/virtmenu/ai_pages.py
+@@ -289,7 +289,7 @@ class AiPages:
+         folder = "/var/lib/libvirt/images"
+         free = shutil.disk_usage(folder if os.path.isdir(folder) else "/").free
+         uri = gpu.URI
+-        return ai.facts(gpu.scan(), [v["name"] for v in self.data[uri]["vms"]], isos(), [n for n, _t in self.network_choices(uri) if n != "none"], free)
++        return ai.facts(gpu.scan(), [v["real"] for v in self.data[uri]["vms"]], isos(), [n for n, _t in self.network_choices(uri) if n != "none"], free)
+ 
+     def disk_places(self):
+         """[(name, folder, free GiB)] of the storage pools that can hold a new disk."""
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 53c546f..9d4257d 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -473,8 +473,13 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+             self.message(f"{name} did not start.", "\n\n".join(filter(None, (usb.why_not_started(str(e)), str(e)))))
+         self.bg(look, free, failed=failed)
+ 
++    naming = None                               # while the person edits a title in a list: {connection: news that waits until then}
++
+     def take(self, uri, result):
+         """New names and states of a connection: bring the menu and the page in line."""
++        if self.naming is not None:             # that would take away the field in which the person types a title. It comes right after
++            self.naming[uri] = result
++            return
+         if isinstance(result, dict):
+             GLib.idle_add(lambda: self.ask_about_sound(uri) and False)      # after the menu knows the new VMs
+         for v in result["vms"] if isinstance(result, dict) else ():
+diff --git a/virtmenu/build_pages.py b/virtmenu/build_pages.py
+index b3ed5f4..dc994e7 100644
+--- a/virtmenu/build_pages.py
++++ b/virtmenu/build_pages.py
+@@ -55,7 +55,7 @@ class BuildPages:
+         facts = dict(self.facts(), **self.free_now(URI))
+         held = self.using(URI)
+         memory, threads, free = facts["memory"], facts["threads"], facts["disk"]
+-        names = {v["name"] for v in data["vms"]}
++        names = {v["real"] for v in data["vms"]}
+         kept = {s["name"] for s in self.drafts_kept(URI)}   # only for the suggested name, so that two that are not built yet differ
+         places = self.disk_places()
+         nets = self.network_choices(URI)
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index 13552bc..731bc73 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -206,6 +206,7 @@ class Host:
+     def __init__(self, uri):
+         self.uri, self.conn = uri, None
+         self.known_hw = {}                      # VM -> (when, its definition, its hardware list)
++        self.titles = {}                        # {UUID: title} of the VMs, "" for none
+         self.sound_faults = {}                  # VM -> what is wrong with its sound settings, for ask_about_sound()
+ 
+     @property
+@@ -247,6 +248,7 @@ class Host:
+         if now and now != text:
+             root = ET.fromstring(now)
+             out = _try(lambda: self.describe(root, self.local), ([], []))
++            self.titles[uuid] = (root.findtext("title") or "").strip()
+             # Looked at whenever a definition is new or different, so a VM that was imported just now is noticed, whichever program did it. A VM that
+             # is gone once it is off has nothing that could be saved.
+             self.sound_faults[uuid] = sound.faults(root) if self.local and _try(d.isPersistent) else []
+@@ -275,14 +277,19 @@ class Host:
+         for v in vms:
+             root = _try(lambda v=v: ET.fromstring(self.dom(v["uuid"]).XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE)))
+             images = [s.get("file") for d in root.findall("devices/disk") if d.get("device") in (None, "disk") and (s := d.find("source")) is not None and s.get("file")] if root is not None else []
+-            out.append((v["uuid"], v["name"], images))
++            out.append((v["uuid"], v["real"], images))
+         return vm_order.ages(out)
+ 
+     def snapshot(self):
+-        """Names and states for the menu tree, fetched in one go."""
++        """Names and states for the menu tree, fetched in one go.
++
++        A VM's "name" is what the person sees everywhere: its title, or libvirt's name when it has none, as in virt-manager. "real" is always
++        libvirt's name, for commands and files that go by it. Two VMs can have the same title, but never the same real name."""
+         c = self.open()
+-        vms = [dict(uuid=d.UUIDString(), name=d.name(), state=_try(lambda d=d: state_of(d)), crashed=bool(_try(lambda d=d: has_crashed(d))), boot=bool(_try(lambda d=d: d.autostart())), **dict(zip(("hw", "short"), self._hardware(d), strict=True)))
++        vms = [dict(uuid=d.UUIDString(), real=d.name(), state=_try(lambda d=d: state_of(d)), crashed=bool(_try(lambda d=d: has_crashed(d))), boot=bool(_try(lambda d=d: d.autostart())), **dict(zip(("hw", "short"), self._hardware(d), strict=True)))
+                for d in c.listAllDomains()]
++        for v in vms:
++            v["name"] = self.titles.get(v["uuid"]) or v["real"]
+         vms = [v for v in vms if v["state"]]    # without those that were deleted this moment
+         # something can go away between the list and the question, such as the pool that deleting a disk uses
+         nets = [dict(name=n.name(), active=bool(on)) for n in _try(c.listAllNetworks, []) if (on := _try(n.isActive)) is not None]
+@@ -328,6 +335,14 @@ class Host:
+                 raise
+             return c.defineXML(text)
+ 
++    def set_title(self, uuid, title):
++        """Give a VM a title, or none with "". That works while it runs, too, and then both the running VM and its definition get it. Its name,
++        by which libvirt, its files and the person's own scripts know it, stays."""
++        d = self.dom(uuid)
++        both = libvirt.VIR_DOMAIN_AFFECT_CONFIG | (libvirt.VIR_DOMAIN_AFFECT_LIVE if d.isActive() else 0)
++        d.setMetadata(libvirt.VIR_DOMAIN_METADATA_TITLE, title or None, None, None, both)
++        self.known_hw.pop(uuid, None)           # another computer is not asked every time, but now something is new
++
+     def rename(self, uuid, new):
+         self.dom(uuid).rename(new)
+ 
+diff --git a/virtmenu/details.py b/virtmenu/details.py
+index 1af8289..db2e717 100644
+--- a/virtmenu/details.py
++++ b/virtmenu/details.py
+@@ -405,11 +405,20 @@ class DetailPages:
+                 ("Shut down", act("shutdown"), on), ("Restart", act("reboot"), on),
+                 ("Start into BIOS setup", lambda: self.start_into_bios(uri, uuid), on or off), ("Save and stop", act("save"), on),
+                 ("Reset now", act("reset"), on), ("Force off", act("off"), not off), None,
++                ("Open its own screen", lambda: self.go(f"own|{uri}|{uuid}"), True), ("Edit title", lambda: self.title_from_menu(uri, uuid), True),
+                 ("Clone…", lambda: self.go(f"clone|{uri}|{uuid}"), off), ("Move…", lambda: self.go(f"move|{uri}|{uuid}"), True),
+                 ("Higher in the list", lambda: self.shift_vm(uri, uuid, -1), uuid != order[0]), ("Lower in the list", lambda: self.shift_vm(uri, uuid, 1), uuid != order[-1]),
+                 ("Delete…", lambda: self.ask_delete(uri, v), True), None,
+                 ("Terminal", lambda: self.go(f"terminal|{uri}|{uuid}"), on), ("Edit XML", lambda: self.go(f"xml|{uri}|{uuid}"), True)]
+ 
++    def title_from_menu(self, uri, uuid):
++        """Edit the title in the list of VMs. Where the menu shows something else, the page with the title opens instead."""
++        node = f"vm|{uri}|{uuid}"
++        if node in self.nodes:
++            self.edit_in_menu(node)
++        else:
++            self.go(f"hw|{uri}|{uuid}|overview")
++
+     def shift_vm(self, uri, uuid, step):
+         """Move a VM up or down in all lists. The menu shows it at once, without waiting for the next look at the computer."""
+         d = self.data[uri]
+diff --git a/virtmenu/look.py b/virtmenu/look.py
+index 5372271..86f82dc 100644
+--- a/virtmenu/look.py
++++ b/virtmenu/look.py
+@@ -92,24 +92,50 @@ def frames(fg, bg, base):
+ """
+ 
+ 
++RED = (206 / 255, 32 / 255, 41 / 255)           # fire engine red, which the person chose for the cursor on a running VM
++
++
++def over_running(accent):
++    """The highlighted line on a running VM: (its colour, that of its text). It is red. On a desktop whose own accent colour is red, every
++    highlighted line is red already, so there it is a gold. Ubuntu's orange is far enough from this red."""
++    (own, _light, strong), (red, *_) = colorsys.rgb_to_hls(*accent), colorsys.rgb_to_hls(*RED)
++    apart = abs(red - own)
++    if strong > 0.2 and min(apart, 1 - apart) < 0.035:
++        return highlight(colorsys.hls_to_rgb(0.13, 0.36, 0.65))
++    return RED, (1.0, 1.0, 1.0)
++
++
++BLUE = (0.0, 0.45, 0.9)     # Ubuntu's blue, for the names of VMs, see sheet()
++
++
+ def sheet(fg, bg, base, selected, chosen, said_so=None):
+     """The style sheet for a theme with these colours. selected, chosen: the theme's background and text for what is chosen. said_so: its
+     colours for good news, bad news and cautions.
+ 
+     Every colour is the theme's. Text on the page only gets as much lighter or darker as it needs to stand out from what is behind it.
+-    What is chosen and the main buttons stay exactly as the desktop has them, because the person wants the desktop's own colours there."""
++    What is chosen and the main buttons stay exactly as the desktop has them, because the person wants the desktop's own colours there.
++
++    The one exception is the list of VMs, where the person wants blue names, green ones on a green bar for the VMs that run, and a
++    contrasting colour where the highlighted line, the cursor, is on a running one. See ui.vm_look() and ui.watch_cursor()."""
+     backs = (bg, base)
+     said = lambda c, least=LEAST: hexa(readable(c, backs, least))
+     good, bad, caution = said_so or ((0.06, 0.61, 0.15), (0.78, 0.09, 0.17), (0.98, 0.61, 0.07))     # Ubuntu's, for a theme that names none
+     soft, off = mix(fg, bg, 0.35), mix(fg, bg, 0.5)
+     mark, on = map(hexa, (selected, chosen))
+-    return frames(fg, bg, base) + f"""
++    bar = mix(base, good, 0.32 if luminance(bg) < luminance(fg) else 0.22)
++    both, both_on = over_running(selected)
++    vm = {"vm_off": said(BLUE), "vm_on": hexa(readable(good, (bar,))), "vm_bar": hexa(bar), "vm_both": hexa(both), "vm_both_on": hexa(both_on)}
++    return frames(fg, bg, base) + "".join(f"@define-color {k} {v};\n" for k, v in vm.items()) + f"""
+ .good {{ color: {said(good)}; }} .bad {{ color: {said(bad)}; }} .caution {{ color: {said(caution)}; }}
+ .dim-label, .subtitle, label.dim-label {{ opacity: 1; color: {said(soft)}; }}
+ window label:disabled, window button:disabled label, dialog button:disabled label {{ opacity: 1; color: {said(off, 4.5)}; }}
+ treeview.view:selected, treeview.view:selected:focus, row:selected, list row:selected, selection, *:selected {{ background-color: {mark}; color: {on}; }}
+ list row:selected label {{ background-color: transparent; color: {on}; }}
+ row:selected .dim-label, row:selected .good, row:selected .bad, row:selected .caution {{ color: {on}; }}
++list label.vm-off {{ color: @vm_off; }} list row:selected label.vm-off {{ color: {on}; }}
++list row.vm-on:not(:selected) {{ background-color: @vm_bar; }}
++list row.vm-on label {{ color: @vm_on; font-weight: bold; }} list row.vm-on:selected {{ background-color: @vm_both; }} list row.vm-on:selected label {{ color: @vm_both_on; }}
++treeview.view.cursor-on-running:selected, treeview.view.cursor-on-running:selected:focus {{ background-color: @vm_both; color: @vm_both_on; }}
+ list row:selected button label {{ background-color: transparent; }}
+ list row:selected button:not(:disabled):not(.suggested-action):not(.destructive-action) label {{ color: {said(fg)}; }}
+ list row:selected button:disabled label {{ color: {said(off, 4.5)}; }}
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index eeec099..2ff40d7 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -10,7 +10,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango
+ from . import core, gpu
+ from .details import KINDS, kind_of
+ from .look import AROUND, LEAST_CHARS, PAGE, lists_width
+-from .ui import ABOVE, SIDE, Facts, Page, Sunken, label
++from .ui import ABOVE, SIDE, Facts, Page, Sunken, by_mouse, label, vm_look, watch_cursor
+ 
+ AREAS = [("run", "All VMs", "Every virtual machine, new ones, and remote desktops"),
+          ("vm", "This VM", "The display and the details of one virtual machine"),
+@@ -68,11 +68,25 @@ def lean_tree(store, headed=False):
+         def show(_col, cell, model, it, _data):
+             first, *rest = (GLib.markup_escape_text(x) for x in model[it][1].split("\n"))
+             cell.set_property("markup", "\n".join([f"<b>{first}</b>", *rest]))
+-        col.set_cell_data_func(text, show)
+     else:
+-        col.add_attribute(text, "text", 1)
++        def running(row):
++            """Whether the VM in this line runs. None for a line that is not one of a list of VMs."""
++            return row[2] == STATE_ICONS["running"] if row[0].split("|")[0] in ("vm", "own") else None
++
++        def show(_col, cell, model, it, _data):
++            vm_look(tree, cell, model[it][1], tree.get_selection().iter_is_selected(it), running(model[it]))
++        watch_cursor(tree, running)
++    col.set_cell_data_func(text, show)
+     tree.append_column(col)
+-    tree.set_tooltip_column(1)
++    def tip(_tree, x, y, keyboard, tooltip):
++        """The whole text of a line. Not with set_tooltip_column(), which reads it as markup and shows nothing for a title with an "&"."""
++        found, *_at, model, _path, it = tree.get_tooltip_context(x, y, keyboard)
++        if found:
++            tooltip.set_text(model[it][1])
++            tree.set_tooltip_row(tooltip, model.get_path(it))
++        return found
++    tree.set_has_tooltip(True)
++    tree.connect("query-tooltip", tip)
+     tree.set_row_separator_func(lambda m, i: m[i][0].startswith("sep-"))
+ 
+     def fit():
+@@ -361,9 +375,13 @@ class Menu:
+         return self.links("program", "Virt Menu itself", "How this program looks and works, and what to send when something is wrong.")
+ 
+     def page_configure(self):
+-        p = Page("Choose a virtual machine", "It gets a screen of its own, with its display and its details. You can also double-click a VM in the list of all VMs.")
+-        rows = [(text, "", lambda i=i: self.go(i), False) for i, _p, text, _icon in self.rows_set() if i != "configure"]
+-        p.add_row(Facts(rows) if rows else label("There is no virtual machine yet."))
++        p = Page("Choose a virtual machine", "It gets a screen of its own, with its display and its details. You can also press Enter on a VM in the list of all VMs.")
++        vms = [x for x in self.rows_set() if x[0] != "configure"]
++        facts = Facts([(text, "", lambda i=i: self.go(i), False) for i, _p, text, _icon in vms])
++        for line, (*_x, icon) in zip(facts.list.get_children(), vms, strict=True):       # the names look as in the menu, see ui.vm_look()
++            on = icon == STATE_ICONS["running"]
++            (line if on else line.name).get_style_context().add_class("vm-on" if on else "vm-off")
++        p.add_row(facts if vms else label("There is no virtual machine yet."))
+         return p
+ 
+     # -- the tree itself ----------------------------------------------------
+@@ -541,11 +559,20 @@ class Menu:
+                 return
+             GLib.idle_add(lambda: self.go(node) and False)          # the menu may change, but not while it handles the click
+ 
++    def edit_in_menu(self, node):
++        """Let the person change the title of the VM in this row of the menu."""
++        _kind, uri, uuid = node.split("|")
++        col = self.tree.get_column(0)
++        self.start_title(uri, self.vm(uri, uuid), (self.tree, self.nodes[node].get_path(), col, col.get_cells()[0]))
++
+     def _activated(self, tree, path, _col):
+-        """A double click or Enter: open a VM's own screen, or fold and unfold a branch."""
++        """A double click on a VM edits its title, and Enter opens its own screen. On a branch, both fold and unfold it."""
+         node = self.store[path][0]
+         if node.startswith("vm|"):
+-            node = "own" + node[2:]             # a double click opens the VM's own screen
++            if by_mouse():
++                self.edit_in_menu(node)
++                return
++            node = "own" + node[2:]
+         if self.focus_after(node) != self.focus or node.startswith("own|"):
+             GLib.idle_add(lambda: self.go(node) and False)
+         elif tree.row_expanded(path):
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index 05d4795..3ffae6e 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -99,6 +99,14 @@ def place(config, uuid, name, address, spot=None):
+     config["vms"][uuid] = {"name": name, "address": address, "spot": spot or (before["spot"] if before else free_spot(config["vms"]))}
+ 
+ 
++def renamed(uuid, name):
++    """A VM is called something else now. The grid shows it, if the VM is in there."""
++    config = load()
++    if uuid in config["vms"]:
++        config["vms"][uuid]["name"] = name
++        save(config)
++
++
+ # ------------------------------------------------ the grid
+ 
+ def in_grid(spot):
+diff --git a/virtmenu/ui.py b/virtmenu/ui.py
+index 19ef7f8..4dc75ff 100644
+--- a/virtmenu/ui.py
++++ b/virtmenu/ui.py
+@@ -281,12 +281,13 @@ class Facts(Lines):
+         clear(self.list)
+         for what, value, act, wrong in rows:
+             line = Gtk.Box(spacing=24)
+-            line.pack_start(label(what), False, False, 0)
++            name = label(what)
++            line.pack_start(name, False, False, 0)
+             text = label(value, *(["caution"] if wrong else []))
+             text.set_xalign(1)
+             line.pack_end(text, True, True, 0)
+             w = self.line(line, opens=act is not None)
+-            w.what, w.act = what, act
++            w.what, w.act, w.name = what, act, name
+         self.show_all()
+ 
+ 
+@@ -378,14 +379,84 @@ class Options(Gtk.Box):
+         self._show()
+ 
+ 
++def vm_look(view, cell, text, chosen, running):
++    """Put a text in a cell of a Gtk.TreeView with the look of a list of VMs: a running one is green and bold on a green bar for as long as it
++    runs, any other one is blue. The colours are in look.sheet().
++
++    chosen: the line is highlighted, like a cursor that stands on it. Its colours then come from the style, see watch_cursor(). running: None
++    for a line that is no VM, which looks like all other text."""
++    cell.set_property("cell-background-set", False)             # GTK uses the same cell for every line, so the last one's look has to go
++    if running is None or chosen and not running:
++        cell.set_property("text", text)
++        return
++    def colour(name):
++        c = view.get_style_context().lookup_color(name)[1]
++        return "#" + "".join(f"{round(x * 255):02x}" for x in (c.red, c.green, c.blue))
++    marks = "" if chosen else f' foreground="{colour("vm_on" if running else "vm_off")}"'
++    if running:
++        marks += ' weight="bold"'
++    cell.set_property("markup", f"<span{marks}>{GLib.markup_escape_text(text)}</span>")
++    if running and not chosen:
++        cell.set_property("cell-background", colour("vm_bar"))
++
++
++def edit_title(view, path, col, cell, name, ended):
++    """Let the person change a VM's title right in a list. Enter saves, Esc or a click elsewhere leaves it as it was. GTK itself
++    would save at a click on another line, but not at one outside the list.
++
++    name: what stands in the field first, since the line itself can say more than that. ended: a function(new title), with "" for an empty
++    field and None when nothing changes. It is called exactly once, whatever ends the editing, also when the list goes away."""
++    signals, over = [], []
++
++    def end(new=None):
++        if over:
++            return
++        over.append(True)
++        for s in signals:
++            cell.disconnect(s)
++        cell.set_property("editable", False)    # or GTK would open the field again at the next plain click on the line
++        new = None if new is None or new.strip() == name else new.strip()
++        GLib.idle_add(lambda: ended(new) and False)        # the list may change then, but not while it handles the key
++
++    def started(_cell, field, _path):
++        field.set_text(name)
++        field.select_region(0, -1)
++        field.connect("destroy", lambda *_: end())
++    signals += [cell.connect("editing-started", started), cell.connect("edited", lambda _c, _p, new: end(None if by_mouse() else new)), cell.connect("editing-canceled", lambda _c: end())]
++    cell.set_property("editable", True)
++    view.grab_focus()
++    view.set_cursor_on_cell(path, col, cell, True)
++
++
++def by_mouse():
++    """Whether a line of a list was opened with the mouse and not with Enter."""
++    ev = Gtk.get_current_event()
++    return ev is not None and ev.type != Gdk.EventType.KEY_PRESS
++
++
++def watch_cursor(view, running):
++    """While the highlighted line of a Gtk.TreeView is a running VM, it gets a colour of its own instead of the desktop's: one that stands out
++    from the green. So it shows at a glance that the cursor is there and that the VM runs. running: a function(row) that says whether it does.
++
++    A cell can't have its own background in the highlighted line, so the whole tree changes its class, and the style sheet does the rest."""
++    def look(*_):
++        model, it = view.get_selection().get_selected()
++        style = view.get_style_context()
++        (style.add_class if it and running(model[it]) else style.remove_class)("cursor-on-running")
++    view.get_selection().connect("changed", look)
++    view.get_model().connect("row-changed", look)               # it was started or shut down while the cursor stood on it
++
++
+ class Table(Sunken):
+     """A list with columns. Each row carries a payload."""
+ 
+-    def __init__(self, columns, rows, on_select=None, on_open=None, height=220, on_menu=None, ticks=None):
+-        """ticks: {column: function(payload, on)} for columns of tick boxes. Their cells are "1", "0", or "" for no box."""
++    def __init__(self, columns, rows, on_select=None, on_open=None, height=220, on_menu=None, ticks=None, running=None, on_name=None):
++        """ticks: {column: function(payload, on)} for columns of tick boxes. Their cells are "1", "0", or "" for no box.
++        running: for a list of VMs, a function(payload) that says whether that one runs, or None when it is no VM yet. See vm_look().
++        on_name: a function(payload, place) for a double click on a line's name, the first column. place is what edit_title() needs first."""
+         scroll = Gtk.ScrolledWindow(min_content_height=height)
+         super().__init__(scroll)
+-        ticks, boxes = ticks or {}, []
++        ticks, boxes, self.running = ticks or {}, [], running
+         self.store = Gtk.ListStore(*([str] * len(columns)), object)
+         self.n = len(columns)
+         self.view = Gtk.TreeView(model=self.store)
+@@ -393,20 +464,31 @@ class Table(Sunken):
+             if i in ticks:
+                 cell = Gtk.CellRendererToggle(activatable=True, xalign=0, xpad=SIDE, ypad=ABOVE)
+                 col = Gtk.TreeViewColumn(c, cell)
+-                col.set_cell_data_func(cell, lambda _c, cell, model, it, i: (cell.set_property("visible", model[it][i] != ""), cell.set_active(model[it][i] == "1")), i)
++                col.set_cell_data_func(cell, lambda _c, cell, model, it, i: (cell.set_property("visible", model[it][i] != ""), cell.set_active(model[it][i] == "1"), running and self._bar(cell, model[it][self.n])), i)
+                 cell.connect("toggled", lambda _c, path, i=i: self.store[path][i] and ticks[i](self.store[path][self.n], self.store[path][i] != "1"))
+                 boxes.append(col)
+             else:
+-                col = Gtk.TreeViewColumn(c, Gtk.CellRendererText(xpad=SIDE, ypad=ABOVE), text=i)
++                cell = Gtk.CellRendererText(xpad=SIDE, ypad=ABOVE)
++                col = Gtk.TreeViewColumn(c, cell, text=i)
++                if running:
++                    col.set_cell_data_func(cell, lambda _c, cell, model, it, i: vm_look(
++                        self.view, cell, model[it][i], self.view.get_selection().iter_is_selected(it), running(model[it][self.n])), i)
+             col.set_resizable(True)
+             col.set_sort_column_id(i)
+             self.view.append_column(col)
+         scroll.add(self.view)
++        if running:
++            watch_cursor(self.view, lambda row: running(row[self.n]))
+         self.fill(rows)
+         if on_select:
+             self.view.get_selection().connect("changed", lambda *_: on_select(self.selected))
+         if on_open:
+-            self.view.connect("row-activated", lambda _v, _path, col: col not in boxes and on_open(self.selected))
++            def opened(view, path, col):
++                if on_name and col is view.get_column(0) and by_mouse():
++                    on_name(self.selected, (view, path, col, col.get_cells()[0]))
++                elif col not in boxes:
++                    on_open(self.selected)
++            self.view.connect("row-activated", opened)
+ 
+         if on_menu:
+             def clicked(view, ev):
+@@ -418,6 +500,12 @@ class Table(Sunken):
+                 return True
+             self.view.connect("button-press-event", clicked)
+ 
++    def _bar(self, cell, payload):
++        """The green bar of a running VM goes through the tick boxes, too, see vm_look()."""
++        cell.set_property("cell-background-set", False)
++        if self.running(payload):
++            cell.set_property("cell-background-rgba", self.view.get_style_context().lookup_color("vm_bar")[1])
++
+     def fill(self, rows):
+         self.store.clear()
+         for cells, payload in rows:
+diff --git a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+index f3f5668..b416400 100644
+--- a/virtmenu/vm_pages.py
++++ b/virtmenu/vm_pages.py
+@@ -10,14 +10,14 @@ import xml.etree.ElementTree as ET
+ from gi.repository import GLib, Gtk
+ 
+ from . import assistant as ai
+-from . import bootlog, bridge, builder, core, debug, devices, discs, drivers, gpu, made, networks, possible, room, sound, virtual_screen
++from . import bootlog, bridge, builder, core, debug, devices, discs, drivers, gpu, made, networks, possible, room, share, sound, virtual_screen
+ from .advice import better, from_records, tip
+ from .details import device_keys, mib, put_part, system_of, take_part, thread_count
+ from .draft import OVERVIEW, Draft, driver_tick
+ from .gpu_pages import UsbPicker
+ from .graphs import VM_GRAPHS, Graphs, vm_sampler
+ from .host_pages import MACS, isos
+-from .ui import Facts, Form, Lines, Options, Page, Sunken, Table, XmlEditor, XmlPage, add_line, beside, button, clear, label, menu_button, row
++from .ui import Facts, Form, Lines, Options, Page, Sunken, Table, XmlEditor, XmlPage, add_line, beside, button, clear, edit_title, label, menu_button, row
+ 
+ 
+ # The XML that belongs to a part of a new VM: elements of the definition, and kinds of devices.
+@@ -168,9 +168,11 @@ class VmPages:
+         d = self.data[uri]
+         rows = [((v["name"], core.shown(v["state"]), "1" if v.get("boot") else "0"), v) for v in d["vms"]] + [((s["name"], self.kept_state(s), ""), dict(kept=s["uuid"])) for s in self.drafts_kept(uri)]
+         table = Table(["Name", "State", "Starts at boot"], rows, ticks={2: lambda v, on: self.boot_with(uri, [v], on)}, on_open=lambda v: self.go(f"later|{v['kept']}" if "kept" in v else f"own|{uri}|{v['uuid']}"), height=320,
+-                        on_menu=lambda v, ev, w: self.kept_menu(v["kept"], ev, w) if "kept" in v else self.vm_menu(uri, self.vm(uri, v["uuid"]) or v, ev, w))
++                      running=lambda v: None if "kept" in v else v["state"] == "running",
++                      on_name=lambda v, place: self.go(f"later|{v['kept']}") if "kept" in v else self.start_title(uri, self.vm(uri, v["uuid"]) or v, place),
++                      on_menu=lambda v, ev, w: self.kept_menu(v["kept"], ev, w) if "kept" in v else self.vm_menu(uri, self.vm(uri, v["uuid"]) or v, ev, w))
+         p.add_row(beside(table, *([button("Start all at boot", lambda: self.boot_with(uri, d["vms"], True)), button("Start none at boot", lambda: self.boot_with(uri, d["vms"], False))] if d["vms"] else [])), True)
+-        p.add_row(label("Double-click a VM, here or in the menu, for its display and its hardware. Right-click it to run, suspend, clone, move, delete or edit it.", "dim-label"))
++        p.add_row(label("Double-click a VM, here or in the menu, to change its title. Press Enter for the VM's own screen. Right-click it to run, suspend, clone, move, delete or edit it.", "dim-label"))
+         clash = p.add_row(label("", "caution"))
+         clash.set_no_show_all(True)
+ 
+@@ -192,6 +194,35 @@ class VmPages:
+         self.bg(lambda: self.without_vnc(uri), offer, failed=lambda _e: None)
+         return p
+ 
++    def start_title(self, uri, v, place):
++        """Edit a VM's title in a list. place: the list, the line, the column and its cell. An empty title, or one like the VM's name, brings
++        the name back. The name itself stays, so all that goes by it, such as disks and hooks, isn't touched, and the VM may run."""
++        self.naming = {}
++
++        def ended(new):
++            news, self.naming = self.naming, None
++            for host, result in news.items():
++                self.take(host, result)
++            if new is None:
++                return
++            title = "" if new == v["real"] else new
++            shown = title or v["real"]
++
++            def work():
++                self.hosts[uri].set_title(v["uuid"], title)
++                share.renamed(v["uuid"], shown)
++            self.do(f"Changing the title of {v['name']}", work, lambda _r: self.now_called(uri, v["uuid"], shown))
++        edit_title(*place, v["name"], ended)
++
++    def now_called(self, uri, uuid, shown):
++        """Show the new title at once, without waiting for the next look at the computer."""
++        d = self.data[uri]
++        if isinstance(d, dict):
++            self.take(uri, dict(d, vms=[dict(x, name=shown) if x["uuid"] == uuid else x for x in d["vms"]]))
++        v = self.vm(uri, uuid)
++        if self.current == f"screen|{uri}|{uuid}" and v and v["state"] != "running":
++            self.go(self.current)               # the page that says that the VM is off begins with its title
++
+     def boot_with(self, uri, vms, on):
+         """Let these VMs start with the computer, or not."""
+         change = [v["uuid"] for v in vms if bool(v.get("boot")) != on]
+@@ -221,7 +252,7 @@ class VmPages:
+     def page_create(self, uri):
+         """The system and a name are enough. Everything else is filled in for that system on the build screen."""
+         here = uri == gpu.URI
+-        names = {v["name"] for v in self.data[uri]["vms"]} | {s["name"] for s in self.drafts_kept(uri)}
++        names = {v["real"] for v in self.data[uri]["vms"]} | {s["name"] for s in self.drafts_kept(uri)}
+         arrow = Gtk.Button.new_from_icon_name("go-next-symbolic", Gtk.IconSize.DND)
+         arrow.set_tooltip_text("Go on")
+         arrow.get_accessible().set_name("Go on")
+@@ -377,7 +408,7 @@ class VmPages:
+         """A new VM that gets its system from an installer that the person clicks through. Each part has settings and its XML."""
+         h = self.hosts[uri]
+         memory, threads = round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2 ** 30), os.cpu_count() or 2
+-        names = {v["name"] for v in self.data[uri]["vms"]}
++        names = {v["real"] for v in self.data[uri]["vms"]}
+         nets = self.network_choices(uri)
+         pools = [("", "Default storage", "", True)] + [(q["name"], q["name"], "", False) for q in self.data[uri]["pools"] if q["active"] and q["name"] != "default"]
+         d = Draft(self, uri, f"create|{uri}", "Build a virtual machine", lambda: (self.drop_draft(uri), self.go(f"create|{uri}")))
+@@ -738,7 +769,7 @@ class VmPages:
+         root, d = h.xml(uuid), h.dom(uuid)
+         p = Page(v["name"])
+         f = p.add_row(Form())
+-        f.entry("name", "Name", v["name"], "" if v["state"] == "shut off" else "Shut the VM down to rename it.")
++        f.entry("name", "Name", v["real"], "" if v["state"] == "shut off" else "Shut the VM down to rename it.")
+         f.rows["name"][1].set_sensitive(v["state"] == "shut off")
+         f.entry("title", "Title", root.findtext("title"))
+         f.entry("description", "Description", root.findtext("description"), width=60)
+@@ -766,7 +797,7 @@ class VmPages:
+                     elif el is not None:
+                         x.remove(el)
+                 h.define(x)
+-                if a["name"] != v["name"]:
++                if a["name"] != v["real"]:
+                     h.rename(uuid, a["name"])
+             self.do("Saving", work, "reload")
+         p.add_row(row(button("Save", save, "suggested-action")))
+@@ -1463,13 +1494,13 @@ class VmPages:
+         h, v = self.hosts[uri], self.vm(uri, uuid)
+         p.heading("Clone")
+         f = p.add_row(Form())
+-        f.entry("name", "Name of the copy", v["name"] + "-clone")
++        f.entry("name", "Name of the copy", v["real"] + "-clone")
+         f.check("share", "Share the disks instead of copying them", False,
+                 "Fast, but only safe if the two VMs never write at the same time.")
+ 
+         def clone():
+             a = f.answers()
+-            args = ["--original", v["name"], "--name", a["name"], "--auto-clone"]
++            args = ["--original", v["real"], "--name", a["name"], "--auto-clone"]
+             for path, _ro, _shared in h.disks(uuid) if a["share"] else []:
+                 args += ["--preserve-data", "--file", path]
+             if a["share"]:
+@@ -1480,9 +1511,12 @@ class VmPages:
+                 copy_ = h.open().lookupByName(a["name"]).UUIDString()
+                 root = h.xml(copy_)
+                 own_log = bootlog.moved(root)
++                title = root.find("title")
++                if title is not None:           # the lists show the title, and two VMs that look the same there would be mixed up
++                    root.remove(title)
+                 if any(g.get("type") == "vnc" for g in root.findall("devices/graphics")):    # two VMs can't share a port
+                     h.define(core.set_vnc(root, h.free_port(copy_)))
+-                elif own_log:
++                elif own_log or title is not None:
+                     h.define(root)
+             self.do(f"Cloning {v['name']}", work)
+         if v["state"] == "shut off":

@@ -1,0 +1,795 @@
+diff --git a/README.md b/README.md
+index 4822ffd..44a7c72 100644
+--- a/README.md
++++ b/README.md
+@@ -613,8 +613,9 @@ also when the VM hangs. So does the mouse: move the pointer to the middle of the
+ It goes again when the mouse leaves it, or rests on it beside the buttons, so that you get to the VM's own menus. F11 also works while the mouse is locked for a game.
+ A note says this for a few seconds each time that full screen starts. The desktop's own keys work, too, when you use them twice.
+ 
+-If this computer has more than one monitor, full screen opens on another one than the main one, so that you keep your own desktop beside the VM. If Virt Menu's window is on another one already,
+-it stays there. The arrow beside *Full screen* lets you choose a monitor for each VM, also the main one, and Virt Menu keeps that. *Arrange* still starts on the main monitor.
++If this computer has more than one monitor, full screen opens on another one than the main one, or on the one that you gave the VM under *Arrange*. Only the VM's picture goes there, and Virt Menu
++stays where it is, ready to use. If Virt Menu's window is on that monitor itself, the window becomes the full screen. Virt Menu's window is never moved to another monitor. RDP and SPICE have one connection, so their picture itself goes to the other monitor meanwhile and comes back afterwards. The arrow beside *Full screen* lets you choose a monitor for
++each VM, also the main one, and Virt Menu keeps that. *Arrange* still starts on the main monitor.
+ 
+ ## Virt Menu on a VM's own monitors
+ 
+@@ -681,7 +682,8 @@ that list: those that are on are green, a click chooses one, and **Launch**, or
+ 
+ Text is two sizes larger than Ubuntu's. All colours are those of your desktop, light or dark, and follow the accent colour that you choose in Ubuntu's settings. Text on a
+ page is made lighter or darker where it needs that to stand out, to a contrast of at least 7 to 1. What is highlighted and the main buttons stay as the desktop has them.
+-The window opens where it was, if that monitor is still there. On a monitor with very small dots the text grows by itself.
++The window opens on this computer's main monitor, in the place and size that it had. Only you move it to another one, by dragging it. After full screen, or when a monitor was off, it comes back to
++where you had it. The next start is on the main monitor again. On a monitor with very small dots the text grows by itself.
+ 
+ ## XML
+ 
+diff --git a/tests/test_spread.py b/tests/test_spread.py
+index 879c1c6..d7e0e59 100644
+--- a/tests/test_spread.py
++++ b/tests/test_spread.py
+@@ -77,3 +77,13 @@ def test_full_screen_leaves_the_main_monitor_free():
+     assert best_monitor(areas, "main", "main", "unplugged") == "up"
+     assert best_monitor({"main": areas["main"]}, "main", "main") == "main"  # there is no other
+     assert best_monitor(areas, None, None) in areas                         # a desktop that names no main one
++
++
++def test_the_window_starts_on_the_main_monitor():
++    """A window that was dragged to another monitor is looked for on the main one at the next start, at the same distance from the corner."""
++    from virtmenu.look import on_main
++    main, up = (0, 1080, 1920, 1080), (0, 0, 1920, 1080)
++    assert on_main([100, 50, 800, 600], [main, up]) == [100, 1130, 800, 600]
++    assert on_main([100, 1130, 800, 600], [main, up]) == [100, 1130, 800, 600]
++    assert on_main([5000, 50, 800, 600], [main, up]) is None        # its monitor is gone: the usual place
++    assert on_main(None, [main, up]) is None
+diff --git a/virtmenu/displays.py b/virtmenu/displays.py
+index 0339aa5..59a7873 100644
+--- a/virtmenu/displays.py
++++ b/virtmenu/displays.py
+@@ -518,6 +518,44 @@ class EmbedPane(Pane):
+         self.area.connect("draw", self._blank)
+         self.pack_start(self.area, True, True, 0)
+         self.area.connect("map", lambda *_: GLib.idle_add(self._start))
++        self.shelf, self.held = None, False     # where the program's window waits while ours goes to another place, see _hold()
++        self.area.connect("unrealize", self._hold)
++
++    def _hold(self, _w):
++        """Our window goes away, because the display moves into another window of the program, such as one on another monitor. The X server would close the program's window along with it, and
++        the connection would be lost. So that one waits in a window that nobody sees, until _start() finds the new place."""
++        if self.ended or not self.proc or self.apart:
++            return
++        if not self.child:                      # it is only starting, and would look for a window that is gone
++            old, self.proc = self.proc, None
++            old.terminate()
++            return
++        try:
++            from Xlib import X
++            self.shelf = self.shelf or self.x.screen().root.create_window(-10, -10, 1, 1, 0, X.CopyFromParent, override_redirect=1)
++            self.child.reparent(self.shelf, 0, 0)
++            self.x.sync()
++            self.held = True
++        except Exception:                       # the session is just closing
++            pass
++
++    def _take_in(self):
++        """The program's window comes into our new one."""
++        win = self.area.get_window()
++        if self.ended or not win or not self.child:
++            return
++        win.ensure_native()
++        self.area.get_display().sync()          # the X server has to know our window before the other connection names it
++        try:
++            self.child.reparent(self.x.create_resource_object("window", win.get_xid()), 0, 0)
++            self.child.map()
++            self.x.sync()
++            self.held = False
++        except Exception:
++            log.exception("The window of the embedded program")
++        self._resize()
++
++    apart = ()                                  # see RdpPane
+ 
+     def program(self):
+         """Full path of the program, or None."""
+@@ -536,6 +574,8 @@ class EmbedPane(Pane):
+ 
+     def _start(self):
+         """Start that program, once our window exists on the screen and has a number to give to it."""
++        if self.held:
++            self._take_in()
+         if self.proc or self.ended:
+             return
+         exe, win = self.program(), self.area.get_window()
+diff --git a/virtmenu/look.py b/virtmenu/look.py
+index 2ba146d..7eb5a09 100644
+--- a/virtmenu/look.py
++++ b/virtmenu/look.py
+@@ -1,10 +1,12 @@
+ """How large and how strong the text is: from the monitor that the window is on, the theme's colours and the person's setting."""
+ import colorsys
+ import os
++import time
+ 
+ from gi.repository import Gdk, GLib, Gtk, GtkSource, Pango
+ 
+ from . import debug
++from .spread import monitors_of
+ from .ui import XmlEditor
+ 
+ LEAST = 7                   # contrast between text and background, the strictest level for the web (WCAG AAA)
+@@ -145,6 +147,8 @@ button.suggested-action:not(:disabled) label, button.destructive-action:not(:dis
+ 
+ 
+ PATIENCE = 900                  # milliseconds until full screen that the desktop turned on is undone, see Look.unasked()
++SETTLE = 2500                   # milliseconds after a change of the monitors until the desktop is done with moving windows
++DRAGGED = 6                     # from this many places on, the window was dragged and not put somewhere
+ START = 3000                    # milliseconds from the first sight of the window until its size counts as the person's own choice
+ 
+ 
+@@ -172,6 +176,14 @@ def place(area, saved, factor=1.0):
+     return ax + (aw - w) // 2, ay + (ah - h) // 2, w, h
+ 
+ 
++def on_main(saved, monitors):
++    """Where the window was, brought to the main monitor: the same distance from the corner there, and the same size. monitors: the area of each one, the main one first."""
++    for x, y, w, h in monitors:
++        if saved and x <= saved[0] + saved[2] // 2 < x + w and y <= saved[1] + 20 < y + h:
++            return [saved[0] - x + monitors[0][0], saved[1] - y + monitors[0][1], *saved[2:4]]
++    return None
++
++
+ def lists_width(wanted, least, total, page):
+     """How wide the menu is, in GTK units, when its lists want this much. That is the same in every window, so only the page grows with it.
+ 
+@@ -201,10 +213,14 @@ class Look:
+         monitors = [d.get_monitor(i) for i in range(d.get_n_monitors())]
+         main = d.get_primary_monitor() or (monitors[0] if monitors else None)
+         monitors.sort(key=lambda m: m != main)
+-        at = saved.get("at")
+-        self.use_monitor(next((m for m in monitors if at and self.holds(m, at)), main))
++        # Each start is on the main monitor, also when the window was dragged to another one before: that was for that time, and it is looked for on the main one
++        at = on_main(saved.get("at"), [(g.x, g.y, g.width, g.height) for g in (m.get_geometry() for m in monitors)])
++        self.use_monitor(main)
+         areas = [(a.x, a.y, a.width, a.height) for a in (m.get_workarea() for m in monitors)] or [(0, 0, 1280, 800)]
+-        x, y, w, h = place(areas, at, self.scale)
++        x, y, w, h = place(areas[:1], at, self.scale)
++        self.home, self.spots, self.shuffled = None, set(), -10.0
++        self.keep_home((x, y, w, h))
++        self.get_screen().connect("monitors-changed", self.monitors_changed)
+         self.set_default_size(w, h)
+         self.move(x, y)
+         # The shadow around the window is known only once the window is made. Without this second move GTK would leave it out, and the window would
+@@ -224,10 +240,46 @@ class Look:
+         self.connect("configure-event", self.moved)
+         self.connect("style-updated", lambda *_: self.fit_colours())
+ 
+-    @staticmethod
+-    def holds(m, at):
+-        a = m.get_geometry()
+-        return a.x <= at[0] + at[2] // 2 < a.x + a.width and a.y <= at[1] + 20 < a.y + a.height
++    # -- the monitor that the window belongs to: the main one, or the one that the person dragged it to
++
++    def keep_home(self, at):
++        """Write down where the window belongs: the name of its monitor, and the place there. Not the place on the whole desktop, because that changes when the monitors are arranged anew."""
++        for name, (_n, (x, y, w, h)) in monitors_of(self.get_display()).items():
++            if x <= at[0] + at[2] // 2 < x + w and y <= at[1] + 20 < y + h:
++                self.home = name, at[0] - x, at[1] - y
++                return True
++        return False
++
++    def come_home(self, why):
++        """Back to where the person had the window, if it is on another monitor now. Nothing but the person moves it to another one, so this is called after everything that can: full screen,
++        monitors that went and came, and extensions of the desktop at the start. home is written down only for the normal window, see moved()."""
++        w = self.get_window()
++        S = Gdk.WindowState
++        if self.closed or not w or not self.home or getattr(self, "full", None) or w.get_state() & (S.FULLSCREEN | S.ICONIFIED):
++            return False
++        monitors = monitors_of(self.get_display())
++        name, dx, dy = self.home
++        g = self.get_display().get_monitor_at_window(w).get_geometry()
++        if name not in monitors or monitors[name][1] == (g.x, g.y, g.width, g.height):      # its monitor is off now, or all is well
++            return False
++        x, y = monitors[name][1][0] + dx, monitors[name][1][1] + dy
++        debug.log.info("The window goes back to %s, at %s, %s: %s", name, x, y, why)
++        large = bool(w.get_state() & S.MAXIMIZED)
++        if large:                               # a maximized window can't be moved
++            self.unmaximize()
++
++        def go():
++            self.move(x, y)
++            if large:
++                GLib.timeout_add(200, lambda: self.maximize() and False)
++            return False
++        GLib.timeout_add(150 if large else 0, go)
++        return False
++
++    def monitors_changed(self, *_):
++        """A monitor was switched on or off, or the layout changed. The desktop then moves windows, and may not bring them back when the monitor is there again."""
++        self.shuffled = time.monotonic()
++        GLib.timeout_add(SETTLE, self.come_home, "the monitors changed")
+ 
+     # Whether the start is over, see opened(), how often unasked() had to act, and whether it is about to
+     settled, undone, waiting = False, 0, False
+@@ -269,6 +321,8 @@ class Look:
+     def opened(self):
+         """The start is over: from now on, a window that fills the monitor is what the person wants, and moved() writes down where it is. Before
+         that nothing is written, or the desktop's idea would come back at every start as if it were a wish."""
++        if len(self.spots) < DRAGGED:           # an extension that remembers windows puts it elsewhere in one jump. A person drags it through many places
++            self.come_home("it was not dragged there at the start")
+         self.settled = True
+         w, least = self.get_window(), self.get_preferred_size()[0]
+         debug.log.info("Window after the start: %s x %s at %s, %s, %s. It needs at least %s x %s", *self.get_size(), *self.get_position(),
+@@ -278,6 +332,8 @@ class Look:
+ 
+     def moved(self, *_):
+         """The window was moved or resized: remember that, and fit the text to the monitor that it is on now."""
++        if not self.settled:
++            self.spots.add(tuple(self.get_position()))
+         if self.place_timer:
+             GLib.source_remove(self.place_timer)
+ 
+@@ -291,6 +347,12 @@ class Look:
+             now = dict(self.cfg.get("window") or {}, maximized=large, kept=True)
+             if not large or not now.get("at"):
+                 now["at"] = [*self.get_position(), *self.get_size()]
++            # What the desktop does by itself after a change of the monitors, or right after full screen, is no wish of the person
++            if time.monotonic() - self.shuffled > SETTLE / 1000 + 1 and time.monotonic() - self.left_at > 1.5:
++                g = m.get_geometry()
++                at = now["at"]
++                here = g.x <= at[0] + at[2] // 2 < g.x + g.width and g.y <= at[1] + 20 < g.y + g.height
++                self.keep_home(at if here else (g.x + 40, g.y + 40, 0, 0))        # maximized on another monitor: "at" is from before
+             if now != self.cfg.get("window"):
+                 self.cfg["window"] = now
+                 self.save()
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 026512f..cfd551b 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -411,7 +411,7 @@ class Menu:
+         """Light the button whose page is open. Only for show_tab(), which keeps the clicks of set_active() quiet."""
+         kind = (self.current or "").split("|")[0]
+         for key, b in self.tools.items():
+-            b.set_active(self.wall.on if key == "setscreens" else key == TOOL_PAGES.get(kind, kind))
++            b.set_active(self.wall.arranged if key == "setscreens" else key == TOOL_PAGES.get(kind, kind))
+         self.add_button.set_active(kind == "add" and self.vm_of(self.current) == self.cursor_vm())
+ 
+     def open_area(self, area):
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index cc00c91..7790911 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -286,7 +286,7 @@ class ScreenView(Gtk.Box):
+         self.app.spread.keep_place(self.node.split("|")[-1], to)
+         self.dress()
+         self.app.spread.changed()
+-        if self.app.full and self.app.full.view is self:
++        if not self.app.full or self.app.full.view is self:
+             self.app.spread.go_there(self)
+         self.app.say("Full screen uses this monitor from now on" if to else "Full screen uses another monitor than the main one, if there is one")
+ 
+@@ -443,12 +443,41 @@ class ScreenView(Gtk.Box):
+         debug.log.debug("Screen of %s closed", self.title)
+         if self.pane:
+             self.pane.close()
++            if self.away:                       # it is not among our own widgets now, which are cleared below
++                self.pane.destroy()
++                self.away = None
+             self.pane = None
+             GLib.timeout_add(500, core.give_back)
+         for c in self.slot.get_children():
+             c.destroy()
+         self.dress()
+ 
++    away = None                                 # the window on another monitor that has the display now, see lend()
++
++    def lend(self, window, monitor):
++        """Full screen on another monitor for a display that can't be shown twice: RDP and SPICE have one connection. So the display itself moves there, without connecting again, and a note
++        stands here meanwhile. Returns the display."""
++        self.away = window
++        self.slot.remove(self.pane)
++        note = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, hexpand=True)
++        note.pack_start(label(f"The screen of {self.title} is on {monitor} now."), False, False, 0)
++        note.pack_start(button("Bring it back here", lambda: self.app.spread.end_beside(self)), False, False, 0)
++        self.slot.pack_start(note, True, True, 0)
++        self.slot.show_all()
++        return self.pane
++
++    def take_back(self, pane):
++        """The display comes back, unless it has ended meanwhile."""
++        self.away = None
++        if pane is not self.pane or pane.ended:
++            return
++        for c in self.slot.get_children():
++            c.destroy()
++        self.slot.pack_start(pane, True, True, 0)
++        self.slot.show()
++        pane.show()
++        self.dress()
++
+     def shut(self):
+         """Close it for good, with its tunnel."""
+         self.drop()
+@@ -1051,7 +1080,7 @@ class Screens:
+         dark = isinstance(view, DarkScreen)
+         if self.full or not dark and (not isinstance(view, ScreenView) or view.node.startswith("terminalview|")):
+             return None
+-        high, w = math.ceil(width * 1080 / 1920), view if dark else view.pane or view.slot
++        high, w = math.ceil(width * 1080 / 1920), view if dark else view.slot if view.away else view.pane or view.slot
+         while w is not self.stack:              # outwards up to the page, adding what is beside it in each box
+             w, inner = w.get_parent(), w
+             if w is None:
+@@ -1120,10 +1149,12 @@ class Screens:
+         elif isinstance(view, ScreenView) and self.spread.only_elsewhere(view.node.split("|")[-1]):
+             debug.log.info("Full screen on or off, only on monitors at VMs' cards, asked for by %s, on the page %s", why, self.current)
+             self.spread.toggle_elsewhere(view)
++        elif isinstance(view, ScreenView) and self.spread.end_beside(view):
++            debug.log.info("Full screen on another monitor ends, asked for by %s", why)
+         elif isinstance(view, ScreenView):
+             debug.log.info("Full screen starts, asked for by %s, on the page %s", why, self.current)
+-            self.spread.enter(view)
+-            self.fill(view)
++            if self.spread.enter(view):
++                self.fill(view)
+ 
+     def fill(self, view):
+         """What belongs to full screen besides the size of the window: the bar at the top, and nothing else around the display."""
+@@ -1168,7 +1199,9 @@ class Screens:
+             except Exception:
+                 debug.log.exception("Leaving full screen")
+         self.left_at = time.monotonic()
++        GLib.timeout_add(300, self.come_home, "full screen ended")      # it can have been on another monitor, see Spread.enter()
+         GLib.timeout_add(1000, self.is_out)
++        GLib.timeout_add(1300, self.come_home, "full screen ended a moment ago")       # for a desktop that takes longer
+ 
+     left_at = -10.0                             # when full screen was last left
+ 
+diff --git a/virtmenu/spread.py b/virtmenu/spread.py
+index 1ba8260..ceadce8 100644
+--- a/virtmenu/spread.py
++++ b/virtmenu/spread.py
+@@ -22,6 +22,7 @@ from gi.repository import Gdk, GLib, Gtk
+ 
+ from . import beyond, full_screen, gpu, in_vm, lend, like_here, wall
+ from .debug import log
++from .displays import SpicePane
+ from .flip import WHEEL
+ from .glass import Glass
+ from .identify import Label
+@@ -174,8 +175,7 @@ class Spread:
+         self.app, self.view, self.pane = app, None, None
+         self.at, self.windows = {}, {}          # {monitor: screen}, {monitor: Further}
+         self.home, self.shown, self.before = None, None, None       # the main window's monitor, the screen that it showed last, and what it showed before full screen
+-        self.timer, self.moved_from = 0, None
+-        self.normal_at = None                   # where the normal window was when full screen began, for one that changes its monitor only later, see go_there()
++        self.timer = 0
+         self.stood = {}                         # {VM: its display}, for the VMs whose desktop stands like this computer's monitors now
+         self.since, self.fitted = 0, None       # when this VM's turn began, and for which monitors and screens the places were worked out
+         self.loans, self.lent_to = [], None     # monitors at other VMs' cards that show this VM, see lend.py, and the display that they belong to
+@@ -265,9 +265,11 @@ class Spread:
+ 
+     def borrow(self, view):
+         """Show this VM's screens on the monitors at other VMs' cards, if the person chose some. It may ask first, see LendPages.lend_now()."""
+-        _kind, uri, uuid = view.node.split("|")[:3]
+         self.give_back()
+         self.lent_to = view
++        if len(view.node.split("|")) < 3:       # a saved remote desktop. Only VMs can be shown on other VMs' monitors
++            return
++        _kind, uri, uuid = view.node.split("|")[:3]
+         # Windows gives an RDP session screens of its own, and what the card sends then is only the locked desktop
+         if self.app.cfg["spread"].get(uuid) in (None, like_here.WAY) or not self.over(uuid) or hasattr(view.pane, "spread_over"):
+             return
+@@ -429,24 +431,89 @@ class Spread:
+         self.look()
+ 
+     def enter(self, view):
+-        """Put the main window in full screen: on the monitor where it is, or on the first chosen one when that one takes no part."""
++        """Start full screen. On the monitor with the main window, this window itself becomes the full screen, and True is the answer. On another one only the picture opens, in a window of
++        its own, and the main window stays where it is and can be used, because nobody but the person moves it."""
+         if not in_vm.SHOWN_IN:
+             self.app.start_lending()            # the helpers tell which monitors are at their cards, see desk_of()
+-        self.borrow(view)                       # first, because a question would be hidden behind the full screen
+         at, monitors, here = self.chosen(view), monitors_of(self.app.get_display()), self.main_monitor()
+         # What was chosen for several monitors goes first. "As if it ran here" may not know its places yet, and is about all monitors, the main one too
+-        to = here if here in at or not at and self.way(view) else next(iter(at)) if at else self.one_monitor(view.node.split("|")[-1], monitors, here)
++        to = here if here in at or not at and self.way(view) else next(iter(at)) if at else self.one_monitor(view, monitors, here)
+         log.info("Full screen comes on %s. The main monitor is %s, and Virt Menu's window is on %s", to, self.main_of_all(monitors), here)
+-        self.normal_at = self.app.get_position()
+-        if to == here:
+-            self.app.fullscreen()
+-            return
+-        self.moved_from = self.app.get_position()
+-        self.app.fullscreen_on_monitor(self.app.get_screen(), monitors[to][0])
++        if to != here and (places := self.places_beside(view, at or {to: None})):
++            trouble = self.app.wall.put(places, not at and self.is_whole(view), view if self.single(view) else None)
++            uuid = view.node.split("|")[-1]
++            if self.over(uuid) and self.app.cfg["spread"].get(uuid) is not None:        # monitors at other VMs' cards go along, and don't need the main window either
++                self.elsewhere[uuid] = Elsewhere(self, view.node.split("|")[1], uuid)
++            self.app.say(" ".join(trouble) or f"{view.title} fills {', '.join(m for m, _s in places)}. F11 ends it, and so does the bar at the top there")
++            return False
++        self.borrow(view)                       # first, because a question would be hidden behind the full screen
++        if to != here:
++            log.info("Full screen: this display has no window for another monitor, so it fills the one with Virt Menu's window, which is never moved")
++            self.app.say("This display can't open on another monitor, so it fills this one. Virt Menu's window isn't moved")
++        self.app.fullscreen()
++        return True
+ 
+-    def one_monitor(self, uuid, monitors, here):
+-        """Where this VM's full screen comes when it takes one monitor."""
+-        return best_monitor({m: area for m, (_n, area) in monitors.items()}, self.main_of_all(monitors), here, self.app.cfg["full_on"].get(uuid))
++    @staticmethod
++    def is_whole(view):
++        """Whether all screens of the VM show in one picture now."""
++        return hasattr(view.pane, "share_out") and view.pane.alone is None and view.pane.monitors[0] > 1
++
++    def places_beside(self, view, at):
++        """[(monitor, source)] for windows of their own, see Wall.put(). at: {monitor: screen of the VM, None for the one that shows now}. Empty where only the main window can do it: a terminal,
++        and RDP on several monitors, which FreeRDP fills with one window of its own."""
++        kind, *rest = view.node.split("|")
++        pane = view.pane
++        if not pane:                            # it has ended just now
++            return []
++        if kind == "mesh":
++            now = pane.alone
++            return [(m, wall.mesh_source(*rest[:2], "all" if now is None else now)) for m in at]
++        if kind == "terminalview":
++            return []
++        if self.single(view):
++            return [(m, wall.vm_source(*self.who(view))) for m in at] if len(at) == 1 else []
++        now = pane.alone if hasattr(pane, "share_out") and not self.is_whole(view) else None
++        if now is not None and now == pane.order()[0]:
++            now = None                          # the main screen, whichever that is later
++        return [(m, wall.vm_source(*rest[:2], now if screen is None else screen)) for m, screen in at.items()]
++
++    @staticmethod
++    def single(view):
++        """Whether this display can't be shown a second time, because its connection serves one window. Then the display itself goes to the other monitor, see ScreenView.lend()."""
++        return view.node.startswith(("remote|", "spiceview|")) or hasattr(view.pane, "spread_over") or isinstance(view.pane, SpicePane)
++
++    @staticmethod
++    def who(view):
++        """(connection, VM), (server, computer), or ("remote", its number) for a saved remote desktop."""
++        parts = view.node.split("|")
++        return tuple(parts[1:3]) if len(parts) > 2 else tuple(parts)
++
++    def beside(self, *who):
++        """The monitors that show the full screen of this VM or computer in windows of their own. who: (connection, VM) or (server, computer)."""
++        return [m for m, source in self.app.wall.extra if wall.parsed(source)[1:3] == who]
++
++    def end_beside(self, view):
++        """End those, if there are any. Returns whether there were."""
++        found = self.beside(*self.who(view))
++        for m in found:
++            self.app.wall.take_off(m, "Full screen of the main window")
++        along = self.elsewhere.pop(view.node.split("|")[-1], None)
++        if along:
++            along.end()
++        if found or along:
++            self.app.say(f"{view.title} is off that monitor again")
++        return bool(found or along)
++
++    def one_monitor(self, view, monitors, here):
++        """Where this VM's full screen comes when it takes one monitor. Without a choice in the arrow beside Full screen, the place in the arrangement counts. Not the main monitor there,
++        because Arrange puts a VM on that one by itself, so it is no wish."""
++        who = view.node.split("|")[1:3]          # a saved remote desktop has only a number, and no place in the arrangement
++        main, chosen = self.main_of_all(monitors), self.app.cfg["full_on"].get(who[-1])
++        if chosen is None and len(who) == 2:
++            found = self.app.wall_pieces()
++            key = wall.placed_at(wall.shown(self.app.cfg["wall"], found), *who)
++            chosen = next((p.mine for p in found if p.key == key and p.mine and p.mine != main), None)
++        return best_monitor({m: area for m, (_n, area) in monitors.items()}, main, here, chosen)
+ 
+     def places(self, uuid, pick):
+         """The entries of the arrow beside Full screen for one monitor, for every VM and display the same. pick(what goes into the settings)."""
+@@ -466,12 +533,14 @@ class Spread:
+         log.info("Full screen of VM %s on one monitor: %s", uuid[:8], to or "not the main one, if there is another")
+ 
+     def go_there(self, view):
+-        """The person chose the monitor while full screen is on, so it goes there now."""
+-        monitors, here = monitors_of(self.app.get_display()), self.main_monitor()
+-        to = self.one_monitor(view.node.split("|")[-1], monitors, here)
+-        if to in monitors and to != here:
+-            self.moved_from = self.moved_from or self.normal_at
+-            self.app.fullscreen_on_monitor(self.app.get_screen(), monitors[to][0])
++        """The person chose the monitor while full screen is on, so it goes there now. It begins anew, because the main window and a window of its own take turns with it."""
++        if self.app.full:
++            if self.one_monitor(view, monitors_of(self.app.get_display()), self.main_monitor()) == self.main_monitor():
++                return
++            self.app.leave_full("the choice of another monitor")
++        elif not self.end_beside(view):
++            return
++        GLib.timeout_add(600, lambda: not self.app.covers_all() and self.app.visible_view() is view and self.app.toggle_fullscreen("the choice of a monitor") and False)
+ 
+     def main_monitor(self):
+         """The name of the monitor that has the main window."""
+@@ -497,9 +566,6 @@ class Spread:
+             self.rdp = set()
+             for uuid in list(self.stood):
+                 self.put_back(uuid)
+-        if not view and self.moved_from:        # back to where the window came from
+-            to, self.moved_from = self.moved_from, None
+-            GLib.timeout_add(300, lambda: not self.app.full and self.app.move(*to) and False)
+ 
+     def again(self):
+         if not self.view or self.app.closed:
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index 1316e2c..31ee861 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -386,7 +386,7 @@ class WallPages:
+     def set_screens(self):
+         """The button Set Screens: what Show on the page does, from anywhere. It goes by way of the page, because that one knows the monitors, and says what could not be shown or that nothing is
+         arranged yet. While everything shows already, it ends that."""
+-        if self.wall.on:
++        if self.wall.arranged:
+             self.wall.end(why="the button Set Screens")
+         else:
+             self.show_first = True
+@@ -513,7 +513,7 @@ class WallPages:
+             m = of(key)
+             if not m or key not in current():
+                 return ""
+-            on = self.wall.on or (one and (one[1] in self.spread.elsewhere or self.covers_all()))
++            on = self.wall.arranged or (one and (one[1] in self.spread.elsewhere or self.covers_all() or self.spread.beside(*one)))
+             if on and not one and (m.mine, current()[key]) in self.wall.aside:
+                 return "You took it off this monitor in the bar there. It comes back with End and Show."
+             said = self.lent_said(m.owner, m.number) if m.owner else ""
+@@ -633,7 +633,7 @@ class WallPages:
+                         tools.pack_start(button("Remove it", lambda: removed(m.key)), False, False, 0)
+                 tools.show_all()
+             if not one:
+-                show.set_label("End (F11)" if self.wall.on else "Show")
++                show.set_label("End (F11)" if self.wall.arranged else "Show")
+             names = tuple(sorted(saved())), tuple(title for title, _c, _t in state["groups"])       # the menu with all VMs has to follow, too
+             if names != state.get("names"):
+                 state["names"] = names
+@@ -783,7 +783,7 @@ class WallPages:
+             self.wall_keep({**self.cfg["wall"], "now": now})
+             draw()
+             tell(special(desk.chosen))
+-            if self.wall.on and not quiet:
++            if self.wall.arranged and not quiet:
+                 start(again=True)
+ 
+         def put(source, key, how="a drag"):
+@@ -833,7 +833,7 @@ class WallPages:
+                 # quiet: while the monitors show the arrangement, it would cover the main monitor at once, with this very page on it
+                 keep({**now, m.key: source}, quiet=True)
+                 tell(f"{v['name']} is on {m.name}, this computer's main monitor, because you were looking at it." + (f" {name_of(old)[0]} was there before." if old else "")
+-                     + (" It shows there after End and Show." if self.wall.on else " It is not shown yet. Press Show."))
++                     + (" It shows there after End and Show." if self.wall.arranged else " It is not shown yet. Press Show."))
+ 
+         def clear_one(key):
+             """Only this monitor starts anew, and all others stay as they are: in the second step it shows its own desktop again, and in the first it waits for its place again."""
+@@ -1021,7 +1021,7 @@ class WallPages:
+             rows.taken = None                   # a screen that still waited for its monitor would go to the first one that is clicked after the showing
+             if not again:
+                 self.wall.aside.clear()         # Show means all of it, also what was taken off a monitor in the bar there
+-            if self.wall.on and not again:
++            if self.wall.arranged and not again:
+                 self.wall.end(why="the button End")
+                 draw()
+                 return
+diff --git a/virtmenu/wall_windows.py b/virtmenu/wall_windows.py
+index 85eec80..d2d738a 100644
+--- a/virtmenu/wall_windows.py
++++ b/virtmenu/wall_windows.py
+@@ -38,6 +38,7 @@ class WallWindow(Gtk.Window):
+         super().__init__(title="Virt Menu", decorated=False, skip_taskbar_hint=True, skip_pager_hint=True)
+         self.owner, self.app, self.monitor, self.number, self.area, self.source = owner, owner.app, monitor, number, area, source
+         self.view = self.glass = self.leader = None
++        self.guest = self.brought = None        # the main window's view whose display is here for now, and that display, see bring()
+         self.failed, self.tried = 0, 0.0        # how often in a row the display ended, and when it was opened last
+         self.get_style_context().add_class("vm-full")               # black around the picture, as in the main window
+         self.get_style_context().add_class("wall-window")           # and black while there is only a text, because a white monitor would glare beside the others
+@@ -61,6 +62,8 @@ class WallWindow(Gtk.Window):
+ 
+     def pane(self):
+         """The display that this window shows a part of, or None."""
++        if self.guest:
++            return self.brought
+         view = self.leader.view if self.leader else self.view
+         return view.pane if view else None
+ 
+@@ -104,6 +107,17 @@ class WallWindow(Gtk.Window):
+             self.failed = min(self.failed + 1, 6)
+             self.start()
+ 
++    def bring(self, view):
++        """Take the display of the main window for the time of a full screen, see ScreenView.lend()."""
++        self.guest = view
++        self.brought = view.lend(self, self.monitor)
++        self.add(self.brought)
++        self.brought.show()
++
++    def left(self):
++        """Whether that display has ended, or was opened anew in the main window."""
++        return bool(self.guest and (self.guest.pane is not self.brought or self.brought.ended))
++
+     # -- a part of the display of another window
+ 
+     def follow(self, leader, screen):
+@@ -142,6 +156,11 @@ class WallWindow(Gtk.Window):
+ 
+     def close_down(self):
+         self.let_go()
++        if self.guest:
++            view, pane, self.guest, self.brought = self.guest, self.brought, None, None
++            if pane.get_parent() is self:
++                self.remove(pane)
++            view.take_back(pane)
+         if self.view:
+             self.view.shut()
+             self.view = None
+@@ -210,6 +229,9 @@ class Wall:
+         self.hopes, self.given, self.trouble = False, set(), []     # see renew(): whether loans are wanted, what was given back on purpose, and what is in the way now
+         self.next, self.tries = 0, 0
+         self.aside = set()                      # {(this computer's monitor, source)} of what was taken off in the bar, until the next Show
++        self.extra = {}                         # {(this computer's monitor, source): whether all its screens show in one picture} for the full screen of one VM beside the main window, see put()
++        self.guests = {}                        # {(monitor, source): view of the main window} for those of them whose display itself goes there
++        self.f11, self.typed = True, 0.0        # whether F11 was down at the last look, and when the keyboard was looked after last, see f11_there()
+         self.asks = full_screen.Upward()        # whether the pointer is still over a window that the X server knows
+         self.frozen, self.began = None, 0.0     # the main window's surface while it must not draw, see rest_main(), and when this showing began
+ 
+@@ -217,9 +239,32 @@ class Wall:
+     def on(self):
+         return bool(self.wanted or self.hopes or any(loan.on for loan in self.loans))
+ 
++    @property
++    def arranged(self):
++        """Whether the arrangement shows, and not only the full screen of single VMs. The button Set Screens and the page are about the arrangement alone."""
++        return bool(self.hopes or any(loan.on for loan in self.loans) or any(one not in self.extra for one in self.wanted))
++
++    def put(self, places, whole=False, view=None):
++        """Full screen of one VM or computer on monitors where the main window is not, so that this one stays as it is. places: [(monitor, source)]. whole: all its screens in one picture.
++        view: whose display itself goes there, because it can't be shown twice. What shows on other monitors goes on."""
++        self.aside -= set(places)
++        new = {m for m, _s in places}
++        self.extra.update({one: whole for one in places})
++        self.guests.update({one: view for one in places if view})
++        trouble = self.show([one for one in self.wanted if one[0] not in new] + list(places), self.loans_now())
++        self.app.show_tab()
++        return trouble
++
++    def loans_now(self):
++        """The loans that go on when only the windows here change."""
++        found = self.app.wall_pieces()
++        return wall.plan(found, wall.shown(self.app.cfg["wall"], found))[1] if self.hopes or self.loans else []
++
+     def show(self, windows, loans):
+         """windows, loans: as wall.plan() returns them. Returns what could not be shown, as sentences."""
+         windows = [one for one in windows if one not in self.aside]
++        self.extra = {one: whole for one, whole in self.extra.items() if one in windows}
++        self.guests = {one: view for one, view in self.guests.items() if one in windows}
+         # What stays the same goes on, so that a change on one monitor is not seen on the others. Above all a MeshCentral computer would tell whoever sits there of each new connection, or ask
+         before, self.lent, self.loans = self.lent, {}, []
+         stay = self.staying(windows)
+@@ -351,7 +396,7 @@ class Wall:
+             self.asks.stop_asking()
+             self.asks = full_screen.Upward()
+         if not quiet:
+-            self.aside = set()
++            self.aside, self.extra, self.guests = set(), {}, {}
+         for loan in self.loans:
+             loan.stop()
+         self.loans, self.lent, self.hopes, self.given, self.trouble = [], {}, False, set(), []
+@@ -362,20 +407,20 @@ class Wall:
+             if not self.app.closed:
+                 self.app.present_with_time(now_of(self.app))
+ 
+-    def take_off(self, monitor):
++    def take_off(self, monitor, why="its bar"):
+         """Only this monitor is free again. The arrangement keeps what belongs there, for the next Show. Otherwise a look at the desktop would cost the person a part of their arrangement."""
+         source = next((s for m, s in self.wanted if m == monitor), None)
+         if source is None:
+             return False
+-        log.info("Arranged screens: %s is taken off %s in its bar", self.title_of(source), monitor)
+-        self.aside.add((monitor, source))
++        log.info("Arranged screens: %s is taken off %s by %s", self.title_of(source), monitor, why)
++        if (monitor, source) not in self.extra:         # the full screen of one VM is not a part of the arrangement that Show would bring back
++            self.aside.add((monitor, source))
+         # The answer to the click comes first: closing the display and arranging the rest can take a moment, and until then the click seemed to be lost
+         for w in (self.bars.get(monitor), self.windows.get(monitor)):
+             if w:
+                 w.hide()
+         self.app.get_display().flush()
+-        found = self.app.wall_pieces()
+-        loans = wall.plan(found, wall.shown(self.app.cfg["wall"], found))[1] if self.hopes or self.loans else []
++        loans = self.loans_now()
+         rest = [one for one in self.wanted if one[0] != monitor]
+         if rest or loans:
+             self.show(rest, loans)              # what stays the same goes on, also where another window drew from the display of this one
+@@ -422,6 +467,12 @@ class Wall:
+             w = self.windows.get(m)
+             if not w:
+                 continue
++            if (m, source) in self.guests:
++                if not w.guest:
++                    w.bring(self.guests[m, source])
++                elif w.left():
++                    GLib.idle_add(self.take_off, m, "the end of its connection")
++                continue
+             what = wall.parsed(source)
+             shared = what[:3] if what[0] == "vm" and self.by_card(*what[1:3]) else None
+             if shared in leaders and not w.view:
+@@ -438,7 +489,7 @@ class Wall:
+                 w.open(self.title_of(source), lambda on_end, mode, w=w, source=source: self.make(w, source, on_end, mode))
+             w.keep()
+             if shared and w.view.pane and hasattr(w.view.pane, "show_again"):
+-                self._pick(w.view.pane, what[3])
++                self._pick(w.view.pane, what[3], self.extra.get((m, source), False))
+         self.there = {s: self.available(s) for _m, s in self.wanted}
+         for m, bar in list(self.bars.items()):
+             if m not in self.windows or bar.area != self.windows[m].area:       # its monitor was unplugged or moved
+@@ -452,8 +503,8 @@ class Wall:
+         """The number of the VM's screen, from 0. None stands for the main one, which can change at any time."""
+         return pane.order()[0] if screen is None else screen
+ 
+-    def _pick(self, pane, screen):
+-        choice = MAIN_SCREEN if screen is None else screen
++    def _pick(self, pane, screen, whole=False):
++        choice = None if whole else MAIN_SCREEN if screen is None else screen
+         if pane.choice != choice:
+             pane.show_again(choice)
+ 
+@@ -470,6 +521,9 @@ class Wall:
+             if (moved or self.app.is_active() and w and w.get_mapped()) and w and not held and not locked and not w.is_active():
+                 w.active()
+             self.rest_main()
++            if self.guests and self.f11_there():
++                GLib.idle_add(lambda: self.end(why="F11") and False)
++                return True
+             if self.bars and not locked:
+                 here = moved or self.asks.pointer_here()        # a pointer that moves is there for sure
+                 for m, bar in self.bars.items():
+@@ -483,6 +537,18 @@ class Wall:
+ 
+     failed = False
+ 
++    def f11_there(self):
++        """Whether F11 was pressed in a window with FreeRDP. That takes the whole keyboard, so GTK never hears of the key, and the X server is asked whether it is down."""
++        there = [w.brought for w in self.windows.values() if w.guest and isinstance(w.brought, displays.EmbedPane) and w.brought.x and (w.is_active() or w.brought.has_keyboard())]
++        # A click can give the keyboard back to our own window around it. In the main window that may be meant for a menu, but here is nothing else to type in
++        if there and time.monotonic() - self.typed > 0.3:
++            self.typed = time.monotonic()
++            for w in self.windows.values():
++                if w.guest and w.is_active() and w.brought in there and not w.brought.has_keyboard():
++                    w.brought.grab()
++        before, self.f11 = self.f11, bool(there) and there[0].key_down("F11")
++        return self.f11 and not before
++
+     def covered(self):
+         """Whether nothing of the main window is in sight, because each monitor that it reaches has one of these windows."""
+         (x, y), (wide, high) = self.app.get_position(), self.app.get_size()
+@@ -517,7 +583,13 @@ class Wall:
+ 
+     # -- what a source is
+ 
++    def guest_of(self, source):
++        """The view of the main window that lends its display for this source, or None."""
++        return next((view for (_m, s), view in self.guests.items() if s == source), None)
++
+     def title_of(self, source):
++        if self.guest_of(source):
++            return self.guest_of(source).title
+         what = wall.parsed(source)
+         if what and what[0] == "vm":
+             v = self.app.vm(*what[1:3])
+@@ -530,6 +602,8 @@ class Wall:
+ 
+     def available(self, source):
+         """Whether there is something to connect to now."""
++        if self.guest_of(source):
++            return True
+         what = wall.parsed(source)
+         if what[0] == "vm":
+             v = self.app.vm(*what[1:3])
+@@ -571,7 +645,7 @@ class Wall:
+             raise RuntimeError(f"{title} has neither Direct Access nor a virtual screen now. Turn one on under Turn on or off, set up.")
+         elsewhere = any(o is not w and o.view and o.view.pane and wall.parsed(o.source)[:3] == what[:3] for o in self.windows.values())
+         if "spice" in there and not app.has_line(uri, uuid) and not elsewhere:         # SPICE shows a VM in one place at a time, and is smoother than single pictures
+-            if f"spiceview|{uri}|{uuid}" in app.panes:
+-                app.panes[f"spiceview|{uri}|{uuid}"].shut()
++            if f"spiceview|{uri}|{uuid}" in app.panes:         # the view stays, or the main window would have nothing there, not even its buttons
++                app.panes[f"spiceview|{uri}|{uuid}"].ended("SPICE shows a VM in one place at a time. It is on another monitor now, and can be opened here again after that.")
+             return app.open_console(uri, uuid, "spice", on_end, displays.FIT, w.view)
+         return app.open_straight(uri, uuid, on_end, displays.FIT)

@@ -1,0 +1,693 @@
+diff -ruN -x __pycache__ -x .pytest_cache a/README.md b/README.md
+--- a/README.md	2026-12-26 05:39:32.000000000 +0000
++++ b/README.md	2026-12-26 05:46:22.846776484 +0000
+@@ -30,13 +30,13 @@
+ The VM's screen keeps its size in every display. While you look at SPICE, which can only show the virtual screen, that one repeats the picture of the card in the same size. RDP asks the VM for the size that Direct Access showed last.
+ If the VM's system shows the same picture on several monitors, the arrow beside *Full screen* says so at that screen.
+ 
+-- Four buttons stay at the bottom of the menu: **All VMs**, **This VM**, **Networking** and **Computer**. **This VM** is a switch, and on when Virt Menu starts, with the first VM chosen. While it is on, the left window shows the screen of the VM that has the cursor in the list, without starting it, and the keyboard stays in the list until you click the picture. Another click turns it off, and then the left window has the information about that VM, as with **All VMs**. The AI, Networking, Computer and a new VM stay open when the cursor moves. **Computer** has a menu of its own inside the left window. Opening a branch there closes the others.
++- Five buttons stay at the bottom of the menu: **All VMs**, **This VM**, **Networking**, **Computer** and **MeshCentral**, which has a list of its own, see [MeshCentral](#meshcentral). **This VM** is a switch, and on when Virt Menu starts, with the first VM chosen. While it is on, the left window shows the screen of the VM that has the cursor in the list, without starting it, and the keyboard stays in the list until you click the picture. Another click turns it off, and then the left window has the information about that VM, as with **All VMs**. The AI, Networking, Computer and a new VM stay open when the cursor moves. **Computer** has a menu of its own inside the left window. Opening a branch there closes the others.
+ - **Everything opens in the left window**, the one with the border: pages, screens of VMs, questions, warnings, forms and the choice of files. It has the same size and place whatever it shows, and longer pages scroll. The list of VMs and the column beside it stay as they are. Under the pages of Networking and Computer is the information about the VM that has the cursor.
+ - **Below the left window** is the advice, on every page except that of the AI. A click on **Advice** folds it away, which makes the left window higher everywhere.
+ - **Ways out:** the arrow at the top left goes back one step and names where it leads, and **Close** beside it goes straight back to the chosen VM. Esc is the arrow, except while a VM's screen has the keyboard. In a field, the first Esc only leaves the field. On a question, Esc is **Cancel**. When something that you typed or edited would be lost, Virt Menu asks first.
+-- **Between the list and those four** are four more buttons, on every screen. **Create** makes a virtual machine, and asks on which computer when you have several connections. **Input** is the mouse and keyboard for all VMs.
++- **Between the list and those** are four more buttons, on every screen. **Create** makes a virtual machine, and asks on which computer when you have several connections. **Input** is the mouse and keyboard for all VMs.
+   **RemoteDesktop** lists the connections you saved, and **RDP/VNC/SPICE** makes a new one.
+-- **AI**, the last button, gives the AI the whole left side. The two columns on the right stay.
++- **AI** gives the AI the whole left side. The two columns on the right stay.
+ - **The list of VMs** has the oldest on top and the newest at the bottom. For VMs that were there before Virt Menu 1.23, that order is an
+   estimate from their files. Right-click a VM and pick **Higher in the list** or **Lower in the list** to correct it.
+ - **Every list looks and works the same**: it lies in an opening of the panel, a click highlights the whole line, and the buttons for the chosen line are at its right.
+@@ -488,7 +488,12 @@
+ 
+ ## MeshCentral
+ 
+-The computers of a [MeshCentral](https://meshcentral.com) server stand in the list of VMs, green while they are on. A click opens the screen in the window, with mouse, keyboard and full screen like a VM's.
++The computers of a [MeshCentral](https://meshcentral.com) server have a list of their own. The button **MeshCentral**, at the bottom right, puts it in the place of the list of VMs, and **All VMs** or **This VM** brings the VMs back. It works like
++that list: those that are on are green, a click chooses one, and **Launch**, or Enter, opens its screen in the window, with mouse, keyboard and full screen like a VM's.
++
++- **Many computers:** each device group is a line that a click unfolds, and says how many of its computers are on. Only one is open at a time. With a single group, there are no such lines. The **Search** field above
++  the list looks for names, groups, systems and servers in all groups. Enter goes to the first one found.
++- **The column beside the list** has everything else: connecting to a server, the settings of each, and setting up a server.
+ 
+ - **MeshCentral > Connect to a server**: the address, your user name and your password. A code is asked for when your account has two steps. Your password is used once. The server then gives Virt Menu a sign-in
+   of its own, which is kept in your desktop's keyring and can be deleted on the server under **My Account**.
+diff -ruN -x __pycache__ -x .pytest_cache a/tests/test_menu.py b/tests/test_menu.py
+--- a/tests/test_menu.py	2026-12-26 02:33:35.000000000 +0000
++++ b/tests/test_menu.py	2026-12-26 05:46:22.853393794 +0000
+@@ -153,8 +153,8 @@
+     """The list of All VMs has computers only. Each button opens a page of that same screen, or it would vanish under the pointer."""
+     m = menu.Menu()
+     m.hosts, m.data = {"qemu:///system": None}, {"qemu:///system": dict(vms=[dict(uuid="u", name="v", state="running")])}
+-    m.cfg, m.here_row, m.drafts_kept, m.mesh_rows = {"remotes": [dict(name="pc", host="h", type="rdp")]}, lambda _u: [], lambda _u: [], lambda: []
+-    assert [r[0] for r in m.rows_run()] == ["vms|qemu:///system", f"vm|{AT}", "sep-run"]
++    m.cfg, m.here_row, m.drafts_kept = {"remotes": [dict(name="pc", host="h", type="rdp")]}, lambda _u: [], lambda _u: []
++    assert [r[0] for r in m.rows_run()] == ["vms|qemu:///system", f"vm|{AT}"]
+     assert [text for _key, text, _tip in menu.TOOLS] == ["Create", "Input", "RemoteDesktop", "RDP/VNC/SPICE", "AI"]
+     assert {menu.area_of(key) for key, *_x in menu.TOOLS} | {menu.area_of(page) for page in menu.TOOL_PAGES} == {"run"}
+ 
+@@ -167,7 +167,8 @@
+     assert m.vm_cells("mesh|s|n", "Shop  (till)  (off)") == ("Shop  (till)", "off", "")
+     assert m.vm_cells("here", "pc  (this computer)") == ("pc  (this computer)", "running", "")       # the bracket is no state
+     assert m.vm_cells("later|d", "win11  (not built yet, Dec 23, 14:53)") == ("win11", "not built", "")     # the date would take the names' room
+-    assert m.vm_cells("meshes", "MeshCentral  (not connected)") == ("MeshCentral  (not connected)", "", "")
++    assert m.vm_cells("meshserver|s", "mesh.example.com  (not connected)") == ("mesh.example.com", "not connected", "")
++    assert m.vm_cells("meshgroup|s|Shop", "Shop  (50 of 75 on)") == ("Shop", "50 of 75", "")
+ 
+ 
+ def test_launch_starts_only_what_is_off():
+@@ -264,3 +265,35 @@
+         said.clear()
+         m.stop_chosen()
+         assert not did and said, m.pointed
++
++
++def test_each_list_keeps_its_cursor():
++    """MeshCentral has a list of its own. A page about a computer brings the list that it is in, and other pages leave the list as it is."""
++    m = Parts()
++    m.search, m.cursors, m.cfg, m.last = SimpleNamespace(set_visible=lambda _on: None), {}, {"mesh": [{"id": "s", "name": "S"}]}, {}
++    m.first_page, m.show_tab, m.moving = lambda: "vms|qemu:///system", lambda: None, 0
++    m.rebuild_tree = lambda: setattr(m, "nodes", {f"vm|{AT}": 1, "vm|qemu:///system|w": 1} if m.listing == "vms" else {"mesh|s|a": 1, "mesh|s|b": 1})
++    m.rebuild_tree()
++
++    def go(node):
++        m.current = node.replace("back|", "vms|")
++        m.came_to(m.current)
++    m.go = go
++    go(f"screen|{AT}")
++    m.open_area("mesh")
++    assert m.current == "vms|qemu:///system" and m.lit_area() == "mesh" and m.chosen() is None and not m.follows()
++    m.pointed = "mesh|s|b"
++    go("create|qemu:///system")
++    assert m.listing == "mesh" and m.lit_area() == "mesh" and m.chosen() == "mesh|s|b"
++    go("nets|qemu:///system")
++    assert m.lit_area() == "net" and m.listing == "mesh"
++    m.open_area("vm")
++    assert m.current == f"screen|{AT}" and m.listing == "vms" and m.live
++    go("mesh|s|a")                                  # Pause
++    assert m.listing == "mesh" and m.chosen() == "mesh|s|a"
++    m.pointed = "mesh|s|b"
++    assert m.follows() and m.main_page() == "vms|qemu:///system", "another computer's screen does not open by itself"
++    m.open_area("run")
++    assert m.listing == "vms" and m.lit_area() == "run" and m.chosen() == f"vm|{AT}"
++    m.open_area("mesh")
++    assert m.chosen() == "mesh|s|b"
+diff -ruN -x __pycache__ -x .pytest_cache a/tests/test_mesh.py b/tests/test_mesh.py
+--- a/tests/test_mesh.py	2026-12-26 05:35:58.000000000 +0000
++++ b/tests/test_mesh.py	2026-12-26 05:46:22.850014255 +0000
+@@ -45,13 +45,14 @@
+     assert list(p.feed(big[:5000])) == [] and list(p.feed(big[5000:])) == [(3, tile)]
+ 
+ 
+-def server(nodes):
+-    """A server object that never connects, with a list as the real one sends it."""
++def server(nodes, groups=None):
++    """A server object that never connects, with a list as the real one sends it. groups: {id: name}, for nodes that say in which one they are."""
+     s = mesh.Server("https://x/", "", "", "u", "p", lambda: None)
+     s.sent = []
+     s.send = lambda m: s.sent.append(m) or True
+-    s.heard({"action": "meshes", "meshes": [{"_id": "g", "name": "Office"}]})
+-    s.heard({"action": "nodes", "nodes": {"g": nodes}})
++    groups = groups or {"g": "Office"}
++    s.heard({"action": "meshes", "meshes": [{"_id": i, "name": name} for i, name in groups.items()]})
++    s.heard({"action": "nodes", "nodes": {i: [n for n in nodes if n.get("meshid", "g") == i] for i in groups}})
+     return s
+ 
+ 
+@@ -168,12 +169,27 @@
+     return w
+ 
+ 
+-def test_computers_stand_in_the_list_without_unfolding():
++def listed(w, seeking=""):
++    w.seeking = seeking
++    for s in w.mesh_servers.values():
++        s.connected = True
++    return [r[:3] for r in mesh_pages.MeshPages.mesh_rows(w)]
++
++
++def test_one_group_needs_no_branch():
+     s = server([{"_id": "a", "name": "PC", "conn": 1, "agent": {"id": 4, "caps": 31}}])
+-    rows = list(mesh_pages.MeshPages.mesh_rows(window([("s", s, [])])))
+-    assert ("mesh|s|a", None, "PC  (on)", mesh_pages.ON) in rows and rows[0][2] == "MeshCentral"
+-    rows = list(mesh_pages.MeshPages.mesh_rows(window([("s", None, [])])))
+-    assert rows[0][2] == "MeshCentral  (not connected)" and len(rows) == 3
++    assert listed(window([("s", s, [])])) == [("mesh|s|a", None, "PC  (on)")]
++    assert listed(window([("s", None, [])])) == [("meshserver|s", None, "S  (not connected)")]
++    assert [r[0] for r in listed(window([]))] == ["newmesh"]
++
++
++def test_groups_are_branches_and_the_search_goes_through_all():
++    s = server([{"_id": "a", "name": "Till", "conn": 1, "agent": {"id": 4}, "meshid": "x"}, {"_id": "b", "name": "Office", "osdesc": "Ubuntu 26.04", "meshid": "y"}], {"x": "Shop", "y": "Home"})
++    w = window([("s", s, [])])
++    assert listed(w) == [("meshgroup|s|Home", None, "Home  (0 of 1 on)"), ("mesh|s|b", "meshgroup|s|Home", "Office  (off)"),
++                         ("meshgroup|s|Shop", None, "Shop  (1 of 1 on)"), ("mesh|s|a", "meshgroup|s|Shop", "Till  (on)")]
++    assert listed(w, "SHOP ti") == [("mesh|s|a", None, "Till  (on)")] and listed(w, "ubuntu") == [("mesh|s|b", None, "Office  (off)")]
++    assert [r[2] for r in listed(w, "shop ubuntu")] == ["Nothing found"]
+ 
+ 
+ def test_the_way_through_the_screens_stops_at_what_is_on_and_ticked():
+diff -ruN -x __pycache__ -x .pytest_cache a/tests/test_trail.py b/tests/test_trail.py
+--- a/tests/test_trail.py	2026-12-26 02:29:00.000000000 +0000
++++ b/tests/test_trail.py	2026-12-26 05:46:22.849205288 +0000
+@@ -12,7 +12,10 @@
+         self.vms, self.current, self.detail_xml, self.desks, self.hosts = {A, B}, "vms|u", False, {}, {"u": 1}
+         self.drafts, self.builds, self.nodes, self.cfg = {}, {}, {}, {"remotes": []}
+ 
+-        self.live = False
++        self.live, self.listing = False, "vms"
++
++    def show_list(self, which):
++        self.listing = which
+ 
+     def on_main(self):
+         return self.current.startswith("vms|")
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/details.py b/virtmenu/details.py
+--- a/virtmenu/details.py	2026-12-26 00:27:05.000000000 +0000
++++ b/virtmenu/details.py	2026-12-26 05:46:22.862013908 +0000
+@@ -5,7 +5,7 @@
+ import re
+ import xml.etree.ElementTree as ET
+ 
+-from gi.repository import Gdk, Gtk
++from gi.repository import Gdk, GLib, Gtk
+ 
+ from . import assistant as ai
+ from . import compare, core, firmware, gpu, vm_order
+@@ -471,6 +471,13 @@
+ 
+     def tree_clicked(self, tree, ev):
+         """A click in the menu. The right button opens the VM's own menu, and the row lights up so that it is clear which VM is meant."""
++        if ev.button == 1 and ev.type.value_nick == "button-press":
++            at = tree.get_path_at_pos(int(ev.x), int(ev.y))
++            # A closed group of MeshCentral computers that has the cursor already. GTK reports no change then, so _selected() does not see the click.
++            # The little arrow before the name does its own work.
++            if at and self.store[at[0]][0] == self.pointed and self.pointed.startswith("meshgroup|") and ev.x >= tree.get_cell_area(at[0], tree.names).x:
++                GLib.idle_add(self.unfold, self.pointed)
++            return False
+         if ev.button != 3 or ev.type.value_nick != "button-press":
+             return False
+         at = tree.get_path_at_pos(int(ev.x), int(ev.y))
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/menu.py b/virtmenu/menu.py
+--- a/virtmenu/menu.py	2026-12-26 02:33:35.000000000 +0000
++++ b/virtmenu/menu.py	2026-12-26 05:46:22.862218331 +0000
+@@ -12,10 +12,12 @@
+ from .look import AROUND, LEAST_CHARS, PAGE, lists_width
+ from .ui import ABOVE, SIDE, Facts, Page, Sunken, WindowFrame, by_mouse, button, label, roomy, vm_look, watch_cursor
+ 
+-AREAS = [("run", "All VMs", "Every virtual machine, new ones, remote desktops and MeshCentral computers"),
++AREAS = [("run", "All VMs", "Every virtual machine, new ones and remote desktops"),
+          ("vm", "This VM", "On: the left side shows the screen of the VM that you choose in the list. Off: information about it"),
+          ("net", "Networking", "Networks, bridges and Wi-Fi for VMs"),
+-         ("pc", "Computer", "This computer: passthrough, storage, checks and preferences")]
++         ("pc", "Computer", "This computer: passthrough, storage, checks and preferences"),
++         ("mesh", "MeshCentral", "The computers of your MeshCentral servers, in a list of their own")]
++MESH_PAGES = ("mesh", "meshes", "meshserver", "newmesh", "meshsetup")       # pages that belong to that list
+ # Buttons below the list: (key, text, what it does in full). They stand there and not among the VMs, so that the list of All VMs has nothing but
+ # computers, and they stay in sight however long it gets. The texts are short because two of them share the width of one list.
+ TOOLS = [("create", "Create", "Create a virtual machine"),
+@@ -76,7 +78,7 @@
+ 
+     tick: a function(id, on) for the tree that can also be the list of all VMs. Its store has three more values in a row: the name, the state, and
+     "1", "0" or "" for a tick box that is on, off or not there. tree.as_vms(True) turns it into a table with headings, with the box before the
+-    name. tree.names is the column with the names, in either look. small: a function for the size of the smaller text in points, see room().
++    name. tree.as_vms(True, False) leaves the boxes out, for a list in which nothing can have one. tree.names is the column with the names, in either look. small: a function for the size of the smaller text in points, see room().
+ 
+     Long names continue on a second line. Cutting them off would save the same room, but names of
+     VMs often differ only at the end. GTK wraps the text of a cell only at a width that is given in pixels, so that width follows the
+@@ -141,7 +143,7 @@
+             return True
+         tree.connect("button-press-event", clicked)
+ 
+-        how = {"now": ""}                       # what room() said last
++        how = {"now": "", "table": False}       # what room() said last, and whether it is the table now
+ 
+         def room():
+             """How the list of VMs fits into its width: "large" with a column for the state and the text of the pages, "small" with the same column and the
+@@ -158,7 +160,7 @@
+                     font.set_size(int(points * Pango.SCALE))
+                 layout.set_font_description(font)
+                 states = max(map(width, {"State", *(r[4] for r in every_row(store))}))
+-                return tree.get_allocated_width() - width("Boot") - states - 6 * SIDE >= width("n" * 12)
++                return tree.get_allocated_width() - (width("Boot") if box_col.get_visible() else 0) - states - 6 * SIDE >= width("n" * 12)
+             layout = tree.create_pango_layout("")
+             font = Pango.FontDescription(Gtk.Settings.get_default().get_property("gtk-font-name"))
+             return "large" if fits(None) else "small" if fits(small()) else ""
+@@ -169,9 +171,10 @@
+             state_col.set_visible(bool(new))
+             (tree.get_style_context().add_class if new == "large" else tree.get_style_context().remove_class)("large")
+ 
+-        def as_vms(on):
+-            if on != box_col.get_visible():
+-                box_col.set_visible(on)
++        def as_vms(on, boxes=True):
++            if (on, on and boxes) != (how["table"], box_col.get_visible()):
++                how["table"] = on
++                box_col.set_visible(on and boxes)
+                 tree.set_headers_visible(on)
+                 (tree.get_style_context().add_class if on else tree.get_style_context().remove_class)("vm-list")
+                 split(room() if on else "")
+@@ -205,7 +208,7 @@
+             if not waiting:
+                 waiting.append(GLib.timeout_add(200, later))
+             return False
+-        if tick and box_col.get_visible() and how["now"] != (new := room()):
++        if tick and how["table"] and how["now"] != (new := room()):
+             split(new)
+             for row in every_row(store):        # their names are written differently now
+                 store.row_changed(row.path, row.iter)
+@@ -236,10 +239,12 @@
+     following = False                           # a page opens because the cursor moved, see show_main()
+     vm_now = None                               # the VM that was looked at or chosen last
+     pointed = None                              # the row in the list of all VMs that has the cursor, when the open page is not about a computer, see point()
++    listing = "vms"                             # what the list on the right has: "vms", or "mesh" for the computers of MeshCentral, see show_list()
++    seeking = ""                                # what is typed in the search field above the computers of MeshCentral
+     came = None                                 # the page that opened last, see came_to()
+     _quiet = _building = False
+     dragging = None                             # where the border was when the person took hold of it, None while nobody holds it
+-    _opened_at = 0
++    _opened_at = _closed_at = 0                 # when a branch was unfolded and folded last
+ 
+     def make_buttons(self):
+         """All buttons below the list: what one can do with VMs and other computers, see TOOLS, and at the very bottom the four screens, see AREAS.
+@@ -261,8 +266,8 @@
+             first = first or b
+             # GTK also reports a click for the button of the group that goes out, which would turn This VM off.
+             b.connect("clicked", lambda b, a=area: b.get_active() and self.open_area(a))
+-        # AI is the last one, so that the eight others keep the places that the person knows.
+-        for b in (*(b for k, b in self.tools.items() if k != "ask"), *self.tabs.values(), self.tools["ask"]):
++        # AI and MeshCentral came last, so that the eight others keep the places that the person knows.
++        for b in (*(b for k, b in self.tools.items() if k != "ask"), *(b for k, b in self.tabs.items() if k != "mesh"), self.tools["ask"], self.tabs["mesh"]):
+             b.get_style_context().add_class("menu-tool")
+             place = Gtk.FlowBoxChild(can_focus=False)   # the Tab key goes to the button itself, not to the place around it, too
+             place.add(b)
+@@ -306,7 +311,7 @@
+         """The button Launch. A click in the list only chooses. This one acts."""
+         node = self.chosen()
+         if not node:
+-            self.say("Click a VM in the list first. Then Launch starts it and opens its screen.")
++            self.say("Click a VM in the list first. Then Launch starts it and opens its screen." if self.listing == "vms" else "Click a computer in the list first. Then Launch opens its screen.")
+         elif node.startswith("vm|"):
+             self.launch_vm(*self.vm_of(node))
+         else:                                           # this computer, one of MeshCentral, or a VM that is not built yet: its page has what fits it
+@@ -320,7 +325,7 @@
+         if kind == "here":
+             self.here_power("poweroff")                 # this asks first and names the VMs that would stop, too
+         elif not node:
+-            self.say("Click a VM in the list first. Then Shut down asks its system to shut down.")
++            self.say(f"Click a {'VM' if self.listing == 'vms' else 'computer'} in the list first. Then Shut down asks its system to shut down.")
+         elif kind == "mesh":
+             c = self.mesh_computer(*args)
+             if c and c.on:
+@@ -398,21 +403,25 @@
+         self.add_button.set_active(kind == "add" and self.vm_of(self.current) == self.cursor_vm())
+ 
+     def open_area(self, area):
+-        """A click on one of the four buttons for the screens, below the tree."""
++        """A click on one of the buttons for the screens, below the tree."""
+         node, uri = self.last.get(area), next(iter(self.hosts), "") if gpu.URI not in self.hosts else gpu.URI
+         here = self.current or ""
+         if self._quiet:
+             return
+         if area == "vm":                        # a switch: on shows the screen of the VM that has the cursor, off the information about it
+             vm = self.cursor_vm()
+-            if self.live and (here.startswith("vms|") or vm and here == f"screen|{'|'.join(vm)}"):
++            if self.live and self.listing == "vms" and (here.startswith("vms|") or vm and here == f"screen|{'|'.join(vm)}"):
+                 self.show_information(uri)
+             else:                               # also from any other page, where a click means that the person wants to see the VM
+                 self.go(f"screen|{'|'.join(vm)}" if vm else "configure")
+                 self.live = self.live or not vm     # a screen has turned it on, see came_to(). Not before, as the back arrow notes how it was
+         elif area == "run":                     # also from Create, Input and the remote desktops, whose pages light this button
+-            if self.live or not here.startswith("vms|"):
++            if self.live or not here.startswith("vms|") or self.listing != "vms":
++                self.show_list("vms")
+                 self.show_information(uri)
++        elif area == "mesh":                    # the same screen as All VMs, with other computers in the list. This VM stays on or off meanwhile
++            self.show_list("mesh")
++            self.go(self.main_page() if self.cfg["mesh"] else "meshes")
+         elif self.lit_area() != area:
+             self.go(node or {"net": f"nets|{uri}", "pc": f"host|{uri}" if uri else "home"}[area])
+         self.show_tab()                         # the page may have refused to be left
+@@ -428,6 +437,8 @@
+         """The page that Virt Menu starts with, and that Close leads to. With This VM on, it is the screen of the VM that has the cursor, and
+         otherwise the information about it. What has the cursor and is no VM, such as this computer, has no screen here, so it is the information, too."""
+         at = self.chosen() or ""
++        if self.listing == "mesh":              # a screen of MeshCentral opens only with Launch, because the person who sits there may be told
++            return self.first_page() if self.hosts else "meshes"
+         vm = self.cursor_vm() if self.live and (not at or at.startswith("vm|")) else None
+         return f"screen|{'|'.join(vm)}" if vm else self.first_page()
+ 
+@@ -457,9 +468,52 @@
+         return self.live and not self.on_main() and (here.startswith("vms|") or about is not None and about != self.chosen())
+ 
+     def lit_area(self):
+-        """Which of the four buttons the open page belongs to. This VM is lit while it is on, which its pages and the information have in common."""
++        """Which of the buttons for the screens the open page belongs to. This VM is lit while it is on, which its pages and the information have in common.
++        MeshCentral is lit in place of All VMs while its computers are in the list."""
+         node = self.current or "home"
+-        return ("vm" if self.live else "run") if self.vm_of(node) or node.startswith("vms|") else self.tab_of(area_of(node))
++        if self.vm_of(node) or node.startswith("vms|") and self.listing == "vms":
++            return "vm" if self.live else "run"
++        area = self.tab_of(area_of(node))
++        return "mesh" if area == "run" and self.listing == "mesh" else area
++
++    def show_list(self, which):
++        """Put the VMs or the computers of MeshCentral into the list on the right. They are apart because a server can have hundreds of computers, among which
++        the VMs would be lost. Each list keeps its cursor for the next time."""
++        if which == self.listing:
++            return
++        self.cursors[self.listing] = self.pointed if self.pointed in self.nodes else self.computer_of(self.came or "")
++        self.listing, self.pointed = which, self.cursors.get(which)
++        self.search.set_visible(which == "mesh")
++        self.rebuild_tree()
++
++    def make_search(self):
++        """The field above the computers of MeshCentral. It looks for the name, the group, the system and the server."""
++        self.cursors = {}                       # the row with the cursor in the list that does not show now, see show_list()
++        self.search = Gtk.SearchEntry(placeholder_text="Search", margin=GAP, margin_bottom=0, width_chars=1, no_show_all=True)
++        self.search.get_accessible().set_name("Search the computers of MeshCentral")
++
++        def typed(entry):
++            if entry.get_text() != self.seeking:        # not when seek_no_more() has emptied it
++                self.seeking = entry.get_text()
++                self.rebuild_tree()
++
++        def to_list(*_):
++            """Enter: the cursor goes to the first computer that was found, and the arrow keys and Enter go on from there."""
++            typed(self.search)                  # GTK waits a moment after each letter, and Enter can be faster
++            first = next((n for n in self.nodes if n.startswith("mesh|")), None)
++            if first:
++                self.tree.grab_focus()
++                self.point(first)
++                self._mark_quietly()
++        self.search.connect("search-changed", typed)
++        self.search.connect("activate", to_list)
++        return self.search
++
++    def seek_no_more(self):
++        """Empty the search field, because a computer opens that it leaves out, such as with Pause."""
++        self.seeking = ""
++        self.search.set_text("")
++        self.rebuild_tree()
+ 
+     @staticmethod
+     def tab_of(area):
+@@ -476,7 +530,11 @@
+ 
+     def came_to(self, node):
+         """A page opens. When it is about a computer, the cursor in the list of VMs goes there. Otherwise it stays where it is."""
+-        vm = self.vm_of(node)
++        vm, kind = self.vm_of(node), node.split("|")[0]
++        # The list goes along with the page: a VM, this computer and what is not built yet are among the VMs. All other pages leave it as it is.
++        self.show_list("mesh" if kind in MESH_PAGES else "vms" if vm or kind in COMPUTERS else self.listing)
++        if kind == "mesh" and self.seeking and node not in self.nodes:
++            self.seek_no_more()
+         if node != self.came:                   # the same page again, because something on it changed, must not take the cursor away
+             before = self.pointed or self.computer_of(self.came or "")
+             self.came, self.pointed = node, None if self.computer_of(node) else before
+@@ -526,8 +584,8 @@
+             yield from rows(uri, d, top)
+ 
+     def rows_run(self):
+-        """The list of all VMs, those that are not built yet, and the computers of MeshCentral. What else belongs here has a button below the list,
+-        see TOOLS."""
++        """The list of all VMs, and those that are not built yet. What else belongs here has a button below the list, see TOOLS. The computers of
++        MeshCentral have a list of their own, see mesh_rows()."""
+         def rows(uri, d, top):
+             for v in d["vms"]:
+                 at = f"{uri}|{v['uuid']}"
+@@ -537,8 +595,6 @@
+             for s in self.drafts_kept(uri):
+                 yield f"later|{s['uuid']}", top, f"{s['name']}  ({self.kept_state(s)})", "document-edit-symbolic"
+         yield from self.each_host("vms", "All VMs", "view-list-symbolic", rows)
+-        yield "sep-run", None, "", ""
+-        yield from self.mesh_rows()
+ 
+     def top_rows(self, uri, v, page):
+         """The VM's name, in the same place in both trees of a VM."""
+@@ -603,6 +659,8 @@
+                 yield page, text, ""
+         elif kind == "mesh":
+             yield f"meshserver|{args[0]}", "Settings of its server", ""
++            yield "sep-mesh", "", ""
++            yield from self.mesh_links()
+ 
+     def cursor_vm(self):
+         """The VM that the column beside the list is about: (connection, uuid), or None without any VM. It is the one that has the cursor, or had
+@@ -728,6 +786,8 @@
+                         tree.collapse_row(at)
+                 row = store.iter_next(row)
+             self._quiet = before
++        else:
++            self._closed_at = time.monotonic()
+         self.cfg["menu_open"] = [n for n in now if n not in names] + ([self.branch_name(store[it][0])] if opened else [])
+ 
+     def make_lists(self):
+@@ -757,6 +817,7 @@
+         self.lists.pack_start(self.parts_column, True, True, 0)
+         # Each column has its own buttons, so that both lists are as high as they can be.
+         self.list_column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
++        self.list_column.pack_start(self.make_search(), False, False, 0)
+         self.list_column.pack_start(self.list_box, True, True, 0)
+         self.list_column.pack_start(self.make_launch(), False, False, 0)
+         self.list_column.pack_start(self.make_buttons(), False, False, 0)
+@@ -796,8 +857,8 @@
+         another computer it has what there is about that one."""
+         other = self.chosen()
+         other = other if other and not other.startswith("vm|") else None
+-        shown = self.cursor_vm()
+-        want = [list(x) for x in self.other_rows(other)] if other else [list(x) for x in self.beside_rows(*shown)] if shown else []
++        shown = self.cursor_vm() if self.listing == "vms" else None
++        want = [list(x) for x in self.other_rows(other)] if other else [list(x) for x in self.mesh_links()] if self.listing == "mesh" else [list(x) for x in self.beside_rows(*shown)] if shown else []
+         if [x[0] for x in want] == [r[0] for r in self.parts]:
+             for row, x in zip(self.parts, want, strict=True):        # only names or states changed: the column stays where the person has scrolled it
+                 if list(row) != x:
+@@ -912,10 +973,13 @@
+         window, where the open page has one."""
+         self.focus = self.focus_of(self.current or self.first_page())
+         self.rebuild_parts()
+-        # The little arrows need room in front of every row. The list of VMs has branches only when there are several computers.
+-        self.tree.set_show_expanders(len(self.hosts) > 1)
+-        self.tree.as_vms(True)
+-        self.shape, self.nodes = self.fill_menu(self.tree, self.shape, self.nodes, [(i, p, (i, text, icon, *self.vm_cells(i, text))) for i, p, text, icon in self.rows_run()])
++        vms = self.listing == "vms"
++        listed = [(i, p, (i, text, icon, *self.vm_cells(i, text))) for i, p, text, icon in (self.rows_run() if vms else self.mesh_rows())]
++        # The little arrows need room in front of every row. The list of VMs has branches only when there are several computers, and that of MeshCentral
++        # when there are several groups.
++        self.tree.set_show_expanders(len(self.hosts) > 1 if vms else any(p for _i, p, _values in listed))
++        self.tree.as_vms(True, vms)             # only VMs can start with the computer
++        self.shape, self.nodes = self.fill_menu(self.tree, self.shape, self.nodes, listed)
+         # The page about networks has a list of its own. A menu beside it is only needed to choose between several computers.
+         beside = self.focus[0] != "run" and (self.focus[0] != "net" or len(self.hosts) > 1)
+         rows = [(i, p, (i, text, icon)) for i, p, text, icon in self.menu_rows(self.focus)] if beside else []
+@@ -956,7 +1020,9 @@
+             return v["name"], core.shown(v["state"]), "1" if v.get("boot") else "0"
+         if kind == "here":                      # its bracket says which computer it is and not how it is
+             return text, core.shown("running"), ""
+-        name, state = split_state(text) if kind in ("mesh", "later") else (text, "")
++        name, state = split_state(text) if kind in ("mesh", "later", "meshgroup", "meshserver") else (text, "")
++        if kind == "meshgroup":                 # "50 of 75 on". The heading State says it well enough, and the names get the room
++            state = state.removesuffix(" on")
+         # One that is not built yet also says since when. That is far longer than any other state, and would take the names' room from the whole list,
+         # so the column has just two words for it. The tip of the line has all of it.
+         return name, "not built" if state.startswith("not built") else state, ""
+@@ -1005,8 +1071,9 @@
+         if ref is None:
+             tree.get_selection().unselect_all()
+             return
+-        tree.expand_to_path(ref.get_path())
+-        tree.expand_row(ref.get_path(), False)
++        if not tree.get_model()[ref.get_path()][0].startswith("meshgroup|"):     # the arrow keys pass these without unfolding hundreds of computers
++            tree.expand_to_path(ref.get_path())
++            tree.expand_row(ref.get_path(), False)
+         tree.get_selection().select_path(ref.get_path())
+         if tree.get_cursor()[0] != ref.get_path():      # the arrow keys go on from the highlighted row, also after the list was filled anew
+             tree.set_cursor(ref.get_path(), None, False)
+@@ -1021,12 +1088,24 @@
+         if node.split("|")[0] in COMPUTERS:
+             self.point(node)
+             return
+-        self.pointed, self.live = node, False   # All VMs: no computer has the cursor, so there is no screen to show either
++        if node.startswith("meshgroup|"):       # a click unfolds it. With the arrow keys, Enter does
++            self.point(node)
++            if by_mouse():
++                GLib.idle_add(self.unfold, node)
++            return
++        self.pointed, self.live = node, self.live and self.listing == "mesh"    # All VMs: no computer has the cursor, so there is no screen to show either
+         self.rebuild_parts()
+         self.follow_cursor()
+         if node != self.current:
+             GLib.idle_add(lambda: self.go(node) and False)          # not while the list handles the click
+ 
++    def unfold(self, node):
++        """Open the branch of a group that was clicked. Not when it was closed just now: closing a branch takes the cursor from inside it to its first row,
++        which looks like a click there."""
++        if node in self.nodes and time.monotonic() - self._closed_at > 0.3:
++            self.tree.expand_row(self.nodes[node].get_path(), False)
++        return False
++
+     def _page_selected(self, sel):
+         """A row was selected in the menu inside the left window. It opens its page, also with the arrow keys."""
+         model, it = sel.get_selected()
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/mesh_pages.py b/virtmenu/mesh_pages.py
+--- a/virtmenu/mesh_pages.py	2026-12-26 05:35:58.000000000 +0000
++++ b/virtmenu/mesh_pages.py	2026-12-26 05:46:22.859777983 +0000
+@@ -145,18 +145,52 @@
+ 
+     # -- the menu, and the way through the screens ---------------------------
+ 
++    def mesh_links(self):
++        """What there is about MeshCentral as a whole, for the column beside the list: [(id, label, icon)]. It is not in the list, so that the list has nothing
++        but computers."""
++        yield "meshes", "MeshCentral", "network-workgroup-symbolic"
++        yield "newmesh", "Connect to a server", ""
++        for s in self.cfg["mesh"]:
++            yield f"meshserver|{s['id']}", f"Settings of {s['name']}", ""
++        yield "meshsetup", "Set up a server here", ""
++
++    def mesh_lines(self, node):
++        """What there is to know about a computer, for the page beside the list: [(what, value)]. Without one, how many each server has."""
++        kind, *args = node.split("|")
++        c = self.mesh_computer(*args) if kind == "mesh" else None
++        if c:
++            return [("State", "on" if c.on else "off, or its agent has no connection"), ("Group", c.group or "none"), ("System", c.system or "unknown"), ("Server", self.mesh_settings(args[0])["name"])]
++        return [(s["name"], f"{sum(c.on for c in server.computers)} of {len(server.computers)} computers are on" if server and server.connected else self.mesh_says(server))
++                for s in self.cfg["mesh"] for server in (self.mesh_servers.get(s["id"]),)]
++
+     def mesh_rows(self):
+-        """The rows in the list of VMs. The computers themselves are in no branch, so that they stand there like the VMs, without unfolding anything.
+-        What is wrong with a server is said in the first row, because the rows below it can be folded away."""
+-        servers = [(s, self.mesh_servers.get(s["id"])) for s in self.cfg.get("mesh", ())]
+-        wrong = [s for s, server in servers if not server or server.problem]
+-        yield "meshes", None, "MeshCentral" + ("  (not connected)" if wrong else ""), "network-workgroup-symbolic"
+-        yield "newmesh", "meshes", "Connect to a server", "list-add-symbolic"
+-        for s, _server in servers:
+-            yield f"meshserver|{s['id']}", "meshes", f"Settings of {s['name']}", "emblem-system-symbolic"
++        """The rows of the list of MeshCentral computers. Those of each device group are in a branch, and only one branch is open at a time, so that hundreds
++        of computers stay easy to look through. With only one group they need no branch. While something is typed in the search field, those that fit
++        stand there without branches."""
++        row = lambda s, c, top: (f"mesh|{s['id']}|{c.id}", top, f"{c.name}  ({'on' if c.on else 'off'})", ON if c.on else OFF)
++        words, groups, found = self.seeking.casefold().split(), {}, []
++        servers = [(s, self.mesh_servers.get(s["id"])) for s in self.cfg["mesh"]]
++        if not servers:
++            yield "newmesh", None, "Connect to a server", ""
+         for s, server in servers:
++            if not server or not server.connected:      # said in the list itself, because its computers are missing or are not up to date
++                yield f"meshserver|{s['id']}", None, f"{s['name']}  ({'not connected' if not server or server.problem else 'connecting'})", ""
+             for c in server.computers if server else ():
+-                yield f"mesh|{s['id']}|{c.id}", None, f"{c.name}  ({'on' if c.on else 'off'})", ON if c.on else OFF
++                groups.setdefault((s["id"], c.group), []).append((s, c))
++                if words and all(w in f"{c.name} {c.group} {c.system} {s['name']}".casefold() for w in words):
++                    found.append((s, c))
++        if words:
++            yield from (row(s, c, None) for s, c in found)
++            if not found:
++                yield "meshes", None, "Nothing found", ""
++            return
++        names = [group for _sid, group in groups]
++        for (sid, group), inside in groups.items():
++            top = f"meshgroup|{sid}|{group}" if len(groups) > 1 else None
++            if top:
++                name = (group or "No group") + (f", {inside[0][0]['name']}" if names.count(group) > 1 else "")      # two servers can have groups of the same name
++                yield top, None, f"{name}  ({sum(c.on for _s, c in inside)} of {len(inside)} on)", ""
++            yield from (row(s, c, top) for s, c in inside)
+ 
+     def extra_stops(self):
+         """The computers that the way through the screens stops at, after the running VMs: [(page, name, whether it can show a screen now)]. All of
+@@ -171,7 +205,7 @@
+ 
+     def page_meshes(self):
+         """All servers, and the two ways to get one."""
+-        p = Page("MeshCentral", "MeshCentral reaches computers wherever they are, through a small program on each of them. Here their screens stand beside your VMs, and "
++        p = Page("MeshCentral", "MeshCentral reaches computers wherever they are, through a small program on each of them. Their screens open here like those of your VMs, and "
+                  "the key for the next VM goes through them, too.")
+         if not mesh:
+             p.add_row(label(MISSING, "caution"))
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/overview.py b/virtmenu/overview.py
+--- a/virtmenu/overview.py	2026-12-26 02:29:00.000000000 +0000
++++ b/virtmenu/overview.py	2026-12-26 05:46:22.860240085 +0000
+@@ -124,9 +124,12 @@
+             o["title"].set_text(f"{v['name']}  ({core.shown(v['state'])})")
+             o["sample"] = vm_sampler(self.hosts[args[0]], args[1])
+             read = lambda: self.vm_facts(*args)
+-        elif kind in ("mesh", "later"):         # what there is to know about these is on their own page
++        elif kind == "later":                   # what there is to know about it is on its own page
+             o["title"].set_text(self.store[self.nodes[node].get_path()][1])
+             o["sample"], read = None, lambda: []
++        elif self.listing == "mesh":            # one of MeshCentral's computers, or all of them while none is chosen
++            o["title"].set_text(self.store[self.nodes[node].get_path()][1] if node else "MeshCentral computers")
++            o["sample"], read = None, lambda lines=self.mesh_lines(node): lines
+         else:
+             o["title"].set_text("Virtual machines")
+             o["sample"], read = None, self.computer_facts
+@@ -135,9 +138,9 @@
+             if n != self.looking or not self.overview:
+                 return
+             clear(o["about"])
+-            if v or kind not in ("mesh", "later"):
++            if lines:
+                 o["about"].pack_start(in_pairs(lines), False, False, 0)
+-            else:
++            if kind in ("mesh", "later"):
+                 o["about"].pack_start(label("Launch opens it."), False, False, 0)
+             o["now"] = label("")
+             o["now"].set_no_show_all(True)      # until it is measured, and for as long as the VM is off
+@@ -148,6 +151,10 @@
+         uri = o.get("uri")
+         if uri is None:                         # under another page, what goes for all VMs together would only take room
+             return
++        if self.listing == "mesh":              # and it has nothing to do with these computers
++            for k in ("clash", "held", "more"):
++                o[k].hide()
++            return
+         vms = self.data[uri]["vms"] if isinstance(self.data.get(uri), dict) else []
+ 
+         def tell(w, text):
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/trail.py b/virtmenu/trail.py
+--- a/virtmenu/trail.py	2026-12-26 02:29:00.000000000 +0000
++++ b/virtmenu/trail.py	2026-12-26 05:46:22.861550111 +0000
+@@ -10,8 +10,8 @@
+ LONGEST = 100
+ # node: the page. xml: the XML tab of a part was open.
+ # kind, picked: the display that was shown, and whether the person had chosen it.
+-# live: whether This VM was on, see Menu.live.
+-Place = namedtuple("Place", "node title xml kind picked live")
++# live: whether This VM was on, see Menu.live. listing: which computers were in the list, see Menu.show_list().
++Place = namedtuple("Place", "node title xml kind picked live listing")
+ 
+ 
+ def page_title(widget):
+@@ -44,14 +44,14 @@
+             now = getattr(getattr(self, "network_panel", None), "now", "")
+             if now and now != "new" and not now.startswith("edit:"):
+                 node = f"nets|{args[0]}|{now}"
+-        return Place(node, self.title_of(node, desk), self.detail_xml, shown, picked, self.live)
++        return Place(node, self.title_of(node, desk), self.detail_xml, shown, picked, self.live, self.listing)
+ 
+     def title_of(self, node, desk):
+         """The name of a screen for the arrow's text, with the VM's name when it is about one. It takes the words that the person saw there: the
+         display's button, the menu entry or the page's title."""
+         kind, *args = node.split("|")
+         if kind == "vms":
+-            return "All VMs"
++            return "All VMs" if self.listing == "vms" else "MeshCentral"
+         if kind == "ask":
+             return "AI"
+         v = self.vm(*args[:2]) if kind in VM_NODES else None
+@@ -115,7 +115,7 @@
+     def main_title(self):
+         """What the arrow calls the main page when no earlier screen is known: the VM whose screen it is, or the list."""
+         at = self.vm_of(self.main_page())
+-        return self.vm(*at)["name"] if at else "All VMs"
++        return self.vm(*at)["name"] if at else "All VMs" if self.listing == "vms" else "MeshCentral"
+ 
+     def go_back(self):
+         """To the screen before this one, as it was. Without one, to the list of all VMs."""
+@@ -173,6 +173,7 @@
+         """Open a remembered screen again with everything that belonged to it. to: the step. The display is chosen before the page opens, so that
+         no other one is connected first."""
+         self.detail_xml, self.live = to.xml, to.live
++        self.show_list(to.listing)
+         uri, uuid = (to.node.split("|") + ["", ""])[1:3]
+         desk = self.desks.get(f"{uri}|{uuid}") if to.kind else None
+         if desk and to.kind != "terminal":

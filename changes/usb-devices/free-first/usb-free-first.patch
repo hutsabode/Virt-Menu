@@ -1,0 +1,169 @@
+diff --git a/README.md b/README.md
+index b816742..de65a15 100644
+--- a/README.md
++++ b/README.md
+@@ -380,7 +380,9 @@ Below a VM's screen is the list of all **USB devices** that are plugged into thi
+ several, and press **Add** or **Remove** beside the list. A running VM gets them at once. Nothing has to be edited by hand: Virt Menu also writes them into the VM's
+ XML, so the VM gets them at every start, and it starts as well when one is not plugged in.
+ 
+-- The end of each line says who has the device: free, in this VM, or the name of another VM. One that another VM has must be removed there first.
++- What is free is at the top. Below it is what is in use: by this VM, by Ubuntu itself, or by another VM. The end of each line says which. One that another VM
++  has must be removed there first.
++- The list reaches down as far as the window has room, and scrolls when there are more.
+ - Below the list you read what matters about the chosen devices and what came of a click. Virt Menu asks there first when Ubuntu would lose its keyboard, mouse or network.
+ - A stick or drive that is open in Ubuntu is ejected first. A drive that Ubuntu itself runs from can't be added.
+ - A device that you unplug and plug in again goes back to Ubuntu. Press **Add** once more.
+diff --git a/tests/test_usb.py b/tests/test_usb.py
+index 40fc681..176fb8e 100644
+--- a/tests/test_usb.py
++++ b/tests/test_usb.py
+@@ -74,6 +74,17 @@ def test_who_has_it(me, words, add, remove):
+     assert (usb.state(r), usb.can_add(r), usb.can_remove(r)) == (words, add, remove)
+ 
+ 
++def test_what_is_free_comes_first():
++    all_ = vms(now=[LIVE], then=[SAVED, ("aaaa", "0001", 0, 0, None)])
++    all_["other"]["now"] = [("bbbb", "0001", 1, 9, None)]
++    there = [D, dict(D, vendor="bbbb", product="0001", name="A pad", dev=9), dict(D, vendor="cccc", name="A mouse", dev=2, kinds=["mouse"]),
++             dict(D, vendor="dddd", name="webcam", dev=3), dict(D, vendor="eeee", name="Printer", dev=4)]
++    rows = usb.order(usb.table(there, "me", all_))
++    assert [usb.state(r) for r in rows] == ["free", "free", "in this VM", "Ubuntu uses it", "win11 has it", "not plugged in"]
++    assert [r["name"] for r in rows[:2]] == ["Printer", "webcam"]
++    assert usb.counted(rows) == "5 plugged in, 2 free, 2 for this VM" and usb.can_add(rows[3])
++
++
+ def test_a_device_of_another_vm_is_not_taken():
+     all_ = vms()
+     all_["other"]["now"] = [LIVE]
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index af54a1f..1eab0ec 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -18,7 +18,7 @@ class PageBox(Gtk.Box):
+     """The page, and below it the texts: the note about the open display, and the advice.
+ 
+     A VM's picture comes first. It gets the size that the width of the page allows, with its buttons right below it. The texts have the
+-    room under that and scroll when it is too little, so no text makes the picture smaller by itself. When there is no room at all, a button
++    room under that, where the list of USB devices takes what the others leave, and scroll when it is too little, so no text makes the picture smaller by itself. When there is no room at all, a button
+     in the line at the bottom of the window brings them up for as long as the person wants. On every other page the texts get the height
+     they want, and the page, which scrolls by itself, has the rest."""
+ 
+@@ -48,9 +48,10 @@ class PageBox(Gtk.Box):
+         high = self.need(a.width)
+         if high:
+             page = min(high, a.height - (min(wish, a.height // 3) if self.bring.get_active() else 0))
+-            below = min(wish, a.height - page)
++            below = a.height - page if wish else 0       # all of it: the list of USB devices reaches down as far as there is room
+         else:
+-            below = max(min(wish, a.height - self.page.get_preferred_height_for_width(a.width)[0]), 0)
++            # A page, such as that of a VM that is off, scrolls when it is too low. It keeps two fifths, so that its buttons stay in sight.
++            below = max(min(wish, a.height * 3 // 5, a.height - self.page.get_preferred_height_for_width(a.width)[0]), 0)
+             page = a.height - below
+         # Less than a line is no use. The texts are then not shown, and come back when the window gets higher.
+         shows = below >= max(least, 20)
+diff --git a/virtmenu/usb.py b/virtmenu/usb.py
+index 4284d67..58a329d 100644
+--- a/virtmenu/usb.py
++++ b/virtmenu/usb.py
+@@ -194,7 +194,22 @@ def state(r):
+         return "not plugged in"
+     if r["later"]:
+         return "not in this VM right now" if r["on"] else "goes in when this VM starts"
+-    return "free"
++    return "Ubuntu uses it" if ubuntus(r) else "free"
++
++
++def ubuntus(r):
++    """Whether Ubuntu itself uses it, so that it would miss it. Everything else that no VM has is free, also when a driver of Ubuntu holds it."""
++    d = r["drives"] or {}
++    return bool(r["online"] or d.get("mounted") or d.get("deep") or {"keyboard", "mouse", "Bluetooth"} & set(r["kinds"]))
++
++
++def order(rows):
++    """The rows as the list shows them: what is free comes first, since that is what a person looks for who wants to add something. Below it is what
++    is in use: by this VM, by Ubuntu, by another VM, and last what is not plugged in. Within each of them they go by name, so that a
++    device does not change its place when others come and go."""
++    def group(r):
++        return 4 if not r["here"] else 3 if r["other"] or r["disk"] else 1 if r["has"] or r["later"] else 2 if ubuntus(r) else 0
++    return sorted(rows, key=lambda r: (group(r), r["name"].casefold(), r["port"]))
+ 
+ 
+ def stays(r):
+@@ -265,8 +280,8 @@ def note(r):
+ 
+ def counted(rows):
+     """The list in a few words, for its heading."""
+-    here, mine = sum(r["here"] for r in rows), sum(r["has"] or r["later"] for r in rows)
+-    return (f"{here} plugged in" if here else "none plugged in") + (f", {mine} for this VM" if mine else "")
++    here, free, mine = sum(r["here"] for r in rows), sum(state(r) == "free" for r in rows), sum(r["has"] or r["later"] for r in rows)
++    return (f"{here} plugged in, {free or 'none'} free" if here else "none plugged in") + (f", {mine} for this VM" if mine else "")
+ 
+ 
+ def listed(names):
+diff --git a/virtmenu/usb_panel.py b/virtmenu/usb_panel.py
+index 7f93cf6..3f60620 100644
+--- a/virtmenu/usb_panel.py
++++ b/virtmenu/usb_panel.py
+@@ -9,8 +9,7 @@ from . import usb
+ from .ui import Sunken, add_line, beside, button, label
+ 
+ HINT = "Click a device to choose it. Hold Ctrl to choose several."
+-ROWS = 5.5                                      # so many lines show at once. The half one tells that the list goes on. It scrolls, so that the
+-                                                # advice below stays in reach
++LEAST = 1.5                                     # so many lines show at least in a small window, so that the messages under the list, which may ask something, stay in sight
+ 
+ 
+ class UsbPanel(Gtk.Box):
+@@ -47,7 +46,9 @@ class UsbPanel(Gtk.Box):
+         self.empty.show()                       # show_all() does not reach the placeholder of a list
+         self.list.set_placeholder(self.empty)
+         self.list.connect("selected-rows-changed", self.picked)
+-        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
++        # The list reaches down as far as there is room, see PageBox, and the advice stays at the bottom of the window. GTK passes the wish for more
++        # height on to everything around the list, and drops it by itself while the list is folded away.
++        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, vexpand=True)
+         self.scroll.add(self.list)
+         self.add_it = button("Add", self.add_chosen, tip="Give the chosen devices to this VM")
+         self.remove_it = button("Remove", self.remove_chosen, tip="Take the chosen devices out of this VM and give them back to Ubuntu")
+@@ -108,9 +109,11 @@ class UsbPanel(Gtk.Box):
+         names = self.app.cfg.setdefault("usb_names", {})        # for those that a VM should get but that are not plugged in now
+         for r in rows:
+             r["name"] = r["name"] or names.get(f"{r['vendor']}:{r['product']}") or f"USB device {r['vendor']}:{r['product']}"
++        rows = usb.order(rows)
+         drawn = [(usb.key(r), r["name"], r["kinds"], usb.state(r)) for r in rows]
+         if drawn != self.drawn:
+             before = {usb.key(r) for r in self.chosen()}
++            places = [c.get_index() for c in self.list.get_selected_rows()]
+             self.drawn, self.rows, self.filling = drawn, rows, True
+             at = self.scroll.get_vadjustment().get_value()
+             for c in self.list.get_children():
+@@ -123,15 +126,27 @@ class UsbPanel(Gtk.Box):
+                 if c.device in before:
+                     self.list.select_row(c)
+             self.filling = False
+-            GLib.idle_add(lambda: self.scroll.get_vadjustment().set_value(at) and False)    # the person may have scrolled to the end of the list
++            # The person may have scrolled, so the list stays there. But a device that was just added goes further down in it, and then the
++            # list follows, because the buttons still act on that line. Only after the layout is it known where the lines are.
++            moved = places != [c.get_index() for c in self.list.get_selected_rows()]
++            GLib.idle_add(self.go_to, at, moved, priority=GLib.PRIORITY_LOW)
+             if self.asked and not {usb.key(r) for r in self.asked} <= {usb.key(r) for r in rows}:
+                 self.asked = None               # one of the devices that the question is about was pulled out
+             self.empty.set_text("No USB devices are plugged in.")
+             line = self.list.get_row_at_index(0)
+-            self.scroll.set_max_content_height(int(line.get_preferred_height()[1] * ROWS) if line else -1)
++            self.scroll.set_min_content_height(int(line.get_preferred_height()[1] * min(len(rows), LEAST)) if line else -1)
+         self.rows = rows
+         self.dress()
+ 
++    def go_to(self, at, moved):
++        """Scroll the list back to where it was, and on to the first chosen line if that has moved out of sight."""
++        bar, rows = self.scroll.get_vadjustment(), self.list.get_selected_rows()
++        bar.set_value(at)
++        if moved and rows:
++            place = rows[0].get_allocation()
++            bar.clamp_page(place.y, place.y + place.height)
++        return False
++
+     def line(self, r):
+         """Add one device to the list: its name, what it is, and who has it. The name gives way when the window is narrow, because the other two are short."""
+         box = Gtk.Box(spacing=12)

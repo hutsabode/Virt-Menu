@@ -1,0 +1,293 @@
+diff --git a/README.md b/README.md
+index 41aa0cf..76f6930 100644
+--- a/README.md
++++ b/README.md
+@@ -30,7 +30,7 @@ screen, open the arrow beside *Full screen* and pick *The VM's desktop uses the
+ The VM's screen keeps its size in every display. While you look at SPICE, which can only show the virtual screen, that one repeats the picture of the card in the same size. RDP asks the VM for the size that Direct Access showed last.
+ If the VM's system shows the same picture on several monitors, the arrow beside *Full screen* says so at that screen.
+ 
+-- Five buttons stay at the bottom of the menu: **All VMs**, **This VM**, **Networking**, **Computer** and **MeshCentral**, which has a list of its own, see [MeshCentral](#meshcentral). **This VM** is a switch, and on when Virt Menu starts, with the first VM chosen. While it is on, the left window shows the screen of the VM that has the cursor in the list, without starting it, and the keyboard stays in the list until you click the picture. Another click turns it off, and then the left window has the information about that VM, as with **All VMs**. The AI, Networking, Computer and a new VM stay open when the cursor moves. **Computer** has a menu of its own inside the left window. Opening a branch there closes the others.
++- Five buttons stay at the bottom of the menu: **All VMs**, **This VM**, **Networking**, **Computer** and **MeshCentral**, which has a list of its own, see [MeshCentral](#meshcentral). Virt Menu starts with **All VMs** and the first VM chosen: the left window shows the screen of the VM that has the cursor in the list, without starting it, and the keyboard stays in the list until you click the picture. **This VM** is a switch. While it is pressed, the left window has the information about that VM in place of its screen. Another click on it, **All VMs** or **Launch** brings the screen back. The AI, Networking, Computer and a new VM stay open when the cursor moves. **Computer** has a menu of its own inside the left window. Opening a branch there closes the others.
+ - **Everything opens in the left window**, the one with the border: pages, screens of VMs, questions, warnings, forms and the choice of files. It has the same size and place whatever it shows, and longer pages scroll. The list of VMs and the column beside it stay as they are. Under the pages of Networking and Computer is the information about the VM that has the cursor.
+ - **Below the left window** is the advice, on every page except that of the AI. A click on **Advice** folds it away, which makes the left window higher everywhere.
+ - **Ways out:** the arrow at the top left goes back one step and names where it leads, and **Close** beside it goes straight back to the chosen VM. Esc is the arrow, except while a VM's screen has the keyboard. In a field, the first Esc only leaves the field. On a question, Esc is **Cancel**. When something that you typed or edited would be lost, Virt Menu asks first.
+diff --git a/tests/test_menu.py b/tests/test_menu.py
+index ee2e425..1e9f583 100644
+--- a/tests/test_menu.py
++++ b/tests/test_menu.py
+@@ -133,7 +133,7 @@ def test_the_cursor_stays_where_the_page_is_about_no_computer():
+         m.came_to(node)
+         return m.chosen()
+     assert came("vms|qemu:///system") is None
+-    assert came(f"screen|{AT}") == f"vm|{AT}" and m.lit_area() == "vm"
++    assert came(f"screen|{AT}") == f"vm|{AT}" and m.lit_area() == "run"
+     assert came("nets|qemu:///system") == came("prefs") == came("create|qemu:///system") == came("vms|qemu:///system") == f"vm|{AT}"
+     m.pointed = "vm|qemu:///system|w"               # a click in the list
+     assert came("prefs") == "vm|qemu:///system|w" and m.lit_area() == "pc"
+@@ -196,7 +196,7 @@ def test_launch_starts_only_what_is_off():
+ 
+ 
+ def test_this_vm_is_a_switch():
+-    """On from the start: the left side shows the screen of the VM that has the cursor. Off: the information about it."""
++    """Not pressed, as at the start: the left side shows the screen of the VM that has the cursor. Pressed: the information about it."""
+     m, was = Parts(), []
+     m.nodes = {f"vm|{AT}": 1, "vm|qemu:///system|w": 1, "vms|qemu:///system": 1, "here": 1}
+     m.moving = 0
+@@ -209,7 +209,7 @@ def test_this_vm_is_a_switch():
+     m.go, m.current = go, "vms|qemu:///system"
+     assert m.live and m.follows() and m.main_page() == f"screen|{AT}", "the first VM at the start"
+     m.show_main()
+-    assert m.current == f"screen|{AT}" and m.lit_area() == "vm" and not m.follows() and m.on_main() and not m.moving
++    assert m.current == f"screen|{AT}" and m.lit_area() == "run" and not m.follows() and m.on_main() and not m.moving
+     m.pointed = "vm|qemu:///system|w"
+     m.vm_now = ("qemu:///system", "w")
+     assert m.follows()
+@@ -218,22 +218,36 @@ def test_this_vm_is_a_switch():
+     m.pointed = "here"                              # it has no screen here
+     assert m.follows() and m.main_page() == "vms|qemu:///system"
+     m.show_main()
+-    assert m.lit_area() == "vm" and m.live
++    assert m.lit_area() == "run" and m.live
+     for page in ("ask", "prefs", "nets|qemu:///system", "create|qemu:///system"):
+         go(page)
+         m.pointed = f"vm|{AT}"
+         assert not m.follows(), page
+     m.vm_now = ("qemu:///system", "u")
+-    m.open_area("vm")                               # from another page it shows the VM and does not turn off
+-    assert m.current == f"screen|{AT}" and m.live
+-    m.open_area("vm")
+-    assert m.current == "vms|qemu:///system" and not m.live and m.lit_area() == "run"
++    m.open_area("vm")                               # from another page it shows the information, too
++    assert m.current == "vms|qemu:///system" and not m.live and m.lit_area() == "vm" and m.chosen() == f"vm|{AT}"
+     m.pointed = "vm|qemu:///system|w"
+-    assert not m.follows()
++    assert not m.follows()                          # the information changes in place
++    m.pointed = f"vm|{AT}"
++    m.open_area("vm")                               # let go
++    assert m.current == f"screen|{AT}" and m.live and m.lit_area() == "run"
++    m.open_area("vm")
+     go(f"screen|{AT}")                              # Launch
+-    assert m.live and m.lit_area() == "vm"
++    assert m.live and m.lit_area() == "run"
++    m.open_area("vm")
++    m.open_area("run")
++    assert m.live and m.current == f"screen|{AT}"
++    was.clear()
+     m.open_area("run")
+-    assert not m.live and m.current == "vms|qemu:///system"
++    assert not was, "the screen that shows already is not opened again"
++    go("vms|qemu:///system")
++    m.pointed = "vms|qemu:///system"                # the line All VMs is about all of them, and the next VM that is chosen shows its screen
++    assert m.live and not m.follows() and m.on_main() and m.lit_area() == "run"
++    m.open_area("vm")
++    assert not m.live and m.chosen() == f"vm|{AT}"
++    m.pointed = "vms|qemu:///system"
++    m.open_area("run")
++    assert m.current == f"screen|{AT}" and m.live
+ 
+ 
+ def test_shut_down_stops_only_what_runs():
+@@ -288,7 +302,7 @@ def test_each_list_keeps_its_cursor():
+     assert m.listing == "mesh" and m.lit_area() == "mesh" and m.chosen() == "mesh|s|b"
+     go("nets|qemu:///system")
+     assert m.lit_area() == "net" and m.listing == "mesh"
+-    m.open_area("vm")
++    m.open_area("run")
+     assert m.current == f"screen|{AT}" and m.listing == "vms" and m.live
+     go("mesh|s|a")                                  # Pause
+     assert m.listing == "mesh" and m.chosen() == "mesh|s|a"
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 702f333..7d68427 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -700,7 +700,7 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
+         are turned into that page first."""
+         kind, *args = node.split("|")
+         if kind in VM_NODES and not self.vm(*args[:2]):
+-            if self.live and self.cursor_vm():                      # the VM was deleted in the meantime. This VM is on, so the next one shows
++            if self.live and self.cursor_vm():                      # the VM was deleted in the meantime. Screens show, so that of the next one does
+                 self.pointed = None
+                 return self.open_page(f"screen|{'|'.join(self.cursor_vm())}", False)
+             kind, node = "back", f"back|{args[0]}"
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 08e13ba..1d66e4a 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -13,8 +13,8 @@ from .details import COMPUTERS, KINDS, kind_of
+ from .look import AROUND, LEAST_CHARS, PAGE, lists_width
+ from .ui import ABOVE, SIDE, Facts, Page, Sunken, WindowFrame, by_mouse, button, label, roomy, vm_look, watch_cursor
+ 
+-AREAS = [("run", "All VMs", "Every virtual machine, new ones and remote desktops"),
+-         ("vm", "This VM", "On: the left side shows the screen of the VM that you choose in the list. Off: information about it"),
++AREAS = [("run", "All VMs", "The list of your VMs. The left side shows the screen of the one that you choose"),
++         ("vm", "This VM", "Shows the information about the VM that you choose in the list, in place of its screen. Another click brings the screen back"),
+          ("net", "Networking", "Networks, bridges and Wi-Fi for VMs"),
+          ("pc", "Computer", "This computer: passthrough, storage, checks and preferences"),
+          ("mesh", "MeshCentral", "The computers of your MeshCentral servers, in a list of their own")]
+@@ -238,7 +238,7 @@ class Menu:
+     """The menu's part of the main window. On the right, on every page: the list of VMs with the buttons below it, and the column about the VM that has
+     the cursor. Whatever the person opens shows in the left window. Where that has many pages, their menu is inside the left window, too."""
+     focus = None                                # what the menu inside the left window has: ("net", ()), ("pc", ()), ("set", ("draft", which)), or ("run", ()) for none
+-    live = True                                 # the switch This VM: the left side shows the screen of the VM that has the cursor. On at every start
++    live = True                                 # the left side shows the screen of the VM that has the cursor, as at every start. The button This VM turns it off, for the information
+     following = False                           # a page opens because the cursor moved, see show_main()
+     vm_now = None                               # the VM that was looked at or chosen last
+     pointed = None                              # the row in the list of all VMs that has the cursor, when the open page is not about a computer, see point()
+@@ -268,7 +268,7 @@ class Menu:
+             b = self.tabs[area] = Gtk.RadioButton(label=text, draw_indicator=False, tooltip_text=tip)      # words only: icons made the whole menu wider
+             b.join_group(first)
+             first = first or b
+-            # GTK also reports a click for the button of the group that goes out, which would turn This VM off.
++            # GTK also reports a click for the button of the group that goes out, which would turn This VM over.
+             b.connect("clicked", lambda b, a=area: b.get_active() and self.open_area(a))
+         # AI and MeshCentral, and then Arrange and Set Screens, came last, so that the others keep the places that the person knows.
+         for b in (*(b for k, b in self.tools.items() if k not in ("ask", "wall", "setscreens")), *(b for k, b in self.tabs.items() if k != "mesh"), self.tools["ask"], self.tabs["mesh"],
+@@ -418,17 +418,20 @@ class Menu:
+         here = self.current or ""
+         if self._quiet:
+             return
+-        if area == "vm":                        # a switch: on shows the screen of the VM that has the cursor, off the information about it
+-            vm = self.cursor_vm()
+-            if self.live and self.listing == "vms" and (here.startswith("vms|") or vm and here == f"screen|{'|'.join(vm)}"):
+-                self.show_information(uri)
+-            else:                               # also from any other page, where a click means that the person wants to see the VM
+-                self.go(f"screen|{'|'.join(vm)}" if vm else "configure")
+-                self.live = self.live or not vm     # a screen has turned it on, see came_to(). Not before, as the back arrow notes how it was
+-        elif area == "run":                     # also from Create, Input and the remote desktops, whose pages light this button
+-            if self.live or not here.startswith("vms|") or self.listing != "vms":
++        vm = self.cursor_vm()
++        if area == "vm":                        # a switch: pressed is the information about the VM that has the cursor, and not pressed its screen
++            if not self.live and self.listing == "vms" and here.startswith("vms|"):
++                self.show_screens(uri)
++            else:                               # also from any other page, where a click means that the person wants to read about the VM
+                 self.show_list("vms")
++                if vm and not self.chosen():    # the line All VMs had the cursor
++                    self.pointed = f"vm|{'|'.join(vm)}"
+                 self.show_information(uri)
++        elif area == "run":                     # also from Create, Input and the remote desktops, whose pages light this button
++            self.show_list("vms")
++            if not self.chosen():               # the line All VMs has no screen, so the VM that had the cursor last gets it back
++                self.pointed = None
++            self.show_screens(uri)
+         elif area == "mesh":                    # the same screen as All VMs, with other computers in the list. This VM stays on or off meanwhile
+             self.show_list("mesh")
+             self.retry_mesh()
+@@ -438,19 +441,33 @@ class Menu:
+         self.show_tab()                         # the page may have refused to be left
+ 
+     def show_information(self, uri):
+-        """All VMs, or This VM turned off: the left side has the information about the VM that has the cursor, and no display."""
++        """This VM is pressed: the left side has the information about the VM that has the cursor, and no display."""
+         before, self.live = self.live, False
+         self.go(f"back|{uri}" if uri else "remotes")
+         if uri and not self.current.startswith("vms|"):         # the person wants to stay on a page with changes
+             self.live = before
+ 
++    def show_screens(self, uri):
++        """All VMs, or This VM let go: the left side has the screen of the VM that has the cursor. A VM that is off is not started."""
++        before, self.live = self.live, True
++        main = self.main_page()
++        if not uri or self.on_main():
++            if not uri or main.startswith("vms|"):      # the same page can be about the other list now. A screen that shows already stays as it is
++                self.go(main if uri else "remotes")
++            return
++        self.live = before                              # the back arrow notes how it was
++        self.go(main)
++        if self.current == main:                        # else the person wants to stay on a page with changes
++            self.live = True
++
+     def main_page(self):
+-        """The page that Virt Menu starts with, and that Close leads to. With This VM on, it is the screen of the VM that has the cursor, and
+-        otherwise the information about it. What has the cursor and is no VM, such as this computer, has no screen here, so it is the information, too."""
++        """The page that Virt Menu starts with, and that Close leads to: the screen of the VM that has the cursor, or with This VM pressed the
++        information about it. What has the cursor and is no VM, such as this computer, has no screen here, so it is the information, too."""
+         at = self.chosen() or ""
+         if self.listing == "mesh":              # a screen of MeshCentral opens only with Launch, because the person who sits there may be told
+             return self.first_page() if self.hosts else "meshes"
+-        vm = self.cursor_vm() if self.live and (not at or at.startswith("vm|")) else None
++        # The line All VMs has a page about all of them. Without any cursor, as at the start, it is the first VM.
++        vm = self.cursor_vm() if self.live and (at.startswith("vm|") or not at and self.pointed not in self.nodes) else None
+         return f"screen|{'|'.join(vm)}" if vm else self.first_page()
+ 
+     def on_main(self):
+@@ -472,18 +489,19 @@ class Menu:
+         self.show_tab()
+ 
+     def follows(self):
+-        """Whether the left side has to go along with the cursor now: This VM is on, and what is open is about another computer of the list than the one
++        """Whether the left side has to go along with the cursor now: screens show, and what is open is about another computer of the list than the one
+         that has the cursor. The pages that are about none of them stay, such as the AI, Networking, Computer and a new VM."""
+         here = self.current or "home"
+         about = self.computer_of(here)
+         return self.live and not self.on_main() and (here.startswith("vms|") or about is not None and about != self.chosen())
+ 
+     def lit_area(self):
+-        """Which of the buttons for the screens the open page belongs to. This VM is lit while it is on, which its pages and the information have in common.
++        """Which of the buttons for the screens the open page belongs to. This VM is lit while the
++        information shows in place of the screens, and All VMs otherwise. The other pages of a VM leave that as it is.
+         MeshCentral is lit in place of All VMs while its computers are in the list."""
+         node = self.current or "home"
+         if self.vm_of(node) or node.startswith("vms|") and self.listing == "vms":
+-            return "vm" if self.live else "run"
++            return "run" if self.live else "vm"
+         area = self.tab_of(area_of(node))
+         return "mesh" if area == "run" and self.listing == "mesh" else area
+ 
+@@ -553,7 +571,7 @@ class Menu:
+             self.came, self.pointed = node, None if self.computer_of(node) else before
+         if vm and self.vm(*vm):
+             self.vm_now = vm
+-            self.live = self.live or node.startswith("screen|")     # whoever opens a screen, such as with Launch, has turned This VM on
++            self.live = self.live or node.startswith("screen|")     # whoever opens a screen, such as with Launch, has let This VM go
+         self.last[self.lit_area()] = node
+ 
+     @staticmethod
+@@ -1108,7 +1126,7 @@ class Menu:
+             if by_mouse():
+                 self.say("Double-click it, or press Enter, to open it")
+             return
+-        self.pointed, self.live = node, self.live and self.listing == "mesh"    # All VMs: no computer has the cursor, so there is no screen to show either
++        self.pointed = node                     # All VMs: no computer has the cursor, so its page is about all of them, see main_page()
+         self.rebuild_parts()
+         self.follow_cursor()
+         if node != self.current:
+diff --git a/virtmenu/trail.py b/virtmenu/trail.py
+index 225313f..7bc77ba 100644
+--- a/virtmenu/trail.py
++++ b/virtmenu/trail.py
+@@ -10,7 +10,7 @@ from .ui import Page
+ LONGEST = 100
+ # node: the page. xml: the XML tab of a part was open.
+ # kind, picked: the display that was shown, and whether the person had chosen it.
+-# live: whether This VM was on, see Menu.live. listing: which computers were in the list, see Menu.show_list().
++# live: whether screens showed and no information, see Menu.live. listing: which computers were in the list, see Menu.show_list().
+ Place = namedtuple("Place", "node title xml kind picked live listing")
+ 
+ 
+@@ -51,7 +51,7 @@ class Trail:
+         display's button, the menu entry or the page's title."""
+         kind, *args = node.split("|")
+         if kind == "vms":
+-            return "All VMs" if self.listing == "vms" else "MeshCentral"
++            return "MeshCentral" if self.listing == "mesh" else "All VMs" if self.live else "This VM"     # as the button that is lit there
+         if kind == "ask":
+             return "AI"
+         v = self.vm(*args[:2]) if kind in VM_NODES else None
+@@ -115,7 +115,7 @@ class Trail:
+     def main_title(self):
+         """What the arrow calls the main page when no earlier screen is known: the VM whose screen it is, or the list."""
+         at = self.vm_of(self.main_page())
+-        return self.vm(*at)["name"] if at else "All VMs" if self.listing == "vms" else "MeshCentral"
++        return self.vm(*at)["name"] if at else self.title_of("vms", None)
+ 
+     def go_back(self):
+         """To the screen before this one, as it was. Without one, to the list of all VMs."""
+@@ -141,7 +141,7 @@ class Trail:
+         self.show_tab()
+ 
+     def close_page(self):
+-        """The button Close: from any page and any display straight back to the VM that has the cursor: its screen while This VM is on, and otherwise the information
++        """The button Close: from any page and any display straight back to the VM that has the cursor: its screen, or with This VM pressed the information
+         about it."""
+         if not self.on_main():
+             self.go(self.main_page())

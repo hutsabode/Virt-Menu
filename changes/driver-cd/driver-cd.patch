@@ -1,0 +1,292 @@
+diff --git a/README.md b/README.md
+index bc83846..303ee32 100644
+--- a/README.md
++++ b/README.md
+@@ -410,9 +410,10 @@ It has no paid signature, so Windows may warn about it.
+ - **Put in a CD** is beside them. It opens the choice of files at once. The same window takes a disc out again, and offers the CD drive of your computer if it has one. It works
+   while the VM runs and while it is off. A VM without a free drive gets one more, and a disc that you put in earlier is swapped. A drive that was added that way goes again when you take its disc out. The driver disc and the helper disc stay in.
+ - Both look at the VM's disk first. When it is empty, they say that a system has to be installed, and change nothing. When it is encrypted, *Add Deskflow* says so while the VM still runs.
++- The window of *Add Drivers* also has **Insert Driver CD**, for every VM. BitLocker keeps Virt Menu from writing to a Windows disk, but the drivers can still be installed inside Windows, from the CD.
+ - **By hand:** if one of them fails, the window that says so has a button that inserts the disc. **Insert Deskflow CD** is also always
+-  below the screen, beside **Put in a CD**, and *Insert Driver CD* is under **More**. Both are on the page **Direct Access**, too.
+-  *Insert Deskflow CD* starts the VM if it is off and always leads to its screen, where the next step stands below the picture. In Windows, open the CD drive and run `virtio-win-guest-tools` or `virtmenu-helper`.
++  below the screen, beside **Put in a CD**, and *Insert Driver CD* is under **More** and in the window of *Add Drivers*. Both are on the page **Direct Access**, too.
++  Both start the VM if it is off and always lead to its screen, where the next step stands below the picture. In Windows, open the CD drive and run `virtio-win-guest-tools` or `virtmenu-helper`.
+ - The drivers are taken from the driver disc if `virtmenu-drivers` is installed, otherwise from Fedora, and the program checks who signed them.
+ - Other systems show on the VM's own monitor, or over SPICE, VNC or RDP.
+ 
+diff --git a/tests/test_add_buttons.py b/tests/test_add_buttons.py
+index 65ecc6d..3365547 100644
+--- a/tests/test_add_buttons.py
++++ b/tests/test_add_buttons.py
+@@ -49,6 +49,9 @@ class Window(gpu_pages.GpuPages, driver_pages.DriverPages, virtual_screen.Virtua
+         self.went += [f"others|{uuid}"] if self.new else []
+         return self.new
+ 
++    def bg(self, fn, done=None, _doing=None, failed=None):
++        done(dict(empty=self.blank, starts=set(), locked="", unread=False))         # what look_at_disks() says
++
+     def ask(self, text, *_more, **_other):
+         self.asked.append(text)
+         return self.yes
+@@ -102,15 +105,17 @@ def test_another_resolution_makes_the_connection_again():
+ 
+ 
+ @pytest.mark.parametrize("system, runs, says", [("ubuntu.com/ubuntu/26.04", False, "has its drivers already"), ("microsoft.com/win/11", True, "The drivers are in"),
+-                                                ("microsoft.com/win/7", False, "no drivers for"), ("", True, "The drivers are in")])
++                                                ("microsoft.com/win/7", False, "can't add drivers"), ("", True, "The drivers are in")])
+ def test_add_drivers_says_only_after_the_click_what_is_special(monkeypatch, system, runs, says):
+     monkeypatch.setattr(driver_pages.drivers, "seen", dict)
+     w = Window(system=system)
+     if not system:                              # nobody noted what the VM runs
+         w.hosts[gpu.URI].xml = lambda _u: "<domain/>"
+     monkeypatch.setattr(driver_pages, "guess", lambda xml, seen, real=driver_pages.guess: real(gpu.ET.fromstring(xml), seen))
++    w.driver_disc = lambda _uri, uuid, start=True: w.said.append(f"disc {uuid}")
+     w.add_drivers(gpu.URI, "u")
+-    assert w.ran == ([["drivers-put", "u"]] if runs else []) and says in w.said[0]
++    assert w.ran == ([["drivers-put", "u"]] if runs else []) and says in (w.said if runs else w.asked)[0]
++    assert ("disc u" in w.said) != runs, "the CD is offered where Virt Menu can't add anything"
+     assert w.discs == ([names.DRIVER_DISC] if runs else [])
+ 
+ 
+@@ -146,8 +151,40 @@ def test_an_empty_disk_stops_before_any_question(monkeypatch):
+     w.blank = True
+     w.add_helper(gpu.URI, "u")
+     monkeypatch.setattr(driver_pages, "guess", lambda _xml, _seen: ("windows", "Windows 11"))
+-    w.add_drivers(gpu.URI, "u")
+     assert not w.asked and not w.ran
++    inserted = []
++    w.driver_disc = lambda _uri, uuid, start=True: inserted.append((uuid, start))
++    w.add_drivers(gpu.URI, "u")
++    assert "No system is installed" in w.asked[0] and not w.ran and inserted == [("u", False)], "Windows Setup may need the CD, but nothing starts by itself"
++
++
++@pytest.mark.parametrize("state", ["running", "shut off"])
++@pytest.mark.parametrize("locked, answer, disc", [("BitLocker", True, True), ("BitLocker", "other", False), ("BitLocker", False, None),
++                                                  ("", True, False), ("", "other", True), ("", False, None)])
++def test_add_drivers_offers_the_cd_too(state, locked, answer, disc):
++    """BitLocker keeps Virt Menu from writing to the disk. Then the CD is the coloured button, but no way is ever taken away."""
++    w = Window(state, yes=answer)
++    texts, inserted = [], []
++    w.ask = lambda title, text, yes, danger=False, other="": texts.append((text, {yes, other})) or answer
++    w.driver_disc = lambda _uri, uuid, start=True: inserted.append(uuid)
++    w.ask_drivers(gpu.URI, "u", dict(empty=False, starts=set(), locked=locked, unread=False))
++    assert texts[0][1] == {names.ADD_DRIVERS, names.DRIVER_DISC} and ("BitLocker" in texts[0][0]) == bool(locked)
++    assert inserted == ["u"] * (disc is True) and w.ran == [["drivers-put", "u"]] * (disc is False)
++
++
++def test_the_driver_cd_ends_on_the_screen_of_the_vm(monkeypatch):
++    monkeypatch.setattr(driver_pages.drivers, "disc", lambda: "/drivers.iso")
++    for state, start in (("running", True), ("shut off", True), ("shut off", False)):
++        w = Window(state, WINDOW)
++        w.desks, started, put, said = {}, [], [], []
++        w.hosts = {gpu.URI: types.SimpleNamespace(insert_disc=lambda *a: put.append(a))}
++        w.do = lambda _doing, fn, then: then(fn())
++        w.start_afresh = lambda _uri, uuid: started.append(uuid)
++        w.driver_disc(gpu.URI, "u", start)
++        assert w.went == [f"screen|{gpu.URI}|u"] and put == [("u", "/drivers.iso")] and started == ["u"] * (start and state == "shut off") and not w.said
++        desk = types.SimpleNamespace(kind="gpu", card_on=True, say=lambda text, acts=(), first=False: said.append((text, acts)))
++        w.desk_note(gpu.URI, "u", desk, "gpu", [], True)
++        assert "virtio-win-guest-tools" in said[0][0]
+ 
+ 
+ @pytest.mark.parametrize("state, picked", [("running", None), ("shut off", "gpu"), ("running", "terminal")])
+diff --git a/virtmenu/driver_pages.py b/virtmenu/driver_pages.py
+index e672470..43efe5e 100644
+--- a/virtmenu/driver_pages.py
++++ b/virtmenu/driver_pages.py
+@@ -3,8 +3,8 @@ import re
+ 
+ from gi.repository import Gtk
+ 
+-from . import core, drivers, gpu
+-from .names import ADD_DRIVERS, DRIVER_DISC
++from . import core, drivers, firmware, gpu
++from .names import ADD_DRIVERS, DRIVER_DISC, PUT_CD
+ from .ui import Form, Page, Table, button, label, row
+ 
+ URI = gpu.URI
+@@ -65,24 +65,61 @@ class DriverPages:
+         except core.libvirt.libvirtError as e:
+             self.message("The VM could not be read.", str(e))
+             return
++        # The CD is offered in each of these windows, also where Virt Menu itself can't do anything. What to do with it is the person's choice.
+         if system == "linux":
+-            self.message(f"{v['name']} has its drivers already.", "Linux brings its own virtio drivers and updates them with the system. There is nothing to add.", Gtk.MessageType.INFO)
++            self.offer_disc(uri, uuid, f"{v['name']} has its drivers already.", "Linux brings its own virtio drivers and updates them with the system. There is nothing to add.")
++        elif verdict(system, name) is False:
++            self.offer_disc(uri, uuid, f"Virt Menu can't add drivers to {name}.", "It does that for Windows 10 and 11, because Fedora's current drivers are made for them. "
++                            "You can still put the CD in and look there for a driver that fits.")
++        else:
++            # An encrypted disk decides which way works, so it is known before the question comes. No password is needed for this look, and one
++            # that fails is no reason to stop.
++            self.bg(lambda: self.hosts[uri].look_at_disks(uuid), lambda disks: self.ask_drivers(uri, uuid, disks), "Looking at the VM's disk",
++                    failed=lambda _e: self.ask_drivers(uri, uuid, firmware.together([None])))
++
++    def offer_disc(self, uri, uuid, title, text, start=True):
++        """Say why nothing is added here, with a button for the CD all the same. start: see driver_disc()."""
++        if self.ask(title, text, DRIVER_DISC):
++            self.driver_disc(uri, uuid, start)
++
++    def ask_drivers(self, uri, uuid, disks):
++        """The window of Add Drivers with its two ways: Virt Menu puts the drivers in, or the CD goes into the VM and the person installs them there.
++        disks: what firmware.together() says about the VM's disks."""
++        v = self.vm(uri, uuid)
++        if not v:
+             return
+-        if verdict(system, name) is False:
+-            self.message(f"There are no drivers for {name}.", "Fedora's current drivers are made for Windows 10 and 11.", Gtk.MessageType.INFO)
++        off, locked = v["state"] == "shut off", disks["locked"]
++        if disks["empty"]:
++            # Windows Setup can need a driver from the CD to see the disk. The VM is not started, because the disc with Windows may not be in yet.
++            self.offer_disc(uri, uuid, f"No system is installed in {v['name']} yet.", f"Its disk is empty, so there is nothing that {ADD_DRIVERS} could put something into.\n\n"
++                            f"Install Windows first: press {PUT_CD} below the VM's screen, choose the installation disc and start the VM. If Windows Setup does not "
++                            "see the disk, it finds the driver for it on the driver CD.", start=False)
+             return
+-        self.if_installed(uri, uuid, ADD_DRIVERS, lambda: self.put_newest_drivers(uri, uuid))
++        if locked:
++            text = f"This VM's disk is encrypted{' with BitLocker' if locked == 'BitLocker' else ''}, so Virt Menu can't write to it.\n\n"
++            text += f"{DRIVER_DISC} works all the same: you install the drivers inside Windows, from the CD.\n\n"
++            text += (f"{ADD_DRIVERS} will most likely fail while the VM is off." if off else
++                     f"{ADD_DRIVERS} works only if the guest agent runs in Windows, because that one writes from inside. The network of the VM may stop for a moment then.")
++        else:
++            text = ("This adds Red Hat's virtio drivers for disk, network and memory, in the newest version that Fedora has. If that is not on this computer yet, "
++                    "it is downloaded first, about 850 MB.\n\n")
++            text += ("The VM is off, so they are written to its disk, and Windows installs them when it starts." if off else
++                     "The VM is on, so its guest agent installs them now. Its network may stop for a moment. Save your work in it first.")
++            text += f"\n\n{DRIVER_DISC} is the other way: you install them yourself, inside Windows."
++        text += "\n\nA snapshot of the VM first is a good idea, because it can undo everything."
++        # The button that is most likely to work is the coloured one. Both are always there.
++        ways = (DRIVER_DISC, ADD_DRIVERS) if locked else (ADD_DRIVERS, DRIVER_DISC)
++        said = self.ask(f"Add drivers to {v['name']}?", text, ways[0], other=ways[1])
++        way = said and ways[said == "other"]
++        if way == DRIVER_DISC:
++            self.driver_disc(uri, uuid)
++        elif way:
++            self.if_installed(uri, uuid, ADD_DRIVERS, lambda: self.put_newest_drivers(uri, uuid))   # for a disk that only root can look at
+ 
+     def put_newest_drivers(self, uri, uuid):
+-        """The second half of add_drivers(), once it is known that something is installed in the VM."""
++        """The end of Add Drivers, when the person chose that Virt Menu does it."""
+         v = self.vm(uri, uuid)
+-        if not v:
+-            return
+-        text = ("This adds Red Hat's virtio drivers for disk, network and memory, in the newest version that Fedora has. If that is not on this computer yet, "
+-                "it is downloaded first, about 850 MB.\n\n")
+-        text += ("The VM is on, so its guest agent installs them now. Its network may stop for a moment. Save your work in it first." if v["state"] != "shut off" else
+-                 "The VM is off, so they are written to its disk, and Windows installs them when it starts.")
+-        if self.ask(f"Add drivers to {v['name']}?", text + "\n\nA snapshot of the VM first is a good idea, because it can undo everything.", ADD_DRIVERS):
++        if v:
+             self.root_steps("Adding the drivers", [(["drivers-put", uuid], None)],
+                             lambda _o: self.say(f"The drivers are in {v['name']}. Windows installs them " + ("now" if v["state"] != "shut off" else "when it starts")),
+                             disc=self.by_hand_drivers(uri, uuid))
+@@ -91,17 +128,18 @@ class DriverPages:
+         """What root_steps() offers when the drivers could not be added: the text of its button, and what that does."""
+         return DRIVER_DISC, lambda: self.driver_disc(uri, uuid)
+ 
+-    def driver_disc(self, uri, uuid):
+-        """Put the driver disc into the VM and say what to do there. This is the way that needs neither the guest agent nor a disk that can be read
+-        from outside. The VM is left as it is: the disc is no reason to start or stop it."""
+-        disc, name = drivers.disc(), self.vm(uri, uuid)["name"]
++    def driver_disc(self, uri, uuid, start=True):
++        """Put the driver CD into the VM and show the VM's screen, as helper_disc() does. This is the way that needs neither the guest agent nor a disk
++        that can be read from outside. The next step is said below the screen, see desk_note(). start: start the VM if it is off."""
++        disc = drivers.disc()
+         if not disc:
+-            self.message("The driver disc is not on this computer.", f"It comes with the package {drivers.PACKAGE}. Install that, then try again.")
++            self.message("The driver CD is not on this computer.", f"It comes with the package {drivers.PACKAGE}. Install that, then try again.")
+             return
+-        self.do("Inserting the driver disc", lambda: self.hosts[uri].insert_disc(uuid, disc), lambda _r: self.message(
+-            "The disc is in. The drivers are not installed yet.", f"Do the next step inside {name}" + (", once you have started it" if self.vm(uri, uuid)["state"] == "shut off" else "") +
+-            ".\n\nWindows: open the CD drive in Explorer and run virtio-win-guest-tools. It installs the drivers and the guest agent.\n\n"
+-            "Linux has these drivers already.", Gtk.MessageType.INFO))
++
++        def inserted(_r):
++            self.drivers_by_hand = self.drivers_by_hand | {uuid}
++            self.show_for_disc(uri, uuid, start)
++        self.do("Inserting the driver CD", lambda: self.hosts[uri].insert_disc(uuid, disc), inserted)
+ 
+     def page_drivers(self):
+         """All VMs of this computer, and the releases that are here. Fedora is asked in the background, once in each run, so that the page opens at
+@@ -198,7 +236,10 @@ class DriverPages:
+                 text += ("\n\nThis is an older version. The newer drivers are taken out of Windows. The disk drivers stay as they are, "
+                          "because Windows may start from them.")
+             text += "\n\nA snapshot of the VM first is a good idea, because it can undo everything."
+-            if self.ask(f"Put drivers {r} into {v['name']}?", text, ADD_DRIVERS):
++            said = self.ask(f"Put drivers {r} into {v['name']}?", text, ADD_DRIVERS, other=DRIVER_DISC)     # the same two ways as in ask_drivers()
++            if said == "other":
++                self.driver_disc(uri, uuid)
++            elif said:
+                 self.root_steps("Adding the drivers", [(["drivers-put", uuid, r], None)], lambda _o: self.go(node), disc=self.by_hand_drivers(uri, uuid))
+         p.add_row(row(button(ADD_DRIVERS, put, *(["suggested-action"] if fits else [])),
+                       button(DRIVER_DISC, lambda: self.driver_disc(uri, uuid)),
+diff --git a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+index 397c011..c56f042 100644
+--- a/virtmenu/gpu_pages.py
++++ b/virtmenu/gpu_pages.py
+@@ -607,14 +607,18 @@ class GpuPages:
+ 
+         def inserted(_r):
+             self.installs_by_hand = self.installs_by_hand | {uuid}
+-            desk = self.desks.get(f"{uri}|{uuid}")
+-            if desk and desk.picked == "terminal":
+-                desk.picked = None              # that is no screen, and it hides the text below. The choice is still in the settings for the next start
+-            self.go(f"screen|{uri}|{uuid}")     # also before a start, so that a question or an error of the start comes on the right page
+-            if self.vm(uri, uuid)["state"] == "shut off":
+-                self.start_afresh(uri, uuid)
++            self.show_for_disc(uri, uuid)
+         self.do("Inserting the Deskflow CD", lambda: self.hosts[uri].insert_disc(uuid, gpu.HELPER_DISC), inserted)
+ 
++    def show_for_disc(self, uri, uuid, start=True):
++        """The driver CD or the Deskflow CD is in: show the VM's screen, where the next step is done. start: start the VM if it is off."""
++        desk = self.desks.get(f"{uri}|{uuid}")
++        if desk and desk.picked == "terminal":
++            desk.picked = None                  # that is no screen, and it hides the text below. The choice is still in the settings for the next start
++        self.go(f"screen|{uri}|{uuid}")         # also before a start, so that a question or an error of the start comes on the right page
++        if start and self.vm(uri, uuid)["state"] == "shut off":
++            self.start_afresh(uri, uuid)
++
+     def finish_picture(self, uri, uuid, helper_missing):
+         """The VM must be off once, so that it gets the shared memory. Then it starts."""
+         def is_off():
+diff --git a/virtmenu/names.py b/virtmenu/names.py
+index d1ef0ff..13a5e1a 100644
+--- a/virtmenu/names.py
++++ b/virtmenu/names.py
+@@ -6,6 +6,6 @@ else by now. No GTK is loaded here, because guest.py runs as root without a wind
+ ADD_DRIVERS = "Add Drivers"             # Red Hat's virtio drivers, for Windows
+ ADD_HELPER = "Add Deskflow"             # Virt Menu's own helper, which does the work of Deskflow. The program Deskflow itself is not installed
+ PUT_CD = "Put in a CD"                  # any disc image, or the CD in this computer's own drive
+-DRIVER_DISC = "Insert Driver CD"        # the way by hand, for when Add Drivers fails. It is under More
++DRIVER_DISC = "Insert Driver CD"        # the way by hand, for when Add Drivers fails. It is in the window of Add Drivers and under More
+ HELPER_DISC = "Insert Deskflow CD"      # the same for Add Deskflow, with Virt Menu's own helper on it. It is below the screen itself, because it is needed
+                                         # more often: Add Deskflow can't write to an encrypted disk, and nobody found this one under More
+diff --git a/virtmenu/virtual_screen.py b/virtmenu/virtual_screen.py
+index b69588a..2fc0e0e 100644
+--- a/virtmenu/virtual_screen.py
++++ b/virtmenu/virtual_screen.py
+@@ -627,6 +627,7 @@ class VirtualScreenPages:
+     helpers_now = {}                # by VM: the version that its running helper gave itself, see watch_card(). Replaced, never changed
+ 
+     installs_by_hand = frozenset()  # VMs whose helper is being installed from the disc, so their screens say how. Replaced, never changed
++    drivers_by_hand = frozenset()   # the same for the drivers. Nothing tells when those are in, so this text stays until the person hides it
+ 
+     def helper_in(self, uuid):
+         """(version of the helper in this VM, whether it said so itself). Its own word comes first, because Virt Menu's note only holds what Virt
+@@ -671,6 +672,16 @@ class VirtualScreenPages:
+                      ("\nIf you only see the boot screen here, use the monitor on the VM's graphics card." if cards and not desk.card_on else ""),
+                      [("Hide this text", hide)], first=True)
+             return
++        if uuid in self.drivers_by_hand:        # after the helper, whose text goes by itself. With both CDs in, this one follows
++            def hide_drivers():
++                """The person knows what to do, or has done it."""
++                self.drivers_by_hand = self.drivers_by_hand - {uuid}
++                self.desk_note(uri, uuid, desk, desk.kind, cards, ready)
++            desk.say("The driver CD is in the VM. Now install the drivers there:\nWindows: open the CD drive VIRTMENU, run virtio-win-guest-tools and answer Yes.\n"
++                     "Ubuntu: nothing to do, it has these drivers already." +
++                     ("\nIf you only see the boot screen here, use the monitor on the VM's graphics card." if cards and not desk.card_on else ""),
++                     [("Hide this text", hide_drivers)], first=True)
++            return
+         try:
+             now, then, name = self.virtual_state(uri, uuid)
+         except core.libvirt.libvirtError:

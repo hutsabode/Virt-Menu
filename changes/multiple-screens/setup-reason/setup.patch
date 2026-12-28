@@ -1,0 +1,332 @@
+diff --git a/README.md b/README.md
+index d655f3e..0825576 100644
+--- a/README.md
++++ b/README.md
+@@ -269,7 +269,8 @@ to draw the window with.
+ A small helper has to run inside the VM, because the finished picture is in the card's own
+ memory, which the computer around the VM cannot read fast enough. Virt Menu puts the helper
+ in by itself, for Windows 11 and Ubuntu 26.04, and can remove it. It never writes to the
+-disk of a VM that is on, asleep, or encrypted. For those, insert the helper disc instead.
++disk of a VM that is on, asleep, or encrypted. For those it offers the helper disc instead. Windows 11 often encrypts
++its disk by itself.
+ 
+ **All Shot uses the same helper.** Install it from either program, once per VM. The other one
+ finds it there. It also replaces the separate helper that All Shot had before 1.2.0. Removing
+diff --git a/tests/test_disk_reason.py b/tests/test_disk_reason.py
+new file mode 100644
+index 0000000..a6bff7b
+--- /dev/null
++++ b/tests/test_disk_reason.py
+@@ -0,0 +1,39 @@
++"""Why a VM's disk shows no system. The person has to do something different for each reason, so it must not be a guess."""
++from types import SimpleNamespace
++
++import pytest
++
++from virtmenu import guest
++
++
++class Fake:
++    """As much of libguestfs as why_nothing() uses. parts: {partition: (its first bytes, its kind, what mounting it says)}"""
++    def __init__(self, parts):
++        self.parts = parts
++        self.list_partitions = lambda: list(parts)
++        self.list_devices = lambda: ["/dev/sda"]
++        self.umount_all = lambda: None
++
++    def pread_device(self, part, _size, _at):
++        return self.parts.get(part, (bytes(512), "", ""))[0]
++
++    def vfs_type(self, part):
++        return self.parts.get(part, (b"", "", ""))[1]
++
++    def mount_ro(self, part, _at):
++        if self.parts[part][2]:
++            raise RuntimeError(self.parts[part][2])
++
++
++EFI = {"/dev/sda1": (bytes(512), "vfat", "")}
++
++
++@pytest.mark.parametrize("parts, words", [
++    ({**EFI, "/dev/sda3": (b"\xeb\x58\x90-FVE-FS-" + bytes(501), "", "")}, "encrypted this VM's disk with BitLocker"),
++    ({**EFI, "/dev/sda3": (bytes(512), "crypto_LUKS", "")}, "is encrypted"),
++    ({**EFI, "/dev/sda3": (bytes(512), "ntfs", "NTFS is damaged")}, "can't be read: NTFS is damaged"),
++    ({**EFI, "/dev/sda3": (bytes(512), "ntfs", "")}, "no Windows or Linux was found"),
++    ({}, "is empty")])
++def test_the_reason_is_what_is_on_the_disk(monkeypatch, parts, words):
++    monkeypatch.setattr(guest, "log", lambda _text: None)
++    assert words in guest.Disk.why_nothing(SimpleNamespace(g=Fake(parts)))
+diff --git a/tests/test_virtual_screen.py b/tests/test_virtual_screen.py
+index 1d8e997..37ffb58 100644
+--- a/tests/test_virtual_screen.py
++++ b/tests/test_virtual_screen.py
+@@ -192,6 +192,7 @@ def test_an_old_helper_is_named_above_a_picture_that_works(monkeypatch, version,
+     """The mouse can be off with an old helper although the picture comes, so the line has to show then, too, for every VM."""
+     class Page(vs.VirtualScreenPages):          # only what desk_note() asks for
+         cfg = {"keep_screen": ["u"]}
++        panes = {}
+         hosts = {"h": SimpleNamespace(dom=lambda _uuid: None)}
+         virtual_state = staticmethod(lambda _uri, _uuid: (vs.ON, vs.ON, "x"))
+         vm = staticmethod(lambda _uri, _uuid: {"state": "running"})
+@@ -213,6 +214,7 @@ def test_an_old_helper_is_named_above_a_picture_that_works(monkeypatch, version,
+ def test_what_is_said_when_the_boot_screen_is_in_the_way(monkeypatch, system, card_on, silent, aside, words, acts):
+     class Page(vs.VirtualScreenPages):          # only what desk_note() asks for
+         cfg = {"keep_screen": ["u"]}
++        panes = {}
+         hosts = {"h": SimpleNamespace(dom=lambda _uuid: None)}
+         virtual_state = staticmethod(lambda _uri, _uuid: (vs.ON, vs.ON, "x"))
+         vm = staticmethod(lambda _uri, _uuid: {"state": "running"})
+@@ -224,3 +226,23 @@ def test_what_is_said_when_the_boot_screen_is_in_the_way(monkeypatch, system, ca
+     monkeypatch.setattr(vs.guest, "likely_system", lambda _dom: system)
+     Page().desk_note("h", "u", desk, "gpu", [SimpleNamespace(name="Radeon")], True)
+     assert len(said) == 1 and words in said[0][0] and said[0][1] == acts
++
++
++@pytest.mark.parametrize("kind", ["gpu", "spice", "vnc"])
++@pytest.mark.parametrize("system", ["linux", "windows"])
++def test_a_vm_without_the_helper_is_said_to_show_only_its_boot_screen(monkeypatch, system, kind):
++    """A setup that failed leaves a VM whose main screen can't come. People waited for it in front of the boot screen."""
++    class Page(vs.VirtualScreenPages):          # only what desk_note() asks for
++        cfg, panes = {}, {}
++        hosts = {"h": SimpleNamespace(dom=lambda _uuid: None)}
++        virtual_state = staticmethod(lambda _uri, _uuid: (vs.ON, vs.ON, "x"))
++        vm = staticmethod(lambda _uri, _uuid: {"state": "running"})
++        gpu_plans = staticmethod(lambda: {"u": {"window": {}}})
++        sends_main = staticmethod(lambda _uri, _uuid: True)
++    said = []
++    nothing = SimpleNamespace(set_label=lambda _t: None, set_tooltip_text=lambda _t: None)
++    desk = SimpleNamespace(helper=nothing, missing=False, card_on=False, draws_virtual=False, picked=kind, no_helper=True, silent=False, main_aside=False,
++                           inside_vm="", why="", say=lambda text, acts=(): said.append((text, [name for name, _fn in acts])))
++    monkeypatch.setattr(vs.guest, "likely_system", lambda _dom: system)
++    Page().desk_note("h", "u", desk, kind, [SimpleNamespace(name="Radeon")], True)
++    assert "only the VM's boot screen" in said[0][0] and said[0][1] == ["Set it up…", "Insert the helper disc"]
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index 47fbcac..6099e96 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -2121,7 +2121,12 @@ def main(argv):
+             elif "now" in args[1:] and dom.isActive() and not guest.Agent(dom).system():
+                 print("LATER")                  # it has to be off first
+             else:
+-                system, _name = guest.change(dom, put, version)
++                try:
++                    system, _name = guest.change(dom, put, version)
++                except guest.NeedsDisc:
++                    if put:
++                        print("DISC", flush=True)       # for the window, see root_steps(): it offers the helper disc
++                    raise
+                 remember_helper(args[0], put, version if system == "windows" else "", system)
+                 if version and system == "windows":
+                     faster_link(conn, dom)
+diff --git a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+index f34d609..4533808 100644
+--- a/virtmenu/gpu_pages.py
++++ b/virtmenu/gpu_pages.py
+@@ -380,7 +380,7 @@ class GpuPages:
+                 done_already = plan.get("mode", "keep") != "keep" and enough and not why
+                 steps = [] if done_already else [(["picture", uuid, f["size"], *direct], None)]
+                 self.root_steps("Setting up Direct Access", steps + [(["helper-put", uuid, "now", *extra], None)],
+-                                lambda out: self.finish_picture(uri, uuid, "LATER" in out.split(), extra))
++                                lambda out: self.finish_picture(uri, uuid, "LATER" in out.split(), extra), disc=lambda: self.helper_disc(uri, uuid))
+         p.add_row(row(button("Set up again" if done else "Shut down, set up and start" if on else "Set up and start", setup,
+                              *([] if done else ["suggested-action"]))))
+         if plan.get("window"):
+@@ -389,11 +389,7 @@ class GpuPages:
+                             "The card's normal driver must be installed in the VM.\n"
+                             "Set up again puts the helper in by itself, also when only an older one is there."))
+             by_hand = p.add_row(Gtk.Expander(label="Set up again fails: install the helper by hand", margin_top=6))
+-            by_hand.add(row(button("Insert the helper disc", lambda: self.do(
+-                "Inserting the helper disc", lambda: self.hosts[uri].insert_disc(uuid, gpu.HELPER_DISC), lambda _r: self.message(
+-                    "The disc is in. The helper is not installed yet.", "Do this inside the VM now.\n\nWindows: open the CD drive VIRTMENU in "
+-                    "Explorer, run virtmenu-helper and answer Yes. It says Done when it has worked.\n\nUbuntu: open a terminal on the disc and run: "
+-                    "sudo sh install.sh", Gtk.MessageType.INFO)))))
++            by_hand.add(row(button("Insert the helper disc", lambda: self.helper_disc(uri, uuid))))
+             p.heading("Using it")
+             p.add_row(label("Click the picture to type into the VM. Press Scroll Lock to lock the mouse into the VM for games, and "
+                             "again to release it. Sound from the VM's virtual sound card plays here."))
+@@ -407,11 +403,31 @@ class GpuPages:
+             p.add_row(bar)
+         return p
+ 
++    def helper_disc(self, uri, uuid):
++        """Put the helper's disc into the VM, start the VM if it is off, and say what to do there.
++
++        The person has to work in the VM once. Virt Menu may show only its boot screen then, because the desktop is on the card's monitor and the helper
++        that would bring it here is what is missing. So the text sends people to that monitor."""
++        name = self.vm(uri, uuid)["name"]
++
++        def inserted(_r):
++            running = self.vm(uri, uuid)["state"] != "shut off"
++            self.message("The disc is in. The helper is not installed yet.", ("" if running else f"{name} starts now. ") +
++                         "Do the next step inside the VM. If you only see its boot screen here, use the monitor on its graphics card.\n\n"
++                         "Windows: open the CD drive VIRTMENU in Explorer, run virtmenu-helper and answer Yes. It says Done when it has worked.\n\n"
++                         "Ubuntu: open a terminal on the disc and run: sudo sh install.sh\n\nThe main screen then appears here by itself.", Gtk.MessageType.INFO)
++            if running:
++                self.go(f"screen|{uri}|{uuid}")
++            else:
++                self.start_afresh(uri, uuid)
++        self.do("Inserting the helper disc", lambda: self.hosts[uri].insert_disc(uuid, gpu.HELPER_DISC), inserted)
++
+     def finish_picture(self, uri, uuid, helper_missing, extra):
+         """The VM must be off once, so that it gets the shared memory. Then it starts."""
+         def is_off():
+             if helper_missing:
+-                self.root_steps("Putting the helper into the VM", [(["helper-put", uuid, *extra], None)], lambda _out: self.start_afresh(uri, uuid))
++                self.root_steps("Putting the helper into the VM", [(["helper-put", uuid, *extra], None)], lambda _out: self.start_afresh(uri, uuid),
++                                disc=lambda: self.helper_disc(uri, uuid))
+             else:
+                 self.start_afresh(uri, uuid)
+         self.when_off(uri, uuid, is_off, "Shut it down from inside, then open Direct Access and click Set up again.")
+@@ -428,8 +444,9 @@ class GpuPages:
+         if self.ask("Restart this computer now?", text, "Restart now"):
+             self.bg(lambda: core.tool(["systemctl", "reboot"]), None, "Restarting")
+ 
+-    def root_steps(self, title, steps, done):
+-        """Run virtmenu-gpu commands as root and show their progress."""
++    def root_steps(self, title, steps, done, disc=None):
++        """Run virtmenu-gpu commands as root and show their progress. disc: what to do when only the helper disc can help, which the command says
++        with the word DISC. The person gets a button for it right there, and does not have to look for it on another page."""
+         dlg = Gtk.Dialog(title=title, transient_for=self, modal=True, deletable=False)
+         dlg.set_default_size(620, 320)
+         close = dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+@@ -443,7 +460,7 @@ class GpuPages:
+         def show(line):
+             out.append(line)
+             debug.log.info("root: %s", line.rstrip())
+-            if line.strip() not in ("REBOOT", "READY"):
++            if line.strip() not in ("REBOOT", "READY", "DISC"):
+                 buf.insert(buf.get_end_iter(), line)
+             return False
+ 
+@@ -456,7 +473,15 @@ class GpuPages:
+             elif code in (126, 127) and not out:
+                 show("Cancelled: the password was not entered. Nothing was changed.\n")
+             else:
+-                show("\nNothing more was changed.\n")
++                show("\nThis did not work. Nothing more was changed.\n")
++                if disc and "DISC" in "".join(out).split():
++                    def use_disc():
++                        dlg.destroy()
++                        disc()
++                    now = button("Insert the helper disc", use_disc, "suggested-action")
++                    dlg.get_action_area().pack_end(now, False, False, 0)
++                    now.show_all()
++                    now.grab_focus()
+ 
+         def work():
+             code = 0
+diff --git a/virtmenu/guest.py b/virtmenu/guest.py
+index 947bf2e..81be9b6 100644
+--- a/virtmenu/guest.py
++++ b/virtmenu/guest.py
+@@ -14,6 +14,10 @@ import xml.etree.ElementTree as ET
+ 
+ from .gpu import P, GpuError, log
+ 
++
++class NeedsDisc(GpuError):
++    """The helper can't be written to this VM's disk from here, but its disc works. The window offers that one then."""
++
+ HELPERS = "/usr/lib/virtmenu/helper"
+ LINUX_EXE = "/usr/local/sbin/virtmenu-helper"
+ UNIT = "/etc/systemd/system/virtmenu-helper.service"
+@@ -272,9 +276,7 @@ class Disk:
+             raise GpuError(f"The VM's disk could not be opened: {e}") from e
+         roots = g.inspect_os()
+         if len(roots) != 1:
+-            what = "More than one system was found on this VM's disks. " if roots else \
+-                "No system was found on this VM's disks. They may be encrypted, for example with BitLocker. "
+-            raise GpuError(what + BY_HAND)
++            raise NeedsDisc(("More than one system was found on this VM's disks. " if roots else self.why_nothing() + " ") + BY_HAND)
+         self.root = roots[0]
+         kind = g.inspect_get_type(self.root)
+         if kind not in ("linux", "windows"):
+@@ -292,6 +294,37 @@ class Disk:
+                 if at == "/":
+                     raise GpuError(f"The VM's disk could not be opened: {e}") from e
+ 
++    def why_nothing(self):
++        """Why no system was found on the disks, by looking at each part of them, instead of guessing. What is there also goes to the log."""
++        g, seen, trouble = self.g, [], ""
++        for part in g.list_partitions() or g.list_devices():
++            try:
++                start = g.pread_device(part, 512, 0)
++                # BitLocker puts its name where NTFS has its own. libguestfs calls such a partition unknown, or leaves it out.
++                kind = "BitLocker" if start[3:11] == b"-FVE-FS-" else g.vfs_type(part) or "nothing known"
++            except RuntimeError as e:
++                kind = f"unreadable: {e}"
++            seen.append((part, kind))
++            if kind == "ntfs" and not trouble:
++                try:                            # Windows may be there, but on a damaged file system
++                    g.mount_ro(part, "/")
++                except RuntimeError as e:
++                    trouble = str(e).strip()
++                finally:
++                    g.umount_all()
++        log("On the VM's disks: " + ", ".join(f"{part} {kind}" for part, kind in seen) + ".")
++        kinds = {kind for _part, kind in seen}
++        if "BitLocker" in kinds:
++            return ("Windows has encrypted this VM's disk with BitLocker. Windows 11 often does that by itself. So the disk can't be read or changed from outside, "
++                    "and the helper has to be installed from inside Windows.")
++        if "crypto_LUKS" in kinds:
++            return "This VM's disk is encrypted, so the helper has to be installed from inside its system."
++        if trouble:
++            return f"The Windows disk of this VM can't be read: {trouble}"
++        if kinds <= {"nothing known"}:
++            return "This VM's disk is empty, or has nothing on it that can be recognized. Is a system installed there?"
++        return "This VM's disk can be read, but no Windows or Linux was found on it."
++
+     def asleep(self):
+         """Does the disk hold a sleeping Windows? Writing to it then would damage it."""
+         g = self.g
+diff --git a/virtmenu/share_pages.py b/virtmenu/share_pages.py
+index 1f34692..8228cd1 100644
+--- a/virtmenu/share_pages.py
++++ b/virtmenu/share_pages.py
+@@ -92,7 +92,7 @@ class SharePages:
+                 return
+             if self.ask_share(name, address):
+                 self.root_steps("Setting up the mouse and keyboard", [(["share", uuid], None), (["helper-put", uuid, "now"], None)],
+-                                lambda out: self.finish_share(uri, uuid, save, out.split()))
++                                lambda out: self.finish_share(uri, uuid, save, out.split()), disc=lambda: self.helper_disc(uri, uuid))
+ 
+         if done:
+             p.add_row(row(button("Set up again", set_up), button("Turn off", lambda: self.share_off(uri, uuid))))
+@@ -130,7 +130,8 @@ class SharePages:
+ 
+         def is_off():
+             if helper_missing:
+-                self.root_steps("Putting the helper into the VM", [(["helper-put", uuid], None)], lambda _out: self.start_afresh(uri, uuid))
++                self.root_steps("Putting the helper into the VM", [(["helper-put", uuid], None)], lambda _out: self.start_afresh(uri, uuid),
++                                disc=lambda: self.helper_disc(uri, uuid))
+             else:
+                 self.start_afresh(uri, uuid)
+         self.when_off(uri, uuid, is_off, "Shut it down from inside, then open Mouse and keyboard and click Set up again.")
+diff --git a/virtmenu/virtual_screen.py b/virtmenu/virtual_screen.py
+index 8fa46fe..6dcc5d1 100644
+--- a/virtmenu/virtual_screen.py
++++ b/virtmenu/virtual_screen.py
+@@ -623,14 +623,20 @@ class VirtualScreenPages:
+             return
+         # The same button for every VM. It says "again" where Virt Menu has put the helper in already.
+         desk.helper.set_label("Set up helper again…" if (self.gpu_plans().get(uuid) or {}).get("helper") else "Install helper…")
++        plan = self.gpu_plans().get(uuid) or {}
++        view = self.panes.get(f"vncview|{at}") if kind == "vnc" else None
++        over_vnc = bool(view and getattr(view.pane, "main", False))         # the main screen comes over VNC now, so there is a helper
+         off = ("Turn off the virtual screen…", lambda: self.go(f"virtual|{at}"))
+         if desk.missing or not self.vm(uri, uuid)["state"] in ("running", "paused") or not cards and not ready:
+             desk.say("")
+         elif now != then:
+             desk.say(f"The virtual screen is {'on' if then == ON else 'off'} from the next start.", [("Shut down and start again", lambda: self.start_afresh(uri, uuid))])
++        elif ready and desk.no_helper and not desk.card_on and not plan.get("helper") and not over_vnc:
++            # Virt Menu has never got the helper into this VM, or a setup failed. Without this line, people would wait for a picture that can't come.
++            desk.say(f"This is only the VM's boot screen. Its main screen can't come here, because Virt Menu's helper is not in the VM. {desk.inside_vm}".strip(),
++                     [("Set it up…", lambda: self.go(f"picture|{at}")), ("Insert the helper disc", lambda: self.helper_disc(uri, uuid))])
+         elif kind == "vnc" and self.sends_main(uri, uuid):
+-            view = self.panes.get(f"vncview|{at}")
+-            if view and getattr(view.pane, "main", False):
++            if over_vnc:
+                 desk.say("")
+             elif desk.vnc_helper:
+                 desk.say("VNC can show the VM's main screen. It needs Virt Menu's current helper in the VM for that.", [("Set it up…", lambda: self.vnc_inside(uri, uuid))])

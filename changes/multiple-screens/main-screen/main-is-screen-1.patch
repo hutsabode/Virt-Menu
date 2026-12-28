@@ -1,0 +1,126 @@
+diff --git a/README.md b/README.md
+index 627cf18..788cc11 100644
+--- a/README.md
++++ b/README.md
+@@ -278,7 +278,7 @@ It has no paid signature, so Windows may warn about it.
+ - **A VM with several screens:** the window shows all of them in one picture, up to eight, placed as they stand on the VM's desktop.
+   The arrow next to **Full screen** lets you pick one screen, and while it is full screen you can change to another one or to all of them.
+   F11 shows all. The VM's virtual screen, which SPICE and VNC show, is one of them when the desktop in the VM uses it.
+-  The same arrow makes another screen the main one, where the desktop has its panel and opens new windows. That changes the display settings
++  The VM's main screen is always Screen 1. The same arrow makes another one the main one, where the desktop has its panel and opens new windows. That changes the display settings
+   in the VM, which keeps them. GNOME asks there whether to keep the change.
+   The helper in the VM has to be 2.5.0 or newer: press **Set up again** under **Direct GPU Access** once.
+   The arrangement comes from the display settings in the VM, and follows when you change it there. In a Linux VM whose desktop is neither
+diff --git a/tests/test_monitors.py b/tests/test_monitors.py
+index 3bea9d9..64dcb98 100644
+--- a/tests/test_monitors.py
++++ b/tests/test_monitors.py
+@@ -9,7 +9,7 @@ import time
+ import pytest
+ 
+ from virtmenu import link
+-from virtmenu.arrange import arrange, nearest
++from virtmenu.arrange import arrange, nearest, numbered
+ from virtmenu.picture_memory import FRAMES, GUEST, MAGIC, SPLIT, Memory
+ 
+ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+@@ -169,3 +169,8 @@ def test_which_monitor_is_the_main_one(tmp_path):
+     assert m.main() == 2 and m.can_main() and m.can_all()
+     struct.pack_into("<I", m.map, GUEST + 60, 9)     # a VM can write anything
+     assert m.main() == 0
++
++
++def test_the_main_monitor_is_screen_1():
++    assert numbered(3, 3) == [2, 0, 1] and numbered(3, 1) == [0, 1, 2]
++    assert numbered(2, 0) == [0, 1] and numbered(1, 5) == [0]       # not known, or gone
+diff --git a/virtmenu/arrange.py b/virtmenu/arrange.py
+index d3894ea..4bd0d91 100644
+--- a/virtmenu/arrange.py
++++ b/virtmenu/arrange.py
+@@ -30,6 +30,12 @@ def arrange(monitors):
+     return out, (max(x + w for x, _y, w, _h in out), max(y + h for _x, y, _w, h in out))
+ 
+ 
++def numbered(count, main):
++    """The monitors, from 0, in the order in which people see them: the desktop's main one is Screen 1. main: from 1, 0: not known."""
++    first = [main - 1] if 0 < main <= count else []
++    return first + [i for i in range(count) if i not in first]
++
++
+ def nearest(places, x, y):
+     """The number of the place that holds this point, or that is closest to it."""
+     def away(r):
+diff --git a/virtmenu/picture.py b/virtmenu/picture.py
+index c704050..dfa907d 100644
+--- a/virtmenu/picture.py
++++ b/virtmenu/picture.py
+@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
+ import cairo
+ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+ 
+-from .arrange import arrange
++from .arrange import arrange, numbered
+ from .bootlog_pages import F_NAMES
+ from .debug import log
+ from .displays import FIT, Beside
+@@ -186,6 +186,10 @@ class PicturePane(Beside):
+             if self.on_monitors:
+                 self.on_monitors()
+ 
++    def order(self):
++        """The monitors, from 0, as they are numbered for the person."""
++        return numbered(max(self.monitors[0], 1), self.chief)
++
+     def make_main(self, number):
+         """Move the panels of the VM's desktop to this monitor, from 0. The desktop keeps that."""
+         log.info("Direct GPU Access: monitor %d becomes the main one", number + 1)
+@@ -289,7 +293,7 @@ class PicturePane(Beside):
+                 for h in self.heads[1:]:
+                     state = h.memory.state()
+                     if state and now - h.arrived > 3 and state[6] in SCREEN_FAULTS:
+-                        text = SCREEN_FAULTS[state[6]].format(n=h.index + 1, w=state[1], h=state[2])
++                        text = SCREEN_FAULTS[state[6]].format(n=([*self.order(), h.index]).index(h.index) + 1, w=state[1], h=state[2])
+                         break
+         if text != self.missing_text.get_text() or bool(text) != self.missing.get_visible():
+             if text:
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index e76f40b..5581ab8 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -71,7 +71,7 @@ class ScreenView(Gtk.Box):
+ 
+     def screens(self):
+         """[(number or None, name)] to choose from for full screen. The same for every VM, also for one that has a single screen now."""
+-        return [(None, "All screens"), *((i, f"Screen {i + 1}" + (", main" if self.pane.chief == i + 1 else "")) for i in range(max(self.pane.monitors[0], 1)))]
++        return [(None, "All screens"), *((i, f"Screen {n}" + (", main" if self.pane.chief == i + 1 else "")) for n, i in enumerate(self.pane.order(), 1))]
+ 
+     def _monitors_seen(self):
+         menu = Gtk.Menu()
+@@ -81,20 +81,21 @@ class ScreenView(Gtk.Box):
+             menu.append(item)
+         if self.pane.monitors[0] > 1:
+             menu.append(Gtk.SeparatorMenuItem())
+-            for i in range(self.pane.monitors[0]):
+-                item = Gtk.MenuItem(label=f"Make Screen {i + 1} the main one", sensitive=self.pane.chief != i + 1)
+-                item.connect("activate", lambda _w, i=i: self.make_main(i))
+-                menu.append(item)
++            for n, i in enumerate(self.pane.order(), 1):
++                if i + 1 != self.pane.chief:
++                    item = Gtk.MenuItem(label=f"Make Screen {n} the main one")
++                    item.connect("activate", lambda _w, n=n, i=i: self.make_main(n, i))
++                    menu.append(item)
+         menu.show_all()
+         self.which.set_popup(menu)
+         if self.app.full and self.app.full.view is self:
+             self.app.full.offer()
+ 
+-    def make_main(self, i):
++    def make_main(self, n, i):
+         if not self.pane.memory.can_main():
+             self.app.message("This needs the newer helper in the VM.", "Press Set up again under Direct GPU Access once. Until then you can choose the "
+                              "main screen in the VM's own display settings.", Gtk.MessageType.INFO)
+-        elif self.app.ask(f"Make Screen {i + 1} the VM's main screen?", "The VM's desktop then has its panel and opens new windows there. This changes the "
++        elif self.app.ask(f"Make Screen {n} the VM's main screen?", "It becomes Screen 1. The VM's desktop then has its panel and opens new windows there. This changes the "
+                           "display settings in the VM, which keeps them. Its desktop may ask you there whether to keep the change.", "Make it the main one"):
+             self.pane.make_main(i)
+ 

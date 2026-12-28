@@ -1,0 +1,413 @@
+diff --git a/README.md b/README.md
+index 0be5802..f1dcf1a 100644
+--- a/README.md
++++ b/README.md
+@@ -76,6 +76,10 @@ If the VM's system shows the same picture on several monitors, the arrow beside
+   Each of this computer's monitors that shows a screen then has a bar at its upper edge. It shows for a few seconds at first, and drops down when the mouse goes to the middle of that edge. *Take it off this
+   monitor* there brings back the desktop on that one monitor, while the others go on. *End all*, or F11, ends everything. The arrangement stays as it is.
+   When you come from a VM's screen, *Arrange* begins with that VM: it goes on this computer's main monitor by itself, unless it is on a monitor already, which is chosen then. If something else was there, *Put … back* undoes it.
++- **Kill All** and **Clear Screens** are below them. *Kill All* asks once, and then asks every running VM to shut down. What still runs after 5 minutes is forced off, which loses unsaved work in it. The
++  button shows the time that is left, on every page. Click it again to stop the countdown or to force them off at once. A VM that somebody started again meanwhile is left alone, and so are paused ones.
++  Virt Menu has to stay open for it, and says so when you close it. *Clear Screens* takes everything off the monitors that Virt Menu put there, also at VMs' cards, and empties the arrangement. The VMs go on
++  running. *Saved arrangements* under *Arrange* has the old one as *Before Clear Screens*.
+ - **All VMs** says how much memory the running VMs hold. They give it back when they are shut down.
+ - When a VM needs more memory than is free, Virt Menu asks before it starts. It can start with less, for this time only. The VM's setting stays as it is.
+ - The title bar shows the version. After an update, a window that was open offers to restart as the new version.
+diff --git a/tests/test_all_off.py b/tests/test_all_off.py
+new file mode 100644
+index 0000000..c170b16
+--- /dev/null
++++ b/tests/test_all_off.py
+@@ -0,0 +1,65 @@
++"""Kill All: which VMs are forced off, and which are not. See virtmenu/all_off.py."""
++from types import SimpleNamespace as NS
++
++import pytest
++
++pytest.importorskip("gi")
++libvirt = pytest.importorskip("libvirt")
++all_off = pytest.importorskip("virtmenu.all_off")
++
++
++class Dom:
++    """A VM that writes down what is done to it."""
++
++    def __init__(self, run=7, on=True, deaf=False):
++        self.run, self.on, self.deaf, self.did = run, on, deaf, []
++
++    def isActive(self):
++        return self.on
++
++    def ID(self):
++        return self.run
++
++    def shutdown(self):
++        self.did.append("asked")
++        if self.deaf:
++            raise libvirt.libvirtError("no")
++
++    def destroy(self):
++        self.did.append("forced")
++
++
++def host(d):
++    return NS(dom=lambda _u: d)
++
++
++def test_only_the_run_that_was_asked_is_forced_off():
++    d = Dom()
++    assert all_off.ask_to_leave(host(d), "u") == (7, "")
++    d.run = 8                                   # it went off, and somebody started it again
++    assert not all_off.force_off(host(d), "u", 7) and d.did == ["asked"]
++    d.on = False
++    assert not all_off.force_off(host(d), "u", 8) and d.did == ["asked"]
++    d.on = True
++    assert all_off.force_off(host(d), "u", 8) and d.did == ["asked", "forced"]
++
++
++def test_a_vm_that_is_off_is_not_asked_and_one_that_cannot_be_asked_is_known():
++    off = Dom(on=False)
++    assert all_off.ask_to_leave(host(off), "u") is None and off.did == []
++    run, why = all_off.ask_to_leave(host(Dom(deaf=True)), "u")
++    assert run == 7 and why
++
++
++def test_a_vm_that_was_off_once_is_forgotten():
++    c = all_off.Countdown({("q", "a"): "A", ("q", "b"): "B", ("far", "c"): "C"})
++    state = {"a": "running", "b": "shut off", "c": None}
++    assert c.look(lambda _q, u: state[u]) and set(c.names.values()) == {"A", "C"}      # a connection that doesn't answer says nothing
++    state.update(a="", b="running", c="crashed")
++    assert not c.look(lambda _q, u: state[u])
++    assert 290 < c.left() <= 300
++
++
++def test_the_time_that_is_left():
++    assert [all_off.clock(s) for s in (300, 299.2, 60, 59.5, 1, 0.1, 0, -3)] == ["5:00", "5:00", "1:00", "1:00", "0:01", "0:01", "0:00", "0:00"]
++    assert all_off.named(["a"]) == "a" and all_off.named(["a", "b", "c"]) == "a, b and c"
+diff --git a/tests/test_menu.py b/tests/test_menu.py
+index bf3df98..0f5ef62 100644
+--- a/tests/test_menu.py
++++ b/tests/test_menu.py
+@@ -155,7 +155,7 @@ def test_what_has_a_button_below_the_list_is_not_in_it():
+     m.hosts, m.data = {"qemu:///system": None}, {"qemu:///system": dict(vms=[dict(uuid="u", name="v", state="running")])}
+     m.cfg, m.here_row, m.drafts_kept = {"remotes": [dict(name="pc", host="h", type="rdp")]}, lambda _u: [], lambda _u: []
+     assert [r[0] for r in m.rows_run()] == ["vms|qemu:///system", f"vm|{AT}"]
+-    assert [text for _key, text, _tip in menu.TOOLS] == ["Create", "Input", "RemoteDesktop", "RDP/VNC/SPICE", "AI", "Arrange", "Set Screens"]
++    assert [text for _key, text, _tip in menu.TOOLS] == ["Create", "Input", "RemoteDesktop", "RDP/VNC/SPICE", "AI", "Arrange", "Set Screens", "Kill All", "Clear Screens"]
+     assert {menu.area_of(key) for key, *_x in menu.TOOLS} | {menu.area_of(page) for page in menu.TOOL_PAGES} == {"run"}
+ 
+ 
+diff --git a/virtmenu/all_off.py b/virtmenu/all_off.py
+new file mode 100644
+index 0000000..bd27457
+--- /dev/null
++++ b/virtmenu/all_off.py
+@@ -0,0 +1,212 @@
++"""The buttons Kill All and Clear Screens below the list of VMs. Both are about all VMs at once, whichever page is open.
++
++Kill All asks every running VM to shut down, and forces off those that still run after five minutes. It goes on in the background: the button itself shows the time that is left, because it is in
++sight on every page, and a second click on it offers to stop the countdown or to force them off at once.
++
++Clear Screens takes everything off the monitors that Virt Menu put there, and empties the arrangement. The VMs go on running."""
++import time
++
++import libvirt
++from gi.repository import GLib
++
++from . import in_vm, spread
++from .debug import log
++
++WAIT = 5 * 60                                   # seconds that the VMs have for shutting down
++OFF = ("shut off", "crashed", "no state")
++CLEARED = "Before Clear Screens"                # what the arrangement is called afterwards under Saved arrangements
++
++
++def clock(seconds):
++    """290.2 as 4:51. Rounded up, so that 0:00 is only there when the time is over."""
++    whole = max(0, int(-(-seconds // 1)))
++    return f"{whole // 60}:{whole % 60:02d}"
++
++
++def named(names):
++    """For a sentence: a, b and c."""
++    names = list(names)
++    return " and ".join([", ".join(names[:-1]), names[-1]] if len(names) > 1 else names)
++
++
++def ask_to_leave(host, uuid):
++    """Ask one VM to shut down. Returns (libvirt's number of this run, what went wrong or ""), or None when it is off already. The number is another one each time that a VM starts, so
++    force_off() can tell whether it still is the same run. A VM that can't be asked is forced off later like one that doesn't listen."""
++    d = host.dom(uuid)
++    if not d.isActive():
++        return None
++    run = d.ID()
++    try:
++        d.shutdown()
++    except libvirt.libvirtError as e:
++        return run, str(e)
++    return run, ""
++
++
++def force_off(host, uuid, run):
++    """Turn it off, unless it has been off since it was asked. Somebody who started it again wants it to run. Returns whether it was forced."""
++    d = host.dom(uuid)
++    try:
++        if not d.isActive() or d.ID() != run:
++            return False
++        d.destroy()
++    except libvirt.libvirtError as e:
++        if e.get_error_code() in (libvirt.VIR_ERR_OPERATION_INVALID, libvirt.VIR_ERR_NO_DOMAIN):     # it went off at this very moment
++            return False
++        raise
++    return True
++
++
++class Countdown:
++    """The VMs of one click on Kill All that may still run."""
++
++    def __init__(self, vms, seconds=WAIT):
++        """vms: {(connection, VM): name}"""
++        self.names, self.runs, self.until = dict(vms), {}, time.monotonic() + seconds
++
++    def left(self):
++        return self.until - time.monotonic()
++
++    def look(self, state_of):
++        """Forget those that are off now, for good: one that starts again was started by somebody. state_of(connection, VM): its state, "" for deleted, None for not known now."""
++        for who in list(self.names):
++            state = state_of(*who)
++            if state is not None and (not state or state in OFF):
++                del self.names[who]
++        return bool(self.names)
++
++
++class AllOff:
++    """The person's side of it, a part of the window."""
++    killing = None                              # the Countdown while one is on
++
++    # -- Kill All
++
++    def state_now(self, uri, uuid):
++        """For Countdown.look()."""
++        if not isinstance(self.data.get(uri), dict):        # the connection doesn't answer now, which says nothing about the VM
++            return None
++        v = self.vm(uri, uuid)
++        return v["state"] if v else ""
++
++    def kill_all(self):
++        """The button. One question first, because forcing off can lose work. While a countdown is on, it leads to the ways to end that."""
++        if self.killing:
++            self.kill_sooner()
++            return
++        every = [(uri, v) for uri in self.hosts if isinstance(d := self.data.get(uri), dict) for v in d["vms"]]
++        # A paused VM can't hear the question, so it would always be forced off, although somebody paused it to go on later
++        vms = {(uri, v["uuid"]): v["name"] for uri, v in every if v["state"] not in (*OFF, "paused")}
++        paused = [v["name"] for _uri, v in every if v["state"] == "paused"]
++        if not vms:
++            self.say("No VM is running" + (f". Paused, and left as it is: {named(paused)}" if paused else ""))
++            return
++        said = self.ask(f"Shut down {'all ' + str(len(vms)) + ' running VMs' if len(vms) > 1 else named(vms.values())}?",
++                        (f"{named(vms.values())}\n\n" if len(vms) > 1 else "") +
++                        "Each one is asked to shut down. Whatever still runs after 5 minutes is forced off, as if you pulled the plug. Unsaved work in it is then lost, and a system that is "
++                        "installing updates can be damaged.\n\nThe button Kill All shows the time that is left. Click it again to stop the countdown."
++                        + (f"\n\nPaused VMs can't shut down, so they stay as they are: {named(paused)}." if paused else "")
++                        + ("\n\nThe window that you are looking at is on a monitor of one of these VMs, and goes away with it." if any(uuid == in_vm.SHOWN_IN for _uri, uuid in vms) else ""),
++                        "Shut down all" if len(vms) > 1 else "Shut down", danger=True, other="Ask them, but force nothing")
++        if not said or self.killing:
++            return
++        log.info("Kill All: %d VMs are asked to shut down, %s", len(vms), "and nothing is forced" if said == "other" else f"with {WAIT} seconds until they are forced off")
++        count = Countdown(vms)
++        for (uri, uuid), name in vms.items():       # each by itself, so that one that hangs doesn't keep the others waiting
++            def asked(got, who=(uri, uuid), name=name):
++                if got:
++                    count.runs[who] = got[0]
++                    if got[1]:
++                        log.info("Kill All: %s can't be asked: %s", name, got[1])
++                self.poll()
++            self.bg(lambda host=self.hosts[uri], uuid=uuid: ask_to_leave(host, uuid), asked, failed=lambda e, name=name: log.info("Kill All: %s: %s", name, e))
++        self.say(f"Asked to shut down: {named(vms.values())}")
++        if said != "other":
++            self.killing = count
++            GLib.timeout_add_seconds(1, self.kill_look, count)
++            self.kill_shows()
++
++    def kill_look(self, count):
++        """Once a second, on every page."""
++        if self.killing is not count or self.closed:
++            return False
++        try:
++            if not count.look(self.state_now):
++                self.kill_over("All VMs that were asked are off")
++            elif count.left() <= 0:
++                self.kill_rest(count)
++            else:
++                self.kill_shows()
++        except Exception:                       # without this, a fault would end the timer without a word, and nothing would ever be forced off
++            log.exception("Kill All")
++        return self.killing is count
++
++    def kill_shows(self):
++        """The time that is left stands on the button, and its tip names the VMs."""
++        b, count = self.tools["killall"], self.killing
++        b.set_label(f"Kill All {clock(count.left())}" if count else "Kill All")
++        b.set_tooltip_text(f"Still running: {named(count.names.values())}. A click stops the countdown, or forces them off now" if count else KILL_TIP)
++        self.show_tab()
++
++    def kill_over(self, text):
++        self.killing = None
++        log.info("Kill All: %s", text)
++        self.kill_shows()
++        self.say(text)
++
++    def kill_sooner(self):
++        """A second click. The countdown goes on behind the question."""
++        count, names = self.killing, named(self.killing.names.values())
++        said = self.ask("Force them off now?", f"Still running: {names}. They are forced off in {clock(count.left())}. Forcing them off loses unsaved work in them, and can damage a system that is "
++                        "installing updates.\n\nStop the countdown leaves them running until they shut down by themselves.", "Force off now", danger=True, other="Stop the countdown")
++        if self.killing is not count:           # it ended while the question was open
++            return
++        if said == "other":
++            self.kill_over("The countdown is stopped. Nothing is forced off")
++        elif said:
++            self.kill_rest(count)
++
++    def kill_rest(self, count):
++        """The time is over: pull the plug of those that still run."""
++        self.kill_over(f"Forcing off: {named(count.names.values())}")
++        for (uri, uuid), name in count.names.items():
++            run = count.runs.get((uri, uuid))
++            if run is None:                     # libvirt never answered for it, so nobody knows whether it was asked
++                self.say(f"{name} was not forced off, because libvirt didn't answer for it")
++                log.info("Kill All: %s is left alone, because libvirt never answered for it", name)
++                continue
++            self.bg(lambda host=self.hosts[uri], uuid=uuid, run=run: force_off(host, uuid, run),
++                    lambda forced, name=name: (log.info("Kill All: %s %s", name, "was forced off" if forced else "was off already, or was started again"), self.poll()),
++                    failed=lambda e, name=name: self.message(f"{name} could not be forced off.", str(e)))
++
++    def kill_may_close(self):
++        """Closing Virt Menu ends the countdown, which nobody would think of. Returns whether to close."""
++        if not self.killing:
++            return True
++        return bool(self.ask("Close Virt Menu during Kill All?", f"Still running: {named(self.killing.names.values())}. They were asked to shut down, but only Virt Menu can force them off when "
++                             f"the 5 minutes are over. If you close it now, nothing is forced off.", "Close"))
++
++    # -- Clear Screens
++
++    def clear_screens(self):
++        """The button. No question, because no VM stops and the arrangement can be brought back."""
++        if self.covers_all():
++            self.leave_full("the button Clear Screens")
++        for uuid in list(self.spread.elsewhere):            # full screen on monitors at VMs' cards
++            self.spread.elsewhere.pop(uuid).end()
++        self.wall.end(why="the button Clear Screens")       # the arrangement, and full screens beside Virt Menu's window
++        for _what, loan in list(self.lent.values()):        # what was put on a VM's monitor by hand
++            loan.stop()
++        kept = self.cfg["wall"]
++        now, saved = kept.get("now"), kept.get("saved")
++        # Only if there is something: a second click would otherwise replace the arrangement that it keeps with an empty one
++        more = {"saved": {**(saved if isinstance(saved, dict) else {}), CLEARED: now}} if now else {}
++        self.cfg["full_on"] = {u: m for u, m in self.cfg["full_on"].items() if m in (spread.STAYS, spread.FREE)}       # a monitor by its name is an assignment, too
++        self.wall_keep({**kept, "now": {}, "auto": None, "swapped": None, **more})
++        log.info("Clear Screens: the arrangement had %s", now or "nothing")
++        self.show_tab()
++        self.say("All monitors are clear" + (f". The arrangement is empty. Under Arrange, Saved arrangements has the old one as {CLEARED}" if now else ", and nothing is arranged"))
++
++
++KILL_TIP = "Asks all running VMs to shut down, and forces off those that still run after 5 minutes. It asks you first"
++CLEAR_TIP = "Takes every screen off the monitors that it covers, and empties the arrangement. The VMs go on running"
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 7ac2969..fd38c86 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -51,6 +51,7 @@ from .identify import Identify  # noqa: E402
+ from .layout_page import LayoutPages  # noqa: E402
+ from .diagnose_page import DiagnosePages  # noqa: E402
+ from .sound_pages import SoundPages  # noqa: E402
++from .all_off import AllOff  # noqa: E402
+ from .more_screens import MoreScreens  # noqa: E402
+ from .spread import Spread, SpreadPages  # noqa: E402
+ from .wall_pages import WallPages  # noqa: E402
+@@ -106,7 +107,7 @@ def f11_counts(now, did, seen, left, full):
+     return full or now - left > 1
+ 
+ 
+-class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages, VmPages, AddPciPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, BackupPages, SpreadPages, WallPages, MoreScreens, Screens):
++class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages, VmPages, AddPciPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, BackupPages, SpreadPages, WallPages, MoreScreens, AllOff, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+     def __init__(self):
+@@ -323,6 +324,8 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
+         Some desktops have an extension that remembers how each window was when it closed, and puts it back like that at the next start, again and
+         again if it has to. Virt Menu then opened in full screen, without a VM in it. The extension needs a moment to see the normal window.
+         The answer tells GTK whether the closing waits."""
++        if not self.parting and not self.kill_may_close():
++            return True
+         if self.parting or not self.covers_all():
+             return False
+         self.parting = True
+@@ -515,6 +518,9 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
+         if self.jobs:
+             self.message("Something is still being done", "Wait until it has finished, then try again.")
+             return
++        if not self.kill_may_close():
++            return
++        self.killing = None                     # the person agreed, so part() doesn't ask once more
+         self.again = True
+         if not self.part():                     # or it closes by itself in a moment, out of full screen
+             self.destroy()
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 6273df6..89101bf 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -8,6 +8,7 @@ import time
+ from gi.repository import Gdk, GLib, Gtk, Pango
+ 
+ from . import core, gpu, mesh, qemu_line
++from .all_off import CLEAR_TIP, KILL_TIP
+ from .in_vm_pages import TITLE
+ from .details import COMPUTERS, KINDS, kind_of
+ from .look import AROUND, LEAST_CHARS, PAGE, lists_width
+@@ -27,7 +28,9 @@ TOOLS = [("create", "Create", "Create a virtual machine"),
+          ("newremote", "RDP/VNC/SPICE", "Connect to RDP, VNC or SPICE"),
+          ("ask", "AI", "Ask the AI, or tell it what to do. It gets the whole left side"),
+          ("wall", "Arrange", "Where your monitors stand, and what each one shows"),
+-         ("setscreens", "Set Screens", "Put everything on the monitors as it is arranged. Once more ends it, as F11 does")]
++         ("setscreens", "Set Screens", "Put everything on the monitors as it is arranged. Once more ends it, as F11 does"),
++         ("killall", "Kill All", KILL_TIP), ("clearscreens", "Clear Screens", CLEAR_TIP)]
++ACTIONS = ("setscreens", "killall", "clearscreens")         # those that open no page but do something at once
+ # Which of them is lit on pages that have another id than the button: the pages of the grid, and a saved remote desktop.
+ TOOL_PAGES = {"square": "others", "edit": "others", "options": "others", "hotkey": "others", "remote": "remotes"}
+ STATE_ICONS = {"running": "media-playback-start-symbolic", "paused": "media-playback-pause-symbolic"}
+@@ -270,9 +273,9 @@ class Menu:
+             first = first or b
+             # GTK also reports a click for the button of the group that goes out, which would turn This VM over.
+             b.connect("clicked", lambda b, a=area: b.get_active() and self.open_area(a))
+-        # AI and MeshCentral, and then Arrange and Set Screens, came last, so that the others keep the places that the person knows.
+-        for b in (*(b for k, b in self.tools.items() if k not in ("ask", "wall", "setscreens")), *(b for k, b in self.tabs.items() if k != "mesh"), self.tools["ask"], self.tabs["mesh"],
+-                  self.tools["wall"], self.tools["setscreens"]):
++        # AI and MeshCentral, then Arrange and Set Screens, and then Kill All and Clear Screens, came last, so that the others keep the places that the person knows.
++        for b in (*(b for k, b in self.tools.items() if k not in ("ask", "wall", *ACTIONS)), *(b for k, b in self.tabs.items() if k != "mesh"), self.tools["ask"], self.tabs["mesh"],
++                  self.tools["wall"], *(self.tools[k] for k in ACTIONS)):
+             b.get_style_context().add_class("menu-tool")
+             place = Gtk.FlowBoxChild(can_focus=False)   # the Tab key goes to the button itself, not to the place around it, too
+             place.add(b)
+@@ -390,6 +393,10 @@ class Menu:
+             self.go(f"ask|{subject[1]}" if subject[0] == "draft" else "ask")
+         elif key == "setscreens":                       # no page of its own but an action, and lit while the monitors show it
+             self.set_screens()
++        elif key == "killall":                          # lit during its five minutes
++            self.kill_all()
++        elif key == "clearscreens":
++            self.clear_screens()
+         elif key == "wall":
+             self.arrange_viewed()
+         elif key != "create":
+@@ -411,7 +418,7 @@ class Menu:
+         """Light the button whose page is open. Only for show_tab(), which keeps the clicks of set_active() quiet."""
+         kind = (self.current or "").split("|")[0]
+         for key, b in self.tools.items():
+-            b.set_active(self.wall.arranged if key == "setscreens" else key == TOOL_PAGES.get(kind, kind))
++            b.set_active(self.wall.arranged if key == "setscreens" else bool(self.killing) if key == "killall" else key == TOOL_PAGES.get(kind, kind))
+         self.add_button.set_active(kind == "add" and self.vm_of(self.current) == self.cursor_vm())
+ 
+     def open_area(self, area):

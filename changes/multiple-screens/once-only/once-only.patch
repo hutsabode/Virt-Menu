@@ -1,0 +1,308 @@
+diff --git a/README.md b/README.md
+index e61ecce..c3c9db6 100644
+--- a/README.md
++++ b/README.md
+@@ -432,9 +432,9 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+ - Arrange all screens: open *Computer*, *Arrange all screens*, or the last entry of the arrow beside *Full screen*. Above are all your monitors on a grid, and below is everything that they can
+   show: the screens of every VM, and MeshCentral computers. Drag a screen onto a monitor, or click the screen and then the monitor. *Show* puts all of it in full screen at once. The keyboard
+   follows the mouse from one to the other. *F11* ends it, and so does the bar at the middle of each upper edge. This computer's own monitors stand as in its display settings, and follow when those
+-  change. You can drag them here, too: the display settings then change to match, and GNOME asks whether to keep that. Monitors at a card that a VM has wait beside the grid until you drag them to their place once. They appear while that VM runs with the helper, and stay on the page afterwards. With
++  change. You can drag them in the first step, too: the display settings then change to match, and GNOME asks whether to keep that. Monitors at a card that a VM has wait beside the grid until you drag them to their place once. They appear while that VM runs with the helper, and stay on the page afterwards. With
+   helper 2.9.0, Virt Menu knows them by their serial number, so one with cables to both counts once. Another VM's screen gets to such a monitor through the VM that has the card, which could see
+-  it. You are asked before the first time. A MeshCentral computer can go there, too. Its keys then go by their place on
++  it. The page says so when you put a screen there. A MeshCentral computer can go there, too. Its keys then go by their place on
+   the keyboard. RDP doesn't work on this page yet.
+ - The mouse on all monitors: a VM's monitor that was put in place there is reached like one of this computer's. Push the mouse over the edge where it stands, and it goes on at the same height,
+   with the keyboard, and on to the next VM's monitor or back. This works without full screen, and while a VM or the arranged screens fill
+@@ -444,6 +444,8 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   large number on every one for a few seconds. *2. Screens* leads on to the screens. The places are kept, so the first step only opens by itself for a monitor that is new. The buttons *1. Layout* and *2. Screens* are always there, and the menu beside *Full screen* and the bar of the arranged screens lead to the layout, too. *Clear the layout* starts it from scratch, and *Bring the layout back* undoes that.
+ - Cards for VMs: the first step lists every graphics card that is hidden from this computer or that a VM has, with what is known about its monitors and what is missing. Each gets a monitor to
+   drag even while its VM is off. A monitor with cables to both this computer and a VM's card is there once. If you have two of the same kind, click it and press *There are two of this kind*.
++- Each screen is there once: a screen that you put on a monitor leaves the list below. Drag it from monitor to monitor to move it. To clear one monitor, right-click it, press *Delete* or *Clear
++  this monitor*, or drag the screen off the grid. The screen is in the list again then, also when you put another one in its place.
+ - *Make it the main screen* on a VM's own monitor moves its taskbar there. If the mouse doesn't go to a monitor, a click on that monitor says why.
+ - Small pictures: each screen in the rows shows what is on it now, a new picture about every two seconds, and so does the monitor where you drop it. A MeshCentral computer has one only while its
+   screen is open in Virt Menu, because a connection just for that could show a message to the person there. This computer's own desktop has none, and neither does a VM that is off.
+diff --git a/tests/test_own_screen.py b/tests/test_own_screen.py
+index 96196c0..0fabd03 100644
+--- a/tests/test_own_screen.py
++++ b/tests/test_own_screen.py
+@@ -179,3 +179,41 @@ def test_a_picture_comes_back_after_the_vm_changed_its_monitors():
+     look()
+     assert asked == [0, 1, 1]
+     w.end(quiet=True)
++
++
++def test_a_monitor_gives_away_what_it_shows_and_can_be_cleared():
++    """In the step about the screens, a drag from one monitor to another moves the picture, and never the monitor. Delete and a right click are about the monitor that is meant."""
++    from types import SimpleNamespace as N
++    gi = pytest.importorskip("gi")
++    gi.require_version("Gtk", "3.0")
++    from gi.repository import Gdk
++    from virtmenu import wall, wall_board
++    said = []
++    D = wall_board.Desk
++    # A stand-in with the real functions, because a widget needs a display and the tests have none
++    desk = N(drag=None, over=None, chosen=None, grab_focus=lambda: None, queue_draw=lambda: None, hand=lambda name: None, landing=lambda: (0, 0), own_others=lambda p: [],
++             pick=lambda k: said.append(("pick", k)), on_place=lambda *a: said.append(("placed", *a)), on_own=lambda *a: said.append(("own", *a)),
++             on_clear=lambda k: said.append(("clear", k)), on_menu=lambda k, e: said.append(("menu", k)))
++    for name in ("at", "near", "_press", "_motion", "_release", "_key"):
++        setattr(desk, name, getattr(D, name).__get__(desk))
++    desk.on_carry = lambda *a: said.append(("carry", *a))
++    desk.found = [wall.Piece("a", "A", (0, 0), (1920, 1080), "DP-1", "", None, ""), wall.Piece("b", "B", (1920, 0), (1920, 1080), "", "vm", 0, "")]
++    desk.places = {"a": (0, 0, 100, 60), "b": (100, 0, 100, 60)}
++    desk.get_allocation = lambda: N(width=200, height=100)
++    e = lambda x, y, button=1: N(x=x, y=y, button=button, type=Gdk.EventType.BUTTON_PRESS, state=Gdk.ModifierType(0))
++
++    def drag(x, y):
++        desk._press(None, e(50, 30))
++        desk._motion(None, e(x, y))
++        desk._release(None, e(x, y))
++        return said.pop()
++    desk.carries = frozenset("a")
++    assert drag(150, 30) == ("carry", "a", "b", False)
++    assert drag(50, 300) == ("carry", "a", None, True)
++    desk.carries = None
++    assert drag(150, 30)[0] == "own"            # in the first step it is the monitor itself
++    desk._press(None, e(150, 30, 3))
++    assert said.pop() == ("menu", "b") and desk.chosen == "b"
++    for key, what in ((Gdk.KEY_Delete, "clear"), (Gdk.KEY_Menu, "menu")):
++        desk._key(None, N(keyval=key, state=Gdk.ModifierType(0)))
++        assert said.pop() == (what, "b")
+diff --git a/virtmenu/wall_board.py b/virtmenu/wall_board.py
+index 0da3661..e28901a 100644
+--- a/virtmenu/wall_board.py
++++ b/virtmenu/wall_board.py
+@@ -151,10 +151,13 @@ class Desk(Drawing):
+     """All monitors, to scale. on_place(key, (x, y)): a VM's monitor was put somewhere. on_pick(key): one was clicked. on_own(piece, (x, y) or None): one of this
+     computer's shall stand there. None: it is the only one, so there is nothing to move it beside."""
+ 
+-    def __init__(self, on_place, on_pick, on_own):
++    def __init__(self, on_place, on_pick, on_own, on_clear=lambda key: None, on_menu=lambda key, e: None):
++        """on_clear(key): the Delete key was pressed on this monitor. on_menu(key, event): its menu is wanted, by a right click or, with None as the event, by the keyboard."""
+         super().__init__("Your monitors")
+-        self.on_place, self.on_pick, self.on_own = on_place, on_pick, on_own
++        self.on_place, self.on_pick, self.on_own, self.on_clear, self.on_menu = on_place, on_pick, on_own, on_clear, on_menu
+         self.found, self.texts, self.chosen, self.drag, self.over = [], {}, None, None, None
++        # What a drag of a monitor moves. None: the monitor itself, in the step about the layout. Otherwise what it shows, with the keys of the monitors that something was put on
++        self.carries, self.on_carry = None, lambda key, to, out: None       # on_carry(key, key of the monitor below the pointer or None, whether it was let go outside of this drawing)
+         self.scale, self.origin, self.places = 1, (0, 0), {}        # places: {key: rectangle in this drawing}
+         self.set_has_tooltip(True)              # small monitors have no room for all of their text, so it shows in full when the mouse rests on one
+         self.connect("query-tooltip", self._tip)
+@@ -177,7 +180,7 @@ class Desk(Drawing):
+             self.found, self.texts = found, texts
+             if self.chosen not in {p.key for p in found}:
+                 self.chosen = None
+-            self.get_accessible().set_description("; ".join(self.said(p) for p in found) + ". The arrow keys choose one. With Shift they move it.")
++            self.get_accessible().set_description("; ".join(self.said(p) for p in found) + ". The arrow keys choose one. With Shift they move it. Delete clears it.")
+             self.queue_draw()
+ 
+     def said(self, p):
+@@ -249,7 +252,12 @@ class Desk(Drawing):
+ 
+     def _press(self, _w, e):
+         """drag: [monitor, which part of it the pointer holds, pointer x and y, whether it has really moved, where it began]."""
+-        if e.button == 1 and e.type == Gdk.EventType.BUTTON_PRESS:
++        if e.button == 3 and e.type == Gdk.EventType.BUTTON_PRESS and not self.drag and (p := self.at(e.x, e.y)):
++            self.grab_focus()
++            self.chosen = p.key                 # so that the frame shows which one the menu is about. Not pick(), because that would put down a screen that waits for its second click
++            self.queue_draw()
++            self.on_menu(p.key, e)
++        elif e.button == 1 and e.type == Gdk.EventType.BUTTON_PRESS:
+             self.grab_focus()
+             p = self.at(e.x, e.y)
+             if p:
+@@ -262,6 +270,8 @@ class Desk(Drawing):
+             self.drag[2:4] = e.x, e.y
+             if not self.drag[4] and max(abs(e.x - self.drag[5][0]), abs(e.y - self.drag[5][1])) >= STILL:
+                 self.drag[4] = True
++            if self.drag[4] and self.carries is not None:       # mark where it would go, like for a screen from the rows
++                self.over = (p := self.near(e.x, e.y)) and p.key
+             self.queue_draw()
+         self.hand("grabbing" if self.drag and self.drag[4] else "grab" if self.at(e.x, e.y) else "default")
+         return True
+@@ -270,10 +280,13 @@ class Desk(Drawing):
+         if not self.drag or e.button != 1:
+             return True
+         p, moved, spot = self.drag[0], self.drag[4], self.landing()
+-        self.drag = None
++        a, on = self.get_allocation(), self.near(e.x, e.y)
++        self.drag = self.over = None
+         self.queue_draw()
+         if not moved:
+             self.pick(p.key)
++        elif self.carries is not None:
++            self.on_carry(p.key, on and on.key, not (0 <= e.x < a.width and 0 <= e.y < a.height))
+         elif p.mine:
+             self.chosen = p.key
+             if spot or not self.own_others(p):
+@@ -284,7 +297,7 @@ class Desk(Drawing):
+         return True
+ 
+     def _lost(self, *_):
+-        self.drag = None
++        self.drag = self.over = None
+         self.queue_draw()
+         return False
+ 
+@@ -294,7 +307,15 @@ class Desk(Drawing):
+         self.on_pick(key)
+ 
+     def _key(self, _w, e):
+-        """The arrows go from monitor to monitor. With Shift they move the chosen one by one line of the grid."""
++        """The arrows go from monitor to monitor. With Shift they move the chosen one by one line of the grid. Delete clears the chosen one, and the
++        menu key, or Shift+F10 on a keyboard without one, opens the menu of a right click."""
++        if self.chosen in {p.key for p in self.found}:
++            if e.keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete, Gdk.KEY_BackSpace):
++                self.on_clear(self.chosen)
++                return True
++            if e.keyval == Gdk.KEY_Menu or e.keyval == Gdk.KEY_F10 and e.state & Gdk.ModifierType.SHIFT_MASK:
++                self.on_menu(self.chosen, None)
++                return True
+         way = ARROWS.get(e.keyval)
+         if not way or not self.found:
+             return False
+@@ -335,7 +356,8 @@ class Desk(Drawing):
+         self._grid(cr, a.width - side, a.height, thin)
+         if side:
+             self.words(cr, (a.width - side + 4, 2, side - 8, 56), ["Drag these", "into place"], (ink.red, ink.green, ink.blue, 1))
+-        held = self.drag[0] if self.drag and self.drag[4] else None
++        carried = self.drag[0].key if self.drag and self.drag[4] and self.carries is not None else None
++        held = self.drag[0] if self.drag and self.drag[4] and self.carries is None else None
+         for p in self.found:
+             if held is None or p.key != held.key:
+                 self._monitor(cr, p, self.places[p.key])
+@@ -346,6 +368,9 @@ class Desk(Drawing):
+                 self.box(cr, self.rect((*spot, *held.size)), (ink.red, ink.green, ink.blue, 0.12), (ink.red, ink.green, ink.blue, 0.8), 2, (6, 4))
+                 w, h = held.size[0] * self.scale, held.size[1] * self.scale
+             self._monitor(cr, held, (self.drag[2] - w * self.drag[1][0], self.drag[3] - h * self.drag[1][1], w, h))
++        if carried in (self.carries or ()):     # the monitor stays where it is, and only what it shows is in the hand
++            lines, colour = self.texts.get(carried, ((), None))
++            self.tile(cr, self.drag[2], self.drag[3], lines[:1], colour or (0.25, 0.25, 0.25), self.shots.get(carried))
+         if self.ghost:
+             self.tile(cr, *self.ghost)
+         return False
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index ff332eb..c31fdce 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -9,7 +9,7 @@ import json
+ import time
+ import xml.etree.ElementTree as ET
+ 
+-from gi.repository import Gio, GLib, Gtk
++from gi.repository import Gdk, Gio, GLib, Gtk
+ 
+ from . import __version__, gpu, in_vm, like_here, mesh_list, miniatures, own_monitors, patient, share, share_desk, spread, wall
+ from .debug import log
+@@ -329,11 +329,14 @@ class WallPages:
+         clear = button("Clear the layout", lambda: cleared(), tip="Every monitor at a VM's card waits for its place again. This computer's own ones stay as Ubuntu has them")
+         undo = button("Bring the layout back", lambda: uncleared(), tip="As it was before Clear the layout")
+         empty = button("Clear the screens", lambda: keep({}), tip="Nothing is chosen any more, so every monitor shows its own desktop. The layout stays")
++        # The same as Delete and as the menu of a right click. It is never grey: without a chosen monitor it says what to do
++        single = button("Clear this monitor", lambda: clear_one(desk.chosen), tip="Only the one that you clicked. A right click on it, or the Delete key, does the same")
+         numbers = button("Number the monitors", lambda: self.number_monitors(state["found"]), tip="For a few seconds, to see which one is which")
+         for w in (show, empty, numbers, undo):
+             w.set_no_show_all(True)
+-        p.add_row(row(layout, screens, show, empty, clear, undo, numbers))            # above the drawing, because in a small window everything below it is out of sight
+-        desk = p.add_row(Desk(lambda key, spot: placed(key, spot), lambda key: picked(key), lambda m, spot: own(m, spot)))
++        p.add_row(row(layout, screens, show, single, empty, clear, undo, numbers))            # above the drawing, because in a small window everything below it is out of sight
++        desk = p.add_row(Desk(lambda key, spot: placed(key, spot), lambda key: picked(key), lambda m, spot: own(m, spot), lambda key: clear_one(key), lambda key, e: menu_of(key, e)))
++        desk.on_carry = lambda key, to, out: carried(key, to, out)
+         adding = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))        # a button for each card, and what is known about it, see show_cards()
+         adding.set_no_show_all(True)
+         about, pick, tools, note = label(""), Gtk.ComboBoxText(), Gtk.Box(spacing=8), label("")
+@@ -483,7 +486,10 @@ class WallPages:
+             sources = {s for _t, _c, tiles in state["groups"] for s, _n, _x in tiles if isinstance(s, str)}
+             if not state["placing"]:            # nothing is fetched for what nobody sees
+                 self.want_miniatures(sources | set(current().values()))
+-            rows.show(state["groups"], frozenset(s for s in sources if self.has_miniature(s)))
++            desk.carries = None if state["placing"] else frozenset(current())
++            # Each screen is there once: one that is on a monitor has left the rows, and it comes back when that monitor is cleared or gets another one
++            used = set(current().values())
++            rows.show([(title, colour, rest) for title, colour, tiles in state["groups"] if (rest := [t for t in tiles if t[0] not in used])], frozenset(s for s in sources if self.has_miniature(s)))
+             paint()
+             choices = [(s, name_of(s)[0]) for _t, _c, tiles in state["groups"] for s, _n, _x in tiles if isinstance(s, str)]
+             m = of(desk.chosen)
+@@ -539,6 +545,7 @@ class WallPages:
+             if state["drawn"] == first:
+                 return
+             state["drawn"] = first
++            single.set_label("Take this one off the desk" if first else "Clear this monitor")
+             step.set_text("Step 1, the layout: where do your monitors stand? This computer can't know it for those at the graphics cards of VMs. Drag each of them from the right to where it "
+                           "really stands on your desk. Then press 2. Screens." if first else
+                           "Step 2, the screens: drag a screen from below onto a monitor, or click the screen and then the monitor. Then press " + ("Full screen" if one else "Show") + ". F11 ends it.")
+@@ -683,11 +690,72 @@ class WallPages:
+             m = of(key)
+             # In the log, too, because "I put it there" and "nothing was chosen for it" look the same in a Debug report otherwise
+             log.info("Arranging: %s goes on %s", source, f"{m.name} ({m.mine or m.card or 'a card of a VM'}, {key})" if m else key)
+-            now = {k: s for k, s in all_kept().items() if k != key}
++            # A screen is on one monitor at a time, so it leaves the one that it was on. That one may be away now, and would bring a second one when it is back
++            now = {k: s for k, s in all_kept().items() if k != key and s != source}
+             if one and m and m.owner and not isinstance(self.cfg["spread"].get(one[1]), dict):
+                 now = {}                        # what was drawn on this computer's monitors was only a suggestion. Someone who picks another one doesn't mean these, too
+             keep(now if source == wall.HERE else {**now, key: source})
+ 
++        def clear_one(key):
++            """Only this monitor starts anew, and all others stay as they are: in the second step it shows its own desktop again, and in the first it waits for its place again."""
++            m = of(key)
++            if not m:
++                tell("Click the monitor first that you want to clear.")
++            elif state["placing"]:
++                if m.mine:
++                    tell(f"{m.name} is this computer's own monitor, so it stays where its display settings have it. Drag it to move it.")
++                else:
++                    log.info("Arranging: %s is taken off the desk", m.name)
++                    taken_off(key)
++            elif key not in current():
++                tell(f"Nothing was put on {m.name}, so there is nothing to clear.")
++            else:
++                log.info("Arranging: %s (%s) is cleared", m.name, key)
++                keep({k: s for k, s in all_kept().items() if k != key})       # not put(), which can drop the other choices on the page of one VM
++
++        def carried(key, to, out):
++            """In the second step, what a monitor shows was dragged off it: onto another monitor, or out of the drawing, which clears it. The monitors themselves only move in the first
++            step. Before, a hand that slipped here could move this computer's own monitors in its display settings."""
++            m, source = of(key), current().get(key)
++            if not m or to == key:
++                return
++            desk.chosen = key
++            if source is None:
++                draw()
++                tell(f"Nothing was put on {m.name}, so there is nothing to drag away. To move the monitor itself, press 1. Layout.")
++            elif to:
++                put(source, to)
++            elif out:
++                clear_one(key)
++
++        def menu_of(key, e):
++            """The menu of one monitor: what this step can do with it. e: the click, or None from the keyboard."""
++            m = of(key)
++            if not m:
++                return
++            draw()                              # the line below the drawing is about this monitor now, too
++            items = [("Display settings", self.wall_settings) if m.mine else ("Take it off the desk", lambda: clear_one(key))] if state["placing"] else \
++                [(f"Clear {m.name}", lambda: clear_one(key)), ("Clear the screens", lambda: keep({}))]
++            if not m.mine and m.number is not None and m.where is not None and not self.is_main(m):
++                items.append(("Make it the main screen", lambda: main(m)))
++            menu = Gtk.Menu()
++            for text, fn in items:
++                item = Gtk.MenuItem(label=text)
++                item.connect("activate", lambda _i, fn=fn: fn())
++                menu.append(item)
++            menu.attach_to_widget(desk)         # it lives as long as the drawing, or until the next one takes its place
++            if state.get("menu"):
++                state["menu"].destroy()
++            state["menu"] = menu
++            menu.show_all()
++            if e:
++                menu.popup_at_pointer(e)
++            else:
++                x, y, w, h = desk.places[key]
++                at = Gdk.Rectangle()
++                at.x, at.y, at.width, at.height = round(x), round(y), round(w), round(h)
++                menu.popup_at_rect(desk.get_window(), at, Gdk.Gravity.CENTER, Gdk.Gravity.NORTH_WEST, None)
++
+         def picked(key):
+             if rows.taken:                      # the second click of two: this screen, on that monitor
+                 source, rows.taken = rows.taken, None

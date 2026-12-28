@@ -1,0 +1,119 @@
+diff --git a/tests/test_look.py b/tests/test_look.py
+index ee9592b..e307cf7 100644
+--- a/tests/test_look.py
++++ b/tests/test_look.py
+@@ -50,3 +50,20 @@ def test_the_window_comes_back_where_it_was():
+     assert look.place([(0, 0, 1024, 700)], None)[2:] == (942, 644)
+     big = look.place([(0, 32, 1920, 1048), (1920, 32, 1920, 1048)], [1920, 32, 1920, 1027])
+     assert big[2:] == (1500, 950) and big[0] > 1920, "as large as the monitor without being maximized: the usual size, on that monitor"
++
++
++def test_full_screen_that_nobody_asked_for_is_undone_only_while_the_program_starts(monkeypatch):
++    from types import SimpleNamespace as Thing
++    S, calls = look.Gdk.WindowState, []
++    monkeypatch.setattr(look.GLib, "idle_add", lambda f, *a: calls.append(f))
++    window = Thing(settled=False, undone=0, wanted_large=False, to_first_place="back")
++    filled = Thing(new_window_state=S.FULLSCREEN | S.MAXIMIZED, changed_mask=S.FULLSCREEN)
++    for _ in range(5):
++        look.Look.unasked(window, None, filled)
++    assert calls == ["back"] * 3, "not for ever, if something in the desktop insists"
++    window.undone, window.settled = 0, True
++    look.Look.unasked(window, None, filled)
++    assert len(calls) == 3, "later it is what the person wants"
++    window.settled, window.wanted_large = False, True
++    look.Look.unasked(window, None, Thing(new_window_state=S.MAXIMIZED, changed_mask=S.MAXIMIZED))
++    assert len(calls) == 3, "it was left maximized, so it comes back like that"
+diff --git a/virtmenu/look.py b/virtmenu/look.py
+index a080295..54fc837 100644
+--- a/virtmenu/look.py
++++ b/virtmenu/look.py
+@@ -144,6 +144,9 @@ button.suggested-action:not(:disabled) label, button.destructive-action:not(:dis
+ """
+ 
+ 
++START = 3000                    # milliseconds from the first sight of the window until its size counts as the person's own choice
++
++
+ def monitor_factor(pixels, mm, dpi):
+     """How much larger text must be on this monitor to look as large as on an ordinary one of 96 dots per inch.
+     pixels and mm: width and height. dpi: what Ubuntu is set to already. Never smaller, because a large screen stands farther away."""
+@@ -206,8 +209,17 @@ class Look:
+         # The shadow around the window is known only once the window is made. Without this second move GTK would leave it out, and the window would
+         # come a bit further right and down at every start.
+         self.connect("realize", lambda *_: self.move(x, y))
+-        if saved.get("maximized"):
+-            self.maximize()
++        self.first = (x, y, w, h)
++        # Up to 1.35.0 a maximized window came back at every start, and F11 did not make it smaller, so one could be stuck in it. What those
++        # versions saved is therefore not followed. "kept" marks what this version saved, and that comes back as it was.
++        self.wanted_large = bool(saved.get("maximized") and saved.get("kept"))
++        if self.wanted_large:
++            # Only once the window is there. GNOME puts a window that is maximized before that on the first monitor, wherever it was saved, and if
++            # that one has no top bar, the window covers all of it and looks like full screen.
++            self.connect_after("map", lambda *_: GLib.timeout_add(150, lambda: self.maximize() and False) and None)
++        debug.log.info("Window: saved %s, opens at %s, %s, %s x %s. Free on the monitors: %s", saved or "nothing", *self.first, areas)
++        self.connect("window-state-event", self.unasked)
++        self.connect_after("map", lambda *_: GLib.timeout_add(START, self.opened) and None)
+         self.connect("configure-event", self.moved)
+         self.connect("style-updated", lambda *_: self.fit_colours())
+ 
+@@ -216,6 +228,45 @@ class Look:
+         a = m.get_geometry()
+         return a.x <= at[0] + at[2] // 2 < a.x + a.width and a.y <= at[1] + 20 < a.y + a.height
+ 
++    settled, undone = False, 0                  # whether the start is over, see opened(), and how often unasked() had to act
++
++    def unasked(self, _w, e):
++        """The desktop fills a monitor with the window while the program starts. Nobody can have asked for that so soon, so it is undone at once,
++        and the window goes back to its place. Something in the desktop may do it again, for example an extension that remembers windows. Three
++        times are enough then, because two programs that keep undoing each other would make the window flicker for ever."""
++        S = Gdk.WindowState
++        filled = e.new_window_state & (S.FULLSCREEN | (0 if self.wanted_large else S.MAXIMIZED))
++        if filled and e.changed_mask & filled and not self.settled and self.undone < 3:
++            self.undone += 1
++            debug.log.info("The desktop filled the monitor with the window at the start (%s). That is undone", ", ".join(e.new_window_state.value_nicks))
++            GLib.idle_add(self.to_first_place)
++        return False
++
++    def to_first_place(self):
++        """The size and the place that the window should have opened with. "stick" is the desktop's word for a window on every workspace."""
++        self.unfullscreen()
++        self.unstick()
++        if not self.wanted_large:
++            self.unmaximize()
++
++            def back():                         # a moment later, because GTK still counts without the shadow around the window until then
++                if self.get_window() and not self.get_window().get_state() & (Gdk.WindowState.FULLSCREEN | Gdk.WindowState.MAXIMIZED):
++                    self.resize(*self.first[2:])
++                    self.move(*self.first[:2])
++                return False
++            GLib.timeout_add(200, back)
++        return False
++
++    def opened(self):
++        """The start is over: from now on, a window that fills the monitor is what the person wants, and moved() writes down where it is. Before
++        that nothing is written, or the desktop's idea would come back at every start as if it were a wish."""
++        self.settled = True
++        w, least = self.get_window(), self.get_preferred_size()[0]
++        debug.log.info("Window after the start: %s x %s at %s, %s, %s. It needs at least %s x %s", *self.get_size(), *self.get_position(),
++                       ", ".join(w.get_state().value_nicks) if w else "gone", least.width, least.height)
++        self.moved()
++        return False
++
+     def moved(self, *_):
+         """The window was moved or resized: remember that, and fit the text to the monitor that it is on now."""
+         if self.place_timer:
+@@ -224,11 +275,11 @@ class Look:
+         def later():
+             self.place_timer = 0
+             w = self.get_window()
+-            if not w or w.get_state() & Gdk.WindowState.FULLSCREEN:
++            if not w or not self.settled or w.get_state() & Gdk.WindowState.FULLSCREEN:
+                 return False
+             m = self.get_display().get_monitor_at_window(w)
+             large = bool(w.get_state() & Gdk.WindowState.MAXIMIZED)
+-            now = dict(self.cfg.get("window") or {}, maximized=large)
++            now = dict(self.cfg.get("window") or {}, maximized=large, kept=True)
+             if not large or not now.get("at"):
+                 now["at"] = [*self.get_position(), *self.get_size()]
+             if now != self.cfg.get("window"):

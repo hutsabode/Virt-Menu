@@ -1,0 +1,1317 @@
+diff --git a/README.md b/README.md
+index 70e4c01..e42b848 100644
+--- a/README.md
++++ b/README.md
+@@ -37,6 +37,9 @@ The virtual screen can be turned off, so that the VM uses only its card, and com
+   **Settings** or as **XML**. Under **Disks** you see what is in each CD drive, and change or eject it, also while the VM runs.
+ - **Details** first shows everything the VM has now. Click a part to see what is possible, with the present choice selected and the best one starred. Its own **XML** is one tab
+   away, and **Overview and XML**, under **Basics**, has the whole definition. The tab stays while you go from part to part. Changes are shown side by side before they are saved.
++- **Firmware and TPM**, under **Details**, **Basics**, changes a VM that exists between UEFI, UEFI with Secure Boot and BIOS, and adds or removes a TPM 2.0. Windows 11 needs
++  Secure Boot and a TPM. Virt Menu looks at the VM's disks first, only reading, and warns when the installed system would not start any more or an encrypted disk could ask for
++  its recovery key. The earlier firmware keeps its settings, so you can go back to it. Secure Boot needs the Q35 chipset.
+ - **Right-click a VM** (or press the Menu key) to run, suspend, resume, shut down, restart, force off, clone, move, delete or edit it.
+ - **Delete** asks what to delete: only the definition, or the virtual disks as well. It lists each disk with its folder, type, size
+   and last change, and you tick the ones to erase. Installation discs, shared disks and disks that another VM uses always stay.
+diff --git a/tests/test_assistant.py b/tests/test_assistant.py
+index 8463d52..6b6ff42 100644
+--- a/tests/test_assistant.py
++++ b/tests/test_assistant.py
+@@ -159,3 +159,12 @@ def test_a_disc_whose_list_of_editions_is_empty_is_called_damaged(tmp_path):
+     b.write_bytes(bytes(4096) + bytes(bad))
+     assert discs.windows_images(str(a)) and not discs.damaged(str(a))
+     assert discs.windows_images(str(b)) == [] and discs.damaged(str(b))
++
++
++def test_a_windows_11_disc_that_is_not_recognized_still_gets_secure_boot(tmp_path, monkeypatch):
++    """A VM for such a disc once got a TPM without Secure Boot, and Setup refused it. A disc that is surely something else gets neither."""
++    monkeypatch.setattr(discs, "osinfo", lambda p: "win11" if "marked" in p else "")
++    monkeypatch.setattr(discs, "label_of", lambda _p: "")
++    monkeypatch.setattr(discs, "_listing", lambda p: [] if "unreadable" in p else ["README.TXT"])
++    for name, maybe in (("Windows11_Client.iso", True), ("win-11.iso", True), ("marked.iso", True), ("unreadable.iso", True), ("syllable.iso", False), ("win110.iso", False)):
++        assert discs.maybe_windows11(f"/d/{name}") == maybe, name
+diff --git a/tests/test_details.py b/tests/test_details.py
+index 2bc3a1c..ac9f074 100644
+--- a/tests/test_details.py
++++ b/tests/test_details.py
+@@ -15,7 +15,7 @@ VM = """<domain type='kvm'><name>a</name><uuid>1</uuid><memory>5</memory><vcpu>2
+ 
+ def test_the_list_has_every_device_in_order():
+     keys = [k for k, _t, _i in details.hardware(ET.fromstring(VM), False)]
+-    assert keys == ["overview", "cpu", "memory", "boot", "disk-vda", "disk-sda", "interface-52:54:00:00:00:01", "hostdev-0000:0a:00.1", "input-1", "input-2", "controller-1"]
++    assert keys == ["overview", "cpu", "memory", "firmware", "boot", "disk-vda", "disk-sda", "interface-52:54:00:00:00:01", "hostdev-0000:0a:00.1", "input-1", "input-2", "controller-1"]
+ 
+ 
+ def test_names_of_devices_stay_when_another_one_goes():
+diff --git a/tests/test_firmware.py b/tests/test_firmware.py
+new file mode 100644
+index 0000000..3cd07a3
+--- /dev/null
++++ b/tests/test_firmware.py
+@@ -0,0 +1,256 @@
++"""Changing the firmware of a VM that exists. What must never happen: old settings under new firmware, a system that stops starting without a
++warning, and a disk that is called empty when it is not."""
++import shutil
++import struct
++import subprocess
++import uuid
++import xml.etree.ElementTree as ET
++
++import pytest
++
++from virtmenu import firmware as fw
++
++ID = "448e7f8c-75f1-4697-8dfe-7c8fb22c34ca"
++VARS = "/var/lib/libvirt/qemu/nvram/w_VARS.fd"
++LOADER = "<loader readonly='yes' type='pflash' stateless='no' format='raw'>/usr/share/OVMF/OVMF_CODE_4M.fd</loader>"
++PLAIN = f"""<firmware><feature enabled='no' name='enrolled-keys'/><feature enabled='no' name='secure-boot'/></firmware>{LOADER}
++<nvram template='/usr/share/OVMF/OVMF_VARS_4M.fd'>{VARS}</nvram>"""
++TPM = "<tpm model='tpm-crb'><backend type='emulator' version='2.0'/></tpm>"
++
++
++def vm(inside=PLAIN, attr="firmware='efi'", machine="pc-q35-10.2", devices="", features="<acpi/>", name="w", uuid_=ID):
++    return ET.fromstring(f"<domain><name>{name}</name><uuid>{uuid_}</uuid><os {attr}><type arch='x86_64' machine='{machine}'>hvm</type>{inside}<boot dev='cdrom'/></os>"
++                         f"<features>{features}</features><devices>{devices}</devices></domain>")
++
++
++def text(root):
++    return ET.canonicalize(ET.tostring(root, encoding="unicode"), strip_text=True)
++
++
++SECURE = "<firmware><feature enabled='yes' name='secure-boot'/><feature enabled='{}' name='enrolled-keys'/></firmware>"
++
++
++@pytest.mark.parametrize("root, kind", [
++    (vm(), "uefi"), (vm("", ""), "bios"), (vm(SECURE.format("yes")), "secure"), (vm("<loader type='pflash' secure='yes'>x</loader>", ""), "secure"),
++    (vm(SECURE.format("no") + "<loader type='pflash' secure='yes'>x</loader>"), "uefi"),      # able to, but without keys it lets everything start
++    (vm("<loader type='rom'>/usr/share/seabios/bios.bin</loader>", ""), "bios"), (vm("<loader type='pflash'>x</loader>", ""), "uefi")])
++def test_what_a_vm_has_is_read(root, kind):
++    assert fw.kind(root) == kind
++
++
++@pytest.mark.parametrize("devices, has", [("", "none"), (TPM, "2.0"), ("<tpm><backend type='emulator'/></tpm>", "2.0"), ("<tpm><backend type='emulator' version='1.2'/></tpm>", "other"),
++                                          ("<tpm><backend type='passthrough'/></tpm>", "other")])
++def test_the_tpm_is_read(devices, has):
++    assert fw.tpm(vm(devices=devices)) == has
++
++
++def test_windows_11_gets_what_it_asks_for():
++    root = vm()
++    fw.change(root, "secure", "2.0")
++    assert fw.kind(root) == "secure" and fw.tpm(root) == "2.0"
++    assert {f.get("name"): f.get("enabled") for f in root.findall("os/firmware/feature")} == {"secure-boot": "yes", "enrolled-keys": "yes"}
++    assert not root.find("os/loader").text                      # libvirt picks the one that fits
++    assert root.findtext("os/nvram") not in (VARS, None)        # the old settings have no keys, and libvirt would go on with them
++    assert root.find("os/boot").get("dev") == "cdrom" and root.find("os/type").text == "hvm"
++    assert fw.files(root) == [VARS]                             # so that they go when the VM is deleted
++
++
++@pytest.mark.parametrize("way", [("secure", "uefi"), ("bios", "uefi"), ("secure", "bios", "uefi"), ("bios", "secure", "bios", "uefi")])
++def test_every_change_can_be_taken_back(way):
++    root = vm()
++    before = text(root.find("os"))
++    for want in way:
++        fw.change(root, want, "none")
++        assert fw.kind(root) == want
++    assert text(root.find("os")) == before
++    assert VARS not in fw.files(root)                           # in use, so nobody may delete it as an old one
++
++
++def test_secure_boot_returns_with_its_own_settings():
++    root = vm()
++    fw.change(root, "secure", "none")
++    first = root.findtext("os/nvram")
++    fw.change(root, "uefi", "none")
++    assert fw.files(root) == [first]
++    fw.change(root, "secure", "none")
++    assert root.findtext("os/nvram") == first
++
++
++def test_what_only_secure_boot_needs_goes_with_it():
++    root = vm(SECURE.format("yes"), features="<acpi/><smm state='on'/>")
++    fw.change(root, "bios", "none")
++    assert root.find("features/smm") is None and root.find("os").attrib == {} and root.find("os/firmware") is None
++
++
++def test_a_copy_does_not_take_the_files_of_the_original():
++    root = vm()
++    fw.change(root, "secure", "none")
++    root.find("uuid").text = str(uuid.uuid4())
++    assert fw.files(root) == []
++    fw.change(root, "uefi", "none")
++    assert root.findtext("os/nvram") not in (VARS, None)
++
++
++def test_a_damaged_note_does_no_harm():
++    for bad in ("", "x", "[]", "{}", '{"vm": 1}'):
++        root = vm()
++        fw.change(root, "secure", "none")
++        root.find("metadata")[0].text = bad
++        assert fw.files(root) == []
++        fw.change(root, "uefi", "none")
++        assert fw.kind(root) == "uefi"
++
++
++def test_without_a_known_folder_libvirt_chooses_the_place():
++    root = vm("", "")
++    fw.change(root, "uefi", "none", system=False)
++    assert root.find("os/nvram") is None
++
++
++def test_an_old_chipset_says_so():
++    root = vm(machine="pc-i440fx-10.2")
++    before = text(root)
++    with pytest.raises(fw.CannotChange, match="Q35"):
++        fw.change(root, "secure", "2.0")
++    assert text(root) == before
++    fw.change(root, "bios", "2.0")
++    assert fw.kind(root) == "bios"
++
++
++def test_another_tpm_stays_until_it_is_replaced():
++    root = vm(devices="<tpm model='tpm-tis'><backend type='emulator' version='1.2'/></tpm>")
++    fw.change(root, "secure", "other")
++    assert root.find("devices/tpm/backend").get("version") == "1.2"
++    fw.change(root, "secure", "2.0")
++    assert [t.find("backend").get("version") for t in root.findall("devices/tpm")] == ["2.0"]
++    fw.change(root, "secure", "none")
++    assert root.find("devices/tpm") is None
++
++
++# ------------------------------------------------------------- the disks
++
++MIB = 1 << 20
++
++
++def gpt(*kinds, locked=b"", sector=512):
++    """A disk with these partitions, as an installer leaves it."""
++    d = bytearray(8 * MIB)
++    d[446:462] = bytes([0, 0, 2, 0, 0xEE, 255, 255, 255]) + struct.pack("<II", 1, 0xFFFFFFFF)
++    d[510:512] = b"\x55\xaa"
++    d[sector:sector + 8] = b"EFI PART"
++    struct.pack_into("<QII", d, sector + 72, 2, 128, 128)
++    for i, k in enumerate(kinds):
++        at = 2 * sector + 128 * i
++        d[at:at + 16] = uuid.UUID(k).bytes_le
++        struct.pack_into("<Q", d, at + 32, (i + 1) * MIB // sector)
++    at = len(kinds) * MIB
++    d[at:at + len(locked)] = locked
++    return bytes(d)
++
++
++def mbr(kind=7, program=b"\xfa\x33"):
++    d = bytearray(4 * MIB)
++    d[:len(program)] = program
++    d[446:462] = bytes([0x80, 0, 0, 0, kind, 0, 0, 0]) + struct.pack("<II", 2048, 2048)
++    d[510:512] = b"\x55\xaa"
++    return bytes(d)
++
++
++DATA = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
++BITLOCKER = b"\xeb\x58\x90-FVE-FS-"
++
++
++def of(data):
++    return lambda at, size: data[at:at + size]
++
++
++@pytest.mark.parametrize("data, blank, starts, locked", [
++    (bytes(MIB), True, set(), ""), (gpt(fw.EFI_PART, DATA), False, {"uefi"}, ""), (gpt(fw.EFI_PART, DATA, sector=4096), False, {"uefi"}, ""),
++    (gpt(fw.BIOS_PART, DATA), False, {"bios"}, ""), (gpt(fw.BIOS_PART, fw.EFI_PART, DATA), False, {"bios", "uefi"}, ""), (gpt(DATA), False, set(), ""),
++    (mbr(), False, {"bios"}, ""), (mbr(0xEF, b""), False, {"uefi"}, ""), (gpt(fw.EFI_PART, DATA, locked=BITLOCKER), False, {"uefi"}, "BitLocker"),
++    (gpt(fw.EFI_PART, DATA, locked=b"LUKS\xba\xbe\0\2"), False, {"uefi"}, "LUKS"), (b"LUKS\xba\xbe" + bytes(MIB), False, set(), "LUKS"), (b"some data" + bytes(MIB), False, set(), "")])
++def test_what_is_on_a_disk(data, blank, starts, locked):
++    assert fw.look(of(data)) == dict(blank=blank, starts=starts, locked=locked)
++
++
++@pytest.mark.skipif(not shutil.which("qemu-img"), reason="needs qemu-img")
++@pytest.mark.parametrize("options", [(), ("-c",), ("-o", "compat=0.10"), ("-o", "cluster_size=4096"), ("-o", "cluster_size=2M"), ("-c", "-o", "cluster_size=4096")])
++def test_a_qcow2_shows_the_same_as_the_disk_in_it(tmp_path, options):
++    data = gpt(fw.EFI_PART, DATA, locked=BITLOCKER)
++    (tmp_path / "raw").write_bytes(data)
++    subprocess.run(["qemu-img", "convert", "-O", "qcow2", *options, tmp_path / "raw", tmp_path / "q"], check=True)
++    see = fw.contents("qcow2", of((tmp_path / "q").read_bytes()))
++    assert see(0, len(data)) == data
++    assert see(1000, 70000) == data[1000:71000]
++    assert fw.look(see)["locked"] == "BitLocker"
++
++
++@pytest.mark.skipif(not shutil.which("qemu-img"), reason="needs qemu-img")
++def test_unusual_images_are_not_judged(tmp_path):
++    def make(*a):
++        subprocess.run(["qemu-img", "create", "-q", *a, tmp_path / "x", "64M"], check=True)
++        return of((tmp_path / "x").read_bytes())
++    assert fw.look(fw.contents("qcow2", make("-f", "qcow2")))["blank"]
++    (tmp_path / "base").write_bytes(gpt(fw.EFI_PART))
++    for read, form in ((make("-f", "qcow2", "-b", tmp_path / "base", "-F", "raw"), "qcow2"), (make("-f", "vmdk"), "vmdk"), (of(b""), "qcow2")):
++        with pytest.raises(fw.Unknown):
++            fw.contents(form, read)
++
++
++def test_empty_only_when_all_disks_are_known():
++    blank, full = dict(blank=True, starts=set(), locked=""), dict(blank=False, starts={"uefi"}, locked="")
++    assert fw.together([blank, blank])["empty"] and fw.together([])["empty"]
++    assert not fw.together([blank, full])["empty"] and not fw.together([blank, None])["empty"] and not fw.together([None])["empty"]
++
++
++# ------------------------------------------------------------- the warnings
++
++EMPTY = dict(empty=True, starts=set(), locked="", unread=False)
++
++
++def on(*starts, locked="", unread=False):
++    return dict(empty=False, starts=set(starts), locked=locked, unread=unread)
++
++
++def levels(*a, **k):
++    return [level for level, _t in fw.notes(*a, **k)]
++
++
++def words(*a, **k):
++    return " ".join(t for _l, t in fw.notes(*a, **k))
++
++
++def test_nothing_is_said_before_a_choice():
++    assert fw.notes(vm(), "uefi", "none", on("uefi"), True) == []
++
++
++def test_an_empty_disk_needs_no_warning():
++    assert levels(vm(), "secure", "2.0", EMPTY, True) == ["good"] and levels(vm(), "bios", "none", EMPTY, True) == ["good"]
++
++
++@pytest.mark.parametrize("root, want, disks, bad", [
++    (vm(), "bios", on("uefi"), True), (vm("", ""), "uefi", on("bios"), True), (vm("", ""), "secure", on("bios"), True), (vm("", ""), "uefi", on("bios", "uefi"), False),
++    (vm(), "bios", on(), True), (vm("", ""), "uefi", on(unread=True), True), (vm(), "secure", on("uefi"), False)])
++def test_a_system_that_would_not_start_is_a_warning(root, want, disks, bad):
++    assert ("bad" in levels(root, want, "none", disks, True)) == bad
++
++
++def test_an_encrypted_disk_and_its_tpm():
++    with_tpm = vm(devices=TPM)
++    for want, chip in (("secure", "2.0"), ("uefi", "none")):
++        assert "BitLocker recovery key" in words(with_tpm, want, chip, on("uefi", locked="BitLocker"), True)
++    assert "recovery key" not in words(with_tpm, "secure", "2.0", on("uefi"), True)
++    assert "bad" not in levels(vm(), "uefi", "2.0", on("uefi", locked="BitLocker"), True)       # a new TPM can't have locked anything
++    assert "password" in words(with_tpm, "secure", "2.0", on("uefi", locked="LUKS"), False)
++
++
++def test_direct_access_over_shared_memory():
++    plan = dict(window=dict(mib=64))
++    assert "Add Deskflow" in words(vm(), "secure", "none", on("uefi"), False, plan)
++    assert "Add Deskflow" not in words(vm(), "secure", "none", on("uefi"), False, dict(window=dict(link=3)))
++    assert "Add Deskflow" not in words(vm(), "secure", "none", on("uefi"), True, plan, lambda _r: "Windows never uses it")
++
++
++def test_the_old_chipset_is_explained_when_secure_boot_is_chosen():
++    old = vm(machine="pc-i440fx-10.2")
++    assert "i440FX" in words(old, "secure", "none", None, False) and fw.notes(old, "uefi", "none", None, False) == []
+diff --git a/tests/test_host.py b/tests/test_host.py
+index eb33e42..44e1197 100644
+--- a/tests/test_host.py
++++ b/tests/test_host.py
+@@ -16,7 +16,7 @@ if not URI:
+ import gi  # noqa: E402
+ 
+ gi.require_version("Gtk", "3.0")
+-from virtmenu import core, devices, vm_pages  # noqa: E402
++from virtmenu import core, devices, firmware, vm_pages  # noqa: E402
+ 
+ BASE = dict(memory=256, vcpus=1, virt="auto", cpu="host-model", method="iso", source=ISO or "", os="", firmware="uefi",
+             machine="q35", tpm=False, network="network=default", graphics="spice", disk="new", size=1, format="qcow2",
+@@ -40,7 +40,8 @@ def vm(host, request):
+         made.append(uuid)
+         return uuid
+     yield make
+-    for u in made:
++    there = {d.UUIDString() for d in host.open().listAllDomains()}
++    for u in (u for u in made if u in there):           # a test can delete its VM itself
+         assert host.delete(u, [p for p, _, _ in host.disks(u)]) == []
+ 
+ 
+@@ -60,6 +61,29 @@ def test_create_boots_with_the_chosen_firmware(host, vm, fw, secure):
+     assert feats.get("secure-boot") == secure
+ 
+ 
++@pytest.mark.parametrize("first, way", [("uefi", ("secure", "uefi")), ("bios", ("secure", "uefi", "bios")), ("secure", ("bios", "secure"))])
++def test_firmware_of_a_vm_that_exists(host, vm, first, way):
++    """libvirt takes the change, starts the VM with it, and forgets nothing when the VM is deleted."""
++    u = vm(firmware=first)
++    seen = {}
++    for want in (first, *way):
++        x = host.xml(u)
++        firmware.change(x, want, "2.0" if want == "secure" else "none")
++        host.define(x)
++        host.dom(u).create()
++        live = ET.fromstring(host.dom(u).XMLDesc(0))
++        assert firmware.kind(live) == want and (firmware.tpm(live) == "2.0") == (want == "secure")
++        path = live.findtext("os/nvram")
++        assert path is None if want == "bios" else seen.setdefault(want, path) == path        # what it had before comes back
++        assert len(set(seen.values())) == len(seen)
++        host.dom(u).destroy()
++    old = firmware.files(host.xml(u))
++    assert len(old) == (first != "secure") + (len(way) == 3) and all(host._is_there(p) for p in old)     # it went back to where it began
++    assert host.look_at_disks(u)["empty"]
++    assert host.delete(u, [p for p, _, _ in host.disks(u)]) == []
++    assert not any(host._is_there(p) for p in [*old, *filter(None, seen.values())])
++
++
+ def test_windows_11_shape(host, vm):
+     x = host.xml(vm(os="win11", firmware="secure", tpm=True, extra_iso=[ISO]))
+     assert x.find("devices/tpm/backend").get("version") == "2.0"
+diff --git a/virtmenu/advice.py b/virtmenu/advice.py
+index a826338..9d3e80c 100644
+--- a/virtmenu/advice.py
++++ b/virtmenu/advice.py
+@@ -89,9 +89,9 @@ def about_vm(h, uuid, local, free_memory, threads):
+     if now["vcpus"] > threads:
+         out.append(tip("caution", f"It has more processor threads than this computer ({threads}), which makes it slower.", f"cpu|{at}"))
+     if key == "windows11" and not now["tpm"]:
+-        out.append(tip("caution", "Windows 11 asks for a TPM 2.0, and this VM has none.", f"add|{at}", "Add one"))
++        out.append(tip("caution", "Windows 11 asks for a TPM 2.0, and this VM has none.", f"firmware|{at}", "Firmware and TPM"))
+     if key == "windows11" and now["firmware"] != "secure":
+-        out.append(tip("caution", "Windows 11 asks for UEFI with Secure Boot, and this VM starts without it.", f"boot|{at}"))
++        out.append(tip("caution", "Windows 11 asks for UEFI with Secure Boot, and this VM starts without it.", f"firmware|{at}", "Firmware and TPM"))
+     low = ai.SYSTEMS[key][2]
+     if key != "other" and now["memory"] < low * 1024:
+         out.append(tip("caution", f"{title} needs {low} GiB of memory, and this VM has {now['memory'] / 1024:g}.", f"memory|{at}"))
+@@ -128,7 +128,8 @@ def about_vm(h, uuid, local, free_memory, threads):
+     out += [tip(*x) for x in nested.advice(root, at, now["cards"])]
+     if cards:
+         out += about_picture(h, uuid, root, plan, at)
+-        out += [tip("caution", t) for t in gpu.vm_advice(core.ET.tostring(root, encoding="unicode"))]
++        # Of the two things that it can say, only the firmware can be changed in a VM that exists
++        out += [tip("caution", t, f"firmware|{at}" if "BIOS" in t else None, "Firmware and TPM") for t in gpu.vm_advice(core.ET.tostring(root, encoding="unicode"))]
+         out += about_sleep(devs) + about_options(True) + from_records([d.addr for d in cards], key)
+     return out
+ 
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index ba4e55f..87974db 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -21,6 +21,7 @@ from .build_pages import BuildPages  # noqa: E402
+ from .details import DetailPages  # noqa: E402
+ from .draft import DraftPages  # noqa: E402
+ from .driver_pages import DriverPages  # noqa: E402
++from .firmware_pages import FirmwarePages  # noqa: E402
+ from .gpu_pages import GpuPages  # noqa: E402
+ from .host_pages import HostPages  # noqa: E402
+ from .later import LaterPages  # noqa: E402
+@@ -83,7 +84,7 @@ def f11_counts(now, did, seen, left, full):
+     return full or now - left > 1
+ 
+ 
+-class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, SharePages, ShareOthersPages, LayoutPages, Identify, Look, Screens):
++class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, LayoutPages, Identify, Look, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+     def __init__(self):
+diff --git a/virtmenu/bootlog.py b/virtmenu/bootlog.py
+index 4c982f2..c9bb6bb 100644
+--- a/virtmenu/bootlog.py
++++ b/virtmenu/bootlog.py
+@@ -173,9 +173,9 @@ def plain(data):
+ KNOWN = [(re.compile(p, re.I), *rest) for p, *rest in (
+     (r"BdsDxe: starting \w+ \"EFI Internal Shell\"|BdsDxe: No bootable option (?:or device )?was found|Boot Failed\. EFI (?:DVD/CDROM|Hard Drive)|No bootable device|Boot failed: not a bootable disk",
+      "The BIOS found nothing to start from", "No disk or disc of this VM holds a system that this kind of BIOS can start.",
+-     "Look at Details, Basics, Boot options, and at whether the disk is still there. A system that was installed with the old BIOS does not start with UEFI, and the other way round."),
++     "Look at Details, Basics, Boot options, and at whether the disk is still there. A system that was installed with the old BIOS does not start with UEFI, and the other way round. Details, Basics, Firmware and TPM shows which one the VM has."),
+     (r"BdsDxe: failed to (?:load|start) .*(?:Access Denied|Security Violation)",
+-     "Secure Boot refused the system", "The VM has Secure Boot, and what it should start is not signed for it.", "Choose UEFI without Secure Boot under Details, Overview, or start a signed system."),
++     "Secure Boot refused the system", "The VM has Secure Boot, and what it should start is not signed for it.", "Choose UEFI under Details, Basics, Firmware and TPM, or start a signed system."),
+     (r"grub rescue>|error: .*(?:no such (?:device|partition)|unknown filesystem|file .* not found)|you need to load the kernel first",
+      "GRUB cannot find its files", "The disk was changed, or a partition that GRUB needs is gone.", "Start the VM from the disc of its system and repair GRUB there."),
+     (r"VFS: Unable to mount root fs|Cannot open root device|ALERT!.*does not exist|dracut.*(?:does not exist|Could not boot)|Gave up waiting for root|Timed out waiting for device .*root|initramfs\)",
+diff --git a/virtmenu/build_pages.py b/virtmenu/build_pages.py
+index dc994e7..7b438b7 100644
+--- a/virtmenu/build_pages.py
++++ b/virtmenu/build_pages.py
+@@ -159,10 +159,11 @@ class BuildPages:
+             def got(result):
+                 if state["iso"] != path or not d.alive:
+                     return
+-                (key, title), eds, state["hole"] = result
++                (key, title), eds, state["hole"], maybe = result
+                 if key not in WINDOWS and os.path.isfile(path):         # any disc is fine. Only the installation by itself needs a known one
+-                    own(f"This disc{f' is {title}. It' if key else ''} has its own installer, which you click through on the VM's screen. "
+-                        "The hardware is what suits Windows 11, and you can change any of it.", foreign=True)
++                    own(f"This disc{f' is {title}. It' if key else ''} has its own installer, which you click through on the VM's screen. " +
++                        ("The hardware is what suits Windows 11, with Secure Boot and a TPM" if maybe else "The hardware is like that for Windows 11, but without Secure Boot, which starts only signed systems") +
++                        ". You can change any of it.", foreign=True, maybe11=maybe)
+                     return
+                 state["editions"] = (eds or [(0, "Choose it on the VM's screen")]) if key in WINDOWS else []
+                 state["wrong"] = "" if key in WINDOWS else title
+@@ -184,8 +185,8 @@ class BuildPages:
+                 def look():
+                     what = discs.identify(path)
+                     eds = discs.windows_editions(path) if what[0] in WINDOWS else []
+-                    return what, eds, what[0] in WINDOWS and discs.damaged(path)
+-                self.bg(look, got, "Looking at the disc", lambda e: got((("", str(e)), [], False)))
++                    return what, eds, what[0] in WINDOWS and discs.damaged(path), what[0] not in WINDOWS and discs.maybe_windows11(path)
++                self.bg(look, got, "Looking at the disc", lambda e: got((("", str(e)), [], False, True)))
+             else:
+                 edition.append("", "Choose the disc first")
+                 edition.set_active(0)
+@@ -228,11 +229,12 @@ class BuildPages:
+                     out.append(("system", "Choose the disk image that starts macOS."))
+             return out
+ 
+-        def own(said, foreign=False):
+-            """Go on with the same hardware, for an installer that the person clicks through."""
++        def own(said, foreign=False, maybe11=False):
++            """Go on with the same hardware, for an installer that the person clicks through. foreign: the disc is not known to be Windows. maybe11: it
++            could be Windows 11 all the same."""
+             if state["last"] != "own" and d.alive:
+                 state["last"] = "own"
+-                given = dict(self.settings_of(answers()), foreign=foreign, uuid=state["uuid"])
++                given = dict(self.settings_of(answers()), foreign=foreign, maybe11=maybe11, uuid=state["uuid"])
+                 for k, w in (("memory", ram), ("vcpus", vcpus), ("size", size), ("bus", bus)):
+                     if not w.touched:           # only suggested, and another system may need something else
+                         del given[k]
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index d362277..6eec592 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -1,4 +1,5 @@
+ """Everything that talks to libvirt and to the virt-install tools. No GTK here."""
++import contextlib
+ import ctypes
+ import gc
+ import grp
+@@ -16,7 +17,7 @@ import xml.etree.ElementTree as ET
+ 
+ import libvirt
+ 
+-from . import bootlog, discs, display, drivers, gpu, patient, sound, vm_order
++from . import bootlog, discs, display, drivers, firmware, gpu, patient, sound, vm_order
+ from .debug import log
+ from .gpu import HELPER_DISC, _hostdev_addr  # importing gpu also registers the qemu XML namespace
+ 
+@@ -459,6 +460,7 @@ class Host:
+         d, problems = self.dom(uuid), []
+         if d.isActive():
+             d.destroy()
++        more = [] if keep_state else self._earlier_settings(uuid)
+         flags = (libvirt.VIR_DOMAIN_UNDEFINE_MANAGED_SAVE | libvirt.VIR_DOMAIN_UNDEFINE_NVRAM |
+                  libvirt.VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA |
+                  libvirt.VIR_DOMAIN_UNDEFINE_CHECKPOINTS_METADATA | libvirt.VIR_DOMAIN_UNDEFINE_TPM)
+@@ -466,13 +468,92 @@ class Host:
+             flags = flags & ~(libvirt.VIR_DOMAIN_UNDEFINE_NVRAM | libvirt.VIR_DOMAIN_UNDEFINE_TPM) | \
+                 libvirt.VIR_DOMAIN_UNDEFINE_KEEP_NVRAM | libvirt.VIR_DOMAIN_UNDEFINE_KEEP_TPM
+         d.undefineFlags(flags)
+-        for path in files:
++        for path in [*files, *more]:
+             try:
+                 self._delete_file(path)
+             except (libvirt.libvirtError, HostError) as e:
+                 problems.append(f"{path}: {e}")
+         return problems
+ 
++    def _earlier_settings(self, uuid):
++        """The files with the settings of this VM's earlier firmware, which libvirt does not know of, see firmware.py. One that another VM uses
++        by now stays, and so does one that is gone or was put anywhere else than where the VMs' settings are."""
++        mine = firmware.files(self.xml(uuid))
++        if not mine:
++            return []
++        others = {ET.fromstring(d.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE)).findtext("os/nvram") for d in self.open().listAllDomains() if d.UUIDString() != uuid}
++        out = [p for p in mine if p not in others and p.endswith(".fd") and os.path.basename(os.path.dirname(p)) == "nvram"]
++        return [p for p in out if self._is_there(p)]
++
++    def _is_there(self, path):
++        """Whether libvirt sees this file. The folder with the VMs' settings is closed to this program, so it can't look by itself."""
++        with self._folder(os.path.dirname(path)) as pool:
++            return os.path.basename(path) in pool.listVolumes()
++
++    @contextlib.contextmanager
++    def _folder(self, folder):
++        """A storage pool of libvirt for a folder, for as long as it is needed. The folder stays. Some programs, such as virt-clone, leave a pool behind
++        for each folder that they touch, and libvirt refuses a second one for the same folder. Then that one is used, and stays as well."""
++        there = next((p for p in self.open().listAllStoragePools(libvirt.VIR_CONNECT_LIST_STORAGE_POOLS_ACTIVE)
++                      if ET.fromstring(p.XMLDesc(0)).findtext("target/path") == folder), None)
++        if there is not None:
++            there.refresh()
++            yield there
++            return
++        root = ET.Element("pool", type="dir")
++        ET.SubElement(root, "name").text = f"virtmenu-look-{os.getpid()}"
++        ET.SubElement(ET.SubElement(root, "target"), "path").text = folder
++        pool = self.open().storagePoolCreateXML(ET.tostring(root, encoding="unicode"), 0)
++        try:
++            yield pool
++        finally:
++            pool.destroy()
++
++    def look_at_disks(self, uuid):
++        """What is on the VM's disks, as far as it matters for the firmware: firmware.together(). Only reads, and works while the VM runs."""
++        root, found = self.xml(uuid), []
++        for d in root.findall("devices/disk"):
++            if d.get("device", "disk") not in ("disk", "lun"):
++                continue
++            source, driver = d.find("source"), d.find("driver")
++            path = (source.get("file") or source.get("dev")) if source is not None else None
++            try:
++                if not path:                    # in a pool or on the network
++                    raise firmware.Unknown("no file")
++                found.append(firmware.look(firmware.contents(driver.get("type", "raw") if driver is not None else "raw", self._reader(path))))
++            except (firmware.Unknown, libvirt.libvirtError, OSError, struct.error) as e:
++                log.info("The disk %s can't be looked at: %s", path or "without a file", e)
++                found.append(None)
++        # A real controller or drive that was passed through can hold the system as well, and nobody can look into it from here
++        given = {_hostdev_addr(x) for x in root.findall("devices/hostdev") if x.get("type") == "pci"}
++        devs = gpu.scan() if given and self.local else {}
++        if any(a not in devs or devs[a].cls >> 8 == 1 for a in given):
++            found.append(None)
++        return firmware.together(found)
++
++    def _reader(self, path):
++        """A function (at, size) that gives bytes of a disk image. libvirt reads those that belong to root."""
++        if self.local and os.access(path, os.R_OK):
++            def read(at, size):
++                with open(path, "rb") as f:
++                    f.seek(at)
++                    return f.read(size)
++            return read
++        vol = self.volume_for(path)
++
++        def ask(at, size):
++            stream, out = self.open().newStream(0), b""
++            vol.download(stream, at, size, 0)
++            try:
++                while len(out) < size and (some := stream.recv(min(size - len(out), 1 << 18))):
++                    out += some
++                stream.finish()
++            except BaseException:
++                stream.abort()
++                raise
++            return out
++        return ask
++
+     def _delete_file(self, path):
+         """Delete a disk through libvirt, which has the rights for it. That is why a file outside all storage pools gets a pool for a moment."""
+         try:
+@@ -482,14 +563,8 @@ class Host:
+             if e.get_error_code() != libvirt.VIR_ERR_NO_STORAGE_VOL:
+                 raise
+         # Its folder is no storage pool. libvirt makes one that is gone again afterwards.
+-        root = ET.Element("pool", type="dir")
+-        ET.SubElement(root, "name").text = f"virtmenu-delete-{os.getpid()}"
+-        ET.SubElement(ET.SubElement(root, "target"), "path").text = os.path.dirname(path)
+-        pool = self.open().storagePoolCreateXML(ET.tostring(root, encoding="unicode"), 0)
+-        try:
++        with self._folder(os.path.dirname(path)) as pool:
+             pool.storageVolLookupByName(os.path.basename(path)).delete()
+-        finally:
+-            pool.destroy()
+ 
+     def volume_for(self, path):
+         """The volume with this path. A file that was made behind libvirt's back is found after the pools have been read again."""
+diff --git a/virtmenu/details.py b/virtmenu/details.py
+index b8e65e2..92a8621 100644
+--- a/virtmenu/details.py
++++ b/virtmenu/details.py
+@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
+ from gi.repository import Gdk, Gtk
+ 
+ from . import assistant as ai
+-from . import compare, core, gpu, vm_order
++from . import compare, core, firmware, gpu, vm_order
+ from .gpu_pages import usb_devices
+ from .ui import Facts, Page, XmlEditor, XmlPage, button, label, pretty, row
+ 
+@@ -23,7 +23,9 @@ TECHNICAL = ("input", "audio") + ORDER[ORDER.index("redirdev"):]
+ # parts of the definition that are no devices: key -> (title, icon, the elements that belong to it)
+ PARTS = {"cpu": ("Processor", "application-x-firmware-symbolic", ("vcpu", "vcpus", "iothreads", "cputune", "numatune", "cpu")),
+          "memory": ("Memory", "media-flash-symbolic", ("memory", "maxMemory", "currentMemory", "memoryBacking", "memtune")),
++         "firmware": ("Firmware and TPM", "channel-secure-symbolic", ("os",)),
+          "boot": ("Boot options", "system-run-symbolic", ("os", "on_poweroff", "on_reboot", "on_crash"))}
++PART_DEVICES = {"firmware": ("tpm",)}         # the devices that belong to such a part as well, for its XML
+ 
+ # the devices by kind, as groups in the menu: key -> (title, icon, the elements that belong to it, what the page says)
+ KINDS = {"disks": ("Disks", "drive-harddisk-symbolic", ("disk",), "Every disk, and what is in each CD drive, floppy drive and USB stick. You can change what is in them while the VM runs."),
+@@ -241,7 +243,8 @@ def short_list(root, local):
+     out = [(f"hw|{k}", name, [], icon) for k, name, icon in real] or [("group|cards", "No passed-through hardware", [], KINDS["cards"][1])]
+     cpus, size = root.findtext("vcpu") or "", int(root.findtext("memory") or 0)         # libvirt always tells the memory in KiB
+     out += [("hw|overview", "Overview and XML", [], "computer-symbolic"), ("hw|cpu", "Processor", [f"{cpus} thread{'' if str(cpus) == '1' else 's'}"] if cpus else [], PARTS["cpu"][1]),
+-            ("hw|memory", "Memory", [f"{round(size / 2 ** 20, 1):g} GiB"] if size else [], PARTS["memory"][1]), ("hw|boot", PARTS["boot"][0], [], PARTS["boot"][1])]
++            ("hw|memory", "Memory", [f"{round(size / 2 ** 20, 1):g} GiB"] if size else [], PARTS["memory"][1]),
++            ("hw|firmware", PARTS["firmware"][0], [firmware.NAMES[firmware.kind(root)]] + (["TPM"] if firmware.tpm(root) != firmware.NONE else []), PARTS["firmware"][1]), ("hw|boot", PARTS["boot"][0], [], PARTS["boot"][1])]
+     for kind, name in (("disks", disk), ("network", nic), ("look", look), ("other", core.device_label)):
+         title, icon, *_rest = KINDS[kind]
+         out.append((f"group|{kind}", title, list(dict.fromkeys(x for k, d in keyed if kind_of(k) == kind and d.tag != "emulator" and (x := name(d)))) or ["none"], icon))
+@@ -282,11 +285,11 @@ class DetailPages:
+                     raise core.HostError("Keep the uuid line as it is. Changing it would create a second VM.")
+                 h.define(text)
+         elif key in PARTS:
+-            title, _icon, tags = PARTS[key]
+-            page, xml, note = getattr(self, "page_" + key)(uri, uuid), take_part(root, tags), "Only this part of the definition. The whole one is under Overview."
++            (title, _icon, tags), kinds = PARTS[key], PART_DEVICES.get(key, ())
++            page, xml, note = getattr(self, "page_" + key)(uri, uuid), take_part(root, tags, kinds), "Only this part of the definition. The whole one is under Overview."
+ 
+             def define(text):
+-                h.define(put_part(h.xml(uuid), tags, ET.fromstring(text)))
++                h.define(put_part(h.xml(uuid), tags, ET.fromstring(text), kinds))
+         else:
+             i = keys.index(key)
+             old = devs[i]
+diff --git a/virtmenu/devices.py b/virtmenu/devices.py
+index b136bcc..09aafed 100644
+--- a/virtmenu/devices.py
++++ b/virtmenu/devices.py
+@@ -43,6 +43,7 @@ ELSEWHERE = {
+     "CD, DVD or floppy drive": ("group|{at}|disks", "Open Disks", "Drives and USB sticks from an image are added at the end of the page Disks. A CD alone needs no drive first: "
+                                 "press Put in a CD below the VM's screen."),
+     "USB device of this computer": ("screen|{at}", "Open the VM's screen", "All USB devices are in the list below the VM's screen. Choose one there and press Add."),
++    "TPM": ("hw|{at}|firmware", "Open Firmware and TPM", "The TPM belongs to the firmware: Windows 11 asks for Secure Boot and a TPM 2.0 together, and both are chosen there."),
+ }
+ 
+ # label: (virt-xml option, [(key, label, choices or default)], hint)
+@@ -59,8 +60,6 @@ ADD = {
+     "Input": ("input", [("type", "Type", ["tablet", "mouse", "keyboard"]), ("bus", "Connection", ["usb", "virtio"])], ""),
+     "Shared folder": ("filesystem", [("source.dir", "Folder on this computer", ""), ("target.dir", "Name inside the VM", "shared")],
+                       "Uses virtiofs. Linux: sudo mount -t virtiofs shared /mnt"),
+-    "TPM": ("tpm", [("model", "Model", ["tpm-crb", "tpm-tis"]), ("backend.version", "Version", ["2.0", "1.2"])],
+-            "Windows 11 needs version 2.0."),
+     "Controller": ("controller", [("type", "Type", ["scsi", "usb", "virtio-serial", "sata"]),
+                                   ("model", "Model", [("", "Default"), "virtio-scsi", "qemu-xhci"])], ""),
+     "Serial port": ("serial", [("type", "Type", ["pty", "file", "tcp", "unix"]), ("source.path", "Path (file or unix)", "")], ""),
+diff --git a/virtmenu/discs.py b/virtmenu/discs.py
+index 5cd1362..1ef23c2 100644
+--- a/virtmenu/discs.py
++++ b/virtmenu/discs.py
+@@ -366,6 +366,12 @@ def identify(iso):
+     return "other", title
+ 
+ 
++def maybe_windows11(path):
++    """Could this disc be Windows 11, although identify() did not recognize it? True also when it could not be looked into. The person chose
++    Windows 11 for it, and a VM without Secure Boot would be refused by Setup in the middle of the installation."""
++    return not _listing(path) or osinfo(path) == "win11" or bool(re.search(r"win(dows)?[ _.-]*11(?!\d)", f"{os.path.basename(path)} {label_of(path) or ''}", re.I))
++
++
+ def osinfo(path):
+     """What Ubuntu's own list of discs calls the system on it, or ''."""
+     try:
+diff --git a/virtmenu/firmware.py b/virtmenu/firmware.py
+new file mode 100644
+index 0000000..dd4f7a0
+--- /dev/null
++++ b/virtmenu/firmware.py
+@@ -0,0 +1,311 @@
++"""The firmware of a VM that exists: BIOS, UEFI or UEFI with Secure Boot, and its TPM. How to change it, and what a change could break.
++
++UEFI keeps its settings in a small file for each VM (NVRAM): the start entries, and with Secure Boot also the keys of those who may sign a system.
++That file has to match the firmware. An old file with new firmware would leave Secure Boot without keys, and so switched off, although the VM's
++definition says that it is on. libvirt never replaces a file that is there. So each kind of firmware gets a file of its own here, and the
++earlier one stays where it is. What belongs to it is noted in the VM's definition. That makes every change here one that can be taken back:
++who chooses the earlier firmware again gets it back with its settings.
++
++No GTK is loaded here, because core.py needs parts of this without a window."""
++import json
++import os
++import re
++import struct
++import xml.etree.ElementTree as ET
++import zlib
++
++BIOS, UEFI, SECURE = "bios", "uefi", "secure"
++NONE, TPM2, OTHER = "none", "2.0", "other"      # what a VM can have as a TPM. OTHER: an old 1.2, or this computer's own
++NS = "https://virtmenu.invalid/firmware"
++NOTE = f"{{{NS}}}earlier"                       # where the earlier firmware is noted, below <metadata>
++ET.register_namespace("virtmenu-firmware", NS)
++MINE = ("firmware", "loader", "nvram")          # the parts of <os> that say which firmware a VM has. The start order is there as well, and stays
++NVRAM = "/var/lib/libvirt/qemu/nvram"           # where the system's libvirt keeps these files
++
++
++class CannotChange(Exception):
++    """This VM can't have that firmware. The text says why."""
++
++
++# ------------------------------------------------------------- what a VM has
++
++def kind(root):
++    """BIOS, UEFI or SECURE, as the VM's definition says it.
++
++    Secure Boot counts only with keys. Firmware that could do it, but was given none, starts everything, like plain UEFI."""
++    osel, loader = root.find("os"), root.find("os/loader")
++    if osel is None or osel.get("firmware") != "efi" and (loader is None or loader.get("type") != "pflash"):
++        return BIOS
++    on = {f.get("name"): f.get("enabled") for f in osel.findall("firmware/feature")}
++    able = on.get("secure-boot") == "yes" or loader is not None and loader.get("secure") == "yes"
++    # A definition that says nothing about keys was written by hand. Then what it does say counts.
++    return SECURE if able and on.get("enrolled-keys", "yes") == "yes" else UEFI
++
++
++def tpm(root):
++    """NONE, TPM2 or OTHER."""
++    el = root.find("devices/tpm")
++    if el is None:
++        return NONE
++    back = el.find("backend")
++    # libvirt takes 2.0 for an emulated one when no version is given
++    return TPM2 if back is not None and back.get("type") == "emulator" and back.get("version", "2.0") == "2.0" else OTHER
++
++
++# ------------------------------------------------------------- changing it
++
++def _earlier(root):
++    """{kind: the parts of <os> as text} that this VM had before. A copy of a VM brings the note along, but the files belong to the original.
++    That is why the note names its VM, and counts only there."""
++    el = root.find(f"metadata/{NOTE}")
++    try:
++        note = json.loads(el.text) if el is not None else {}
++        return dict(note["kinds"]) if note.get("vm") == root.findtext("uuid") else {}
++    except (ValueError, TypeError, KeyError, AttributeError):
++        return {}                               # damaged by hand. Then the VM gets new settings instead of its earlier ones
++
++
++def _note(root, kinds):
++    """Write down the earlier firmware, or remove the note when there is none."""
++    meta = root.find("metadata")
++    for el in meta.findall(NOTE) if meta is not None else ():
++        meta.remove(el)
++    if kinds:
++        if meta is None:
++            meta = ET.Element("metadata")
++            root.insert(0, meta)
++        ET.SubElement(meta, NOTE).text = json.dumps(dict(vm=root.findtext("uuid"), kinds=kinds))
++
++
++def files(root):
++    """The files with UEFI settings that belong to this VM and that its definition does not use now. They go when the VM is deleted, because
++    libvirt only knows the one in use. One that stayed would be taken by the next VM of the same name, with the wrong settings in it."""
++    now, out = root.findtext("os/nvram"), []
++    for text in _earlier(root).values():
++        path = ET.fromstring(text).findtext("nvram")
++        if path and path != now:
++            out.append(path)
++    return out
++
++
++def change(root, want, tpm_wanted, system=True):
++    """Give the definition this firmware and TPM. Raises CannotChange when that is impossible.
++
++    system: the VM belongs to the system's libvirt, whose folder for the settings is known. In the other case libvirt chooses the place."""
++    now = kind(root)
++    if want != now:
++        _firmware(root, now, want, system)
++    if tpm_wanted != tpm(root) and tpm_wanted != OTHER:         # OTHER is only offered to a VM that has it, and means: leave it alone
++        _tpm(root, tpm_wanted)
++
++
++def _firmware(root, now, want, system):
++    osel, machine = root.find("os"), root.find("os/type").get("machine", "")
++    if want == SECURE and "q35" not in machine and root.find("os/type").get("arch", "x86_64") == "x86_64":
++        raise CannotChange("Secure Boot works only with the Q35 chipset. This VM has the older i440FX, and the chipset can't be changed in a VM that exists. "
++                           "Make a new VM for it. Choose Windows 11 there, and it gets everything that Windows 11 needs.")
++    earlier = _earlier(root)
++    # 1. Note what the VM has now. A BIOS has no settings to keep.
++    kept = ET.Element("os", {"firmware": osel.get("firmware")} if osel.get("firmware") else {})
++    for el in [e for e in osel if e.tag in MINE]:
++        osel.remove(el)
++        kept.append(el)
++    osel.attrib.pop("firmware", None)
++    if now != BIOS:
++        earlier[now] = ET.tostring(kept, encoding="unicode")
++    # 2. Secure Boot needs system management mode, and libvirt turns it on for it. Without Secure Boot nothing needs it.
++    smm = root.find("features/smm")
++    if now == SECURE and smm is not None:
++        root.find("features").remove(smm)
++    # 3. The new firmware: what the VM had of this kind before, or a new one that libvirt picks from what is installed.
++    new = []
++    if want in earlier:
++        old = ET.fromstring(earlier.pop(want))
++        osel.attrib.update(old.attrib)
++        new = list(old)
++    elif want != BIOS:
++        osel.set("firmware", "efi")
++        says = "yes" if want == SECURE else "no"
++        features = ET.Element("firmware")
++        for name in ("secure-boot", "enrolled-keys"):           # with keys, or Secure Boot would be there, but off
++            ET.SubElement(features, "feature", enabled=says, name=name)
++        # Without this, libvirt may pick the build for AMD SEV, which forgets its settings. core.py does the same for a new VM.
++        new = [features, ET.Element("loader", stateless="no")]
++        # A name that no other VM can have, or libvirt would go on with a file that is there already
++        folder = os.path.dirname(kept.findtext("nvram") or "") or (NVRAM if system else "")
++        if folder:
++            new.append(ET.Element("nvram"))
++            new[-1].text = f"{folder}/{root.findtext('name')}_{root.findtext('uuid')[:8]}_{want}_VARS.fd"
++    for i, el in enumerate(new, list(osel).index(osel.find("type")) + 1):      # where libvirt has them, so that the person sees a short list of changes
++        osel.insert(i, el)
++    _note(root, earlier)
++
++
++def _tpm(root, want):
++    """Add an emulated TPM 2.0, or take the TPM out. Its contents stay in libvirt's folder for the VM, and are there again if it comes back."""
++    devs = root.find("devices")
++    for el in devs.findall("tpm"):
++        devs.remove(el)
++    if want == TPM2:
++        # The same model as in a new VM. Only PCs have it.
++        pc = root.find("os/type").get("arch", "x86_64") in ("x86_64", "i686")
++        el = ET.SubElement(devs, "tpm", model="tpm-crb" if pc else "tpm-tis")
++        ET.SubElement(el, "backend", type="emulator", version="2.0")
++
++
++# ------------------------------------------------------------- what is on the disks
++
++class Unknown(Exception):
++    """The disk can't be read from here, or it is kept in a way that is not understood. Nothing is concluded then."""
++
++
++def contents(form, read):
++    """A function (at, size) that gives bytes as the VM sees them on its disk.
++
++    form: "raw" or "qcow2". read(at, size): bytes of the image file. Of a qcow2 only what is needed is looked up, so that it takes a moment
++    whatever the size of the disk. The numbers are from QEMU's docs/interop/qcow2.txt."""
++    if form == "raw":
++        return read
++    if form != "qcow2":
++        raise Unknown(form)
++    head = read(0, 104)
++    if len(head) < 104 or head[:4] != b"QFI\xfb":
++        raise Unknown("no qcow2 file")
++    version, backing, _length, bits, _size, crypt, _l1_size, l1_at = struct.unpack_from(">IQIIQIIQ", head, 4)
++    other = struct.unpack_from(">Q", head, 72)[0] if version >= 3 else 0
++    if backing or crypt or other & ~3:          # on top of another file, encrypted, or a newer way that is not understood here. 3: marks of a crash
++        raise Unknown("a qcow2 file of a special kind")
++    cluster, place = 1 << bits, (1 << 56) - (1 << 9)
++
++    def piece(n):
++        """One cluster of the disk. b"" stands for one that was never written."""
++        l2 = struct.unpack(">Q", read(l1_at + n // (cluster // 8) * 8, 8))[0] & place
++        entry = struct.unpack(">Q", read(l2 + n % (cluster // 8) * 8, 8))[0] if l2 else 0
++        if entry >> 62 & 1:                     # compressed, as in a downloaded image: the place and the number of sectors share the entry
++            shift = 62 - (bits - 8)
++            at = entry & ((1 << shift) - 1)
++            sectors = (entry >> shift & ((1 << (bits - 8)) - 1)) + 1
++            try:
++                return zlib.decompressobj(-15).decompress(read(at, sectors * 512 - at % 512), cluster)
++            except zlib.error as e:
++                raise Unknown(str(e)) from e
++        return b"" if entry & 1 or not entry & place else read(entry & place, cluster)
++
++    def see(at, size):
++        out = b""
++        while len(out) < size:
++            n, inside = divmod(at + len(out), cluster)
++            out += piece(n).ljust(cluster, b"\0")[inside:inside + size - len(out)]
++        return out
++    return see
++
++
++EFI_PART, BIOS_PART = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "21686148-6449-6e6f-744e-656564454649"
++
++
++def _guid(b):
++    """The id of a kind of partition as text. Its first three numbers are kept the other way round."""
++    a, c, d = struct.unpack_from("<IHH", b)
++    return f"{a:08x}-{c:04x}-{d:04x}-{b[8:10].hex()}-{b[10:16].hex()}"
++
++
++def look(see):
++    """What is on a disk: dict(blank, starts, locked).
++
++    blank: nothing was ever written to its start, so no system is installed.
++    starts: a set of BIOS and UEFI, how a system on it can start. Empty when it holds something, but nothing to start from.
++    locked: "BitLocker" or "LUKS" when a part of it is encrypted, else "". Their keys are often kept in the TPM, which gives them out only as long
++    as the firmware is the same."""
++    start = see(0, 1 << 16)
++    if not any(start):
++        return dict(blank=True, starts=set(), locked="")
++    starts, parts = set(), []
++    sector = next((s for s in (512, 4096) if start[s:s + 8] == b"EFI PART"), 0)
++    if sector:                                  # GPT, the newer partition table
++        first, count, size = struct.unpack_from("<QII", start, sector + 72)
++        if not 128 <= size <= 4096 or count > 1024:
++            raise Unknown("a strange partition table")
++        table = see(first * sector, min(count, 128) * size)
++        for i in range(0, len(table), size):
++            if any(table[i:i + 16]):
++                what = _guid(table[i:i + 16])
++                starts |= {EFI_PART: {UEFI}, BIOS_PART: {BIOS}}.get(what, set())
++                parts.append(struct.unpack_from("<Q", table, i + 32)[0] * sector)
++        # Legacy start from a disk with GPT without that partition: a mark in the old table that is kept for old programs
++        if any(start[446 + 16 * i] == 0x80 for i in range(4)) and any(start[:440]):
++            starts.add(BIOS)
++    elif start[510:512] == b"\x55\xaa" and all(start[446 + 16 * i] in (0, 0x80) for i in range(4)):     # MBR, the old one
++        for i in range(4):
++            what, at = start[446 + 16 * i + 4], struct.unpack_from("<I", start, 446 + 16 * i + 8)[0]
++            if what:
++                parts.append(at * 512)
++                starts |= {UEFI} if what == 0xEF else set()
++        if any(start[:440]):                    # a program that a BIOS runs
++            starts.add(BIOS)
++    locked = ""
++    for at in [0, *parts]:
++        begin = see(at, 512)
++        locked = locked or ("BitLocker" if begin[3:11] == b"-FVE-FS-" else "LUKS" if begin[:6] in (b"LUKS\xba\xbe", b"SKUL\xba\xbe") else "")
++    return dict(blank=False, starts=starts, locked=locked)
++
++
++def together(found):
++    """What the disks of a VM say together. found: the answers of look(), None for a disk that can't be read.
++    dict(empty, starts, locked, unread). empty is True only when that is certain, and also for a VM without disks."""
++    seen = [x for x in found if x]
++    return dict(empty=len(seen) == len(found) and all(x["blank"] for x in seen), starts=set().union(*(x["starts"] for x in seen)),
++                locked=next((x["locked"] for x in seen if x["locked"]), ""), unread=len(seen) < len(found))
++
++
++# ------------------------------------------------------------- what to say about it
++
++NAMES = {BIOS: "BIOS", UEFI: "UEFI", SECURE: "UEFI with Secure Boot"}
++BACK = "If it does not start, come back here and choose the earlier firmware. It returns with its settings."
++
++
++def notes(root, want, tpm_wanted, disks, windows, plan=None, direct=lambda _root: ""):
++    """[(level, text)] about a change, before it is made. A "bad" one can stop an installed system from starting, so the person is asked first.
++
++    disks: what together() says, None while it is not known yet. windows: Windows runs in the VM, as far as its definition says. plan: its
++    passthrough plan. direct(root): why the picture of its card needs the private network, or "" (gpu.needs_link)."""
++    now, had, out = kind(root), tpm(root), []
++    new, gone = want != now, had != NONE and tpm_wanted == NONE
++    if not new and tpm_wanted == had:
++        return []
++    if new and want == SECURE and "q35" not in root.find("os/type").get("machine", "") and root.find("os/type").get("arch", "x86_64") == "x86_64":
++        return [("bad", "This VM has the i440FX chipset, and Secure Boot works only with Q35. The chipset can't be changed in a VM that exists, so make a new one for it.")]
++    if disks is None:
++        return [("note", "Looking at the VM's disks, to see what this change means for them…")]
++    if disks["empty"]:
++        out.append(("good", "The VM has no system on its disks that this change could harm."))
++    else:
++        old, coming = BIOS if now == BIOS else UEFI, BIOS if want == BIOS else UEFI
++        if new and old != coming:
++            if disks["starts"] and coming not in disks["starts"]:
++                out.append(("bad", f"The system on the VM's disk was installed for {old.upper()} and will not start with {coming.upper()}. "
++                            f"Install it again after the change, or leave this as it is. {BACK}"))
++            elif coming not in disks["starts"]:     # nothing to start from was found, or a disk could not be read
++                out.append(("bad", f"Virt Menu can't tell how the system on the VM's disks was installed. One that was installed for {old.upper()} does not start with {coming.upper()}. {BACK}"))
++        elif new and not windows:
++            out.append(("caution", "The VM gets new UEFI settings, so it forgets its start entries. Ubuntu and Windows are found all the same. Some other systems are not. " + BACK))
++        if new and want == SECURE and not windows:
++            out.append(("caution", "Secure Boot starts only signed systems, such as Windows, Ubuntu, Debian and Fedora. In Linux, drivers that were built inside the VM, "
++                        "as NVIDIA's often are, load only after you have signed them."))
++        # A TPM that comes new holds no key yet, so only a TPM that was there can lock something
++        if (new or gone) and had != NONE and (disks["locked"] or disks["unread"]):
++            what = "The VM's disk is encrypted" if disks["locked"] else "One of the VM's disks can't be read from here. If it is encrypted"
++            key = "the BitLocker recovery key. Have it ready, or pause BitLocker in Windows first" if disks["locked"] == "BitLocker" or windows else \
++                "its password. Make sure that you know it"
++            out.append(("bad", f"{what}{', and' if disks['locked'] else ','} after this change it can ask for {key}. The TPM gives out its key only while the firmware and the TPM stay the same."))
++        if gone and windows:
++            out.append(("caution", "Without the TPM, a Windows PIN stops working. Sign in with the password once, and set a new PIN."))
++    if (plan or {}).get("window") and not plan["window"].get("link") and new and want == SECURE and not direct(root):
++        out.append(("caution", "Direct Access shows this VM's card through shared memory, and Secure Boot closes that way. After the change, press Add Deskflow on the page "
++                    "Direct Access. Virt Menu then offers the private network instead."))
++    if had == OTHER and tpm_wanted == TPM2:
++        out.append(("caution", "The new TPM starts empty. What the system kept in the one that it has now is not in it."))
++    return out
++
++
++def is_windows(root):
++    return bool(re.search(r"microsoft\.com/win", ET.tostring(root, encoding="unicode"))) or root.find("features/hyperv") is not None
+diff --git a/virtmenu/firmware_pages.py b/virtmenu/firmware_pages.py
+new file mode 100644
+index 0000000..f160397
+--- /dev/null
++++ b/virtmenu/firmware_pages.py
+@@ -0,0 +1,83 @@
++"""The page "Firmware and TPM" of a VM. Every VM has it in the same place with the same choices. What is special about a choice for this
++VM shows only after the choice was made, and what could stop its system from starting is asked about before anything is saved."""
++import xml.etree.ElementTree as ET
++
++from gi.repository import Gtk
++
++from . import firmware, gpu
++from .details import system_of
++from .ui import Options, Page, button, clear, label, row
++
++# level: (the mark before a note, its style), as in the advice below every page
++MARKS = {"bad": ("✗  ", "bad"), "caution": ("!  ", "caution"), "good": ("✓  ", "good"), "note": ("", "dim-label")}
++
++
++class FirmwarePages:
++    """What a VM has before its system starts."""
++
++    def page_firmware(self, uri, uuid):
++        """BIOS, UEFI or Secure Boot, and the TPM. The choices show what the VM has now, as libvirt says it."""
++        h = self.hosts[uri]
++        root = h.xml(uuid)
++        eleven = system_of(root)[0] == "windows11"
++        p = Page("Firmware and TPM", "The firmware is what runs in the VM before its system does. The VM keeps the settings of its earlier firmware, so you can go back to it here.")
++        self.next_start_note(p, uri, uuid)
++        p.heading("Firmware")
++        # The star is only for Windows 11, which asks for it. For any other VM the best firmware is the one that its system was installed with.
++        fw = p.add_row(Options([(firmware.UEFI, "UEFI", "for current systems, best for passthrough", False),
++                                (firmware.SECURE, "UEFI with Secure Boot", "Windows 11 needs it", eleven),
++                                (firmware.BIOS, "BIOS", "for old systems", False)], firmware.kind(root)))
++        p.heading("TPM")
++        has = firmware.tpm(root)
++        chips = [(firmware.TPM2, "TPM 2.0", "Windows 11 needs it", eleven), (firmware.NONE, "No TPM", "", False)]
++        if has == firmware.OTHER:               # an old one, or this computer's own. It can stay, but nobody gets it here
++            chips.append((firmware.OTHER, "Another TPM", "what it has now", False))
++        chip = p.add_row(Options(chips, has))
++        box = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
++        state = dict(disks=None)                # what is on the VM's disks, once that is known
++
++        def said():
++            """The notes about what is chosen now."""
++            plan = self.gpu_plans().get(uuid) if uri == gpu.URI else None
++
++            def direct(x):
++                return gpu.needs_link(ET.tostring(x, encoding="unicode"))
++            return firmware.notes(root, fw.value, chip.value, state["disks"], firmware.is_windows(root), plan, direct)
++
++        def show():
++            clear(box)
++            for level, text in said():
++                mark, style = MARKS[level]
++                box.pack_start(label(mark + text, style), False, False, 0)
++            box.show_all()
++
++        def looked(disks):
++            state["disks"] = disks
++            if box.get_parent():                # the person may be on another page by now
++                show()
++
++        def save():
++            if (fw.value, chip.value) == (firmware.kind(root), has):
++                self.say("Nothing was changed.")
++                return
++            if state["disks"] is None:
++                self.say("Virt Menu is still looking at the VM's disks. Try again in a moment.")
++                return
++            if h.dom(uuid).hasManagedSaveImage(0):
++                # libvirt would go on with the saved state, whose memory belongs to the old firmware
++                self.message("This VM was saved while it ran.", "Run it and shut it down first, or discard the saved state on its page Power. Then change its firmware.", Gtk.MessageType.INFO)
++                return
++            try:                                # what is impossible is said now, and not after the questions
++                firmware.change(h.xml(uuid), fw.value, chip.value, uri.endswith("/system"))
++            except firmware.CannotChange as e:
++                self.message("This VM can't have Secure Boot.", str(e), Gtk.MessageType.INFO)
++                return
++            risks = [text for level, text in said() if level == "bad"]
++            if risks and not self.ask("Change it all the same?", "\n\n".join(risks), "Change it", danger=True):
++                return
++            self.approve_settings(uri, uuid, "Firmware and TPM", lambda r: firmware.change(r, fw.value, chip.value, uri.endswith("/system")))
++        fw.picked = chip.picked = show
++        p.add_row(row(button("Save", save, "suggested-action")))
++        # Without an answer nothing is known, which counts as a disk that can't be read, so the person is warned
++        self.bg(lambda: h.look_at_disks(uuid), looked, failed=lambda _e: looked(firmware.together([None])))
++        return p
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index d9d944d..e536d2b 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -1043,7 +1043,7 @@ def remove_window(root, devices, plan, saved):
+ 
+ 
+ def vm_advice(xml):
+-    """What about this VM makes passthrough difficult and can only be chosen at its creation."""
++    """What about this VM makes passthrough difficult. The chipset can only be chosen at its creation, the firmware later as well."""
+     root = ET.fromstring(xml)
+     out = []
+     machine = root.find("os/type").get("machine", "")
+@@ -1053,8 +1053,8 @@ def vm_advice(xml):
+     osel = root.find("os")
+     ldr = osel.find("loader")
+     if osel.get("firmware") != "efi" and (ldr is None or ldr.get("type") != "pflash"):
+-        out.append("This VM starts with a BIOS instead of UEFI. Most modern GPUs need UEFI, which "
+-                   "can only be chosen when a VM is created.")
++        out.append("This VM starts with a BIOS instead of UEFI. Most modern GPUs need UEFI. You can "
++                   "change that on its page Firmware and TPM, but a system that was installed with BIOS has to be installed again then.")
+     return out
+ 
+ 
+diff --git a/virtmenu/guests.json b/virtmenu/guests.json
+index 8d118c0..0edee23 100644
+--- a/virtmenu/guests.json
++++ b/virtmenu/guests.json
+@@ -566,8 +566,7 @@
+    "sure": "maker",
+    "what": "Windows 11 asks for TPM 2.0, UEFI with Secure Boot, 4 GB of memory, 2 processors and a 64 GB disk.",
+    "try": [
+-    "Give the VM a TPM 2.0.",
+-    "Use UEFI firmware with Secure Boot.",
++    "Open the VM's page Firmware and TPM, and choose UEFI with Secure Boot and TPM 2.0.",
+     "Check its memory, processors and disk."
+    ],
+    "sources": [
+diff --git a/virtmenu/jobs.py b/virtmenu/jobs.py
+index de8adc3..34f2f7e 100644
+--- a/virtmenu/jobs.py
++++ b/virtmenu/jobs.py
+@@ -32,7 +32,8 @@ JOBS = {
+     "disks": ("the VM's disks, their type or size", "group|{at}|disks", "These are the VM's disks.", False),
+     "discs": ("put in or take out a CD, ISO file, floppy or USB stick", "group|{at}|disks", "Here you put discs, floppies and sticks in and take them out. For a CD, the button Put in a CD below the VM's screen is quicker.", False),
+     "network": ("the VM's network card, or it has no internet", "group|{at}|network", "This is the VM's network card, with the network it is plugged into.", False),
+-    "boot-order": ("which disk or disc the VM starts from first, or its firmware", "hw|{at}|boot", "Here you choose what the VM starts from.", False),
++    "firmware": ("the VM's BIOS, UEFI, Secure Boot or TPM, for example because Windows 11 asks for them", "hw|{at}|firmware", "Here you choose the VM's firmware, Secure Boot and the TPM.", False),
++    "boot-order": ("which disk or disc the VM starts from first", "hw|{at}|boot", "Here you choose what the VM starts from.", False),
+     "drivers": ("Windows drivers from Fedora (VirtIO)", "vmdrivers|{at}", "This page shows the Windows drivers that the VM has.", False),
+     "snapshots": ("save the state of the VM, or go back to one", "snapshots|{at}", "Here you take snapshots and go back to them.", False),
+     "terminal": ("a command line inside the VM", "terminal|{at}", "This is a command line inside the VM.", False),
+diff --git a/virtmenu/made.py b/virtmenu/made.py
+index d7a9947..aad5c32 100644
+--- a/virtmenu/made.py
++++ b/virtmenu/made.py
+@@ -2,16 +2,13 @@
+ import os
+ import re
+ 
+-from . import details, drivers, sound
++from . import details, drivers, firmware, sound
+ 
+ 
+ def have(root, disks=()):
+     """What the definition of a VM says, in the words of the choices. disks: Host.storage()."""
+     devs = root.find("devices")
+     osel = root.find("os")
+-    loader = osel.find("loader")
+-    on = {f.get("name"): f.get("enabled") for f in osel.findall("firmware/feature")}
+-    efi = osel.get("firmware") == "efi" or (loader is not None and loader.get("type") == "pflash")
+     nets = []
+     for n in devs.findall("interface"):
+         s = n.find("source")
+@@ -22,7 +19,7 @@ def have(root, disks=()):
+     return dict(
+         name=root.findtext("name"), memory=details.mib(root), vcpus=int(root.findtext("vcpu")),
+         disks=paths, sizes={d["path"]: d["full"] for d in disks}, networks=nets,
+-        firmware="bios" if not efi else "secure" if (loader is not None and loader.get("secure") == "yes") or on.get("secure-boot") == "yes" else "uefi",
++        firmware=firmware.kind(root),
+         machine="q35" if "q35" in osel.find("type").get("machine", "") else "pc", tpm=devs.find("tpm") is not None,
+         bus=next((d.find("target").get("bus") for d in devs.findall("disk") if d.get("device", "disk") == "disk" and d.find("target") is not None), ""),
+         discs=[s.get("file") or "" for d in devs.findall("disk") if d.get("device") == "cdrom" for s in d.findall("source")],
+@@ -33,7 +30,7 @@ def have(root, disks=()):
+ 
+ 
+ BUSES = {"virtio": "VirtIO", "nvme": "NVMe", "sata": "SATA", "scsi": "SCSI", "ide": "IDE", "usb": "USB"}
+-FIRMWARE = {"bios": "BIOS", "uefi": "UEFI", "secure": "UEFI with Secure Boot"}
++FIRMWARE = firmware.NAMES
+ 
+ 
+ def compare(want, root, disks=(), names=None, networks=None):
+@@ -62,9 +59,9 @@ def compare(want, root, disks=(), names=None, networks=None):
+     if want.get("driver_disc"):
+         add("Driver disc", "in a CD drive" if drivers.disc() in now["discs"] else "", drivers.disc() in now["discs"], "overview")
+     add("Network", ", ".join(networks.get(n, n) for n in now["networks"]), now["networks"] == ([] if want["network"] == "none" else [want["network"]]), "overview")
+-    add("Firmware", FIRMWARE[now["firmware"]], now["firmware"] == want["firmware"], "boot")
++    add("Firmware", FIRMWARE[now["firmware"]], now["firmware"] == want["firmware"], "firmware")
+     add("Chipset", {"q35": "Q35", "pc": "i440FX"}[now["machine"]], want["machine"] in ("default", now["machine"]), "overview")
+-    add("TPM 2.0", "yes" if now["tpm"] else "no", now["tpm"] == bool(want["tpm"]), "overview")
++    add("TPM 2.0", "yes" if now["tpm"] else "no", now["tpm"] == bool(want["tpm"]), "firmware")
+     if not want.get("cards"):                   # passing a card through can take the virtual screen away
+         add("Screen", ", ".join(g.upper() for g in now["graphics"]), set(now["graphics"]) == {"none": set(), "both": {"vnc", "spice"}}.get(want["graphics"], {want["graphics"]}), "overview")
+     if want.get("sound"):
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 92b4e8e..e464917 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -20,13 +20,13 @@ STATE_ICONS = {"running": "media-playback-start-symbolic", "paused": "media-play
+ GAP = 6                     # the panel around the buttons and the lists of the menu, in pixels
+ OFF_ICON = "media-playback-stop-symbolic"
+ # Pages that are part of a VM's hardware list, and what they are called there.
+-IN_LIST = {"overview": "overview", "cpu": "cpu", "memory": "memory", "boot": "boot", "xml": "overview"}
++IN_LIST = {"overview": "overview", "cpu": "cpu", "memory": "memory", "firmware": "firmware", "boot": "boot", "xml": "overview"}
+ LIST_NODES = ("vm", "screen", "view", "clone", "move", "made", "manage")        # these open beside the list of VMs, too
+ SHOW_NODES = (*LIST_NODES, "virtual", "picture", "share", "terminal", "bootlog", "power", "performance", "vmrdp")
+ SET_NODES = ("facts", "hw", "group", "more", "add", "gpu", "inside", "vmdrivers", "snapshots", "wrong", "vmdebug", *IN_LIST)
+ VM_NODES = (*SHOW_NODES, *SET_NODES, "own")
+ PC_NODES = ("home", "host", "drivers", "pools", "pool", "newpool", "poolxml", "problems", "connections", "prefs", "layout", "debug", "sources", "program", "awake", "images", "reserve")
+-BASIC = ("overview", "cpu", "memory", "boot")
++BASIC = ("overview", "cpu", "memory", "firmware", "boot")
+ GPU_MENU = [("gpu-auto", "Automatic setup"), ("gpu-single", "Single GPU"), ("gpu-multi", "Multiple GPUs"), ("gpu-custom", "Choose hardware"),
+             ("gpu-groups", "Devices and IOMMU groups"), ("gpu-board", "Your motherboard"), ("gpu-status", "Check this computer"), ("gpu-files", "Driver settings"),
+             ("gpu-undo", "Undo passthrough")]
+diff --git a/virtmenu/problem_pages.py b/virtmenu/problem_pages.py
+index ec6eedb..3fddbff 100644
+--- a/virtmenu/problem_pages.py
++++ b/virtmenu/problem_pages.py
+@@ -8,7 +8,7 @@ from . import gpu, watch
+ from .gpu_pages import linked
+ from .ui import Page, button, label, row
+ 
+-NEEDS_VM = ("gpu", "xml", "hardware", "cpu", "boot", "vmdrivers", "power", "screen")
++NEEDS_VM = ("gpu", "xml", "hardware", "cpu", "firmware", "boot", "vmdrivers", "power", "screen")
+ 
+ 
+ class ProblemPages:
+diff --git a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+index 7ad1f92..7cb45a4 100644
+--- a/virtmenu/vm_pages.py
++++ b/virtmenu/vm_pages.py
+@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
+ from gi.repository import GLib, Gtk
+ 
+ from . import assistant as ai
+-from . import bootlog, bridge, builder, core, debug, devices, discs, drivers, gpu, made, networks, possible, room, share, sound, virtual_screen
++from . import bootlog, bridge, builder, core, debug, devices, discs, drivers, firmware, gpu, made, networks, possible, room, share, sound, virtual_screen
+ from .advice import better, from_records, tip
+ from .details import device_keys, kind_of, mib, put_part, system_of, take_part, thread_count
+ from .draft import OVERVIEW, Draft, driver_tick
+@@ -132,7 +132,7 @@ class VmPages:
+         lines += [("USB device", core.device_label(d), k) for k, d in keys.items() if d.tag == "hostdev" and d.get("type") == "usb"]
+         lines += [("Screen", d.get("type", "").upper() + (f" on port {d.get('port')}" if d.get("type") == "vnc" and d.get("autoport") != "yes" and d.get("port") else ""), k) for k, d in keys.items() if d.tag == "graphics"] or [("Screen", "none", "virtual")]
+         lines.append(("Virtual screen", virtual_screen.WHAT[virtual_screen.state(root)], "virtual"))
+-        lines.append(("Firmware", made.FIRMWARE[now["firmware"]] + (", TPM 2.0" if now["tpm"] else ""), "boot"))
++        lines.append(("Firmware", made.FIRMWARE[now["firmware"]] + (", TPM 2.0" if firmware.tpm(root) == firmware.TPM2 else ", TPM" if now["tpm"] else ""), "firmware"))
+         p.heading("What it has")
+         has = h.dom(uuid).info()[1] // 1024 if on else 0
+         if 0 < has < now["memory"]:
+@@ -372,8 +372,11 @@ class VmPages:
+         def ready(known):
+             if uri == gpu.URI:
+                 self.drop_draft("ai")
+-            self.start_draft(self.manual_draft(uri, dict(given, title=title, site=site, os=ai.os_name(given["system"], known), tpm=win11,
+-                                                         firmware="secure" if win11 and not given.get("foreign") else "uefi"), said))
++            # Secure Boot and the TPM belong together: Windows 11 refuses a VM with only one of them. A disc that is surely another system gets
++            # neither, because Secure Boot would keep one that isn't signed from starting.
++            asks = win11 and (not given.get("foreign") or given.get("maybe11"))
++            self.start_draft(self.manual_draft(uri, dict(given, title=title, site=site, os=ai.os_name(given["system"], known), tpm=asks,
++                                                         firmware="secure" if asks else "uefi"), said))
+             self.after_filling(uri, OVERVIEW)
+         self.bg(self.hosts[uri].os_list, ready, "Filling in the VM", lambda _e: ready(()))
+ 
+@@ -474,7 +477,7 @@ class VmPages:
+         firm = fw.options("firmware", "Firmware", [("uefi", "UEFI", "best for passthrough", True), ("secure", "UEFI with Secure Boot", "Windows 11 needs it", False),
+                                             ("bios", "BIOS", "for old systems", False)])
+         chips = fw.options("machine", "Chipset", [("q35", "Q35", "best for passthrough", True), ("pc", "i440FX", "for old systems", False)])
+-        fw.check("tpm", "Add a TPM 2.0 (Windows 11 needs it)", given.get("tpm", False))
++        chip = fw.check("tpm", "Add a TPM 2.0 (Windows 11 needs it)", given.get("tpm", False))
+         ext = part("extras", "media-floppy-symbolic", "Extra disc, floppy and stick", "Optional. They can also be put in and swapped later, while the VM runs.")
+         ext.path("drivers", "Extra disc (ISO)", "", "For Windows this can be the virtio driver disc.", browse=h.local)
+         ext.path("floppy", "Floppy image", "", browse=h.local)
+@@ -500,12 +503,14 @@ class VmPages:
+             if h.local and state.get("looked") != path:
+                 state.update(looked=path, kind=discs.medium(path), starts=discs.starts_with(path) if path and os.path.isfile(path) else None,
+                              holds=discs.osinfo(path) if path and os.path.isfile(path) else "")
++                if state["holds"] == "win11":   # also when the person chose "Another system". The disc knows better what it asks for
++                    chip.set_active(True)
+             starts = state.get("starts")
+             key = given.get("system")
+             old = key if key in ai.OLD else "dos" if state.get("kind") == "floppy" else "older" if starts == {"bios"} else "current"
+             era.suggest(old)
+             now = era.value
+-            firm.suggest("bios" if now != "current" or starts == {"bios"} else given.get("firmware", self.cfg["firmware"]))
++            firm.suggest("bios" if now != "current" or starts == {"bios"} else "secure" if state.get("holds") == "win11" else given.get("firmware", self.cfg["firmware"]))
+             chips.suggest("q35" if now == "current" else "pc")
+             unit = ("GiB", 1024, memory if h.local else 4096) if now == "current" else ("MB", 1, 3584)
+             if ram.unit != unit[0]:
+@@ -606,6 +611,8 @@ class VmPages:
+             elif starts == {"bios"} and a["hardware"] != "current":
+                 tips.append(tip("note", "This disc starts the way older computers do, so the VM gets hardware from that time: BIOS, an IDE disk and simple graphics.", f"part|{uri}|firmware",
+                                 "Firmware"))
++            if (a["os"] == "win11" or holds == "win11") and not (a["firmware"] == "secure" and a["tpm"]):
++                tips.append(tip("caution", "Windows 11 asks for both UEFI with Secure Boot and a TPM 2.0, and refuses to install without them.", f"part|{uri}|firmware", "Firmware"))
+             if a["firmware"] == "secure":
+                 tips.append(tip("note", "Secure Boot only starts systems that are signed for it. If the disc does not start, choose UEFI or BIOS.", f"part|{uri}|firmware", "Firmware"))
+             if a["cards"]:
+@@ -773,10 +780,9 @@ class VmPages:
+         f.rows["name"][1].set_sensitive(v["state"] == "shut off")
+         f.entry("title", "Title", root.findtext("title"))
+         f.entry("description", "Description", root.findtext("description"), width=60)
+-        osel, t = root.find("os"), root.find("os/type")
+-        efi = osel.get("firmware") == "efi" or (osel.find("loader") is not None and osel.find("loader").get("type") == "pflash")
++        t = root.find("os/type")
+         info = ["ID: " + uuid, f"Chipset: {'Q35' if 'q35' in t.get('machine', '') else 'i440FX' if 'i440fx' in t.get('machine', '') else t.get('machine')}",
+-                f"Firmware: {'UEFI' if efi else 'BIOS'}", f"Architecture: {t.get('arch')}",
++                f"Firmware: {firmware.NAMES[firmware.kind(root)]}", f"Architecture: {t.get('arch')}",
+                 f"Type: {'KVM (fast)' if root.get('type') == 'kvm' else root.get('type') + ' (software emulation)'}"]
+         meta = next((e.get("id") for e in root.iter() if e.tag.endswith("}os") and e.get("id")), None)
+         if meta:

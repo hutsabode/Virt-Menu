@@ -1,0 +1,782 @@
+diff --git a/README.md b/README.md
+index 482f89c..05df87e 100644
+--- a/README.md
++++ b/README.md
+@@ -47,7 +47,7 @@ If the VM's system shows the same picture on several monitors, the arrow beside
+ 
+ - Five buttons stay at the bottom of the menu: **All VMs**, **This VM**, **Networking**, **Computer** and **MeshCentral**, which has a list of its own, see [MeshCentral](#meshcentral). Virt Menu starts with **All VMs** and the first VM chosen: the left window shows the screen of the VM that has the cursor in the list, without starting it, and the keyboard stays in the list until you click the picture. **This VM** is a switch. While it is pressed, the left window has the information about that VM in place of its screen. Another click on it, **All VMs** or **Launch** brings the screen back. A click on a VM that runs always brings up its screen, whatever the left window has. With the arrow keys, or a click on a VM that is off, the AI, Networking, Computer and a new VM stay open. **Computer** has a menu of its own inside the left window. Opening a branch there closes the others.
+ - **Everything opens in the left window**, the one with the border: pages, screens of VMs, questions, warnings, forms and the choice of files. It has the same size and place whatever it shows, and longer pages scroll. The list of VMs and the column beside it stay as they are. Under the pages of Networking and Computer is the information about the VM that has the cursor.
+-- **Below the left window** is the advice, on every page except that of the AI. A click on **Advice** folds it away, which makes the left window higher. Where a VM's screen shows, it starts folded to that one line, and a click opens it there. Virt Menu remembers both.
++- **Warnings** is a button in the row below a VM's screen, next to **Insert Deskflow CD**, and in the same place below every other page. It opens what the checks say in the left window, see [Warnings](#warnings). Its word is red when there is a problem, and orange when there is a warning or something to do.
+ - **Ways out:** the arrow at the top left goes back one step and names where it leads, and **Close** beside it goes straight back to the chosen VM. Esc is the arrow, except while a VM's screen has the keyboard. In a field, the first Esc only leaves the field. On a question, Esc is **Cancel**. When something that you typed or edited would be lost, Virt Menu asks first.
+ - **Between the list and those** are four more buttons, on every screen. **Create** makes a virtual machine, and asks on which computer when you have several connections. **Input** is the mouse and keyboard for all VMs.
+   **RemoteDesktop** lists the connections you saved, and **RDP/VNC/SPICE** makes a new one.
+@@ -133,7 +133,7 @@ Log out and back in once, then open **Virt Menu** from the app list.
+ 
+ 1. After the system and the name, the build screen opens with everything filled in for that system. For one that installs itself, only
+    your account is left to choose. Click a part to change it, or go through them with *Next*. Each part has its XML one tab away. A warning
+-   sign marks what still needs you. For memory, processor and disk a star marks what fits best. **Advice** checks
++   sign marks what still needs you. For memory, processor and disk a star marks what fits best. **Warnings** checks
+    every part of your computer against a list for the chosen system. Most entries link to their source.
+ 2. *Create this VM* is on every step. What it still needs stands next to it, and a click goes there. It first goes through every change, one at a time and side by side: how it is now on
+    the left, how it will be on the right, with the differences in colour. Approve it, edit the right side and
+@@ -174,7 +174,7 @@ cannot install by itself starts its own installer.
+ - **Whole groups:** the motherboard wires some devices together. Such an IOMMU group can only go to a VM as a whole, so one tick takes all of it, and unticking one takes all of it back. Each line names its
+   group, and below the list stands what goes along. The parts of a graphics card, such as its sound, always go with it.
+ - **Vital hardware:** the AI warns at once when the VM would take something that Ubuntu needs: a disk in use, the only network connection, every keyboard or mouse, a part of the chipset, or the graphics card
+-  of its screen. The warning comes from checks of this computer and not from the model, so it is there without a model, too. It is in the advice and on the AI's page.
++  of its screen. The warning comes from checks of this computer and not from the model, so it is there without a model, too. It is on the new VM's own page, under **Warnings** and on the AI's page.
+ - **You decide:** nothing is grey. Before something grave, Virt Menu asks *Do it anyway?*, and then does it.
+ - A disk that Ubuntu uses for other files is unmounted when the VM starts, and mounted again afterwards. While files on it are open, the VM does not start, and the message names the folder. With the disk
+   that Ubuntu itself runs from, the computer freezes when the VM starts.
+@@ -203,11 +203,11 @@ it is kept by itself. Passwords and product keys are never written down, so you
+ Recommendations look at what the running VMs leave free: memory, processor threads and room on the disk. Cards and USB devices that another
+ VM has now are marked.
+ 
+-## Advice
++## Warnings
+ 
+-The panel below the left window looks at the VM that is open, or else at the one that has the cursor in the list. It lists what still needs you, warnings,
+-suggestions, known issues and passed checks, with a button to act on them where that is possible. It comes from fixed checks and the
+-compendium, so it is there at once and works without the AI. Click its title to fold it away. On a VM's screen it is a single line.
++The page behind the button **Warnings** is about the VM that has the cursor in the list, about this computer, or about the new VM that you are putting together. It lists what still needs you,
++warnings, suggestions, known issues and passed checks, with a button to act on them where that is possible. It comes from fixed checks and the compendium, so it is there at once and works
++without the AI. **Back** or **Close** leads back to the VM's screen.
+ 
+ System files that passthrough needs are worked out for your computer and shown before they are written:
+ 
+@@ -218,14 +218,14 @@ System files that passthrough needs are worked out for your computer and shown b
+ - *Undo passthrough* removes all of them together.
+ 
+ Virt Menu also compares what your settings intend with what is really in effect. When a card is meant for VMs (by `vfio_pci.ids`, a file in
+-`/etc/modprobe.d` or driverctl) and Ubuntu's driver has it anyway, the advice says so, *Explain* tells why, and *Fix it* leads to giving the card to a VM, which fixes it for all of them.
++`/etc/modprobe.d` or driverctl) and Ubuntu's driver has it anyway, Warnings says so, *Explain* tells why, and *Fix it* leads to giving the card to a VM, which fixes it for all of them.
+ On Ubuntu 26.04 the usual reasons are lines in `/etc/initramfs-tools/modules`, which dracut does not read, and driverctl, whose package puts
+-its startup rule into the wrong folder. After a restart, the advice shows which driver each part really has.
++its startup rule into the wrong folder. After a restart, Warnings shows which driver each part really has.
+ 
+ *GPU passthrough > Driver settings* lists every file that controls drivers: what it is for, whether this computer reads it, and what each line
+-in it does. *Explain* behind an advice, or in the comparison, tells the full story.
++in it does. *Explain* behind a warning, or in the comparison, tells the full story.
+ 
+-Each installed kernel has its own startup image. When one is older than your settings, the advice says so and offers to make it again. The
++Each installed kernel has its own startup image. When one is older than your settings, Warnings says so and offers to make it again. The
+ low-latency kernel of Ubuntu 26.04 is the normal kernel with other options, so it uses the same image.
+ 
+ ### When the VM gets the card
+@@ -282,7 +282,7 @@ come again. You can still correct it later: open its **Sound** page, choose Pipe
+ 
+ New VMs on this computer start with PipeWire. When the sound of a VM that exists already goes another way, or nowhere, Virt Menu offers PipeWire for it, once a test VM was heard
+ that way. All such VMs are in one window with a tick box for each, and you see the change of each. What you untick or leave stays as it is, and the question doesn't come again unless
+-the VM's sound goes yet another way later. JACK is left alone, and so is a VM without a sound card: Advice tells you when a VM has none.
++the VM's sound goes yet another way later. JACK is left alone, and so is a VM without a sound card: Warnings tells you when a VM has none.
+ 
+ PipeWire and JACK play without an open window. The VM reaches only the sound of the account that chose it, and only while that account is signed in.
+ 
+@@ -304,7 +304,7 @@ A backup is a copy of a whole VM in another place, best on another drive: its di
+ - **Get files out…** opens a backup like a folder. Copy out single files or whole folders. Disks that are encrypted inside the VM (BitLocker, LUKS) can't be opened like that. Bring the VM back as a new one for those.
+ - **Bring back…** makes a new VM beside the present one, or puts the VM back as it was, also when it was deleted. The disks that it had until then stay as files unless you tick that they go. Its settings from before are kept in `~/.local/state/virtmenu`.
+ - **Automatic backups:** every day, every week or every 30 days for each VM, from an hour that you choose, and how many to keep. They need no open window, but you have to be signed in. What was missed, because the computer was off or the drive was not there, is made up for within an hour.
+-  Only automatic backups are ever deleted by themselves, and only after a newer one has worked. **Advice** says when a VM has no backup, an old one, or one that failed.
++  Only automatic backups are ever deleted by themselves, and only after a newer one has worked. **Warnings** says when a VM has no backup, an old one, or one that failed.
+ - **Not in a backup:** snapshots, discs in CD drives, shared folders, drives behind a controller that is passed through, and memory. Each of these VMs starts from off. If a disk is encrypted by libvirt outside of the VM, its copy is not encrypted.
+ - **While a backup runs**, its disks can be read, but not changed, through a port that only this computer reaches. As with the VMs' VNC, there is no password, so another person who is signed in on this computer could read them in that time.
+ - **Without Virt Menu:** each disk is an ordinary qcow2 image, and `vm.xml` is libvirt's definition. In a terminal: `virtmenu-backup help`.
+@@ -390,14 +390,14 @@ device it was, not only its slot. When a card was moved, swapped or removed, the
+ start and nothing is handed over. Virt Menu says what changed and fills in the new choices.
+ If the only graphics card left is one that a VM has, Ubuntu keeps it for its own screen.
+ 
+-**Cards that no setting mentions:** **Advice** also finds a card that a VM names in its definition while Ubuntu's driver has it, and a card that Ubuntu's
++**Cards that no setting mentions:** **Warnings** also finds a card that a VM names in its definition while Ubuntu's driver has it, and a card that Ubuntu's
+ desktop doesn't need, and leads to the page that gives it to a VM.
+ 
+ **Starting from scratch:** `clean-start.py`, in the folder `clean-start`, sets your own settings for passthrough aside and keeps copies. `sudo python3 clean-start.py aside`
+ takes them away, `sudo python3 /var/lib/clean-start/clean-start.py back` puts everything back. Without a word after its name it only looks.
+ 
+ **Cards that don't wake up:** Linux puts a card that waits for a VM into deep sleep while no VM uses it, and some cards don't come back. Every program that looks
+-at such a card waits up to a minute. Virt Menu itself no longer wakes cards when it lists them, and it keeps a VM's cards awake from the first time the VM starts. **Advice** offers **Keep it awake**, one option for the driver
++at such a card waits up to a minute. Virt Menu itself no longer wakes cards when it lists them, and it keeps a VM's cards awake from the first time the VM starts. **Warnings** offers **Keep it awake**, one option for the driver
+ `vfio-pci`, which you see before it is written. It counts from the next restart. A card that is stuck already needs the power supply off for half a minute.
+ 
+ **A monitor that stays dark:** shut the VM down, open **Display**, *Turn on or off, set up*, and press **Reset** below "The card's own monitor stays dark". It resets the
+@@ -501,7 +501,7 @@ It has no paid signature, so Windows may warn about it.
+ - Other systems show on the VM's own monitor, or over SPICE, VNC or RDP.
+ 
+ **If you see SPICE instead of the card:** the VM may have put its desktop on the emulated screen. Turn the virtual screen off under **Display**,
+-then let Virt Menu restart the VM. **Advice** tells you when the card has no driver or no monitor in the VM.
++then let Virt Menu restart the VM. **Warnings** tells you when the card has no driver or no monitor in the VM.
+ 
+ **All screens together:** Direct Access, QEMU Screen, RDP, SPICE and VNC can all be set up on one VM, and the buttons above the screen change between them at any time. The one you choose stays chosen,
+ also when the VM or Virt Menu starts again. Every VM shows all of these buttons. When SPICE or VNC is off, its button opens a page that turns it on, or both together. RDP comes from the system in the VM (Windows Pro, not Home), so it is not in the VM's definition. QEMU allows one SPICE and one VNC screen per VM.
+@@ -740,7 +740,7 @@ checks the text before it is saved. A volume's XML can only be viewed.
+ 
+ ## If something goes wrong
+ 
+-**Debug report** is at the right end of the Advice line on every page, on every error message and in the menu. For a VM it also says
++**Debug report** is at the top of the page **Warnings**, on every error message and in the menu. For a VM it also says
+ why its card's picture does or doesn't show. It saves one text file with the cards, the setup, the VMs' settings
+ and all logs, including the helper's. It goes to your Downloads folder, and the window keeps working meanwhile. Passwords and keys are left out, and your user name,
+ computer name and network addresses are replaced.
+diff --git a/tests/test_advice.py b/tests/test_advice.py
+index 30a3bef..66938e2 100644
+--- a/tests/test_advice.py
++++ b/tests/test_advice.py
+@@ -1,4 +1,4 @@
+-"""The advice panel: what it says and in which order."""
++"""The page of the warnings: what it says and in which order."""
+ import os
+ import sys
+ import types
+diff --git a/tests/test_advice_width.py b/tests/test_advice_width.py
+index 65df445..6d771a0 100644
+--- a/tests/test_advice_width.py
++++ b/tests/test_advice_width.py
+@@ -1,4 +1,6 @@
+-"""What is below the left window has the same height on every page, and is folded where a screen shows."""
++"""The page of the warnings and the buttons that open it."""
++from types import SimpleNamespace
++
+ import pytest
+ 
+ gi = pytest.importorskip("gi")
+@@ -8,23 +10,19 @@ from gi.repository import Gtk  # noqa: E402
+ if not Gtk.init_check()[0]:
+     pytest.skip("needs a desktop", allow_module_level=True)
+ 
+-from virtmenu.advice import NEW_VM, AdvicePanel, tip  # noqa: E402
+-from virtmenu.core import DEFAULTS  # noqa: E402
++from virtmenu.advice import NEW_VM, WarningsPage, tip  # noqa: E402
+ 
+ 
+-def panel():
+-    p = AdvicePanel(type("App", (), dict(open_debug=None, cfg=dict(advice=True), save=lambda _s: None))())
+-    p.show_all()
+-    p.fit(800)
+-    return p
++def page(opened=None):
++    return WarningsPage(SimpleNamespace(open_debug=None, open_warnings=lambda: opened.append(1)))
+ 
+ 
+-def test_no_text_changes_its_height():
+-    p = panel()
+-    high = p.get_preferred_height_for_width(500)
++def test_no_text_makes_the_window_larger():
++    p = page()
++    before = p.get_preferred_height_for_width(500)[0], p.get_preferred_width()[0]
+     p.fill([tip("bad", "A long text. " * 40), tip("caution", "Another. " * 40)])
+     p.say("Saved. " * 30)
+-    assert p.get_preferred_height_for_width(500) == high
++    assert (p.get_preferred_height_for_width(500)[0], p.get_preferred_width()[0]) == before
+ 
+ 
+ def test_a_question_about_a_vm_is_no_wish_for_another_one():
+@@ -32,18 +30,24 @@ def test_a_question_about_a_vm_is_no_wish_for_another_one():
+     assert not NEW_VM.search("I need Windows drivers") and not NEW_VM.search("give this VM more memory")
+ 
+ 
+-def test_it_is_folded_where_a_screen_shows():
+-    """Until the person opens it there. That click counts for all screens and not for the pages, and the other way round."""
+-    p, saved = panel(), []
+-    p.app.cfg, p.app.save = dict(DEFAULTS), lambda: saved.append(dict(p.app.cfg))
+-    p.place(True)
+-    assert not p.scroll.get_visible()
+-    p.place(False)
+-    assert p.scroll.get_visible() and not saved, "going from page to page is no choice of the person"
+-    p.place(True)
+-    p.title.clicked()
+-    assert p.scroll.get_visible() and saved[-1]["advice_screens"] and saved[-1]["advice"]
+-    p.place(False)
+-    p.title.clicked()
+-    p.place(True)
+-    assert p.scroll.get_visible() and not p.app.cfg["advice"]
++def test_the_buttons_show_that_something_is_wrong():
++    """The word stays the same on all of them. Its colour is that of the worst finding, and a click opens the page."""
++    clicks = []
++    p = page(clicks)
++    early, gone = p.door(), p.door()
++    gone.destroy()
++
++    def colours(b):
++        return [c for c in ("bad", "caution") if b.get_child().get_style_context().has_class(c)]
++    p.fill([tip("good", "Fine."), tip("tip", "Could be faster.")])
++    assert colours(early) == []
++    p.fill([tip("caution", "Careful."), tip("bad", "Broken.")])
++    late = p.door()
++    assert colours(early) == colours(late) == ["bad"] and early.get_label() == late.get_label() == "Warnings"
++    assert "1 problem, 1 warning" in early.get_tooltip_text()
++    p.fill([tip("todo", "Choose a disk.")])
++    assert colours(early) == colours(late) == ["caution"]
++    p.fill([])
++    assert colours(early) == [] and "nothing to say" in early.get_tooltip_text()
++    early.clicked()
++    assert clicks == [1]
+diff --git a/virtmenu/advice.py b/virtmenu/advice.py
+index 398e99a..97ee143 100644
+--- a/virtmenu/advice.py
++++ b/virtmenu/advice.py
+@@ -1,4 +1,5 @@
+-"""The advice at the bottom of every page: what to watch out for with what is chosen, what could be better, and a line to ask the AI."""
++"""What the fixed checks say: what to watch out for with what is chosen, and what could be better. It is on the page behind the button Warnings. The
++functions for asking the AI are here, too, because it gets these findings."""
+ import os
+ import re
+ 
+@@ -9,7 +10,7 @@ from . import backup, boards, compat, compendium, core, gpu, guest, host_sound,
+ from .distro import HOST
+ from .debug import log
+ from .details import system_of
+-from .names import ADD_HELPER, HELPER_DISC
++from .names import ADD_HELPER, HELPER_DISC, WARNINGS
+ from .ui import Scroll, button, clear, label, row
+ 
+ # level: (mark, style, how several are counted). In the order in which they are shown.
+@@ -44,7 +45,7 @@ def counted(tips):
+         if n and what:
+             many = {"thing to do": "things to do", "check passed": "checks passed"}.get(what, what + "s")
+             out.append(f"{n} {what if n == 1 else many}")
+-    return ", ".join(out) or "nothing to say about this page"
++    return ", ".join(out) or "nothing to say"
+ 
+ 
+ def from_check(parts, skip=()):
+@@ -233,67 +234,58 @@ def explain(line, link, full):
+     return True
+ 
+ 
+-class AdvicePanel(Gtk.Box):
+-    """What is below the left window on every page, without a frame of its own: the advice. Only the page of the AI has all the room.
++class WarningsPage(Gtk.Box):
++    """The page behind the button Warnings: what the fixed checks say about the VM that has the cursor in the list, about a new VM, or about this
++    computer. It has the whole left window, like the page of the AI, and is kept while other pages are open.
+ 
+-    It has the same height on every page, whatever it has to say, so that the left window above it keeps its size. Longer texts scroll. Where a VM's
+-    screen shows it is folded to its title, because the room belongs to the picture. A click on "Advice" folds or unfolds it, and that is remembered
+-    apart for screens and for all other pages."""
+-    small = False                               # whether a VM's screen shows above it
+-    placing = False                             # the title is turned by place() and not by the person
++    Nothing of it shows elsewhere, because the room belongs to the VMs' screens. Only the word on the buttons that lead here takes the colour of the
++    worst finding, so that a problem is not missed."""
+ 
+     def __init__(self, app):
+-        """Build the panel. Everything in it may get narrower than its text, because it has to stay as wide as the left window above it."""
+-        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+-        self.app, self.tips = app, []
+-        self.title = Gtk.ToggleButton(relief=Gtk.ReliefStyle.NONE, tooltip_text="Show or hide the advice", active=app.cfg["advice"])
+-        self.arrow, self.head = Gtk.Image(), label("")
+-        self.head.set_line_wrap(False)
+-        inner = Gtk.Box(spacing=8)
+-        inner.pack_start(self.arrow, False, False, 0)
+-        # The title may be cut short. Without this, its full length would set how narrow the whole panel can get.
+-        self.head.set_ellipsize(Pango.EllipsizeMode.END)
+-        inner.pack_start(self.head, True, True, 0)
+-        self.title.add(inner)
+-        self.title.connect("toggled", self._toggled)
+-        top = Gtk.Box()
+-        top.pack_start(self.title, True, True, 0)
+-        top.pack_start(button("Debug report", app.open_debug, tip="Collect what matters when something does not work"), False, False, 0)
++        """Build the page. The texts scroll, so that no number of them can make the window larger."""
++        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=16, margin_start=28, margin_end=28)
++        self.app, self.tips, self.doors = app, [], []
++        top = Gtk.Box(spacing=8)
++        self.about = label("")                  # whom it is about
++        self.about.set_line_wrap(False)
++        self.about.set_ellipsize(Pango.EllipsizeMode.END)       # a long name must not set how narrow the page can get
++        self.about.set_yalign(.8)
++        top.pack_start(label(WARNINGS, "page-title"), False, False, 0)
++        top.pack_start(self.about, True, True, 0)
++        report = button("Debug report", app.open_debug, tip="Collect what matters when something does not work")
++        report.set_valign(Gtk.Align.CENTER)
++        top.pack_end(report, False, False, 0)
+         self.pack_start(top, False, False, 0)
++        self.head = label("", "dim-label")      # how many there are of each kind
++        self.pack_start(self.head, False, False, 0)
+         self.said = label("")
+         self.said.set_selectable(True)
+-        self.lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+-        both = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
++        self.lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
++        both = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_end=12)
+         for w in (self.said, self.lines):
+             both.pack_start(w, False, False, 0)
+-        self.scroll = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER, margin_start=28, margin_end=16, margin_bottom=6, no_show_all=True)
++        self.scroll = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER)
+         self.scroll.add(both)
+-        both.show_all()
++        self.pack_start(self.scroll, True, True, 0)
++        self.show_all()
+         self.said.hide()
+         self.said.set_no_show_all(True)
+-        self.pack_start(self.scroll, False, False, 0)
+-        self._show()
+-
+-    def fit(self, height):
+-        """The height of the texts. It depends on that of the program's window only, and on nothing about the page."""
+-        self.scroll.set_size_request(-1, min(170, max(64, height * 13 // 100)))
+-
+-    def place(self, on_screen):
+-        """Another page has opened. on_screen: it shows the screen of a VM or of another computer."""
+-        self.small, self.placing = on_screen, True
+-        self.title.set_active(self.app.cfg["advice_screens" if on_screen else "advice"])
+-        self.placing = False
+-
+-    def _toggled(self, w):
+-        if not self.placing:
+-            self.app.cfg["advice_screens" if self.small else "advice"] = w.get_active()
+-            self.app.save()
+-        self._show()
+-
+-    def _show(self):
+-        on = self.title.get_active()
+-        self.scroll.set_visible(on)
+-        self.arrow.set_from_icon_name("pan-down-symbolic" if on else "pan-end-symbolic", Gtk.IconSize.BUTTON)
++
++    def door(self):
++        """A new button that opens this page. Each VM's row of buttons has one, and so has the line below all other pages. All of them look the same."""
++        b = button(WARNINGS, self.app.open_warnings)
++        self.doors.append(b)
++        b.connect("destroy", self.doors.remove)
++        self.mark(b)
++        return b
++
++    def mark(self, b):
++        """Colour the word on a button: red for a problem, orange for a warning or something to do, and as all others without any of these."""
++        style = next((LEVELS[level][1] for level in ("bad", "todo", "caution") if any(t["level"] == level for t in self.tips)), "")
++        look = b.get_child().get_style_context()
++        for name in ("bad", "caution"):
++            (look.add_class if name == style else look.remove_class)(name)
++        b.set_tooltip_text(f"What the checks say: {counted(self.tips)}")
+ 
+     def say(self, text):
+         """What a new VM still needs, or what was changed. It stays until the next text or another VM."""
+@@ -306,11 +298,13 @@ class AdvicePanel(Gtk.Box):
+         """Show these tips, the most important first. When nothing changed, the lines stay, so that a text that is being read or copied does not
+         vanish."""
+         tips = sorted_tips(tips)
+-        self.head.set_markup("<b>Advice</b>:  " + GLib.markup_escape_text(counted(tips)))
+-        if [(t["level"], t["text"], bool(t["go"])) for t in tips] == [(t["level"], t["text"], bool(t["go"])) for t in self.tips]:
+-            self.tips = tips
+-            return
++        same = [(t["level"], t["text"], bool(t["go"])) for t in tips] == [(t["level"], t["text"], bool(t["go"])) for t in self.tips]
+         self.tips = tips
++        self.head.set_text(counted(tips).capitalize())
++        for b in self.doors:
++            self.mark(b)
++        if same:
++            return
+         clear(self.lines)
+         rest = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)     # nothing to do about these, so they do not crowd out the others
+         quiet = [t for t in tips if t["level"] in QUIET]
+@@ -357,8 +351,8 @@ class AdvicePanel(Gtk.Box):
+ 
+ 
+ class AdvicePages:
+-    """What the panel says about the open page."""
+-    advised = None                              # what the panel is about: a new VM, a VM, or this computer
++    """What the page of the warnings says, and where its buttons are."""
++    advised = None                              # what the warnings are about: a new VM, a VM, or this computer
+     shaped_for = None                           # the display and the size of its picture that the page was last laid out for
+     asked = 0                                   # counts, so that a slow answer about another page is dropped
+ 
+@@ -366,7 +360,7 @@ class AdvicePages:
+         """What the advice and the AI are about now: a new VM, a VM, or this computer. On a VM's page it is that VM, and everywhere else the one that has the
+         cursor in the list."""
+         kind, *args = (self.current or "home").split("|")
+-        if kind == "part" or kind == "ask" and args and args[0] in self.drafts:     # the AI was opened from a new VM
++        if kind == "part" or kind in ("ask", "warnings") and args and args[0] in self.drafts:       # the AI or the warnings were opened from a new VM
+             return "draft", args[0]
+         if kind == "building":
+             return "vm", gpu.URI, args[0]
+@@ -375,11 +369,21 @@ class AdvicePages:
+         node = self.chosen() or ""
+         return ("vm", *node.split("|")[1:3]) if node.startswith("vm|") else ("computer",)
+ 
+-    def place_advice(self):
+-        """It is there on every page, but not in full screen, and not beside the AI, which has the whole left side."""
+-        self.advice.place(self.on_screen())
+-        self.advice.set_visible(not self.full and not self.on_ask())
+-        self.fit_around()
++    def place_warnings(self):
++        """The button Warnings is in the row below a VM's screen. Where that row is not, such as below a page, a terminal or a remote desktop, a line in
++        the same place has it. Full screen, the page of the AI and the warnings themselves need none."""
++        desk = self.stack.get_visible_child()
++        has_row = getattr(desk, "note", None) is not None and desk.note.get_visible()
++        self.warn_line.set_visible(not self.full and not has_row and desk not in (self.ai_room, self.advice))
++
++    def open_warnings(self):
++        """A click on Warnings. From a new VM, they are about that one."""
++        subject = self.advice_subject()
++        self.go(f"warnings|{subject[1]}" if subject[0] == "draft" else "warnings")
++
++    def page_warnings(self, _which=None):
++        """The page places itself, because it is kept. _which: the new VM that it was opened from, if any, see advice_subject()."""
++        self.stack.set_visible_child(self.advice)
+ 
+     def on_screen(self):
+         """Whether the left window has a screen in it: a display, or what stands there while it connects or the VM is off. Everything else is a page, the AI
+@@ -398,9 +402,12 @@ class AdvicePages:
+         return True
+ 
+     def show_advice(self):
+-        """Bring the panel in line with the page and with what is chosen."""
++        """Bring the warnings in line with the page and with what is chosen."""
+         subject = self.advice_subject()
+-        self.place_advice()
++        self.place_warnings()
++        self.fit_around()
++        v = self.vm(*subject[1:]) if subject[0] == "vm" else None
++        self.advice.about.set_text(v["name"] if v else "The new VM" if subject[0] == "draft" else "This computer")
+         if subject != self.advised:
+             self.advised = subject
+             self.advice.say("")
+@@ -549,13 +556,12 @@ class AdvicePages:
+         self.go(node)
+         if self.advised != ("vm", *at):         # the page before had changes that the person wants to keep
+             return
+-        self.advice.say(words)                  # the answer is on the AI's page, which is not open now, so it is said here, too
+-        if not self.advice.title.get_active():
+-            self.say(words.replace("\n", " "))  # the advice is folded, so the line at the bottom has it
++        self.advice.say(words)
++        self.say(words.replace("\n", " "))      # the pages of the AI and of the warnings are not open now, so the line at the bottom has it, too
+         if change:
+             def saved(_result):
+                 self.go(self.current)
+-                self.advice.say(f"Saved. {root.findtext('name')} has {jobs.shown(job, change)}" + (" from its next start." if self.vm(*at)["state"] in ("running", "paused") else "."))
++                self.say(f"Saved. {root.findtext('name')} has {jobs.shown(job, change)}" + (" from its next start." if self.vm(*at)["state"] in ("running", "paused") else "."))
+             self.approve_settings(uri, uuid, "Memory" if job == "memory" else "Processor", lambda r: jobs.resize(r, job, change), saved)
+ 
+     last_said = ""                              # the AI's last answer, for ai_said()
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index a6011b6..322e5f3 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -15,7 +15,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+ 
+ from . import __version__, copying, core, debug, disk_use, distro, full_screen, gpu, in_vm, in_vm_pages, patient, qemu_screen, room, share, typist, usb, watch  # noqa: E402
+ from .add_pci import AddPciPages  # noqa: E402
+-from .advice import AdvicePages, AdvicePanel  # noqa: E402
++from .advice import AdvicePages, WarningsPage  # noqa: E402
+ from .ai_room import AiRoom  # noqa: E402
+ from .ai_pages import AiPages  # noqa: E402
+ from .backup_pages import BackupPages  # noqa: E402
+@@ -168,7 +168,7 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
+     # -- window ----------------------------------------------------------
+ 
+     def _layout(self):
+-        """Build the frame: the title bar, the menu, the place for the pages, and the advice below."""
++        """Build the frame: the title bar, the menu, and the place for the pages."""
+         css = Gtk.CssProvider()
+         css.load_from_data(CSS)
+         self.colours = Gtk.CssProvider()
+@@ -211,16 +211,21 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
+         self.stack = Gtk.Stack(hexpand=True, vexpand=True)
+         self.page_slot = Gtk.Box()
+         self.stack.add_named(self.make_work(), "page")
+-        self.advice = AdvicePanel(self)
++        self.advice = WarningsPage(self)
++        self.stack.add_named(self.advice, "page warnings")
+         self.ai_room = AiRoom(self)
+         self.stack.add_named(self.ai_room, "ask")
+         self.notes = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)      # what is to be said about each VM's display, see VmDesk
+-        self.main = PageBox(self.stack, (self.notes,), self.picture_height, self.words_below)
++        self.warn_line = Gtk.Box(margin=6, no_show_all=True)            # the button Warnings, where no VM's row of buttons has it, see place_warnings()
++        self.warn_line.get_style_context().add_class("top-row")
++        door = self.advice.door()
++        self.warn_line.pack_start(door, False, False, 0)
++        door.show_all()
++        self.main = PageBox(self.stack, (self.notes, self.warn_line), self.picture_height, self.words_below)
+         self.frame = WindowFrame(self.make_layers(self.main), lambda: not self.cards and self.on_screen())
+-        # The left window has the frame. The advice is below it, outside of the frame, at the same place on every page.
++        # The left window has the frame, and nothing is below it, so it has the same size on every page.
+         self.left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+         self.left.pack_start(self.frame, True, True, 0)
+-        self.left.pack_start(self.advice, False, False, 0)
+         self.stack.connect("notify::visible-child", lambda *_: ([d.dress() for d in self.desks.values()], self.frame.queue_draw()))   # the edge is another one around a display
+         self.paned = Gtk.Paned()
+         self.paned.connect("button-press-event", self.border_pressed)
+@@ -686,7 +691,7 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
+             was = {v["uuid"]: v.get("crashed") for v in (self.data.get(uri) or {}).get("vms", ())} if isinstance(self.data.get(uri), dict) else {}
+             for v in result["vms"] if isinstance(result, dict) else ():
+                 if v.get("crashed") and was.get(v["uuid"]) is False:
+-                    GLib.idle_add(self.message, f"{v['name']} crashed.", "QEMU, the program that runs the VM, broke down. Advice on the VM's page says what is known about it.")
++                    GLib.idle_add(self.message, f"{v['name']} crashed.", "QEMU, the program that runs the VM, broke down. Warnings, below the VM's screen, says what is known about it.")
+             before, self.data[uri] = self.vm_list(uri), result
+             self.tell_titles(uri)
+             self.rebuild_tree()
+diff --git a/virtmenu/backup_pages.py b/virtmenu/backup_pages.py
+index adccf95..9b73990 100644
+--- a/virtmenu/backup_pages.py
++++ b/virtmenu/backup_pages.py
+@@ -99,7 +99,7 @@ class BackupPages:
+         for t, d in backup.disks_of(self.hosts[uri].xml(uuid)):
+             ticks[t] = f.check(f"disk-{t}", f"Copy the disk {t}: {backup.place_of(d)}", t not in mine["skip"],
+                                "This is a whole drive or partition. All of it that isn't empty is copied." if backup.real_drive(d) else "")
+-        f.check("remind", "Remind me under Advice when this VM has no recent backup", not mine["quiet"])
++        f.check("remind", "Remind me under Warnings when this VM has no recent backup", not mine["quiet"])
+ 
+         def save():
+             a = f.answers()
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index 5d80223..9604859 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -106,7 +106,7 @@ CONFIG = os.path.join(own_files.config_dir(),
+                       "virtmenu", "config.json")
+ DELETED = os.path.join(own_files.state_dir(), "virtmenu", "deleted")
+ OWN_HELPERS = "virtmenu-backup-"                # what backup.py needs for a moment: a paused helper that reads disks, and storage pools. They are no VMs or pools of the person
+-DEFAULTS = dict(advice=True, advice_screens=False, connections=["qemu:///system"], remotes=[], firmware="uefi", screens="both",
++DEFAULTS = dict(connections=["qemu:///system"], remotes=[], firmware="uefi", screens="both",
+                 cpu="host-passthrough", disk_format="qcow2", interval=2, confirm=True,
+                 scaling="fit", lists_at="far", ai_model="normal", text_size=2, list_chars=40, window=None, display="console", bridge_offered=False,
+                 next_key=None, next_wheel=True,     # the ways to the next VM, see flip.py. None: the Pause key
+diff --git a/virtmenu/draft.py b/virtmenu/draft.py
+index d7b872a..edd84c9 100644
+--- a/virtmenu/draft.py
++++ b/virtmenu/draft.py
+@@ -44,7 +44,7 @@ class Draft(Gtk.Box):
+         super().__init__(orientation=Gtk.Orientation.VERTICAL)
+         self.app, self.which, self.node = app, which, node
+         self.parts, self.now, self.shown, self.alive, self.intro = {}, None, 0, True, intro
+-        self.tips, self.words = [], ""          # for the advice panel
++        self.tips, self.words = [], ""          # for the page of the warnings
+         self.vital = self.head_line = ""        # the warning about what Ubuntu needs itself, while there is one, in full and in one line
+         self.uuid, self.uri, self.given = "", "", {}        # who it is, for keeping it in a file
+         self.as_kept, self.settled = None, time.monotonic() + 2.5       # until then, fields are filled in by the program
+@@ -64,9 +64,17 @@ class Draft(Gtk.Box):
+         self.pack_start(top, False, False, 0)
+         self.head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=28, margin_end=28)
+         self.about = label(intro)
++        self.heard = label("")                  # what say() was told last. It stays in sight on every part, because it can be a warning
++        self.heard.set_no_show_all(True)
++        # Both texts stand outside of what scrolls sideways, which would cut off their last lines.
++        for w in (self.about, self.heard):
++            w.set_margin_start(28)
++            w.set_margin_end(28)
++            w.set_margin_bottom(8)
+         if intro:
+-            self.head.pack_start(self.about, False, False, 0)
++            self.pack_start(self.about, False, False, 0)
+         self.pack_start(narrow(self.head), False, False, 0)
++        self.pack_start(self.heard, False, False, 0)
+         self.stack = Gtk.Stack(vhomogeneous=False, hhomogeneous=False)
+         self.pack_start(self.stack, True, True, 0)
+         self.pack_start(Gtk.Separator(), False, False, 0)
+@@ -134,7 +142,7 @@ class Draft(Gtk.Box):
+         return out
+ 
+     def update(self, needs, tips=()):
+-        """needs: [(part, what is still to do there)]. tips: other advice. Shows both in the advice panel and marks the parts in the tree."""
++        """needs: [(part, what is still to do there)]. tips: other advice. Shows both on the page of the warnings and marks the parts in the tree."""
+         for k, p in self.parts.items():
+             p["needs"] = [t for part, t in needs if part == k]
+         keys = self.visible()
+@@ -163,6 +171,8 @@ class Draft(Gtk.Box):
+     def say(self, text):
+         """What the assistant or the program has to say about this VM."""
+         self.words = text
++        self.heard.set_text(text)
++        self.heard.set_visible(bool(text))
+         if self.app.advice_subject() == ("draft", self.which):
+             self.app.advice.say(text)
+ 
+diff --git a/virtmenu/firmware_pages.py b/virtmenu/firmware_pages.py
+index f160397..a70cc62 100644
+--- a/virtmenu/firmware_pages.py
++++ b/virtmenu/firmware_pages.py
+@@ -8,7 +8,7 @@ from . import firmware, gpu
+ from .details import system_of
+ from .ui import Options, Page, button, clear, label, row
+ 
+-# level: (the mark before a note, its style), as in the advice below every page
++# level: (the mark before a note, its style), as on the page of the warnings
+ MARKS = {"bad": ("✗  ", "bad"), "caution": ("!  ", "caution"), "good": ("✓  ", "good"), "note": ("", "dim-label")}
+ 
+ 
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 3644413..7c77935 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -960,7 +960,6 @@ class Menu:
+         self.keep_free(0)
+         if total <= 600 or self.dragging is not None:
+             return False                        # up to 600 the window is not there yet, and arrange() has set it
+-        self.advice.fit(self.paned.get_allocated_height())
+         self.fit_lists()
+         handle = max(total - self.left.get_allocated_width() - self.side.get_allocated_width(), 0)
+         if handle < 20:                         # more is no border, but room that was kept free until now
+diff --git a/virtmenu/names.py b/virtmenu/names.py
+index 13a5e1a..5a7d791 100644
+--- a/virtmenu/names.py
++++ b/virtmenu/names.py
+@@ -7,5 +7,6 @@ ADD_DRIVERS = "Add Drivers"             # Red Hat's virtio drivers, for Windows
+ ADD_HELPER = "Add Deskflow"             # Virt Menu's own helper, which does the work of Deskflow. The program Deskflow itself is not installed
+ PUT_CD = "Put in a CD"                  # any disc image, or the CD in this computer's own drive
+ DRIVER_DISC = "Insert Driver CD"        # the way by hand, for when Add Drivers fails. It is in the window of Add Drivers and under More
++WARNINGS = "Warnings"                   # opens what the checks say about a VM, see advice.py
+ HELPER_DISC = "Insert Deskflow CD"      # the same for Add Deskflow, with Virt Menu's own helper on it. It is below the screen itself, because it is needed
+                                         # more often: Add Deskflow can't write to an encrypted disk, and nobody found this one under More
+diff --git a/virtmenu/overview.py b/virtmenu/overview.py
+index d3d6436..352dde7 100644
+--- a/virtmenu/overview.py
++++ b/virtmenu/overview.py
+@@ -110,11 +110,11 @@ class OverviewPages:
+                     self.show_main(screen)
+                     return False
+             if self.follows():
+-                self.show_main()                # with the information, the advice and the AI that belong to it
++                self.show_main()                # with the information, the warnings and the AI that belong to it
+                 return False
+             if self.on_overview():
+                 self.fill_overview()
+-            if self.advice_subject() != self.advised:       # the advice and the AI are about the same computer
++            if self.advice_subject() != self.advised:       # the warnings and the AI are about the same computer
+                 self.show_advice()
+             return False
+         self.soon = GLib.timeout_add(300 if self.clicked_line or self.follows() else 120, now)
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 60a6da1..f1a103b 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -12,7 +12,7 @@ from .displays import Pane
+ from .distro import HOST
+ from .here import HERE
+ from .miniatures import decoded
+-from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
++from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD, WARNINGS
+ from .usb_panel import UsbPanel
+ from .ui import Facts, Form, Page, Scroll, button, label, menu_button, on_a_monitor, row
+ 
+@@ -578,8 +578,8 @@ class VmDesk(Gtk.Box):
+         self.stack.connect("notify::visible-child", lambda *_: (self.refresh(), self.dress()))
+         self.pack_start(self.stack, True, True, 0)
+         # What is to be said about the display is below it, so that a picture neither moves nor gets smaller when
+-        # a text comes. See PageBox. First come the buttons, which so keep their place, too: Add Drivers, Add Deskflow, Put in a CD, Insert Deskflow CD, and
+-        # More. Then the text, and under it what to do about it. Those buttons have a line of their own, because their words can be long, and in the first
++        # a text comes. See PageBox. First come the buttons, which so keep their place, too: Add Drivers, Add Deskflow, Put in a CD, Insert Deskflow CD,
++        # Warnings and More. Then the text, and under it what to do about it. Those buttons have a line of their own, because their words can be long, and in the first
+         # line they would make the whole window wider.
+         self.note = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=6, spacing=4, no_show_all=True)
+         self.text, self.acts, self.more = label(""), Gtk.Box(spacing=8), Gtk.MenuButton(label="More")
+@@ -601,8 +601,9 @@ class VmDesk(Gtk.Box):
+         by_hand.set_visible(uri == gpu.URI)
+         by_hand.set_no_show_all(True)
+         low.pack_start(by_hand, False, False, 0)
++        low.pack_start(app.advice.door(), False, False, 0)      # what the checks say about this VM, on a page of its own
+         low.pack_end(self.more, False, False, 0)
+-        self.usb = UsbPanel(app, uri, uuid)     # between that and the advice, with a heading and a line above it like the advice
++        self.usb = UsbPanel(app, uri, uuid)     # below all that, with a heading and a line above it
+         for w in (low, self.text, self.acts):   # those lines go from edge to edge, so everything else keeps the distance by itself
+             w.set_margin_start(6)
+             w.set_margin_end(6)
+@@ -635,6 +636,7 @@ class VmDesk(Gtk.Box):
+         self.bar.set_visible(not alone and not full)
+         # All VMs have this in the same place, and only the one that is open shows its own.
+         self.note.set_visible(self.app.stack.get_visible_child() is self and not alone and not full)
++        self.app.place_warnings()               # in a terminal, the line below it has that button
+ 
+     def refresh(self):
+         """Bring Key, Full screen and More in line with what is open now."""
+@@ -1122,7 +1124,7 @@ class Screens:
+             return
+         size = self.points()
+         # Beside the words there are the edges of each button, 8 + 1 on both sides, the gaps and the margins, and in the top row an arrow.
+-        for words, more in (([b.get_label() for b in desk.buttons.values()] + ["Key", "Full screen"], 16 + 14 + 2 * 6 + 2 * 6 + 8), ((ADD_DRIVERS, ADD_HELPER, PUT_CD, HELPER_DISC, "More"), 4 * 8 + 2 * 6 + 8)):
++        for words, more in (([b.get_label() for b in desk.buttons.values()] + ["Key", "Full screen"], 16 + 14 + 2 * 6 + 2 * 6 + 8), ((ADD_DRIVERS, ADD_HELPER, PUT_CD, HELPER_DISC, WARNINGS, "More"), 5 * 8 + 2 * 6 + 8)):
+             layout = self.create_pango_layout("".join(words))
+             layout.set_font_description(Pango.FontDescription(f"{self.family} {self.points():.1f}"))
+             size = min(size, self.points() * (room - len(words) * 18 - more) / layout.get_pixel_size()[0])
+@@ -1231,14 +1233,15 @@ class Screens:
+         self.frame.bare(bool(self.full))
+         if in_vm.SHOWN_IN:                      # no desktop is there that would take the title bar away
+             self.bar.set_visible(not self.full)
+-        for w in (self.side, self.status, self.advice):
++        for w in (self.side, self.status):
+             w.set_visible(not self.full and (w is not self.side or self.menu_toggle.get_active()))
+         for p in self.panes.values():
+             for w in p.rows:
+                 w.set_visible(not self.full)
+         for d in self.desks.values():
+             d.dress()
+-        self.place_advice()
++        self.place_warnings()
++        self.fit_around()
+         self.spread.follow(view if self.full and isinstance(view, ScreenView) else None)
+         if isinstance(view, ScreenView) and view.pane:
+             view.pane.grab()
+diff --git a/virtmenu/share_grid.py b/virtmenu/share_grid.py
+index cfb7540..c5cfb0c 100644
+--- a/virtmenu/share_grid.py
++++ b/virtmenu/share_grid.py
+@@ -144,7 +144,7 @@ class Grid(Gtk.DrawingArea):
+         return max(wide + 12, math.ceil((2 * high + 10) * WIDE / HIGH))
+ 
+     def _find_page(self, *_):
+-        """The page that the grid is on scrolls, and is what limits its height. That changes with the window and when Advice is folded, so the
++        """The page that the grid is on scrolls, and is what limits its height. That changes with the window, so the
+         grid listens to the page from the moment it is there. Both go away together."""
+         self.page = self.page or self.frame.get_parent() and self.frame.get_parent().get_ancestor(Gtk.ScrolledWindow)
+         if self.page and not self.listens:
+diff --git a/virtmenu/trail.py b/virtmenu/trail.py
+index 537990a..129b72a 100644
+--- a/virtmenu/trail.py
++++ b/virtmenu/trail.py
+@@ -5,6 +5,7 @@ from gi.repository import Gdk, Gtk
+ 
+ from . import builder
+ from .menu import VM_NODES
++from .names import WARNINGS
+ from .ui import Page
+ 
+ LONGEST = 100
+@@ -54,6 +55,8 @@ class Trail:
+             return "MeshCentral" if self.listing == "mesh" else "All VMs" if self.live else "This VM"     # as the button that is lit there
+         if kind == "ask":
+             return "AI"
++        if kind == "warnings":
++            return WARNINGS
+         v = self.vm(*args[:2]) if kind in VM_NODES else None
+         if kind == "facts":
+             text = "Details"
+@@ -76,7 +79,7 @@ class Trail:
+         kind, *args = place.node.split("|")
+         if kind in VM_NODES:
+             return bool(self.vm(*args[:2]))
+-        if kind == "part" or kind == "ask" and args:
++        if kind == "part" or kind in ("ask", "warnings") and args:
+             return args[0] in self.drafts
+         if kind == "building":
+             return args[0] in self.builds or any(s["uuid"] == args[0] for s in builder.unfinished())
+diff --git a/virtmenu/usb_panel.py b/virtmenu/usb_panel.py
+index a854fdf..8791c3d 100644
+--- a/virtmenu/usb_panel.py
++++ b/virtmenu/usb_panel.py
+@@ -24,7 +24,7 @@ class UsbPanel(Gtk.Box):
+         self.looking = self.working = False     # a look at the devices is under way; devices are on their way in or out
+         self.filling = False                    # the list is drawn anew, which is no choice of the person
+         self.result, self.asked = "", None      # what came of the last press of a button; the question below the list, see ask()
+-        # The heading looks and works like that of the advice right below: a line, an arrow that folds the part away, and the most important
++        # The heading: a line, an arrow that folds the part away, and the most important
+         # in a few words. So the devices are counted there also while the list is folded.
+         self.pack_start(Gtk.Separator(), False, False, 0)
+         self.title = Gtk.ToggleButton(relief=Gtk.ReliefStyle.NONE, tooltip_text="Show or hide the USB devices")
+@@ -47,7 +47,7 @@ class UsbPanel(Gtk.Box):
+         self.empty.show()                       # show_all() does not reach the placeholder of a list
+         self.list.set_placeholder(self.empty)
+         self.list.connect("selected-rows-changed", self.picked)
+-        # The list reaches down as far as there is room, see PageBox, and the advice stays at the bottom of the window. GTK passes the wish for more
++        # The list reaches down as far as there is room, see PageBox. GTK passes the wish for more
+         # height on to everything around the list, and drops it by itself while the list is folded away.
+         self.scroll = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, vexpand=True)
+         self.scroll.add(self.list)
+diff --git a/virtmenu/vital.py b/virtmenu/vital.py
+index dcf5983..7ce8741 100644
+--- a/virtmenu/vital.py
++++ b/virtmenu/vital.py
+@@ -171,7 +171,7 @@ SHORT = {"disk": "a disk that is in use", "network": "a network connection", "co
+ 
+ 
+ def headline(found):
+-    """One line for the top of the advice. The lines below it have the details, so they are not repeated there."""
++    """One line for the top of the warnings. The lines below it have the details, so they are not repeated there."""
+     return f"Careful: this VM takes something that {HOST} needs: {listed([SHORT[x.key] for x in found])}. The advice below says what happens. You can still go on." if found else ""
+ 
+ 

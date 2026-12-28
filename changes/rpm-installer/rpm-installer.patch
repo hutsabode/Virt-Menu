@@ -1,0 +1,2849 @@
+diff --git a/README.md b/README.md
+index d617dcc..cb21f29 100644
+--- a/README.md
++++ b/README.md
+@@ -99,6 +99,15 @@ The first file holds Fedora's drivers and the helper for VMs. You need it only o
+ 
+ This also updates older versions. Looking Glass is no longer used, and its package is removed.
+ 
++On Fedora:
++
++    sudo dnf install ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.58.0-1.x86_64.rpm
++
++Use `dnf`, not `rpm -i`: it fetches what Virt Menu needs from Fedora. The installer turns on one switch of SELinux, `virt_hooks_unconfined`. Without it, SELinux stops
++the script that hands a graphics card to a VM and takes it back. `sudo setsebool -P virt_hooks_unconfined off` turns it off again, and passthrough then stops working.
++
++On both:
++
+ Log out and back in once, then open **Virt Menu** from the app list.
+ 
+ ## Build a whole VM
+diff --git a/build-rpm.sh b/build-rpm.sh
+new file mode 100644
+index 0000000..7da92db
+--- /dev/null
++++ b/build-rpm.sh
+@@ -0,0 +1,33 @@
++#!/bin/sh
++# Builds the RPM for Fedora and openSUSE:   sh build-rpm.sh [folder for the result]
++# and the one with the Windows drivers, out of its DEB:   sh build-rpm.sh drivers virtmenu-drivers_<version>_all.deb [folder for the result]
++# Works on Ubuntu and on Fedora. Needs genisoimage and rpmbuild (Ubuntu: rpm, Fedora: rpm-build), and dpkg-deb for the drivers.
++set -eu
++what=virtmenu
++if [ "${1:-}" = drivers ]; then what=drivers deb=$(realpath "$2"); shift 2; fi
++out=$(realpath "${1:-.}")
++cd "$(dirname "$0")"
++top=$(mktemp -d)
++trap 'rm -rf "$top"' EXIT
++files="$top/files"
++mkdir -p "$files"
++chmod 755 "$files"
++if [ $what = drivers ]; then
++    version=$(dpkg-deb -f "$deb" Version)
++    dpkg-deb -x "$deb" "$files"
++else
++    version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' virtmenu/__init__.py)        # the same place that the program itself reads
++    sh stage.sh "$files"
++    # AppArmor's rule for the sound. These systems use SELinux, whose own rules allow it already.
++    rm -r "$files/etc/apparmor.d"
++    # On Fedora /usr/sbin is only a link to /usr/bin. pkexec follows it and looks for the permission of the file at the end, so there is one for that place, too.
++    # Without it, every change would ask for the password again, with pkexec's own words instead of ours.
++    policy="$files/usr/share/polkit-1/actions/org.virtmenu.policy"
++    sed -n '/<action /,/<\/action>/p' "$policy" | sed 's/id="org.virtmenu.gpu"/id="org.virtmenu.gpu.bin"/; s,/usr/sbin/,/usr/bin/,' > "$top/second"
++    sed -i "/<\/action>/r $top/second" "$policy"
++fi
++[ -n "$version" ] || { echo "The version was not found." >&2; exit 1; }
++# rpmbuild on Ubuntu has no list of installed RPMs to check needs against, and nothing here is compiled, so --nodeps is right.
++rpmbuild -bb --nodeps --quiet --define "_topdir $top" --define "version $version" --define "staged $files" --define "_build_id_links none" \
++    --target "$([ $what = drivers ] && echo noarch || echo x86_64)" "rpm/$what.spec"
++find "$top/RPMS" -name '*.rpm' -exec cp {} "$out/" \; -exec sh -c 'echo "$1/$(basename "$2")"' _ "$out" {} \;
+diff --git a/build.sh b/build.sh
+index 153062c..4180ee3 100755
+--- a/build.sh
++++ b/build.sh
+@@ -1,8 +1,5 @@
+ #!/bin/sh
+-# Builds virtmenu_<version>_amd64.deb in the folder given as $1 (default: here).
+-# The helpers for the VMs come from helper/bin, which helper/build.sh and helper/build-linux.sh fill:
+-#   helper/bin/linux/virtmenu-helper
+-#   helper/bin/windows/virtmenu-helper.exe
++# Builds virtmenu_<version>_amd64.deb in the folder given as $1 (default: here). What goes into it is in stage.sh, together with the RPM.
+ # Needs genisoimage.
+ set -eu
+ cd "$(dirname "$0")"
+@@ -10,39 +7,8 @@ out=$(realpath "${1:-.}")
+ d=$(mktemp -d)
+ trap 'rm -rf "$d"' EXIT
+ version=$(sed -n 's/^Version: //p' debian/control)
+-chmod 755 "$d"
+-install -d "$d/DEBIAN" "$d/usr/lib/virtmenu/virtmenu" "$d/usr/lib/virtmenu/helper/linux" "$d/usr/lib/virtmenu/helper/windows"
+-install -m 644 virtmenu/*.py virtmenu/*.json virtmenu/*.md "$d/usr/lib/virtmenu/virtmenu/"
+-install -d "$d/usr/lib/virtmenu/virtmenu/styles"
+-install -m 644 virtmenu/styles/*.xml "$d/usr/lib/virtmenu/virtmenu/styles/"
+-# The page that shows Virt Menu in a VM's browser, with noVNC (MPL 2.0) and pako (MIT) and their licences
+-cp -r virtmenu/in_vm_page "$d/usr/lib/virtmenu/virtmenu/"
+-chmod -R u=rwX,go=rX "$d/usr/lib/virtmenu/virtmenu/in_vm_page"
+-install -m 755 data/vfio-bind "$d/usr/lib/virtmenu/vfio-bind"
+-install -m 755 data/virtmenu-share "$d/usr/lib/virtmenu/virtmenu-share"
+-install -m 755 helper/bin/linux/virtmenu-helper "$d/usr/lib/virtmenu/helper/linux/"
+-install -m 644 helper/bin/windows/virtmenu-helper.exe "$d/usr/lib/virtmenu/helper/windows/"
+-disc="$d/disc"
+-install -d "$disc"
+-cp -r "$d/usr/lib/virtmenu/helper/windows/." "$disc/"
+-install -m 755 helper/bin/linux/virtmenu-helper "$disc/virtmenu-helper-linux"
+-install -m 755 helper/install.sh "$disc/install.sh"
+-install -d "$disc/source"
+-install -m 644 helper/*.c helper/*.h helper/*.sh helper/helper.rc helper/helper.manifest helper/helper.ico helper/BUILD.md "$disc/source/"
+-genisoimage -quiet -J -r -V VIRTMENU -o "$d/usr/lib/virtmenu/helper/virtmenu-helper.iso" "$disc"
+-rm -rf "$disc"
+-install -D -m 755 data/virtmenu "$d/usr/bin/virtmenu"
+-install -D -m 755 data/virtmenu-gpu "$d/usr/sbin/virtmenu-gpu"
+-install -D -m 755 data/virtmenu-backup "$d/usr/bin/virtmenu-backup"
+-# The timer for automatic backups. It belongs to each person and is off until they choose one, see backup.set_timer()
+-install -D -m 644 data/virtmenu-backup.service "$d/usr/lib/systemd/user/virtmenu-backup.service"
+-install -D -m 644 data/virtmenu-backup.timer "$d/usr/lib/systemd/user/virtmenu-backup.timer"
+-install -D -m 755 data/libvirt-hook "$d/etc/libvirt/hooks/qemu.d/virtmenu"
+-install -D -m 644 data/apparmor-sound "$d/etc/apparmor.d/abstractions/libvirt-qemu.d/virtmenu"
+-install -D -m 644 data/org.virtmenu.policy "$d/usr/share/polkit-1/actions/org.virtmenu.policy"
+-install -D -m 644 data/virtmenu.desktop "$d/usr/share/applications/virtmenu.desktop"
+-install -D -m 644 data/virtmenu.svg "$d/usr/share/icons/hicolor/scalable/apps/virtmenu.svg"
+-install -D -m 644 README.md "$d/usr/share/doc/virtmenu/README.md"
++sh stage.sh "$d"
++install -d "$d/DEBIAN"
+ install -m 644 debian/control debian/conffiles debian/triggers "$d/DEBIAN/"
+ install -m 755 debian/postinst debian/prerm debian/postrm "$d/DEBIAN/"
+ dpkg-deb --root-owner-group --build "$d" "$out/virtmenu_${version}_amd64.deb"
+diff --git a/rpm/drivers.spec b/rpm/drivers.spec
+new file mode 100644
+index 0000000..0499270
+--- /dev/null
++++ b/rpm/drivers.spec
+@@ -0,0 +1,25 @@
++# The Windows drivers for Fedora and openSUSE: the very disc of the DEB, in an RPM. build-rpm.sh calls this.
++%global debug_package %{nil}
++%global __os_install_post %{nil}
++
++Name:           virtmenu-drivers
++Version:        %{version}
++Release:        1
++Summary:        Windows drivers and guest programs for Virt Menu, on one CD image
++License:        LicenseRef-virtio-win
++BuildArch:      noarch
++AutoReqProv:    no
++Enhances:       virtmenu
++
++%description
++A CD image with the VirtIO drivers and the guest programs of Fedora's
++virtio-win disc, and with Virt Menu's helper. Virt Menu puts it into the
++CD drive of a Windows VM.
++
++%install
++cp -a %{staged}/. %{buildroot}/
++
++%files
++/var/lib/virtmenu/virtmenu-drivers.iso
++/var/lib/virtmenu/virtmenu-drivers.version
++/usr/share/doc/virtmenu-drivers
+diff --git a/rpm/virtmenu.spec b/rpm/virtmenu.spec
+new file mode 100644
+index 0000000..ffda02a
+--- /dev/null
++++ b/rpm/virtmenu.spec
+@@ -0,0 +1,177 @@
++# The RPM of Virt Menu, for Fedora and openSUSE. build-rpm.sh calls this. It gives the version and the finished files, which are the same as in the DEB.
++
++# Nothing is compiled here, so rpmbuild must not strip programs, compile Python or look for debug symbols.
++%global debug_package %{nil}
++%global __os_install_post %{nil}
++
++Name:           virtmenu
++Version:        %{version}
++Release:        1
++Summary:        Menu-driven virtual machine manager with GPU passthrough
++License:        LicenseRef-Virt-Menu
++BuildArch:      x86_64
++# What it needs is listed by hand: rpm would find the helper for the VMs, which runs in the VM and not here, and would ask for that one's libraries.
++AutoReqProv:    no
++
++# "a or b": Fedora's name first, then openSUSE's. rpm then takes the one that exists.
++Requires:       python3 >= 3.12
++Requires:       (python3-gobject or python3-gobject-Gdk)
++Requires:       (python3-cairo or python3-pycairo)
++Requires:       (lz4-libs or liblz4-1)
++Requires:       python3-xlib
++Requires:       (python3-libvirt or python3-libvirt-python)
++Requires:       python3-websocket-client
++Requires:       (gtk3 or typelib-1_0-Gtk-3_0)
++Requires:       (gtk-vnc2 or typelib-1_0-GtkVnc-2_0)
++Requires:       (spice-gtk3 or typelib-1_0-SpiceClientGtk-3_0)
++Requires:       (vte291 or typelib-1_0-Vte-2_91)
++Requires:       (gtksourceview4 or typelib-1_0-GtkSource-4)
++Requires:       (NetworkManager-libnm or typelib-1_0-NM-1_0)
++Requires:       (libsecret or typelib-1_0-Secret-1)
++Requires:       freerdp
++Requires:       (libvirt-daemon-kvm or libvirt-daemon-qemu)
++Requires:       libvirt-daemon-config-network
++Requires:       libvirt-client
++Requires:       virt-install
++Requires:       (qemu-kvm or qemu-x86)
++Requires:       qemu-ui-spice-core
++Requires:       qemu-ui-dbus
++Requires:       qemu-ui-opengl
++Requires:       qemu-char-spice
++Requires:       qemu-audio-spice
++Requires:       qemu-audio-dbus
++Requires:       qemu-audio-pipewire
++Requires:       qemu-audio-jack
++Requires:       (qemu-device-display-qxl or qemu-hw-display-qxl)
++Requires:       (qemu-device-display-virtio-gpu or qemu-hw-display-virtio-gpu)
++Requires:       (qemu-device-display-virtio-vga or qemu-hw-display-virtio-vga)
++Requires:       (qemu-device-usb-redirect or qemu-hw-usb-redirect)
++Requires:       (qemu-device-usb-host or qemu-hw-usb-host)
++Requires:       qemu-img
++Requires:       (edk2-ovmf or qemu-ovmf-x86_64)
++Requires:       (swtpm-tools or swtpm)
++Requires:       virtiofsd
++Requires:       (polkit or pkexec)
++Requires:       pciutils
++Requires:       (openssh-clients or openssh)
++Requires:       (libosinfo or osinfo-db-tools)
++Requires:       (python3-pyopengl or python3-opengl)
++Requires:       bsdtar
++Requires:       openssl
++Requires:       acl
++Requires:       mtools
++Requires:       dosfstools
++Requires:       (python3-libguestfs or python3-guestfs)
++Requires:       ntfs-3g
++Requires:       (7zip or p7zip-full)
++Requires:       xorriso
++Requires:       (gnupg2-verify or gpg2)
++Requires:       (libei or libei1)
++Requires:       (libxkbcommon or libxkbcommon0)
++Requires:       python3-pyOpenSSL
++Requires:       (iproute or iproute2)
++Requires:       xdg-desktop-portal
++Requires:       udisks2
++Requires:       (pipewire-utils or pipewire-tools)
++Requires:       dracut
++# Fedora's tool for the kernel options. openSUSE has its own ways, see distro.py.
++Requires:       (grubby if fedora-release-common)
++Recommends:     virtmenu-drivers
++# With this, Virt Menu checks that an Ubuntu image for a new VM is genuine
++Recommends:     ubu-keyring
++Recommends:     (tigervnc-x11-server or xorg-x11-Xvnc)
++# Only a hint: on Fedora it brings 5 GB of programs for AMD cards along. The page of the AI says how to install it.
++Suggests:       (llama-cpp or llamacpp)
++Recommends:     NetworkManager
++Recommends:     (gstreamer1-plugins-good or gstreamer-plugins-good)
++
++%description
++Creates and runs KVM virtual machines from a tree of menus, and shows their
++SPICE, VNC and RDP screens inside the same resizable window. Sets up single
++and multiple GPU passthrough automatically, and can undo it. Shows the
++picture of a passed-through graphics card in its window.
++
++%install
++cp -a %{staged}/. %{buildroot}/
++
++%files
++%config(noreplace) /etc/libvirt/hooks/qemu.d/virtmenu
++/usr/bin/virtmenu
++/usr/bin/virtmenu-backup
++/usr/sbin/virtmenu-gpu
++/usr/lib/virtmenu
++/usr/lib/systemd/user/virtmenu-backup.service
++/usr/lib/systemd/user/virtmenu-backup.timer
++/usr/share/applications/virtmenu.desktop
++/usr/share/icons/hicolor/scalable/apps/virtmenu.svg
++/usr/share/polkit-1/actions/org.virtmenu.policy
++%doc /usr/share/doc/virtmenu/README.md
++
++# In all of these, $1 is how many versions of the package are there afterwards: 1 at the first installation or 0 at the removal, 2 or 1 at an update.
++
++%post
++# SELinux keeps libvirt from running hooks, the small programs at the start and stop of a VM, until this switch is on. Passthrough, boot messages and the sound of
++# PipeWire need Virt Menu's hook. The switch counts for every hook in /etc/libvirt/hooks, and only root can put one there. A file remembers that it was us.
++if [ -x /usr/sbin/selinuxenabled ] && /usr/sbin/selinuxenabled && [ "$(getsebool virt_hooks_unconfined 2>/dev/null)" = "virt_hooks_unconfined --> off" ]; then
++    if setsebool -P virt_hooks_unconfined 1; then
++        mkdir -p /var/lib/virtmenu && touch /var/lib/virtmenu/selinux-hooks
++        echo "virtmenu: SELinux now lets libvirt run hooks (virt_hooks_unconfined). Virt Menu needs that to hand hardware to VMs."
++    else
++        echo "virtmenu: VMs with passthrough will not start until you run: sudo setsebool -P virt_hooks_unconfined 1"
++    fi
++fi
++# libvirt only notices a new hook folder when it starts. Running VMs are not affected.
++if [ -d /run/systemd/system ]; then
++    systemctl try-restart libvirtd.service virtqemud.service 2>/dev/null || :
++    # The service for the wheel runs on with the old program otherwise
++    systemctl try-restart virtmenu-wheel.service 2>/dev/null || :
++fi
++# Only root may look into libvirt's folders on Fedora. The window has to see the hooks and the boot messages there.
++/usr/sbin/virtmenu-gpu open-folders || :
++# QEMU may only read discs in its own folder.
++install -D -m 644 /usr/lib/virtmenu/helper/virtmenu-helper.iso /var/lib/libvirt/images/virtmenu-helper.iso || :
++/usr/sbin/virtmenu-gpu tools-disc || echo "virtmenu: the Deskflow CD has only Virt Menu's helper this time."
++[ ! -x /usr/sbin/restorecon ] || /usr/sbin/restorecon -F /var/lib/libvirt/images/virtmenu-helper.iso || :
++# Picture memory that VMs of earlier versions left behind.
++/usr/sbin/virtmenu-gpu free || :
++# The person installing this wants to manage VMs without a password each time.
++user=${SUDO_USER:-}
++if [ -z "$user" ] && [ -n "${PKEXEC_UID:-}" ]; then user=$(getent passwd "$PKEXEC_UID" | cut -d: -f1); fi
++if [ -n "$user" ] && [ "$user" != root ] && getent group libvirt >/dev/null && ! id -nG "$user" | tr ' ' '\n' | grep -qx libvirt; then
++    usermod -aG libvirt "$user" && echo "virtmenu: log out and back in once, so that $user may manage virtual machines." || :
++fi
++
++# The driver disc comes from another package. Whenever it changes, the Deskflow CD is made anew with what is on it.
++%triggerin -- virtmenu-drivers
++/usr/sbin/virtmenu-gpu tools-disc || echo "virtmenu: the Deskflow CD has only Virt Menu's helper this time."
++
++%triggerpostun -- virtmenu-drivers
++[ ! -x /usr/sbin/virtmenu-gpu ] || /usr/sbin/virtmenu-gpu tools-disc || :
++
++%preun
++if [ "$1" = 0 ]; then
++    # Never leave a machine reserving hardware for a program that is gone.
++    if [ -s /etc/virtmenu/reserved.json ] || { [ -s /etc/virtmenu/plans.json ] && ! grep -qx '{}' /etc/virtmenu/plans.json; }; then
++        if ! /usr/sbin/virtmenu-gpu undo all; then
++            echo "virtmenu: shut down the VMs that use passthrough, then remove the package again." >&2
++            exit 1
++        fi
++    fi
++    [ ! -e /etc/systemd/system/virtmenu-wheel.service ] || /usr/sbin/virtmenu-gpu wheel off || :
++    if [ -e /var/lib/virtmenu/selinux-hooks ]; then
++        # Other programs' hooks may rely on the switch by now
++        if [ -z "$(find /etc/libvirt/hooks -type f ! -path /etc/libvirt/hooks/qemu.d/virtmenu 2>/dev/null)" ]; then setsebool -P virt_hooks_unconfined 0 || :; fi
++        rm -f /var/lib/virtmenu/selinux-hooks
++    fi
++fi
++# Python's own copies of the program, which no package knows about
++find /usr/lib/virtmenu -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || :
++
++%postun
++if [ "$1" = 0 ]; then
++    # What the program made for itself. The setups and backups of the VMs' definitions in /etc/virtmenu stay.
++    rm -rf /var/lib/virtmenu/tools
++    rmdir --ignore-fail-on-non-empty /var/lib/virtmenu 2>/dev/null || :
++    # a VM whose drive still holds the helper disc would not start without it
++    grep -qs virtmenu-helper.iso /etc/libvirt/qemu/*.xml || rm -f /var/lib/libvirt/images/virtmenu-helper.iso
++fi
+diff --git a/stage.sh b/stage.sh
+new file mode 100644
+index 0000000..6584fca
+--- /dev/null
++++ b/stage.sh
+@@ -0,0 +1,45 @@
++#!/bin/sh
++# Puts every file of Virt Menu where it belongs, below the folder given as $1. build.sh makes the DEB from that, and build-rpm.sh the RPM,
++# so both installers always hold the same program.
++# The helpers for the VMs come from helper/bin, which helper/build.sh and helper/build-linux.sh fill:
++#   helper/bin/linux/virtmenu-helper
++#   helper/bin/windows/virtmenu-helper.exe
++# Needs genisoimage.
++set -eu
++# The same permissions in the installers, whatever the person who builds them has set for new files.
++umask 022
++cd "$(dirname "$0")"
++d=$(realpath "$1")
++chmod 755 "$d"
++install -d "$d/usr/lib/virtmenu/virtmenu" "$d/usr/lib/virtmenu/helper/linux" "$d/usr/lib/virtmenu/helper/windows"
++install -m 644 virtmenu/*.py virtmenu/*.json virtmenu/*.md "$d/usr/lib/virtmenu/virtmenu/"
++install -d "$d/usr/lib/virtmenu/virtmenu/styles"
++install -m 644 virtmenu/styles/*.xml "$d/usr/lib/virtmenu/virtmenu/styles/"
++# The page that shows Virt Menu in a VM's browser, with noVNC (MPL 2.0) and pako (MIT) and their licences
++cp -r virtmenu/in_vm_page "$d/usr/lib/virtmenu/virtmenu/"
++chmod -R u=rwX,go=rX "$d/usr/lib/virtmenu/virtmenu/in_vm_page"
++install -m 755 data/vfio-bind "$d/usr/lib/virtmenu/vfio-bind"
++install -m 755 data/virtmenu-share "$d/usr/lib/virtmenu/virtmenu-share"
++install -m 755 helper/bin/linux/virtmenu-helper "$d/usr/lib/virtmenu/helper/linux/"
++install -m 644 helper/bin/windows/virtmenu-helper.exe "$d/usr/lib/virtmenu/helper/windows/"
++disc="$d/disc"
++install -d "$disc"
++cp -r "$d/usr/lib/virtmenu/helper/windows/." "$disc/"
++install -m 755 helper/bin/linux/virtmenu-helper "$disc/virtmenu-helper-linux"
++install -m 755 helper/install.sh "$disc/install.sh"
++install -d "$disc/source"
++install -m 644 helper/*.c helper/*.h helper/*.sh helper/helper.rc helper/helper.manifest helper/helper.ico helper/BUILD.md "$disc/source/"
++genisoimage -quiet -J -r -V VIRTMENU -o "$d/usr/lib/virtmenu/helper/virtmenu-helper.iso" "$disc"
++rm -rf "$disc"
++install -D -m 755 data/virtmenu "$d/usr/bin/virtmenu"
++install -D -m 755 data/virtmenu-gpu "$d/usr/sbin/virtmenu-gpu"
++install -D -m 755 data/virtmenu-backup "$d/usr/bin/virtmenu-backup"
++# The timer for automatic backups. It belongs to each person and is off until they choose one, see backup.set_timer()
++install -D -m 644 data/virtmenu-backup.service "$d/usr/lib/systemd/user/virtmenu-backup.service"
++install -D -m 644 data/virtmenu-backup.timer "$d/usr/lib/systemd/user/virtmenu-backup.timer"
++install -D -m 755 data/libvirt-hook "$d/etc/libvirt/hooks/qemu.d/virtmenu"
++install -D -m 644 data/apparmor-sound "$d/etc/apparmor.d/abstractions/libvirt-qemu.d/virtmenu"
++install -D -m 644 data/org.virtmenu.policy "$d/usr/share/polkit-1/actions/org.virtmenu.policy"
++install -D -m 644 data/virtmenu.desktop "$d/usr/share/applications/virtmenu.desktop"
++install -D -m 644 data/virtmenu.svg "$d/usr/share/icons/hicolor/scalable/apps/virtmenu.svg"
++install -D -m 644 README.md "$d/usr/share/doc/virtmenu/README.md"
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..b277591
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,4 @@
++"""The tests read the texts of the program, which name the system of this computer. With this they read the same on Ubuntu, Fedora and openSUSE."""
++import os
++
++os.environ.setdefault("VIRTMENU_HOST", "Ubuntu")
+diff --git a/tests/test_wheel.py b/tests/test_wheel.py
+index 5acd525..27073ea 100644
+--- a/tests/test_wheel.py
++++ b/tests/test_wheel.py
+@@ -140,7 +140,9 @@ def test_virt_menus_end_of_the_line(tmp_path, monkeypatch):
+     other, _who = door.accept()
+     turn = here.GLib.MainContext.default().iteration
+     other.send(b"ww")
+-    turn(True)
++    for _ in range(20):                         # something else can be waiting in the loop first, as with Fedora's newer Python
++        if not clicks:
++            turn(True)
+     assert clicks == [1]
+     other.close()
+     turn(True)
+diff --git a/virtmenu/advice.py b/virtmenu/advice.py
+index 2f14787..e6def59 100644
+--- a/virtmenu/advice.py
++++ b/virtmenu/advice.py
+@@ -6,6 +6,7 @@ from gi.repository import GLib, Gtk, Pango
+ 
+ from . import assistant as ai
+ from . import backup, boards, compat, compendium, core, gpu, guest, host_sound, intent, jobs, made, nested, sound, virtual_screen
++from .distro import HOST
+ from .debug import log
+ from .details import system_of
+ from .names import ADD_HELPER, HELPER_DISC
+@@ -15,7 +16,7 @@ from .ui import button, clear, label, row
+ LEVELS = {"bad": ("✗", "bad", "problem"), "todo": ("▸", "caution", "thing to do"), "caution": ("!", "caution", "warning"),
+           "tip": ("★", "", "suggestion"), "known": ("•", "", "known issue"), "good": ("✓", "good", "check passed"), "note": ("•", "dim-label", "")}
+ QUIET = ("known", "good", "note")               # nothing to do about them
+-NOTICED = "What this VM would take away from Ubuntu"        # stands in the place of the question above a warning by itself
++NOTICED = f"What this VM would take away from {HOST}"        # stands in the place of the question above a warning by itself
+ KEPT = 100                      # how many questions about one VM stay on the AI's page
+ # While a VM is chosen, "I need Windows drivers" is about that VM. Only words such as these ask for another one.
+ NEW_VM = re.compile(r"\b(create|make|build|install|set ?up|want|need)\b.*\b(a|an|another|new)\b.*\b(vm|virtual machine)\b", re.I)
+@@ -88,7 +89,7 @@ def about_vm(h, uuid, local, free_memory, threads):
+     for kind in sorted({k for k in kinds if kinds.count(k) > 1}):
+         out.append(tip("bad", f"It has {kinds.count(kind)} {kind.upper()} screens. QEMU allows one of each kind, so the VM will not start. Remove one.", f"hw|{at}|graphics-{len(kinds)}"))
+     if now["memory"] > (free_memory - 2) * 1024:
+-        out.append(tip("caution", f"It takes {now['memory'] / 1024:g} GiB, and this computer has {free_memory}. Ubuntu needs about 2 GiB itself.", f"memory|{at}"))
++        out.append(tip("caution", f"It takes {now['memory'] / 1024:g} GiB, and this computer has {free_memory}. {HOST} needs about 2 GiB itself.", f"memory|{at}"))
+     if now["vcpus"] > threads:
+         out.append(tip("caution", f"It has more processor threads than this computer ({threads}), which makes it slower.", f"cpu|{at}"))
+     if key == "windows11" and not now["tpm"]:
+@@ -130,11 +131,11 @@ def about_vm(h, uuid, local, free_memory, threads):
+     host = gpu.pick_host_gpu(devs)
+     for d in [] if plan else intent.not_set_up(devs, root.findtext("name", ""), now["cards"]):
+         if d is host or gpu.snap_kernel():      # Ubuntu and the VM take turns
+-            out.append(tip("caution", f"{d.name} belongs to this VM, and Ubuntu uses it too (driver {d.driver}). Set up how they take turns, before you start the VM.", f"gpu|{at}", "Set it up"))
++            out.append(tip("caution", f"{d.name} belongs to this VM, and {HOST} uses it too (driver {d.driver}). Set up how they take turns, before you start the VM.", f"gpu|{at}", "Set it up"))
+         else:
+-            out.append(tip("caution", f"{d.name} belongs to this VM, but Ubuntu's driver {d.driver} has it. Set it up here, before you start the VM.", f"gpu|{at}", "Set it up",
+-                           more="libvirt tries to take the card away from Ubuntu when the VM starts. With a graphics card that often fails or freezes the desktop. "
+-                                "After the setup, Ubuntu leaves the card alone from its next start, and any VM can take it."))
++            out.append(tip("caution", f"{d.name} belongs to this VM, but {HOST}'s driver {d.driver} has it. Set it up here, before you start the VM.", f"gpu|{at}", "Set it up",
++                           more=f"libvirt tries to take the card away from {HOST} when the VM starts. With a graphics card that often fails or freezes the desktop. "
++                                f"After the setup, {HOST} leaves the card alone from its next start, and any VM can take it."))
+     out += [tip(*x) for x in nested.advice(root, at, now["cards"])]
+     if cards:
+         out += about_picture(h, uuid, root, plan, at)
+@@ -178,11 +179,11 @@ def about_picture(h, uuid, root, plan, at):
+ MORE = {
+     "Processor virtualization": "The processor has a part that runs VMs at full speed. AMD calls it SVM, Intel calls it VT-x. The BIOS can switch it off.",
+     "IOMMU": "The IOMMU decides which memory a device may use. It keeps a card inside the VM that has it. Without it no hardware can go to a VM.",
+-    "VM start/stop hook": "libvirt runs this small program of Virt Menu whenever a VM starts or stops. It takes the VM's hardware from Ubuntu, and gives it "
++    "VM start/stop hook": f"libvirt runs this small program of Virt Menu whenever a VM starts or stops. It takes the VM's hardware from {HOST}, and gives it "
+                           "back afterwards.",
+     "UEFI firmware for VMs": "VMs with a passed-through card need UEFI, as a real computer has. It comes with the package ovmf.",
+     "Cards for VMs": "At startup, udev marks these places in the computer for vfio-pci, before any graphics driver runs. vfio-pci does nothing with a card but wait for a VM. "
+-                     "The card belongs to none of them until one starts. Without this, Ubuntu's desktop would open the card and have to close whenever a VM takes it. "
++                     f"The card belongs to none of them until one starts. Without this, {HOST}'s desktop would open the card and have to close whenever a VM takes it. "
+                      "This line looks at which driver each part really has now.",
+     "driverctl": "driverctl writes your setting to /etc/driverctl.d. A udev rule should read it at every start. Ubuntu 26.04's package (0.115-2build1) has that rule in /rules.d, "
+                  "where udev does not look. Virt Menu looks for the rule on this computer, so this line changes when the package is repaired.",
+@@ -203,8 +204,8 @@ def about_sound():
+ def about_spare(devs):
+     """Cards that could go to VMs, when no setting says so."""
+     host, cards = intent.spare(devs)
+-    return [tip("tip", f"{d.name} can go to VMs: Ubuntu's desktop runs on {host.name}. Now Ubuntu's driver {d.driver} has it. Give it to a VM if you want.", "gpu-home", "Show how",
+-                more="Nothing on this computer says yet that this card is for VMs. If you want Ubuntu to use it, for example for a second monitor or for computing, leave it as it is.") for d in cards]
++    return [tip("tip", f"{d.name} can go to VMs: {HOST}'s desktop runs on {host.name}. Now {HOST}'s driver {d.driver} has it. Give it to a VM if you want.", "gpu-home", "Show how",
++                more=f"Nothing on this computer says yet that this card is for VMs. If you want {HOST} to use it, for example for a second monitor or for computing, leave it as it is.") for d in cards]
+ 
+ 
+ def about_sleep(devs):
+diff --git a/virtmenu/ai_pages.py b/virtmenu/ai_pages.py
+index b5fbfdc..2bfa8a0 100644
+--- a/virtmenu/ai_pages.py
++++ b/virtmenu/ai_pages.py
+@@ -7,8 +7,9 @@ import xml.etree.ElementTree as ET
+ 
+ from gi.repository import GLib, Gtk
+ 
+-from . import assistant as ai
++from . import assistant as ai, distro
+ from . import boards, builder, compat, compendium, core, discs, gpu, nested, sound
++from .distro import HOST
+ from .host_pages import isos
+ from .ui import Form, Page, button, label, row
+ 
+@@ -74,7 +75,7 @@ class AiPages:
+                  "Creating a VM works without it, too.")
+         if not ai.engine():
+             p.add_row(label("The AI engine is missing. Run this in a terminal, then open this page again:"))
+-            p.add_row(label(f"sudo apt install {ai.PACKAGE}")).set_selectable(True)
++            p.add_row(label(distro.how_to_install(ai.PACKAGE))).set_selectable(True)
+             return p
+         self.model_rows(p, ai.have())
+         return p
+@@ -93,7 +94,7 @@ class AiPages:
+         lines = [("Motherboard", name + (f"  (BIOS {bios})" if bios else "") if name else "its maker left the name out"),
+                  ("Processor", f"{cpu or 'unknown'}, {os.cpu_count()} threads"), ("Memory", f"{memory} GiB")]
+         for c in gpu.gpus(gpu.scan()):
+-            lines.append(("Graphics", c.name + (", used by Ubuntu's screen" if c.displays or c.boot_vga else "")))
++            lines.append(("Graphics", c.name + (f", used by {HOST}'s screen" if c.displays or c.boot_vga else "")))
+         return lines
+ 
+     def computer_rows(self, p):
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 0e6f127..5c5188a 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -13,7 +13,7 @@ gi.require_version("Gtk", "3.0")
+ gi.require_version("Gdk", "3.0")
+ from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+ 
+-from . import __version__, copying, core, debug, full_screen, gpu, in_vm, in_vm_pages, patient, qemu_screen, room, share, typist, usb, watch  # noqa: E402
++from . import __version__, copying, core, debug, distro, full_screen, gpu, in_vm, in_vm_pages, patient, qemu_screen, room, share, typist, usb, watch  # noqa: E402
+ from .add_pci import AddPciPages  # noqa: E402
+ from .advice import AdvicePages, AdvicePanel  # noqa: E402
+ from .ai_room import AiRoom  # noqa: E402
+@@ -361,7 +361,7 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
+                 shut += [x for x in core.closed_folders(f) if x not in shut]
+         if not shut:
+             go()
+-        elif self.ask("Let VMs read this file?", f"VMs run as a user of their own, libvirt-qemu, which may not pass {' and '.join(shut)}. Virt Menu can allow it to pass, so that it can open "
++        elif self.ask("Let VMs read this file?", f"VMs run as a user of their own, {distro.vm_user()}, which may not pass {' and '.join(shut)}. Virt Menu can allow it to pass, so that it can open "
+                       "the file you chose. It still cannot see what else is in there.", "Allow it"):
+             self.bg(lambda: core.let_through(shut), lambda _r: go(), "Letting the VMs read the file")
+ 
+diff --git a/virtmenu/assistant.py b/virtmenu/assistant.py
+index 335a006..46cf78f 100644
+--- a/virtmenu/assistant.py
++++ b/virtmenu/assistant.py
+@@ -18,7 +18,7 @@ import time
+ import urllib.error
+ import urllib.request
+ 
+-from . import debug
++from . import debug, distro
+ 
+ FOLDER = os.path.expanduser("~/.local/share/virtmenu/ai")
+ ENGINE = "llama-server"
+@@ -321,7 +321,7 @@ class Engine:
+         self.stop()
+         exe = engine()
+         if not exe:
+-            raise AiError(f"The AI engine is missing. Install it with: sudo apt install {PACKAGE}")
++            raise AiError(f"The AI engine is missing. Install it with: {distro.how_to_install(PACKAGE)}")
+         if os.path.exists(self.sock):
+             os.unlink(self.sock)
+         log = debug.LOG + ".ai"
+diff --git a/virtmenu/backup_pages.py b/virtmenu/backup_pages.py
+index 13cfdbe..3570dc3 100644
+--- a/virtmenu/backup_pages.py
++++ b/virtmenu/backup_pages.py
+@@ -9,6 +9,7 @@ import time
+ from gi.repository import GLib, Gtk
+ 
+ from . import backup, core, debug, gpu
++from .distro import HOST
+ from .cards import file_card
+ from .gpu_pages import as_root
+ from .ui import Form, Page, Table, beside, button, label, row
+@@ -397,7 +398,7 @@ class BackupPages:
+         if not b:
+             return self.page_allbackups()
+         p = Page(f"Files of {b['name']} from {backup.when(b['at'])}", "Open folders with a double click. Copy out what you need: a file, or a folder with everything in it. The backup itself does not change.")
+-        said = p.add_row(label("Opening the backup. This takes about 10 seconds, and needs your password, because Ubuntu lets only the system read other systems' disks."))
++        said = p.add_row(label(f"Opening the backup. This takes about 10 seconds, and needs your password, because {HOST} lets only the system read other systems' disks."))
+         spin = p.add_row(Gtk.Spinner(halign=Gtk.Align.START))
+         spin.start()
+         f = p.add_row(Form())
+diff --git a/virtmenu/boards.py b/virtmenu/boards.py
+index e3daf8b..2517e78 100644
+--- a/virtmenu/boards.py
++++ b/virtmenu/boards.py
+@@ -11,6 +11,8 @@ import json
+ import os
+ import re
+ 
++from .distro import HOST
++
+ ROOT = os.environ.get("VIRTMENU_ROOT", "").rstrip("/")   # tests point this at a fake tree
+ DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "boards.json")
+ 
+@@ -21,7 +23,7 @@ GENERAL = {
+ PURPOSE = {
+     "virtualization": "Lets the processor run VMs.",
+     "iommu": "Lets a VM own real hardware.",
+-    "first-graphics": "Chooses which graphics shows the start screen. Ubuntu should keep that one.",
++    "first-graphics": f"Chooses which graphics shows the start screen. {HOST} should keep that one.",
+     "keep-built-in": "Keeps the built-in graphics on while a card is installed.",
+     "resizable-bar": "Leave it as it is. Turn it off if the VM's card stays black or shows Code 43.",
+ }
+diff --git a/virtmenu/bridge.py b/virtmenu/bridge.py
+index a49ed9f..f32f3cf 100644
+--- a/virtmenu/bridge.py
++++ b/virtmenu/bridge.py
+@@ -5,6 +5,7 @@ import re
+ import time
+ 
+ from . import gpu
++from .distro import HOST
+ from .gpu import GpuError, log
+ 
+ NAME = "br0"
+@@ -153,4 +154,4 @@ def remove():
+     if not os.path.exists(gpu.P(STATE)):
+         raise GpuError(f"{NAME} was not made by Virt Menu, so it is left alone.")
+     restore(json.loads(gpu.read(STATE)))
+-    log(f"{NAME} is gone. Ubuntu uses the wired connection directly again.")
++    log(f"{NAME} is gone. {HOST} uses the wired connection directly again.")
+diff --git a/virtmenu/build_pages.py b/virtmenu/build_pages.py
+index b283bc4..281b73d 100644
+--- a/virtmenu/build_pages.py
++++ b/virtmenu/build_pages.py
+@@ -9,6 +9,7 @@ from gi.repository import Gdk, GLib, Gtk
+ 
+ from . import assistant as ai
+ from . import builder, compare, compat, core, debug, discs, drivers, gpu, made, networks, possible, sound
++from .distro import HOST
+ from .advice import MARKS, about_options, better, from_check, from_records, tip
+ from .details import thread_count
+ from .draft import OVERVIEW, Draft, driver_tick
+@@ -123,7 +124,7 @@ class BuildPages:
+         card.n = 2                              # the fields go below the list
+         card.combo("size", "Largest resolution", [(f"{w}x{x}", f"{w} x {x}") for w, x in gpu.SIZES], given.get("picture_size", "3840x2160"))
+         card.check("picture", "Direct Access: show the card's picture in Virt Menu", given.get("picture", True), "Adds the picture helper that All Shot uses, too. Needs another "
+-                   "graphics card for Ubuntu.")
++                   f"graphics card for {HOST}.")
+         usb = UsbPicker(given.get("usb") or (), held=held["usb"])
+         part("usb", "media-removable-symbolic", "USB devices").attach(usb, 0, 0, 2, 1)
+         extra = part("firmware", "preferences-other-symbolic", "Firmware")
+@@ -307,12 +308,12 @@ class BuildPages:
+             if chosen:
+                 tips += from_records(a["cards"], a["system"] if a["system"] in ai.SYSTEMS else "macos")
+             if chosen and only:
+-                tips.append(tip("caution", ("That is every graphics card" if len(chosen) > 1 else "This is the only graphics card") + ", so Ubuntu's desktop closes while "
++                tips.append(tip("caution", ("That is every graphics card" if len(chosen) > 1 else "This is the only graphics card") + f", so {HOST}'s desktop closes while "
+                                 "the VM runs. The picture cannot be shown in Virt Menu then, and you start the VM yourself at the end."))
+             card.show_rows(bool(chosen) and not only, "size", "picture")
+             tips += self.tight(URI, a["memory"], a["cards"] + more, devs)
+             if memory - 2 < a["memory"] <= memory:
+-                tips.append(tip("caution", f"This computer has {memory} GiB, and Ubuntu needs some of it as well. With so much for the VM, Ubuntu can become very slow or stop "
++                tips.append(tip("caution", f"This computer has {memory} GiB, and {HOST} needs some of it as well. With so much for the VM, {HOST} can become very slow or stop "
+                                 "programs.", "part|ai|memory", "Memory"))
+             if not mac and a["size"] > free:
+                 tips.append(tip("caution", f"The disk can grow to {a['size']} GiB, but only {free} GiB are free now.", "part|ai|disk", "Disk"))
+@@ -541,7 +542,7 @@ class BuildPages:
+                     (w.get_style_context().add_class if c == kind else w.get_style_context().remove_class)(c)
+             finished = j["states"].get(builder.steps(spec)[-1][0]) == "done" and not j["running"]
+             now.set_text(j["text"] if j["running"] else "Finished. Have fun with it." if finished else
+-                         "Everything is ready for the restart. Ubuntu leaves the card alone from then on." if j["wait"] else "")
++                         f"Everything is ready for the restart. {HOST} leaves the card alone from then on." if j["wait"] else "")
+             if wrong.get_text() != j["error"]:
+                 wrong.set_text(j["error"])
+                 self.fix_rows(fixes, j["error"], uuid, [("Go on. It tries the step again.", lambda: self.run_build(spec)),
+diff --git a/virtmenu/builder.py b/virtmenu/builder.py
+index 4e34750..c39ab8a 100644
+--- a/virtmenu/builder.py
++++ b/virtmenu/builder.py
+@@ -24,7 +24,7 @@ from xml.sax.saxutils import escape
+ 
+ import libvirt
+ 
+-from . import debug, drivers, gpu, guest, vital
++from . import debug, distro, drivers, gpu, guest, vital
+ from .core import HostError
+ 
+ FOLDER = os.path.expanduser("~/.local/share/virtmenu/builds")
+@@ -54,12 +54,10 @@ def habits():
+     env = gpu.read("/etc/default/locale") or gpu.read("/etc/locale.conf")
+     lang = re.search(r'^LANG="?([\w.@-]+)"?', env, re.M)
+     zone = os.path.realpath("/etc/localtime").partition("/zoneinfo/")[2]
+-    kb = gpu.read("/etc/default/keyboard")
+-    layout = re.search(r'^XKBLAYOUT="?([\w,]*)"?', kb, re.M)
+-    variant = re.search(r'^XKBVARIANT="?([\w,]*)"?', kb, re.M)
++    layout, variant = distro.keyboard()
+     lang = lang[1] if lang and lang[1] not in ("C", "C.UTF-8", "POSIX") else "en_US.UTF-8"
+-    return dict(lang=lang, zone=zone or "Etc/UTC", layout=(layout[1] if layout else "").split(",")[0] or "us",
+-                variant=(variant[1] if variant else "").split(",")[0])
++    return dict(lang=lang, zone=zone or "Etc/UTC", layout=layout.split(",")[0] or "us",
++                variant=variant.split(",")[0])
+ 
+ 
+ def check_user(user, password):
+diff --git a/virtmenu/card_reset.py b/virtmenu/card_reset.py
+index 6deabd0..9e63851 100644
+--- a/virtmenu/card_reset.py
++++ b/virtmenu/card_reset.py
+@@ -11,6 +11,7 @@ import os
+ import subprocess
+ 
+ from . import gpu
++from .distro import HOST
+ 
+ ANSWER = 100            # Linux itself gives a sleeping card about 65 seconds
+ STUCK = ("{name} does not answer any more, so a reset can't help and could make this computer hang. Shut the computer down, "
+@@ -64,7 +65,7 @@ def refuse(addr):
+         return "This card is built into the computer, so it has no connection of its own that could be reset."
+     for a in sorted({*parts, *behind(up)}):
+         if gpu.current_driver(a) != "vfio-pci":
+-            return (f"{a} is not free for VMs now" + (f": Ubuntu's driver {gpu.current_driver(a)} has it." if gpu.current_driver(a) else ".") +
++            return (f"{a} is not free for VMs now" + (f": {HOST}'s driver {gpu.current_driver(a)} has it." if gpu.current_driver(a) else ".") +
+                     " The reset would hit it, too.")
+     if users({*parts, *behind(up)}):
+         return "A VM that is on uses this card. Shut the VM down first."
+diff --git a/virtmenu/compare.py b/virtmenu/compare.py
+index 00a616e..fb67d10 100644
+--- a/virtmenu/compare.py
++++ b/virtmenu/compare.py
+@@ -7,7 +7,8 @@ from collections.abc import Callable
+ 
+ from gi.repository import Gdk, GLib, Gtk, GtkSource, Pango
+ 
+-from . import explain, gpu, intent
++from . import distro, explain, gpu, intent
++from .distro import HOST
+ from .cards import ask_card
+ from .ui import XmlEditor, button, label, pretty, row
+ 
+@@ -41,16 +42,18 @@ def check_xml(text):
+ 
+ ABOUT = {
+     intent.MODULES: "Takes out lines that do nothing: this Ubuntu makes its startup image with dracut, which does not read this file. Undo brings them back.",
+-    gpu.UDEV_RULE: "Makes Ubuntu leave the VMs' graphics cards alone, so that a VM can take one without closing your desktop. A file of its own, in place of lines in /etc/modules and vfio-pci options in /etc/modprobe.d.",
++    gpu.UDEV_RULE: f"Makes {HOST} leave the VMs' graphics cards alone, so that a VM can take one without closing your desktop. A file of its own, in place of lines in /etc/modules and vfio-pci options in /etc/modprobe.d.",
+     gpu.DRACUT_CONF: "Puts that rule into the startup image, which is rebuilt afterwards. A file of its own, in place of lines in /etc/initramfs-tools/modules.",
+     gpu.INITRAMFS_HOOK: "Puts that rule into the startup image, which is rebuilt afterwards. A file of its own, in place of lines in /etc/initramfs-tools/modules.",
+-    gpu.GRUB_CFG: "Options for the kernel, worked out for this computer. What you have there already stays. update-grub runs afterwards. GRUB reads this file together with /etc/default/grub, which stays as it is.",
++    gpu.GRUB_CFG: "Options for the kernel, worked out for this computer. What you have there already stays. " + (
++        "update-grub runs afterwards. GRUB reads this file together with /etc/default/grub, which stays as it is." if distro.family() == "debian" else
++        f"{distro.OPTIONS_TOOL[distro.family()]} then puts them into the boot entry of every kernel, also of those that come later. Undo takes them out again."),
+ }
+ SKIPPED = {
+     intent.MODULES: "It does no harm. These lines are just not read.",
+-    gpu.UDEV_RULE: "Without it Ubuntu uses the card as well, and your desktop may close each time a VM takes it.",
+-    gpu.DRACUT_CONF: "Without it Ubuntu's own driver can take the card first at startup, and your desktop may close when a VM takes it.",
+-    gpu.INITRAMFS_HOOK: "Without it Ubuntu's own driver can take the card first at startup, and your desktop may close when a VM takes it.",
++    gpu.UDEV_RULE: f"Without it {HOST} uses the card as well, and your desktop may close each time a VM takes it.",
++    gpu.DRACUT_CONF: f"Without it {HOST}'s own driver can take the card first at startup, and your desktop may close when a VM takes it.",
++    gpu.INITRAMFS_HOOK: f"Without it {HOST}'s own driver can take the card first at startup, and your desktop may close when a VM takes it.",
+ }
+ 
+ 
+diff --git a/virtmenu/compat.py b/virtmenu/compat.py
+index 6834649..906ab0a 100644
+--- a/virtmenu/compat.py
++++ b/virtmenu/compat.py
+@@ -5,6 +5,7 @@ import os
+ import re
+ 
+ from . import gpu
++from .distro import HOST
+ 
+ LISTS = (os.path.expanduser("~/.config/virtmenu/compat.json"), os.path.join(os.path.dirname(__file__), "guests.json"))
+ YES, LIMITED, NO, UNKNOWN = "yes", "limited", "no", "unknown"
+@@ -93,7 +94,7 @@ def check(key, cards, memory, cpus, free_disk, data=None):
+         # Ubuntu itself needs 2 GiB of the memory. The disk grows, so little free space is not the end.
+         ok = have >= need + (2 if what == "Memory" else 0)
+         base.append((f"{what}: {have}{unit}", YES if ok else LIMITED if what == "Free disk space" else NO,
+-                     f"{s['name']} needs {need}{unit}." + ("" if ok or what != "Memory" else " Ubuntu needs 2 GiB as well."), s["source"]))
++                     f"{s['name']} needs {need}{unit}." + ("" if ok or what != "Memory" else f" {HOST} needs 2 GiB as well."), s["source"]))
+     for d in cards:
+         extra.append((d.name, *judge_gpu(data, key, d)))
+     if not cards:
+diff --git a/virtmenu/compendium.py b/virtmenu/compendium.py
+index 6b13077..1f00997 100644
+--- a/virtmenu/compendium.py
++++ b/virtmenu/compendium.py
+@@ -13,6 +13,8 @@ import glob
+ import os
+ import re
+ 
++from .distro import HOST
++
+ try:
+     from . import boards
+ except ImportError:
+@@ -133,7 +135,7 @@ def groups(devs, chosen, board, data):
+                 tries.insert(0, "Move the card to the slot closest to the processor.")
+             if seen and seen[0] * 2 > seen[1]:
+                 tries.insert(0, "Most of those computers kept it apart, so compare the BIOS version and look for ACS Enable and AER in the BIOS.")
+-            tries.append("Give the whole group to the VM, if Ubuntu can do without all of it.")
++            tries.append(f"Give the whole group to the VM, if {HOST} can do without all of it.")
+             out.append(measured("group-shared", f"The {name} at {d['addr'][5:]} shares its group", f"It can only be handed "
+                                 f"over together with: {with_}." + text, tries, "found here", data))
+         elif seen:
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index 853bc47..778eb9b 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
+ 
+ import libvirt
+ 
+-from . import bootlog, discs, display, drivers, firmware, gpu, in_vm, patient, qemu_line, sound, vm_order
++from . import bootlog, discs, display, distro, drivers, firmware, gpu, in_vm, patient, qemu_line, sound, vm_order
+ from .debug import log
+ from .gpu import HELPER_DISC, _hostdev_addr  # importing gpu also registers the qemu XML namespace
+ 
+@@ -227,8 +227,9 @@ def disc_drive(found):
+ OPTIONAL = {True: {"startupPolicy": "optional"}}         # for the driver disc: a VM also starts when its package was removed
+ 
+ 
+-def closed_folders(path, user="libvirt-qemu"):
++def closed_folders(path, user=""):
+     """The folders on the way to a file that the VMs' own user may not pass, such as a home folder. Empty when all is well."""
++    user = user or distro.vm_user()
+     try:
+         who = pwd.getpwnam(user)
+         groups = {who.pw_gid, *(g.gr_gid for g in grp.getgrall() if user in g.gr_mem)}
+@@ -256,10 +257,10 @@ def closed_folders(path, user="libvirt-qemu"):
+         folder = os.path.dirname(folder)
+ 
+ 
+-def let_through(folders, user="libvirt-qemu"):
++def let_through(folders, user=""):
+     """Let the VMs' own user pass these folders. It cannot see what else is in them."""
+     for f in folders:
+-        tool(["setfacl", "-m", f"u:{user}:--x", f])
++        tool(["setfacl", "-m", f"u:{user or distro.vm_user()}:--x", f])
+ 
+ 
+ def opts(d):
+diff --git a/virtmenu/debug.py b/virtmenu/debug.py
+index 1f9a1dd..52ab58b 100644
+--- a/virtmenu/debug.py
++++ b/virtmenu/debug.py
+@@ -194,7 +194,7 @@ def root_report():
+     out = [section("Passthrough log", tail(gpu.LOG, 400)),
+            section("Readiness", "\n".join(f"[{a}] {b}: {c}" for a, b, c in gpu.checks())),
+            section("Kernel messages", "\n".join(x for x in sh("dmesg", "-T").splitlines() if re.search(
+-               r"(?i)vfio|iommu|dmar|amd-vi|nvidia|nouveau|amdgpu|i915|\bxe\b|drm|kvm|pcieport|aer:|bar \d|simpledrm|apparmor.*libvirt|"
++               r"(?i)vfio|iommu|dmar|amd-vi|nvidia|nouveau|amdgpu|i915|\bxe\b|drm|kvm|pcieport|aer:|bar \d|simpledrm|apparmor.*libvirt|avc: +denied|"
+                r"oom|segfault", x))[-30000:]),
+            section("libvirt journal", sh("journalctl", "-b", "-u", "libvirtd", "-u", "virtqemud", "-u", "virtlogd", "--no-pager",
+                                          "-n", "200", "-o", "short-iso"))]
+@@ -229,7 +229,7 @@ def pci_devices():
+ 
+ def user_report(extra=""):
+     """The parts that need no password."""
+-    from . import gpu, lend, share
++    from . import distro, gpu, lend, share
+     cards = "\n".join(
+         f"{d.addr} group {d.group} driver {d.driver} integrated {d.integrated} boot {d.boot_vga} monitors {d.displays}  {d.name}"
+         for d in gpu.gpus(gpu.scan()))
+@@ -240,8 +240,7 @@ def user_report(extra=""):
+            section("PCI devices", pci_devices()),
+            section("IOMMU groups", "\n".join(f"{d.group or '-':>3} {d.addr} {d.driver or '-'} {d.name}" for d in sorted(
+                gpu.scan().values(), key=lambda d: (int(d.group or 9999), d.addr)))),
+-           section("Versions", sh("dpkg-query", "-W", "virtmenu", "libvirt-daemon-system", "qemu-system-x86", "ovmf", "libguestfs0t64",
+-                                  "python3-opengl", "libgtk-3-0t64", "freerdp3-x11", "mesa-libgallium", "linux-image-generic")),
++           section("Versions", sh(*distro.versions_command())),
+            section("Passthrough setup", tail(gpu.PLANS, 400)),
+            section("Mouse and keyboard for VMs", "\n".join([tail(share.config_path()), f"Now: {share.running() or 'the background program does not run'}",
+                                                              tail(os.path.join(FOLDER, "share.log"), 150)])),
+diff --git a/virtmenu/displays.py b/virtmenu/displays.py
+index 7632168..0339aa5 100644
+--- a/virtmenu/displays.py
++++ b/virtmenu/displays.py
+@@ -16,6 +16,7 @@ gi.require_version("SpiceClientGtk", "3.0")
+ gi.require_version("Vte", "2.91")
+ from gi.repository import (Gdk, GLib, GObject, Gtk, GtkVnc, SpiceClientGLib, SpiceClientGtk, Vte)  # noqa: E402
+ 
++from . import distro
+ from .cards import ask_card
+ from .debug import log  # noqa: E402
+ 
+@@ -670,7 +671,7 @@ class EmbedPane(Pane):
+ class RdpPane(EmbedPane):
+     """FreeRDP."""
+     modes = (FIT, GUEST)
+-    missing = "RDP needs FreeRDP. Run: sudo apt install freerdp3-x11"
++    missing = "RDP needs FreeRDP. Run: " + distro.how_to_install("freerdp3-x11")
+ 
+     def __init__(self, on_end, mode=FIT, host=None, port=3389, user="", password="", domain="",
+                  trust=False, screen=None):
+diff --git a/virtmenu/distro.py b/virtmenu/distro.py
+new file mode 100644
+index 0000000..3ef63e1
+--- /dev/null
++++ b/virtmenu/distro.py
+@@ -0,0 +1,258 @@
++"""What differs between the Linux systems that Virt Menu runs on.
++
++Virt Menu began on Ubuntu, and everything that Ubuntu does in its own way was written straight into the program. Fedora and openSUSE have the same parts, but
++other names for the packages, another account for QEMU, and other tools for the startup image, the kernel options and the firewall. All of that is here, so the
++rest of the program asks "do this" and never "which system is this".
++
++The one rule: on Ubuntu and its relatives, everything here does exactly what the program did before this file was there.
++
++The files that Virt Menu writes are the same everywhere, also the one with the kernel options. So the preview, "Undo passthrough" and a person's own edits work the
++same on each system. Only what happens with that file afterwards differs, see set_options().
++"""
++import functools
++import glob
++import json
++import os
++import pwd
++import re
++
++RECORD = "/etc/virtmenu/kernel-options.json"    # the options that Virt Menu itself put into the boot entries: those and no others may it take out again
++CMDLINE = "/etc/kernel/cmdline"                 # what new kernels start with, where boot entries are single files (Fedora, and openSUSE with sdbootutil)
++
++
++def _release():
++    """What the system says about itself: {"ID": "fedora", …}."""
++    from .gpu import read                       # gpu.py needs this file, so it can only be asked for once both are there
++    return dict((k, v.strip("\"'")) for k, _, v in (line.partition("=") for line in read("/etc/os-release").splitlines()) if k)
++
++
++def family():
++    """"debian", "fedora" or "suse". What names none of them is treated like Ubuntu, as before."""
++    now = _release()
++    names = f"{now.get('ID', '')} {now.get('ID_LIKE', '')}".split()
++    # openSUSE says "opensuse suse", RHEL's relatives say "rhel centos fedora"
++    return ("suse" if any("suse" in n for n in names) else
++            "fedora" if {"fedora", "rhel", "centos"} & set(names) else "debian")
++
++
++def _host():
++    """The name of this computer's system in the texts of the program, such as "Ubuntu keeps this card"."""
++    try:
++        with open("/etc/os-release", encoding="utf-8", errors="replace") as f:
++            name = re.search(r'^NAME="?([^"\n]+)', f.read(), re.M)
++    except OSError:
++        name = None
++    # "Fedora Linux" and "openSUSE Tumbleweed" are long for a sentence. "Linux Mint" would mean nothing without its second word.
++    return re.sub(r"^(Fedora|openSUSE|Debian|Rocky|Red Hat).*", r"\1", name[1].strip()) if name else "Ubuntu"
++
++
++HOST = os.environ.get("VIRTMENU_HOST") or _host()       # tests set it, so that they read the same on every system
++
++
++# ---------------------------------------------------------------- packages
++
++# Ubuntu's name for a package: (Fedora's, openSUSE's). What is not here has the same name everywhere.
++PACKAGES = {
++    "ovmf": ("edk2-ovmf", "qemu-ovmf-x86_64"),
++    "freerdp3-x11": ("freerdp", "freerdp"),
++    "qemu-system-gui": ("qemu-audio-pipewire qemu-audio-jack", "qemu-audio-pipewire qemu-audio-jack"),
++    "tigervnc-standalone-server": ("tigervnc-x11-server", "xorg-x11-Xvnc"),
++    "llama.cpp-tools": ("llama-cpp", "llamacpp"),
++    "python3-websocket": ("python3-websocket-client", "python3-websocket-client"),
++    "pipewire-jack": ("pipewire-jack-audio-connection-kit", "pipewire-libjack-0_3"),
++}
++
++
++def package(name):
++    """This system's name for one of Ubuntu's packages. It can be two packages with a space between them."""
++    way = family()
++    return name if way == "debian" else PACKAGES.get(name, (name, name))[way == "suse"]
++
++
++def how_to_install(name):
++    """The command that a person types to install it."""
++    return f"sudo {dict(debian='apt', fedora='dnf', suse='zypper')[family()]} install {package(name)}"
++
++
++def install_command(name):
++    """The same for root, without questions."""
++    return {"debian": ["apt-get", "install", "-y", "-q"], "fedora": ["dnf", "install", "-y", "-q"],
++            "suse": ["zypper", "--non-interactive", "install"]}[family()] + package(name).split()
++
++
++def versions_command():
++    """Lists the versions of what matters, for the debug report. What is not installed is only named."""
++    if family() == "debian":
++        return ["dpkg-query", "-W", "virtmenu", "libvirt-daemon-system", "qemu-system-x86", "ovmf", "libguestfs0t64", "python3-opengl", "libgtk-3-0t64",
++                "freerdp3-x11", "mesa-libgallium", "linux-image-generic"]
++    return ["rpm", "-q", "virtmenu", "virtmenu-drivers", "libvirt-daemon-driver-qemu", "qemu-system-x86-core", "qemu-x86", "edk2-ovmf", "qemu-ovmf-x86_64", "libguestfs", "gtk3",
++            "freerdp", "mesa-dri-drivers", "Mesa", "selinux-policy-targeted", "dracut", "kernel", "kernel-default"]
++
++
++# ---------------------------------------------------------------- QEMU
++
++@functools.lru_cache(1)
++def vm_user():
++    """The account that VMs run under. Ubuntu calls it libvirt-qemu, the others qemu. The one that is really here counts, not the name of the system."""
++    for name in ("libvirt-qemu", "qemu"):
++        try:
++            return pwd.getpwnam(name).pw_name
++        except KeyError:
++            pass
++    return "libvirt-qemu"
++
++
++# libvirt's settings with the hooks, and its log with the boot messages of the VMs
++LIBVIRT_FOLDERS = ("/etc/libvirt", "/var/log/libvirt")
++
++
++def open_folders():
++    """Root, not on Ubuntu: let the group libvirt pass these two folders. Fedora lets only root in, and then the window could neither see the hooks nor the boot
++    messages. Passing is all that it allows: what lies inside keeps its own rights, and the group may already do everything with the VMs.
++    libvirt's updates close the folders again, so the hook does this at every start of a VM."""
++    from . import gpu
++    if family() == "debian":
++        return
++    for folder in LIBVIRT_FOLDERS:
++        if os.path.isdir(gpu.P(folder)):
++            code, out = gpu.run("setfacl", "-m", "g:libvirt:x", gpu.P(folder))
++            if code:
++                gpu.log(f"The group libvirt may not pass {folder}: {out}")
++
++
++def hooks_blocked():
++    """Whether SELinux keeps libvirt from running hooks. The package turns the switch for that on. Somebody can have turned it off since, or SELinux on."""
++    from . import gpu
++    if gpu.read("/sys/fs/selinux/enforce") != "1":
++        return False
++    return gpu.read("/sys/fs/selinux/booleans/virt_hooks_unconfined").startswith("0")
++
++
++def keyboard():
++    """(layout, variant) of this computer's keyboard, "" for what is not known."""
++    from .gpu import read
++    text = read("/etc/default/keyboard")        # Ubuntu
++    found = [re.search(rf'^XKB{x}="?([\w,]*)"?', text, re.M) for x in ("LAYOUT", "VARIANT")]
++    if not found[0]:                            # Fedora and openSUSE write it for X11, also when the desktop is Wayland
++        text = read("/etc/X11/xorg.conf.d/00-keyboard.conf")
++        found = [re.search(rf'^\s*Option\s+"Xkb{x}"\s+"([\w,]*)"', text, re.M) for x in ("Layout", "Variant")]
++    return tuple(m[1] if m else "" for m in found)
++
++
++# ---------------------------------------------------------------- the startup image
++
++def image_of(kernel):
++    """Where the startup image of this kernel lies. Fedora calls it initramfs, the others initrd."""
++    return {"debian": f"/boot/initrd.img-{kernel}", "fedora": f"/boot/initramfs-{kernel}.img", "suse": f"/boot/initrd-{kernel}"}[family()]
++
++
++def kernels():
++    """The kernels that this computer can start. Fedora also keeps a rescue kernel, whose image has every driver and none of the settings, on purpose."""
++    from .gpu import P
++    return [k for f in sorted(glob.glob(P("/boot/vmlinuz-*"))) if not (k := os.path.basename(f)[len("vmlinuz-"):]).startswith("0-rescue")]
++
++
++def image_command(kernel, new=False):
++    """The command that makes the startup image of one kernel. new: it has none yet."""
++    if family() == "debian":
++        return ["update-initramfs", "-c" if new else "-u", "-k", kernel]
++    # sdbootutil keeps the images on the EFI partition, under names of its own, so it has to make them
++    return ["sdbootutil", "--no-reuse-initrd", "add-kernel", kernel] if _sdboot() else ["dracut", "--force", image_of(kernel), kernel]
++
++
++def images_command():
++    """The command that makes the startup images of all kernels."""
++    return (["update-initramfs", "-u", "-k", "all"] if family() == "debian" else
++            ["sdbootutil", "--no-reuse-initrd", "add-all-kernels"] if _sdboot() else ["dracut", "--force", "--regenerate-all"])
++
++
++IMAGE_TOOL = {"debian": "update-initramfs -u", "fedora": "dracut --force", "suse": "dracut --force"}
++OPTIONS_TOOL = {"debian": "update-grub", "fedora": "grubby", "suse": "Virt Menu"}
++
++
++def _sdboot():
++    """Whether openSUSE's sdbootutil looks after the boot entries, as in new installations of Tumbleweed. There is no grub2-mkconfig then."""
++    from .gpu import P
++    return family() == "suse" and os.path.exists(P("/usr/bin/sdbootutil")) and os.path.exists(P(CMDLINE))
++
++
++def fixed():
++    """Why the startup of this computer cannot be changed in the usual way, or "". Fedora's Silverblue and its relatives come as one finished image."""
++    from .gpu import P
++    return ("This is one of the editions of Fedora whose system is a finished image, such as Silverblue. Virt Menu cannot change their startup yet. Fedora Workstation works."
++            if os.path.exists(P("/run/ostree-booted")) else "")
++
++
++# ---------------------------------------------------------------- the kernel options
++
++def _ours():
++    """The options that Virt Menu put into the boot entries and that are still its own."""
++    from .gpu import read
++    try:
++        return [str(o) for o in json.loads(read(RECORD) or "[]")]
++    except ValueError:
++        return []
++
++
++def base_options():
++    """What the kernel gets without Virt Menu: the options of the boot entries, less our own."""
++    from .gpu import read
++    line = read(CMDLINE) or re.sub(r"^BOOT_IMAGE=\S+\s*", "", read("/proc/cmdline"))
++    return [o for o in line.split() if o not in _ours()]
++
++
++def set_options(wanted):
++    """Root, not on Ubuntu: give these options to the kernel, in place of those that Virt Menu gave it before. wanted: a list, empty to take them all out.
++
++    Fedora and openSUSE don't read /etc/default/grub.d, where Ubuntu picks up our file by itself. There, each kernel has a boot entry with its options in it.
++    Virt Menu notes which options it added. One that the person had set before stays when the passthrough is undone."""
++    from . import gpu
++    there, before = base_options(), _ours()
++    new = [o for o in dict.fromkeys(wanted) if o not in there]
++    gone = [o for o in before if o not in new]
++    fresh = [o for o in new if o not in before]
++    if not gone and not fresh:
++        return
++    if family() == "fedora":
++        # ALL means the entries that are there, and /etc/kernel/cmdline and /etc/default/grub for the kernels that come later
++        steps = [["grubby", "--update-kernel=ALL", *([f"--remove-args={' '.join(gone)}"] if gone else []), *([f"--args={' '.join(fresh)}"] if fresh else [])]]
++    elif _sdboot():
++        gpu.write(CMDLINE, " ".join([*there, *new]) + "\n", 0o644)
++        steps = [["sdbootutil", "update-all-entries"]]
++    else:                                       # openSUSE Leap, and older installations of Tumbleweed
++        text = gpu.read("/etc/default/grub")
++        line = re.search(r'^GRUB_CMDLINE_LINUX_DEFAULT="(.*)"\s*$', text, re.M)
++        if not line:
++            raise gpu.GpuError("/etc/default/grub has no line GRUB_CMDLINE_LINUX_DEFAULT=\"…\", so the kernel options could not be written.")
++        kept = [o for o in line[1].split() if o not in before]
++        gpu.write("/etc/default/grub", text[:line.start(1)] + " ".join([*kept, *new]) + text[line.end(1):] + "\n", 0o644)
++        steps = [["grub2-mkconfig", "-o", "/boot/grub2/grub.cfg"]]
++    for step in steps:
++        code, out = gpu.run(*step, timeout=300)
++        if code:
++            raise gpu.GpuError(f"The boot menu could not be updated:\n{out[-1500:]}")
++    if new:
++        gpu.write(RECORD, json.dumps(new) + "\n", 0o644)
++    elif os.path.exists(gpu.P(RECORD)):
++        os.unlink(gpu.P(RECORD))
++
++
++# ---------------------------------------------------------------- the firewall
++
++def firewalld():
++    """Whether firewalld runs, the firewall of Fedora and openSUSE. Ubuntu has ufw, and firewalld only when somebody installed it."""
++    from .gpu import run
++    return run("firewall-cmd", "--state")[1].strip() == "running"
++
++
++def firewall_rule(on, port, source, zone=""):
++    """Root: let a TCP port through firewalld, or close it again, for one network. port: "24800" or "47800-48055". zone: "" for the usual one.
++    It counts at once and also after the next start. firewalld keeps the two apart, so it has to be told twice. Returns what went wrong, or ""."""
++    from .gpu import run
++    rule = f'rule family="ipv4" source address="{source}" port port="{port}" protocol="tcp" accept'
++    wrong = ""
++    for kept in ([], ["--permanent"]):
++        code, out = run("firewall-cmd", *kept, *([f"--zone={zone}"] if zone else []), f"--{'add' if on else 'remove'}-rich-rule={rule}")
++        if code and on:                         # a rule that is gone already is no fault
++            wrong = out
++    return wrong
+diff --git a/virtmenu/draft.py b/virtmenu/draft.py
+index 46cfe07..112f852 100644
+--- a/virtmenu/draft.py
++++ b/virtmenu/draft.py
+@@ -5,6 +5,7 @@ from gi.repository import GLib, Gtk, Pango
+ 
+ from . import drivers, gpu, vital
+ from .advice import tip
++from .distro import HOST
+ from .ui import Facts, button, label, narrow, roomy, row
+ 
+ NEEDS = "dialog-warning-symbolic"
+@@ -177,7 +178,7 @@ class Draft(Gtk.Box):
+             if text:
+                 self.say(head)
+             elif self.words == was:             # the AI may have said something else since, and that stays
+-                self.say("Ubuntu keeps everything that it needs.")
++                self.say(f"{HOST} keeps everything that it needs.")
+             self.app.ai_noticed(("draft", self.which), text)
+         return found
+ 
+diff --git a/virtmenu/explain.py b/virtmenu/explain.py
+index 98760de..e411c39 100644
+--- a/virtmenu/explain.py
++++ b/virtmenu/explain.py
+@@ -6,9 +6,11 @@ First seen on Ubuntu 26.04 with kernel 7.0, dracut 110 and driverctl 0.115-2buil
+ import os
+ import re
+ 
+-from . import gpu, intent
++from . import distro, gpu, intent
++from .distro import HOST
+ from .gpu import P
+ 
++IMAGE = distro.IMAGE_TOOL[distro.family()]             # what makes the startup image on this computer
+ EARLY = "In the startup image, before the disk is there, and once more afterwards."
+ 
+ 
+@@ -28,16 +30,17 @@ def _hooks_read():
+ KINDS = [
+     # kind, files, what it is for, when it is read, whether it is read here and how that is known
+     ("grub", ["/etc/default/grub", "/etc/default/grub.d/*.cfg"], "Options for the kernel, such as vfio_pci.ids and iommu=pt.",
+-     "Only when update-grub runs. That writes the options into the boot menu, and the next start uses them.",
++     "Only when update-grub runs. That writes the options into the boot menu, and the next start uses them." if distro.family() == "debian" else
++     f"GRUB reads the first one when its menu is made. The options that count are in the boot entries, and {distro.OPTIONS_TOOL[distro.family()]} writes them there. The next start uses them.",
+      lambda: (os.path.exists(P("/etc/default/grub")), "GRUB is the boot menu here." if os.path.exists(P("/etc/default/grub")) else "GRUB is not used here.")),
+     ("modprobe", ["/etc/modprobe.d/*.conf"], "Rules for loading drivers: options, their order (softdep), and drivers that must not load by themselves (blacklist).",
+-     EARLY + " The startup image has a copy, so update-initramfs -u has to run after a change.",
++     EARLY + f" The startup image has a copy, so {IMAGE} has to run after a change.",
+      lambda: (True, "Everything that loads a driver reads these.")),
+     ("modules", ["/etc/modules"], "Names of drivers to load at every start, one on each line. It cannot say which driver gets which hardware, or in what order.",
+      "Early in the startup, by systemd-modules-load. Drivers for hardware that was found already can be faster.",
+      lambda: (_modules_read(), "systemd reads it through a link in modules-load.d." if _modules_read() else "No link in modules-load.d leads to it, so nothing reads it.")),
+     ("dracut", ["/etc/dracut.conf.d/*.conf", "/etc/dracut.conf"], "What goes into the startup image.",
+-     "Only when the startup image is made, by update-initramfs -u.",
++     f"Only when the startup image is made, by {IMAGE}.",
+      lambda: (dracut(), "dracut makes the startup image here." if dracut() else "initramfs-tools makes the startup image here, and it does not read this.")),
+     ("initramfs", [intent.MODULES], "Names of drivers for the startup image, when initramfs-tools makes it. Older versions of Ubuntu do that.",
+      "Only when the startup image is made, by update-initramfs -u.",
+@@ -46,8 +49,8 @@ KINDS = [
+     ("driverctl", [gpu.DRIVERCTL + "/*"], "What the program driverctl was told: this device gets that driver.",
+      "At every start, by a rule that comes with driverctl. That is after the startup image, so a graphics driver can be faster.",
+      lambda: (gpu.driverctl_works(), "driverctl's startup rule is in place." if gpu.driverctl_works() else
+-              "Your settings are saved, but Ubuntu is not reading them: driverctl's startup rule is not in a folder that udev looks into.")),
+-    ("udev", [gpu.UDEV_RULE], "Virt Menu's own rule: Ubuntu leaves the graphics cards at these places alone, so that any VM can take them.",
++              f"Your settings are saved, but {HOST} is not reading them: driverctl's startup rule is not in a folder that udev looks into.")),
++    ("udev", [gpu.UDEV_RULE], f"Virt Menu's own rule: {HOST} leaves the graphics cards at these places alone, so that any VM can take them.",
+      "The moment the kernel finds a device, already in the startup image. That is before any driver can take it.",
+      lambda: (True, "udev reads every file in this folder.")),
+     ("hook", ["/etc/libvirt/hooks/qemu", "/etc/libvirt/hooks/qemu.d/**/*"], "Programs that run when a VM starts or stops, for example to hand over a graphics card.",
+@@ -102,7 +105,7 @@ def line(kind, text):
+         return f"This device gets the driver {t}."
+     if kind == "udev":
+         if m := re.search(r'KERNEL=="([0-9a-f:.]+)".*driver_override\}="vfio-pci"', t):
+-            spare = " It is skipped when no other graphics card is there, so that Ubuntu keeps a screen." if "spare" in t else ""
++            spare = f" It is skipped when no other graphics card is there, so that {HOST} keeps a screen." if "spare" in t else ""
+             return f"The device at {m[1]} may only be used by vfio-pci, as long as it is still the same model.{spare}"
+         if "virtmenu_off" in t and "IMPORT" in t:
+             return "The word virtmenu_off among the kernel options skips all of this for one start, in case something goes wrong."
+@@ -120,7 +123,7 @@ def line(kind, text):
+         if m := re.match(r"modprobe\s+-r\s+(\S+)", t):
+             return f"Unloads the driver {m[1]}. This fails while any other card uses it."
+         if m := re.match(r"virsh\s+nodedev-(detach|reattach)\s+(\S+)", t):
+-            return ("Gives the device to VMs" if m[1] == "detach" else "Gives the device back to Ubuntu") + ". libvirt warns against calling virsh inside a hook, because it can freeze."
++            return ("Gives the device to VMs" if m[1] == "detach" else f"Gives the device back to {HOST}") + ". libvirt warns against calling virsh inside a hook, because it can freeze."
+     return ""
+ 
+ 
+diff --git a/virtmenu/glass.py b/virtmenu/glass.py
+index 414e1ec..3dc09a8 100644
+--- a/virtmenu/glass.py
++++ b/virtmenu/glass.py
+@@ -10,6 +10,7 @@ from .arrange import arrange, fit, nearest
+ from .beyond import CARD, SHOW, Beyond
+ from .debug import log
+ from .displays import HoldKeys
++from .distro import HOST
+ from .picture_memory import BUTTON, CURSOR_PIXELS, MOVE_BY, MOVE_TO, READING, WHEEL
+ 
+ BUTTONS = {1: 1, 2: 2, 3: 3, 8: 4, 9: 5}
+@@ -120,7 +121,7 @@ class Glass(Gtk.GLArea):
+         self.make_current()
+         err = self.get_error()
+         if err:
+-            self.error = f"Ubuntu's graphics driver cannot draw this: {err.message}"
++            self.error = f"{HOST}'s graphics driver cannot draw this: {err.message}"
+             log.error(self.error)
+             return
+         self.renderer = " / ".join(GL.glGetString(x).decode(errors="replace") for x in (GL.GL_RENDERER, GL.GL_VERSION))
+@@ -132,7 +133,7 @@ class Glass(Gtk.GLArea):
+             GL.glCompileShader(s)
+             GL.glAttachShader(self.program, s)
+             if not GL.glGetShaderiv(s, GL.GL_COMPILE_STATUS):
+-                self.error = "Ubuntu's graphics driver refused a drawing step: " + GL.glGetShaderInfoLog(s).decode(errors="replace")
++                self.error = f"{HOST}'s graphics driver refused a drawing step: " + GL.glGetShaderInfoLog(s).decode(errors="replace")
+                 log.error(self.error)
+                 self.program = None
+                 return
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index 3f338d8..7532881 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -31,6 +31,9 @@ import tempfile
+ import time
+ import xml.etree.ElementTree as ET
+ 
++from . import distro
++from .distro import HOST
++
+ ROOT = os.environ.get("VIRTMENU_ROOT", "").rstrip("/")   # tests point this at a fake tree
+ ADDR_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-1][0-9a-f]\.[0-7]\Z")
+ UUID_RE = re.compile(r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
+@@ -217,12 +220,16 @@ def current_driver(addr):
+     return os.path.basename(os.path.realpath(link)) if os.path.exists(link) else ""
+ 
+ 
++# Fedora and openSUSE keep the list in a folder of its own
++PCI_IDS = next((f for f in ("/usr/share/misc/pci.ids", "/usr/share/hwdata/pci.ids") if os.path.exists(f)), "/usr/share/misc/pci.ids")
++
++
+ @functools.lru_cache(4)
+ def pci_names(wanted):
+     """({maker's number: name}, {(maker, model): name}) for these devices, from the list that Ubuntu has on the disk."""
+     makers, models, now, need = {}, {}, "", {v for v, _d in wanted}
+     try:
+-        with open("/usr/share/misc/pci.ids", encoding="utf-8", errors="replace") as f:
++        with open(PCI_IDS, encoding="utf-8", errors="replace") as f:
+             for line in f:
+                 if line[0] in "#\n":
+                     continue
+@@ -270,7 +277,7 @@ def why_critical(d):
+     if d.cls >> 8 in (0x01, 0x0c):
+         used = mounted_disk(d.addr)
+         if used:
+-            return f"the disk {used} on it is in use by Ubuntu"
++            return f"the disk {used} on it is in use by {HOST}"
+     return ""
+ 
+ 
+@@ -442,14 +449,14 @@ def iommu_state():
+         return True, "The IOMMU is on.", False
+     if in_vm():
+         if os.path.exists(P("/sys/firmware/acpi/tables/DMAR")):
+-            return False, "This VM has a virtual IOMMU, but Ubuntu is not using it.", True
++            return False, f"This VM has a virtual IOMMU, but {HOST} is not using it.", True
+         return False, NO_IOMMU, False
+     intel = "GenuineIntel" in read("/proc/cpuinfo")
+     table = "/sys/firmware/acpi/tables/" + ("DMAR" if intel else "IVRS")
+     if os.path.exists(P(table)):
+         if intel:
+-            return False, "The BIOS offers VT-d but Ubuntu is not using it.", True
+-        return False, "The BIOS offers the IOMMU but Ubuntu is not using it. Remove any " \
++            return False, f"The BIOS offers VT-d but {HOST} is not using it.", True
++        return False, f"The BIOS offers the IOMMU but {HOST} is not using it. Remove any " \
+                       "amd_iommu=off option from the kernel command line.", False
+     opt = "VT-d (Intel Virtualization Technology for Directed I/O)" if intel else "IOMMU (and SVM Mode)"
+     return False, f"Turn on {opt} in the BIOS setup, then start this computer again.", False
+@@ -468,22 +475,27 @@ def checks():
+     n = len(gpus(scan()))
+     out.append(("ok" if n else "fail", "Graphics cards", f"{n} found."))
+     hook = os.access(P(LIBVIRT_HOOK), os.X_OK)
+-    out.append(("ok" if hook else "fail", "VM start/stop hook",
++    folder = os.path.dirname(os.path.dirname(OWN_HOOKS.rstrip("/")))          # /etc/libvirt, which Fedora closes to everybody but root
++    shut = folder if os.path.isdir(P(folder)) and not os.access(P(folder), os.X_OK) else ""
++    out.append(("warn", "VM start/stop hook", f"Your account may not look into {shut} yet. Log out and back in once, so that you belong to the group libvirt. "
++                "If this stays, run: sudo virtmenu-gpu open-folders") if shut else ("ok" if hook else "fail", "VM start/stop hook",
+                 "Installed." if hook else "Missing. Reinstall the virtmenu package."))
+-    ovmf = os.path.isdir(P("/usr/share/OVMF"))
++    if distro.hooks_blocked():
++        out.append(("fail", "SELinux", "It keeps libvirt from running the hook, so no VM can take hardware. Run: sudo setsebool -P virt_hooks_unconfined 1"))
++    ovmf = any(os.path.isdir(P(d)) for d in ("/usr/share/OVMF", "/usr/share/edk2/ovmf")) or bool(glob.glob(P("/usr/share/qemu/ovmf-x86_64*")))
+     out.append(("ok" if ovmf else "fail", "UEFI firmware for VMs",
+-                "Installed." if ovmf else "Run: sudo apt install ovmf"))
++                "Installed." if ovmf else "Run: " + distro.how_to_install("ovmf")))
+     out += held(load_plans(), scan())
+     saved = driverctl_saved()
+     if saved:
+         out.append(("note", "driverctl", "It has saved settings for " + ", ".join(f"{a} ({d})" for a, (_p, d) in saved.items()) + ". " + (
+             "They are used at every startup, too." if driverctl_works() else
+-            "They are saved, but Ubuntu is not reading them: its package puts driverctl's startup rule into the wrong folder.")))
++            f"They are saved, but {HOST} is not reading them: its package puts driverctl's startup rule into the wrong folder.")))
+     if is_laptop():
+         out.append(("warn", "Laptop", "Many laptops wire the screen through the built-in graphics, "
+                     "so a passed-through GPU may have no screen to draw on."))
+     if snap_kernel():
+-        out.append(("warn", "TPM-sealed kernel", "Ubuntu uses every graphics card here from the start, because this install can't be told to leave one alone. "
++        out.append(("warn", "TPM-sealed kernel", f"{HOST} uses every graphics card here from the start, because this install can't be told to leave one alone. "
+                     "A VM still gets its card when it starts, but the desktop may close then."))
+     return out
+ 
+@@ -585,7 +597,7 @@ def recommend(devs):
+         raise GpuError("No graphics card was found.")
+     if len(found) == 1:
+         return [found[0].addr], None, (
+-            "This computer has one GPU, so Ubuntu and the VM take turns. The desktop closes "
++            f"This computer has one GPU, so {HOST} and the VM take turns. The desktop closes "
+             "when the VM starts and comes back when the VM shuts down.")
+     host, own = pick_host_gpu(devs), desktop_cards(devs)
+     guests = [d.addr for d in found if d is not host and d not in own]
+@@ -596,7 +608,7 @@ def recommend(devs):
+         return guests, own[0], (f"The desktop here keeps {' and '.join(d.name for d in own)}, which has a monitor. The VM gets {' and '.join(devs[a].name for a in guests)}, "
+                                  "when it starts.")
+     return guests, host, (
+-        f"Ubuntu keeps {host.name}. The VM gets the other {len(guests)} "
++        f"{HOST} keeps {host.name}. The VM gets the other {len(guests)} "
+         f"GPU{'s' if len(guests) > 1 else ''} when it starts.")
+ 
+ 
+@@ -617,7 +629,7 @@ def split_state(devs, card):
+     if not held or len(held) == len(parts):
+         return ""
+     return (f"{card.name} is split now: {', '.join(d.kind.lower() for d in held)} is free for VMs, and "
+-            f"{', '.join(d.kind.lower() for d in parts if d not in held)} is with Ubuntu. The setup moves all of its parts together.")
++            f"{', '.join(d.kind.lower() for d in parts if d not in held)} is with {HOST}. The setup moves all of its parts together.")
+ 
+ 
+ def review(plan, devs=None, plans=None, users=None):
+@@ -671,20 +683,20 @@ def review(plan, devs=None, plans=None, users=None):
+                         "your desktop closes. Add them in the list below the VM's screen.")
+     elif live:
+         warn.append("If your desktop uses this card, starting the VM closes the desktop and every open program for a moment. It then opens again on the other card. " + (
+-            "After the next restart of this computer, Ubuntu leaves the card alone, and nothing has to close any more." if all(d.addr in idle for d in live) else ""))
++            f"After the next restart of this computer, {HOST} leaves the card alone, and nothing has to close any more." if all(d.addr in idle for d in live) else ""))
+     if chosen_gpus and left:
+         host = min(left, key=lambda d: (not d.integrated, d.addr))
+         dark = [d.name for d in chosen_gpus if d.displays and d.addr in idle]
+         if dark:                                # a monitor on such a card shows the VM from then on
+-            warn.append(f"{' and '.join(dark)} has a monitor now. It shows only VMs after the next restart, and Ubuntu's desktop stays on {host.name}.")
++            warn.append(f"{' and '.join(dark)} has a monitor now. It shows only VMs after the next restart, and {HOST}'s desktop stays on {host.name}.")
+         if not any(d.displays for d in left):
+             warn.append(f"Plug a monitor into {host.name} before you continue. Nothing is "
+-                        "connected to it, and it is the GPU that Ubuntu will use.")
++                        f"connected to it, and it is the GPU that {HOST} will use.")
+     if plan.get("window"):
+         if not chosen_gpus:
+             warn.append(Risk("No graphics card is ticked for the VM, so there will be no card's picture to show in this window."))
+         elif not left:
+-            warn.append(Risk("The picture will not show in this window, because no graphics card is left for Ubuntu to draw the window with. It shows on the monitor on the "
++            warn.append(Risk(f"The picture will not show in this window, because no graphics card is left for {HOST} to draw the window with. It shows on the monitor on the "
+                              "VM's card. A second GPU, such as built-in graphics, changes that."))
+         else:
+             warn.append("The VM's card needs a monitor or an HDMI/DisplayPort dummy plug, or it draws nothing.")
+@@ -701,7 +713,7 @@ def review(plan, devs=None, plans=None, users=None):
+                     "usually gives it a group of its own.")
+     for d in chosen:
+         if d.cls >> 8 == 0x02 and not any(x.key == "network" for x in lost):
+-            warn.append(f"Ubuntu cannot use {d.name} while the VM runs.")
++            warn.append(f"{HOST} cannot use {d.name} while the VM runs.")
+         if d.cls == 0x0c03 and not any(d.slot == g.slot for g in chosen_gpus):
+             warn.append(f"Everything plugged into {d.name} goes to the VM.")
+     return addrs, errors, warn
+@@ -1022,8 +1034,15 @@ def share_unlink(uuid, conn):
+ 
+ 
+ def share_port(on, port=24800):
+-    """Let Deskflow and Barrier through Ubuntu's own firewall, from home networks and VMs only."""
++    """Let Deskflow and Barrier through this computer's own firewall, from home networks and VMs only."""
+     for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"):
++        if distro.firewalld():
++            # Computers of the home network come in through the usual zone, VMs through the one that libvirt made for them
++            for zone in ("", "libvirt"):
++                wrong = distro.firewall_rule(on, port, net, zone)
++                if wrong and not zone:
++                    raise GpuError(f"The firewall did not take the rule: {wrong}")
++            continue
+         code, out = run("ufw", *([] if on else ["delete"]), "allow", "from", net, "to", "any", "port", str(port), "proto", "tcp")[:2]
+         if code and on:
+             raise GpuError(f"The firewall did not take the rule: {out}")
+@@ -1088,7 +1107,14 @@ def link_network(conn, plans, shares=None):
+ 
+ 
+ def link_firewall(on):
+-    """Ubuntu's own firewall, if it is on, would keep the VM from reaching the window and from getting an address."""
++    """This computer's own firewall, if it is on, would keep the VM from reaching the window and from getting an address."""
++    if distro.firewalld():
++        # libvirt puts its networks into a zone of its own. That lets VMs get an address, but keeps them from every other service here.
++        for base in LINK_WAYS.values():
++            wrong = distro.firewall_rule(on, "47800-48055", f"{base}0/24", "libvirt")
++            if wrong:
++                log(f"The firewall did not take the rule for the picture: {wrong}")
++        return
+     if "Status: active" not in run("ufw", "status")[1]:
+         return
+     for port, proto in (("47800:48055", "tcp"), ("67", "udp")):
+@@ -1190,16 +1216,20 @@ copy_exec {BIND_HELPER} {BIND_HELPER}
+ """
+ 
+ def grub_text(options):
+-    return ("# Written by virtmenu. Kernel options that GPU passthrough needs on this computer.\n"
++    return ("# Written by virtmenu. Kernel options that GPU passthrough needs on this computer.\n" + (
++            "" if distro.family() == "debian" else "# GRUB does not read this file here. Virt Menu puts the options into every boot entry, and takes them out again.\n") +
+             f'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT {" ".join(options)}"\n')
+ 
+ 
+ def kernel_options(text=None):
+-    """The options that GRUB gives the kernel, with this text in our file, or without our file. The files are read, not run."""
++    """The options that the kernel gets, with this text in our file, or without our file. The files are read, not run."""
+     names = {"GRUB_CMDLINE_LINUX": "", "GRUB_CMDLINE_LINUX_DEFAULT": ""}
+     folder = os.path.dirname(GRUB_CFG)
+     others = {f"{folder}/{os.path.basename(f)}" for f in glob.glob(P(folder) + "/*.cfg")}
+-    for path in ["/etc/default/grub", *sorted(others | {GRUB_CFG})]:
++    places = ["/etc/default/grub", *sorted(others | {GRUB_CFG})]
++    if distro.family() != "debian":             # each kernel has its options in its boot entry there, and our file only says what to add
++        names["GRUB_CMDLINE_LINUX_DEFAULT"], places = " ".join(distro.base_options()), [GRUB_CFG]
++    for path in places:
+         body = (text or "") if path == GRUB_CFG else read(path)
+         for name, more, quote, value in re.findall(r"""^[ \t]*(GRUB_CMDLINE_LINUX(?:_DEFAULT)?)(\+?)=(["']?)(.*?)\3[ \t]*(?:#.*)?$""", body, re.M):
+             if quote != "'":
+@@ -1227,7 +1257,7 @@ def wanted_options(idle):
+ def without_options():
+     """What happens when the kernel options are not set."""
+     return ("Without it the IOMMU stays off, and a VM cannot get any hardware. The VM will not start." if iommu_state()[2] else
+-            "Passthrough works without it. iommu=pt only makes Ubuntu's own devices a little faster while the IOMMU is on.")
++            f"Passthrough works without it. iommu=pt only makes {HOST}'s own devices a little faster while the IOMMU is on.")
+ 
+ 
+ def explain_options(line, devs=None):
+@@ -1239,7 +1269,7 @@ def explain_options(line, devs=None):
+         if name in ("amd_iommu", "intel_iommu", "iommu") and "off" in value.split(","):
+             out.append(("warn", f"{o} turns the IOMMU off, and passthrough needs it. Take it out."))
+         elif o == "iommu=pt":
+-            out.append(("ok", "iommu=pt lets Ubuntu's own devices use memory directly, which is faster. Devices of VMs stay separated."))
++            out.append(("ok", f"iommu=pt lets {HOST}'s own devices use memory directly, which is faster. Devices of VMs stay separated."))
+         elif o == "intel_iommu=on":
+             out.append(("note", f"{o} is for Intel processors and does nothing on this AMD one.") if amd else ("ok", f"{o} turns the IOMMU on."))
+         elif o == "amd_iommu=on":
+@@ -1251,7 +1281,7 @@ def explain_options(line, devs=None):
+         elif o in ("preempt=full", "threadirqs") or name == "rcu_nocbs":
+             out.append(("ok", f"{o} belongs to the low-latency kernel. It does not get in the way of passthrough."))
+         elif name == "amdgpu.cwsr_enable":
+-            out.append(("note", f"{o} is about compute programs on AMD cards that Ubuntu uses. It has no part in passthrough."))
++            out.append(("note", f"{o} is about compute programs on AMD cards that {HOST} uses. It has no part in passthrough."))
+     return out
+ 
+ 
+@@ -1315,15 +1345,15 @@ def held(plans, devs):
+     try:
+         waits = not started or os.stat(P(UDEV_RULE)).st_mtime > int(started[1])
+     except OSError:                             # the person skipped it
+-        return [("warn", "Cards for VMs", f"{UDEV_RULE} is missing, so Ubuntu uses them as well. A VM still gets its card when it starts, but the desktop may close then. "
++        return [("warn", "Cards for VMs", f"{UDEV_RULE} is missing, so {HOST} uses them as well. A VM still gets its card when it starts, but the desktop may close then. "
+                  "To change that, set up the passthrough again.")]
+     wrong = [d for d in mine if d.driver != "vfio-pci"]
+     if not wrong:
+-        return [("ok", "Cards for VMs", "; ".join(f"{d.name} ({d.addr})" for d in mine) + ". Ubuntu leaves them alone (driver vfio-pci), and any VM can take them when it starts.")]
++        return [("ok", "Cards for VMs", "; ".join(f"{d.name} ({d.addr})" for d in mine) + f". {HOST} leaves them alone (driver vfio-pci), and any VM can take them when it starts.")]
+     said = "; ".join(f"{d.name} ({d.addr}) has {'the driver ' + d.driver if d.driver else 'no driver'}" for d in wrong)
+     if waits:
+-        return [("warn", "Cards for VMs", f"Ubuntu leaves them alone from the next restart. Until then: {said}.")]
+-    return [("fail", "Cards for VMs", f"Ubuntu should have left them alone at the last start, but it did not work: {said}. A VM can still take them when it starts, but the desktop may "
++        return [("warn", "Cards for VMs", f"{HOST} leaves them alone from the next restart. Until then: {said}.")]
++    return [("fail", "Cards for VMs", f"{HOST} should have left them alone at the last start, but it did not work: {said}. A VM can still take them when it starts, but the desktop may "
+              "close then. Create a debug report, which shows why.")]
+ 
+ 
+@@ -1367,11 +1397,14 @@ def rebuild_boot(changed):
+     """Rebuild the boot image and the boot menu, but only when one of the changed files is part of them, because it takes minutes."""
+     if set(changed) & {UDEV_RULE, DRACUT_CONF, INITRAMFS_HOOK, AWAKE_CONF, INSIDE_CONF}:
+         log("Rebuilding the boot image. This can take a minute or two.")
+-        code, out = run("update-initramfs", "-u", "-k", "all", timeout=1200)
++        code, out = run(*distro.images_command(), timeout=1200)
+         if code:
+             raise GpuError(f"The boot image could not be rebuilt:\n{out[-1500:]}")
+     if GRUB_CFG in changed:
+         log("Updating the boot menu.")
++        if distro.family() != "debian":         # the options in our file, less those that are there without it
++            distro.set_options(kernel_options(current_text(GRUB_CFG)).split())
++            return
+         code, out = run("update-grub", timeout=300)
+         if code:
+             raise GpuError(f"The boot menu could not be updated:\n{out[-1500:]}")
+@@ -1415,6 +1448,8 @@ def _commit(new_plans, devs, files=None):
+         files = {p: (t, m) for p, (t, m) in system_files(new_plans, devs).items()
+                  if current_text(p) is not None and not p.startswith(DRIVERCTL)}
+     files = dict(files)
++    if distro.fixed() and set(files) & {UDEV_RULE, GRUB_CFG} and any(files[p][0] for p in (UDEV_RULE, GRUB_CFG) if p in files):
++        raise GpuError(distro.fixed())
+     files[PLANS] = (json.dumps(new_plans, indent=1) + "\n", 0o644)
+     modes = {p: m for p, (_, m) in files.items()}
+     old = put_files(files)
+@@ -1467,7 +1502,7 @@ def prepare(plan, conn):
+         raise GpuError("\n".join(errors))
+     # The window showed what is vital before it asked for this. Something can have changed since, for example a disk that is in use only now.
+     if unasked := [a for a in vital_now(devs, plan["devices"]) if a not in plan.get("vital", ())]:
+-        raise GpuError("Ubuntu needs this hardware itself, and nobody has agreed to give it away: " + "; ".join(f"{devs[a].name} ({a}): {devs[a].critical}" for a in unasked) +
++        raise GpuError(f"{HOST} needs this hardware itself, and nobody has agreed to give it away: " + "; ".join(f"{devs[a].name} ({a}): {devs[a].critical}" for a in unasked) +
+                        ". Nothing was changed. Look at the warnings again, then decide.")
+     if not plan["devices"] and not plan.get("usb"):
+         raise GpuError("Nothing is selected.")
+@@ -1610,7 +1645,8 @@ def migrate(conn):
+     if os.path.exists(P(KVMFR_CONF)):
+         put_files({KVMFR_CONF: (None, 0o644)})
+     if marked(QEMU_CONF, None):
+-        run("systemctl", "try-restart", "libvirtd.service")   # running VMs keep running
++        for unit in ("libvirtd.service", "virtqemud.service"):      # the second where libvirt runs as several services. Running VMs keep running
++            run("systemctl", "try-restart", unit)
+     if os.path.isdir(P("/etc/apparmor.d")):
+         marked(APPARMOR_LOCAL, None)
+ 
+@@ -1628,7 +1664,7 @@ def show_picture(uuid, size, conn, private=True):
+     if not cards:
+         raise GpuError(f"{dom.name()} has no graphics card of its own yet.")
+     if all(d in cards for d in gpus(devs)):
+-        raise GpuError("Ubuntu needs a second GPU, such as built-in graphics, to draw the picture with.")
++        raise GpuError(f"{HOST} needs a second GPU, such as built-in graphics, to draw the picture with.")
+     path, mib = own_memory(ET.fromstring(base))
+     helper = bool(previous and previous.get("helper"))
+     window = dict(uid=int(os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID") or 0), size=size,
+@@ -1705,7 +1741,7 @@ def undo(uuid, conn):
+     if uuid == "all" and load_reserved():
+         from . import intent
+         return intent.release() or reboot
+-    log("Restart this computer to give the hardware back to Ubuntu." if reboot else "Done.")
++    log(f"Restart this computer to give the hardware back to {HOST}." if reboot else "Done.")
+     return reboot
+ 
+ 
+@@ -1920,9 +1956,9 @@ def close_desktop(state, uuid):
+ def desktop_uses(devs, addrs):
+     """Why the desktop has to close before these cards can go, or "". A program that only plays sound on a card lets go by itself."""
+     if not any(d.driver not in ("", "vfio-pci") for d in gpus(devs) if d.addr not in addrs):
+-        return "Ubuntu has no other graphics card, so the desktop closes while the VM runs."
++        return f"{HOST} has no other graphics card, so the desktop closes while the VM runs."
+     if any(devs[a].boot_vga or glob.glob(P(f"/sys/bus/pci/devices/{a}/graphics/fb*")) for a in addrs):
+-        return "Ubuntu's text screen is on this card."
++        return f"{HOST}'s text screen is on this card."
+     # a list of all NVIDIA files is taken for each NVIDIA card, so another one in use counts, too
+     busy = holders({n for n in device_nodes(addrs) if not n.startswith("/dev/snd/")})
+     return f"These programs use the card: {', '.join(sorted(set(busy.values())))}." if busy else ""
+@@ -2074,7 +2110,7 @@ def detach(plan):
+         if a not in devs:
+             raise GpuError(f"The device {a} is no longer in this computer. Run the setup again.")
+         if devs[a].critical and a not in plan.get("vital", ()):         # it was not vital when the person set this up
+-            raise GpuError(f"{devs[a].name} was not handed over, because Ubuntu needs it now: {devs[a].critical}. To give it to the VM all the same, set up passthrough again and agree there.")
++            raise GpuError(f"{devs[a].name} was not handed over, because {HOST} needs it now: {devs[a].critical}. To give it to the VM all the same, set up passthrough again and agree there.")
+     wait_for_others(uuid, addrs)
+     devs = scan()                               # another VM may have given it back just now
+     # attach() gives everything back to the driver that is noted here. A card that Ubuntu leaves alone stays with vfio-pci instead, also when Ubuntu got hold
+@@ -2131,7 +2167,7 @@ def close_disks(state, uuid, addrs):
+     for a in addrs:
+         disk, places = disk_use(a)
+         if set(places) & set(SYSTEM_PLACES):
+-            log(f"Ubuntu itself runs from {disk}, and it goes to {state['vm']} as agreed. This computer will probably freeze.")
++            log(f"{HOST} itself runs from {disk}, and it goes to {state['vm']} as agreed. This computer will probably freeze.")
+             continue
+         for folder in sorted(places, reverse=True):             # a folder inside another one comes first
+             code, out = run("umount", folder)
+@@ -2186,7 +2222,7 @@ def attach(uuid):
+     with open(path, encoding="utf-8") as f:
+         state = json.load(f)
+     if any(drv not in ("", "vfio-pci") for drv in state["drivers"].values()):       # the rest stays free for the next VM
+-        log(f"Returning hardware from {state['vm']} to Ubuntu.")
++        log(f"Returning hardware from {state['vm']} to {HOST}.")
+ 
+     def attempt(fn, *args):
+         try:
+@@ -2231,6 +2267,7 @@ def hook(argv, xml):
+     owned = [a for a in map(_hostdev_addr, root.findall("devices/hostdev")) if a]
+     if op == ("prepare", "begin"):
+         from . import bootlog, sound
++        distro.open_folders()
+         sound.ready(xml)
+         try:
+             bootlog.ready(root)
+@@ -2290,7 +2327,7 @@ USAGE = """usage: virtmenu-gpu COMMAND
+                   give a VM the network card that brings it this computer's
+                   mouse and keyboard, or take it out
+   share-port on|off [port]
+-                  open or close port 24800, or another one, in Ubuntu's firewall, for Deskflow and Barrier
++                  open or close port 24800, or another one, in this computer's firewall, for Deskflow and Barrier
+   drivers-get [VERSION]           download Fedora's virtio drivers for Windows, the newest without VERSION
+   drivers-look VM-UUID            say which of them a Windows VM has
+   drivers-put VM-UUID [VERSION]   put them into a Windows VM
+@@ -2317,7 +2354,8 @@ USAGE = """usage: virtmenu-gpu COMMAND
+   wheel on|off    let Virt Menu have the click with the wheel on this computer's
+                   desktop, for the person who asks, or never again
+   look-in FOLDER  read the files in a backup, for the window, which asks in JSON
+-  restore         return handed-over hardware to Ubuntu right now
++  open-folders    let the group libvirt see libvirt's hooks and boot messages, where only root may (Fedora)
++  restore         return handed-over hardware to this computer right now
+ """
+ 
+ 
+@@ -2344,6 +2382,8 @@ def main(argv):
+         elif cmd == "apply":
+             edits = json.loads(sys.stdin.read(4 << 20) or "{}") if "edits" in args[1:] else {}
+             print("REBOOT" if apply(json.loads(args[0]), connect(), edits) else "READY")
++        elif cmd == "open-folders":
++            distro.open_folders()
+         elif cmd == "images":
+             from . import intent
+             intent.refresh()
+@@ -2467,7 +2507,7 @@ def main(argv):
+             except (GpuError, ImportError) as e:
+                 if uid != "all":
+                     raise GpuError(str(e)) from e
+-                log(f"{e}\nThe VMs keep their hardware entries; Ubuntu's own settings are undone.")
++                log(f"{e}\nThe VMs keep their hardware entries; {HOST}'s own settings are undone.")
+                 conn = None
+             print("REBOOT" if undo(uid, conn) else "READY")
+         elif cmd == "sound-jack":
+diff --git a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+index 2aa0343..1894991 100644
+--- a/virtmenu/gpu_pages.py
++++ b/virtmenu/gpu_pages.py
+@@ -9,6 +9,7 @@ from gi.repository import Gdk, GLib, Gtk
+ 
+ from . import boards, compare, compat, compendium, core, debug, explain, gpu, in_vm, intent, patient, share, usb, vital
+ from .cards import ask_card
++from .distro import HOST
+ from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
+ from .ui import Form, Page, Table, button, clear, label, row
+ 
+@@ -141,7 +142,7 @@ class GpuPages:
+         soon = set(live) <= gpu.left_alone(devs)
+         used = gpu.desktop_uses(devs, live)
+         return self.ask(f"Start {v['name']} and close the desktop?" if used else f"Start {v['name']}? The desktop may close.",
+-                        "Ubuntu uses the graphics card that the VM takes over. Every open program closes, so save your work first. " +
++                        f"{HOST} uses the graphics card that the VM takes over. Every open program closes, so save your work first. " +
+                         ("If you restart this computer first, the desktop can stay open." if soon else "The login screen returns when the VM shuts down."),
+                         "Close desktop and start" if used else "Start", danger=True)
+ 
+@@ -163,7 +164,7 @@ class GpuPages:
+                 ("gpu-multi", "Multiple GPUs", "Choose which cards go to the VM and which stay."),
+                 ("gpu-custom", "Choose hardware", "Tick any device: cards, USB, network, drives, sound."),
+                 ("gpu-status", "Check this computer", "See whether the BIOS and drivers are ready."),
+-                ("gpu-undo", "Undo passthrough", "Give hardware back to Ubuntu.")):
++                ("gpu-undo", "Undo passthrough", f"Give hardware back to {HOST}.")):
+             b = button(text, lambda n=node: self.go(n))
+             b.set_size_request(190, -1)
+             p.add_row(row(b, label(why), spacing=14))
+@@ -187,7 +188,7 @@ class GpuPages:
+ 
+     def page_gpu_multi(self):
+         return self.passthrough_page("multi", "Multiple GPUs", "Tick every card the VM should get. Leave at least one for "
+-                                     "Ubuntu if you want to keep using the desktop.")
++                                     f"{HOST} if you want to keep using the desktop.")
+ 
+     def page_gpu_custom(self):
+         return self.passthrough_page("custom", "Choose hardware", "Tick anything the VM should own. Devices that share an "
+@@ -290,7 +291,7 @@ class GpuPages:
+         o = p.add_row(Form())
+         second = len(gpu.gpus(devs)) > 1
+         show_in = o.check("window", "Show the GPU's picture in this window", bool((plan or {}).get("window")) or (
+-            style == "auto" and second), "For Ubuntu and Windows VMs. Needs a second GPU for Ubuntu, and a monitor or dummy plug "
++            style == "auto" and second), f"For Ubuntu and Windows VMs. Needs a second GPU for {HOST}, and a monitor or dummy plug "
+             "on the VM's card.")
+         o.check("hide_kvm", "Hide the virtual machine from the graphics driver", (plan or {}).get("hide_kvm", False),
+                 "Only for old NVIDIA drivers that stop with error 43.")
+@@ -471,8 +472,8 @@ class GpuPages:
+             p.add_row(label("This VM's card: " + ", ".join(d.name for d in cards)))
+         for d in cards:
+             if d.displays and d.driver != "vfio-pci":
+-                p.add_row(label(f"!  Ubuntu is using {d.name} for the monitor on {', '.join(d.displays)} right now. That monitor "
+-                                "goes to the VM when it starts. Ubuntu's desktop needs a monitor on the other card.", "caution"))
++                p.add_row(label(f"!  {HOST} is using {d.name} for the monitor on {', '.join(d.displays)} right now. That monitor "
++                                f"goes to the VM when it starts. {HOST}'s desktop needs a monitor on the other card.", "caution"))
+         if cards and not plan.get("window"):
+             p.add_row(label("!  Not set up on this computer yet. A helper that you install inside the VM is not enough: the VM also needs the connection "
+                             "that carries the picture here. " + ADD_HELPER + " makes both.", "caution"))
+@@ -624,7 +625,7 @@ class GpuPages:
+         """Show everything that a passthrough setup changes, and make it after the approval. d: the setup. warnings: from gpu.review(), shown with it.
+         steps: what root does first, see root_steps()."""
+         def show(changes):
+-            end = "If Ubuntu's desktop uses the card now, you are offered a restart afterwards. You can reverse it all under Undo passthrough."
++            end = f"If {HOST}'s desktop uses the card now, you are offered a restart afterwards. You can reverse it all under Undo passthrough."
+             if compare.review_each(self, f"Set up passthrough for {d['vm']}?", "Nothing has been changed yet. This is what you decided. " + end, changes, warnings):
+                 edits = json.dumps(compare.edits(changes)).encode()
+                 self.root_steps("Setting up passthrough", [*steps, (["apply", json.dumps(d), "edits"], edits)], lambda out: self.after_setup(d, out))
+@@ -633,7 +634,7 @@ class GpuPages:
+     def after_setup(self, plan, out):
+         """After the setup: offer the restart if it is needed, then show the next useful page. out: what the root tool printed."""
+         if "REBOOT" in out.split():
+-            self.offer_restart("Ubuntu uses the card until then. After the restart it leaves the card alone, and the VM can start while your desktop stays open.")
++            self.offer_restart(f"{HOST} uses the card until then. After the restart it leaves the card alone, and the VM can start while your desktop stays open.")
+         else:
+             self.message("Passthrough is ready.", f"{plan['vm']} is running, so it gets the hardware the next time it starts. A restart from inside is not enough: shut it down, "
+                          "then press Run." if gpu.NEXT_START in out else f"Start {plan['vm']} when you like.", Gtk.MessageType.INFO)
+@@ -846,7 +847,7 @@ class GpuPages:
+                 lines = [f"{plan['vm']}: " + ("only its picture is shown here" if plan["mode"] == "keep" else "takes its hardware when it starts")]
+                 for a in plan["devices"]:
+                     d = devs.get(a)
+-                    now = "missing" if d is None else "ready" if d.driver in ("", "vfio-pci") else f"with Ubuntu until then ({d.driver})"
++                    now = "missing" if d is None else "ready" if d.driver in ("", "vfio-pci") else f"with {HOST} until then ({d.driver})"
+                     lines.append(f"    {d.name if d else a}: {now}")
+                 p.add_row(label("\n".join(lines)))
+         p.heading("Sound of this computer")
+@@ -926,11 +927,11 @@ class GpuPages:
+ 
+     def undo_plan(self, uuid, name):
+         """Undo the passthrough of a VM, or of "all", after asking."""
+-        if self.ask(f"Undo passthrough for {name}?", "The hardware goes back to Ubuntu and the VM gets its virtual screen back.",
++        if self.ask(f"Undo passthrough for {name}?", f"The hardware goes back to {HOST} and the VM gets its virtual screen back.",
+                     "Undo"):
+             def done(out):
+                 if "REBOOT" in out.split():
+-                    self.offer_restart("Ubuntu gets the hardware back at the next restart.")
++                    self.offer_restart(f"{HOST} gets the hardware back at the next restart.")
+                 self.go("gpu-undo")
+             self.root_steps("Undoing passthrough", [(["undo", uuid], None)], done)
+ 
+@@ -991,11 +992,11 @@ class GpuPages:
+ 
+     def release(self):
+         """Give back the cards that an older version kept for VMs in general, after asking."""
+-        if self.ask("Give these cards back to Ubuntu?", "The files that were tidied come back as well.", "Give it back"):
++        if self.ask(f"Give these cards back to {HOST}?", "The files that were tidied come back as well.", "Give it back"):
+ 
+             def done(out):
+                 if "REBOOT" in out.split():
+-                    self.offer_restart("Ubuntu gets the hardware back at the next restart.")
++                    self.offer_restart(f"{HOST} gets the hardware back at the next restart.")
+                 self.go("gpu-undo")
+             self.root_steps("Giving the cards back", [(["release"], None)], done)
+ 
+@@ -1015,7 +1016,7 @@ class GpuPages:
+             p.add_row(row(button("Undo all", lambda: self.undo_plan("all", "every VM"), "destructive-action")))
+         p.heading("If the screen stays black")
+         p.add_row(label("Restart, and in the GRUB menu press e, add virtmenu_off to the line that starts with linux, then press "
+-                        "Ctrl+X. Ubuntu then keeps all hardware for that start. From a text console or SSH, this removes "
++                        f"Ctrl+X. {HOST} then keeps all hardware for that start. From a text console or SSH, this removes "
+                         "everything:"))
+         c = p.add_row(label("sudo virtmenu-gpu undo all"))
+         c.set_selectable(True)
+@@ -1054,7 +1055,7 @@ class UsbPicker(Gtk.Box):
+         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+         self.changed, self.touched, self.quiet = changed, bool(chosen), False
+         self.devices = [(u, Gtk.CheckButton(label=u["name"] + (f"  ({u['what']})" if u["what"] else "") +
+-                                            (f"  ({held[u['vendor'], u['product']]} has it now)" if held and (u["vendor"], u["product"]) in held else f"  (Ubuntu uses it as {u['used']})" if u["used"] else ""), tooltip_text=f"{u['vendor']}:{u['product']}",
++                                            (f"  ({held[u['vendor'], u['product']]} has it now)" if held and (u["vendor"], u["product"]) in held else f"  ({HOST} uses it as {u['used']})" if u["used"] else ""), tooltip_text=f"{u['vendor']}:{u['product']}",
+                                             active=(u["vendor"], u["product"]) in {(c["vendor"], c["product"]) for c in chosen})) for u in usb_devices()]
+         for _u, w in self.devices:
+             w.connect("toggled", self._toggled)
+@@ -1079,9 +1080,9 @@ class UsbPicker(Gtk.Box):
+         out = []
+         for u in self.chosen():
+             if u["what"]:
+-                out.append(f"Ubuntu cannot use {u['name']} while the VM runs.")
++                out.append(f"{HOST} cannot use {u['name']} while the VM runs.")
+             if u["used"]:
+-                out.append(f"Eject {u['used']} in Ubuntu before the VM starts, or files on it can be damaged.")
++                out.append(f"Eject {u['used']} in {HOST} before the VM starts, or files on it can be damaged.")
+         self.warn.set_text("\n".join(out))
+ 
+     def chosen(self):
+diff --git a/virtmenu/host_pages.py b/virtmenu/host_pages.py
+index 069dbe7..3326dcc 100644
+--- a/virtmenu/host_pages.py
++++ b/virtmenu/host_pages.py
+@@ -5,8 +5,9 @@ import xml.etree.ElementTree as ET
+ 
+ from gi.repository import Gtk
+ 
+-from . import bridge, core, gpu
++from . import bridge, core, distro, gpu
+ from .cards import ask_card
++from .distro import HOST
+ from .graphs import Graphs, host_sampler
+ from .ui import Form, Page, Table, XmlEditor, XmlPage, beside, button, label, row
+ 
+@@ -101,7 +102,7 @@ class HostPages:
+             stopped = isinstance(err, str) and re.search(r"No such file|refused", err)
+             p.add_row(label("libvirt, which runs the VMs, does not answer. Start it in a terminal:" if stopped else
+                             "Your account needs permission to manage VMs. Run this in a terminal, then log out and back in:"))
+-            cmd = label("sudo systemctl start libvirtd" if stopped else "sudo usermod -aG libvirt,kvm $USER")
++            cmd = label(f"sudo systemctl start {'libvirtd' if distro.family() == 'debian' else 'virtqemud.socket virtnetworkd.socket virtstoraged.socket virtnodedevd.socket'}" if stopped else "sudo usermod -aG libvirt,kvm $USER")
+             cmd.set_selectable(True)
+             p.add_row(cmd)
+         p.add_row(row(button("Try again", self.poll, "suggested-action")))
+@@ -388,7 +389,7 @@ class HostPages:
+                                                  ("host-model", "Close match (easier to migrate)")], c["cpu"])
+         f.combo("disk_format", "Format for new disks", [("qcow2", "qcow2 (grows as needed, snapshots)"),
+                                                         ("raw", "raw (slightly faster)")], c["disk_format"])
+-        f.spin("text_size", "Text size", c["text_size"], -2, 12, 1, "Sizes above Ubuntu's own text. Virt Menu starts with 2. Ctrl and + or - does the same on every page. "
++        f.spin("text_size", "Text size", c["text_size"], -2, 12, 1, f"Sizes above {HOST}'s own text. Virt Menu starts with 2. Ctrl and + or - does the same on every page. "
+                "On top of that, text grows by itself on monitors with very small dots.")
+         f.spin("interval", "Refresh every (seconds)", c["interval"], 1, 60)
+         f.check("confirm", "Ask before forcing a VM off, resetting or suspending it", c["confirm"])
+diff --git a/virtmenu/in_vm_pages.py b/virtmenu/in_vm_pages.py
+index 67ae6fa..c93e352 100644
+--- a/virtmenu/in_vm_pages.py
++++ b/virtmenu/in_vm_pages.py
+@@ -11,7 +11,7 @@ import gi
+ gi.require_version("Gtk", "3.0")
+ from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+ 
+-from . import gpu, guest, in_vm, share  # noqa: E402
++from . import distro, gpu, guest, in_vm, share  # noqa: E402
+ from .debug import log  # noqa: E402
+ from .names import ADD_HELPER  # noqa: E402
+ from .ui import Form, Page, button, label, row  # noqa: E402
+@@ -125,7 +125,7 @@ class InVmPages:
+             p.add_row(label("It is off."))
+             p.add_row(row(button("Turn it on…", lambda: self.in_vm_on(uuid, name) and here(), "suggested-action")))
+         if not in_vm.there():
+-            p.add_row(label(f"!  This computer still needs a program for it. In a terminal: sudo apt install {in_vm.PACKAGE}", "caution"))
++            p.add_row(label(f"!  This computer still needs a program for it. In a terminal: {distro.how_to_install(in_vm.PACKAGE)}", "caution"))
+         if not address:
+             p.add_row(label(f"!  {name} has no card on Virt Menu's private network yet, which the window comes over. {ADD_HELPER} brings it.", "caution"))
+             p.add_row(row(button(ADD_HELPER, lambda: self.add_helper(uri, uuid))))
+diff --git a/virtmenu/intent.py b/virtmenu/intent.py
+index 60687c1..769fcee 100644
+--- a/virtmenu/intent.py
++++ b/virtmenu/intent.py
+@@ -7,7 +7,8 @@ import glob
+ import os
+ import re
+ 
+-from . import gpu
++from . import distro, gpu
++from .distro import HOST
+ from .gpu import P, read
+ 
+ MODULES = "/etc/initramfs-tools/modules"
+@@ -90,10 +91,9 @@ def last_start():
+ def images():
+     """{kernel: when its startup image was made, or None if it has none} for every kernel that can be started."""
+     out = {}
+-    for f in sorted(glob.glob(P("/boot/vmlinuz-*"))):
+-        kernel = os.path.basename(f)[len("vmlinuz-"):]
++    for kernel in distro.kernels():
+         try:
+-            out[kernel] = os.stat(P("/boot/initrd.img-" + kernel)).st_mtime
++            out[kernel] = os.stat(P(distro.image_of(kernel))).st_mtime
+         except OSError:
+             out[kernel] = None
+     return out
+@@ -140,7 +140,7 @@ def hook_notes(devs):
+         for driver in re.findall(r"modprobe\s+(?:-\w+\s+)*-r\s+([\w-]+)", text):
+             others = [d for d in devs.values() if d.driver == driver and d.addr not in found and d.is_gpu]
+             if others:
+-                said += (f" It tries to unload {driver}, which cannot work while {others[0].name} runs Ubuntu's screen with it."
++                said += (f" It tries to unload {driver}, which cannot work while {others[0].name} runs {HOST}'s screen with it."
+                          " Stopping gdm3 is what lets it through.")
+                 break
+         if re.search(r"^\s*(sudo\s+)?virsh\b", text, re.M):
+@@ -174,7 +174,7 @@ def stuck(devs):
+         if dead:
+             why.append(f"{MODULES} has lines for this ({'; '.join(dead)}). This Ubuntu makes its startup image with dracut, which does not read that file.")
+         if card.addr in gpu.driverctl_saved() and not gpu.driverctl_works():
+-            why.append(f"Your driverctl setting is saved in {gpu.DRIVERCTL}, but Ubuntu is not reading it: its package puts driverctl's startup rule into the wrong folder.")
++            why.append(f"Your driverctl setting is saved in {gpu.DRIVERCTL}, but {HOST} is not reading it: its package puts driverctl's startup rule into the wrong folder.")
+         if f"{card.vendor}:{card.device}" in ids_wanted():
+             why.append(f"The kernel options name it, but they only count once vfio-pci runs, and {card.driver} starts before that.")
+         out.append((card, taken, why, state, fresh))
+@@ -207,23 +207,23 @@ def notes(devs=None):
+     out = []
+     for card, taken, why, state, fresh in stuck(devs):
+         more = "\n".join([f"{d.name} ({d.addr}) has the driver {d.driver}." for d in taken] + ["•  " + w for w in why] +
+-                         ["At startup the first driver that fits a card gets it. When a VM has the card in Virt Menu, Ubuntu leaves it alone from the start, and "
++                         [f"At startup the first driver that fits a card gets it. When a VM has the card in Virt Menu, {HOST} leaves it alone from the start, and "
+                           "any VM can take it when it starts."])
+         if state == "wait":
+-            out.append(("warn", f"{card.name} is still with Ubuntu's driver {card.driver}. {' and '.join(fresh)} changed after the last start, "
++            out.append(("warn", f"{card.name} is still with {HOST}'s driver {card.driver}. {' and '.join(fresh)} changed after the last start, "
+                                 "so restart this computer. Then look here again.", None, more))
+         elif state == "image":
+             out.append(("warn", f"{card.name} is meant for VMs, but {' and '.join(fresh)} changed after the startup image for {', '.join(behind(fresh))} was made, so a restart is not enough.", "images", more + "\n" + KERNELS))
+         else:
+-            out.append(("warn", f"{card.name} is meant for VMs, but Ubuntu's driver {card.driver} takes it at every start. Give it to a VM in Virt Menu, which fixes that for all VMs.", "gpu-home", more))
++            out.append(("warn", f"{card.name} is meant for VMs, but {HOST}'s driver {card.driver} takes it at every start. Give it to a VM in Virt Menu, which fixes that for all VMs.", "gpu-home", more))
+     old = other_kernels(devs)
+     if old and not any(where == "images" for _l, _t, where, _m in out):
+-        out.append(("warn", f"The startup image for {', '.join(old)} does not have your settings for VMs yet. If you start that kernel, Ubuntu can take the card.",
++        out.append(("warn", f"The startup image for {', '.join(old)} does not have your settings for VMs yet. If you start that kernel, {HOST} can take the card.",
+                     "images", KERNELS))
+     return out + [(level, text, None, more) for level, text, more in hook_notes(devs)]
+ 
+ 
+-KERNELS = ("Every kernel has its own startup image in /boot, and each image has its own copy of the settings for drivers. The kernel options from GRUB are the same for all of them.\n"
++KERNELS = "Every kernel has its own startup image in /boot, and each image has its own copy of the settings for drivers. The kernel options are the same for all of them." if distro.family() != "debian" else ("Every kernel has its own startup image in /boot, and each image has its own copy of the settings for drivers. The kernel options from GRUB are the same for all of them.\n"
+            "update-initramfs -u -k all makes the images again for all kernels that have one. A kernel that is installed later gets an image with the settings by itself.\n"
+            "On Ubuntu 26.04 the low-latency kernel is the normal kernel with other options from GRUB, so it uses the same image.")
+ 
+@@ -240,7 +240,7 @@ def refresh():
+     """Make the startup images of all kernels again."""
+     for kernel, when in images().items():
+         gpu.log(f"Making the startup image for {kernel}. This can take a minute or two.")
+-        code, out = gpu.run("update-initramfs", "-u" if when is not None else "-c", "-k", kernel, timeout=1200)
++        code, out = gpu.run(*distro.image_command(kernel, when is None), timeout=1200)
+         if code:
+             raise gpu.GpuError(f"The startup image for {kernel} could not be made:\n{out[-1500:]}")
+     gpu.log("Done.")
+@@ -260,5 +260,5 @@ def release():
+             files_[path] = (t["was"], 0o644)
+     files_[gpu.RESERVED] = (None, 0o644)
+     reboot = gpu._commit(plans, devs, files_)
+-    gpu.log("The hardware goes back to Ubuntu at the next restart." if reboot else "Done.")
++    gpu.log(f"The hardware goes back to {HOST} at the next restart." if reboot else "Done.")
+     return reboot
+diff --git a/virtmenu/lend_pages.py b/virtmenu/lend_pages.py
+index 51ad94f..85ea293 100644
+--- a/virtmenu/lend_pages.py
++++ b/virtmenu/lend_pages.py
+@@ -6,7 +6,7 @@ import os
+ 
+ from gi.repository import GLib, Gtk
+ 
+-from . import gpu, in_vm, lend, wall
++from . import distro, gpu, in_vm, lend, wall
+ from .core import libvirt
+ from .debug import log
+ from .names import ADD_HELPER
+@@ -261,7 +261,7 @@ class LendPages:
+     def menu_source(self, uuid, n, m):
+         """A function that starts a Virt Menu of its own for this monitor, in the monitor's size. It ends when the monitor is given back."""
+         if not in_vm.there():
+-            raise RuntimeError(f"This computer still needs a program for it. In a terminal: sudo apt install {in_vm.PACKAGE}")
++            raise RuntimeError(f"This computer still needs a program for it. In a terminal: {distro.how_to_install(in_vm.PACKAGE)}")
+         session = in_vm.Session(uuid, self.rooms.look(), self.door_for_second, place=f"{uuid}-{n + 1}", turns=self.turns_for_second)
+         return lambda: lend.FromVnc(session.open, (m.width, m.height), session.close)
+ 
+diff --git a/virtmenu/mesh_pages.py b/virtmenu/mesh_pages.py
+index 799be65..5fdfe5a 100644
+--- a/virtmenu/mesh_pages.py
++++ b/virtmenu/mesh_pages.py
+@@ -12,7 +12,7 @@ import urllib.parse
+ 
+ from gi.repository import Gdk, GLib, Gtk
+ 
+-from . import keep_secret, mesh_list, mesh_setup, notebook
++from . import distro, keep_secret, mesh_list, mesh_setup, notebook
+ from .cards import ask_card
+ from .debug import log
+ from .share_options_pages import note, only_when
+@@ -26,7 +26,7 @@ except ImportError as e:                        # python3-websocket is missing,
+ 
+ ON, OFF = "media-playback-start-symbolic", "media-playback-stop-symbolic"      # as for VMs, so that a computer that is on is green as well
+ UP = "go-previous-symbolic"                    # the row that leads out of a server or a group
+-MISSING = "Virt Menu needs the package python3-websocket for this. Put it in with: sudo apt install python3-websocket"
++MISSING = f"Virt Menu needs the package {distro.package('python3-websocket')} for this. Put it in with: {distro.how_to_install('python3-websocket')}"
+ SPEEDS = [(100, "Up to 10 pictures a second, for a slow connection"), (50, "Up to 20 pictures a second"), (33, "Up to 30 pictures a second"), (16, "Up to 60 pictures a second, for your own network")]
+ DEFAULTS = {"quality": 60, "pause": 50, "by_number": False, "skip": [], "auto": True}
+ 
+diff --git a/virtmenu/mesh_setup.py b/virtmenu/mesh_setup.py
+index 26544f9..8c4f626 100644
+--- a/virtmenu/mesh_setup.py
++++ b/virtmenu/mesh_setup.py
+@@ -360,6 +360,8 @@ def look(name):
+     """What is here. Stops when something makes the setup impossible, before anything is changed."""
+     if not NAME.fullmatch(name):
+         raise Stop(f"“{name}” is not a name for a server. Example: mesh.example.com")
++    if not shutil.which("apt-get"):             # the folders of nginx, the packages and the database are all laid out in Ubuntu's way here
++        raise Stop("This setup puts a MeshCentral server on Ubuntu and its relatives only. A server that runs elsewhere works with Virt Menu on any system: connect to it. Nothing was changed.")
+     if not shutil.which("nginx") or not os.path.isdir("/etc/nginx"):
+         raise Stop("nginx is not installed on this computer as an Ubuntu package. If yours runs in a container, such as Nginx Proxy Manager, this setup can't add a site to it. "
+                    "Nothing was changed.")
+diff --git a/virtmenu/nested.py b/virtmenu/nested.py
+index 0803c55..ffd9096 100644
+--- a/virtmenu/nested.py
++++ b/virtmenu/nested.py
+@@ -5,6 +5,7 @@ import re
+ import xml.etree.ElementTree as ET
+ 
+ from . import gpu
++from .distro import HOST
+ 
+ NS = "https://virtmenu.invalid/screen"               # as in virtual_screen.py
+ KEPT = f"{{{NS}}}inside"
+@@ -79,7 +80,7 @@ def look(root):
+     """What the VM has and lacks: [(level, text)], and whether turn_on() can do the rest."""
+     out, can = [], True
+     if allowed() is False:
+-        out.append(("bad", "Ubuntu's KVM does not allow VMs inside VMs. Its option \"nested\" is off."))
++        out.append(("bad", f"{HOST}'s KVM does not allow VMs inside VMs. Its option \"nested\" is off."))
+     cpu = root.find("cpu")
+     if cpu is not None and cpu.get("mode") in ("host-passthrough", "maximum", "host-model"):
+         out.append(("good", "The VM has the real processor with its help for VMs."))
+diff --git a/virtmenu/net_change.py b/virtmenu/net_change.py
+index ca782ec..ab97cac 100644
+--- a/virtmenu/net_change.py
++++ b/virtmenu/net_change.py
+@@ -12,6 +12,7 @@ import time
+ import xml.etree.ElementTree as ET
+ 
+ from . import bridge, core, gpu
++from .distro import HOST
+ from .gpu import GpuError, log
+ 
+ UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
+@@ -255,7 +256,7 @@ LASTING = {
+     "Docker": "Docker makes its networks anew when it starts, so a change here counts until then. To make it last, set “bip” in /etc/docker/daemon.json for docker0, or make a new network with: docker network create",
+     "LXD": "LXD puts its own settings back when it starts, so a change here counts until then. To make it last, use: lxc network edit {}",
+     "Podman": "Podman puts its own settings back when it starts the network, so a change here counts until then. To make it last, make a new network with: podman network create",
+-    "systemd-networkd": "Ubuntu's network service has its settings in files, so a change here counts until the next start. To make it last, change the file in /etc/netplan, then run: sudo netplan apply",
++    "systemd-networkd": f"{HOST}'s network service has its settings in files, so a change here counts until the next start. To make it last, change the file in /etc/netplan, then run: sudo netplan apply",
+ }
+ 
+ 
+diff --git a/virtmenu/networks.py b/virtmenu/networks.py
+index bb3a576..181e4d3 100644
+--- a/virtmenu/networks.py
++++ b/virtmenu/networks.py
+@@ -10,6 +10,7 @@ from gi.repository import GLib, Gtk, Pango
+ 
+ from . import bridge, compare, core, gpu, net_change, patient, wifi
+ from .cards import ask_card
++from .distro import HOST
+ from .ui import Form, Lines, Page, Table, add_line, beside, button, label, pretty, row
+ 
+ MODES = [("nat", "NAT: internet through this computer"), ("isolated", "Isolated: only VMs and this computer"), ("bridge", "Bridge: join your home network"),
+@@ -363,7 +364,7 @@ class NetworkPanel(Gtk.Box):
+             if x["who"]:                        # nothing is saved here, so the change is made on the device as it runs
+                 p.add_row(label(net_change.lasting(dev, x["who"]), "caution"))
+             elif x["foreign"]:
+-                p.add_row(label(f"{name} was made by hand or by a script. When you save, Ubuntu's NetworkManager looks after it from then on. If a script makes it at every start, change the "
++                p.add_row(label(f"{name} was made by hand or by a script. When you save, {HOST}'s NetworkManager looks after it from then on. If a script makes it at every start, change the "
+                                 "script as well.", "caution"))
+             if joins:
+                 p.add_row(label(f"As it is, {name} becomes part of {bridge.NAME} when you plug a cable in. With settings of its own it no longer does.", "caution"))
+diff --git a/virtmenu/pick_hardware.py b/virtmenu/pick_hardware.py
+index ef5bd75..21e8a66 100644
+--- a/virtmenu/pick_hardware.py
++++ b/virtmenu/pick_hardware.py
+@@ -3,6 +3,7 @@ wired in, such as drives, network cards and USB controllers."""
+ from gi.repository import Gtk
+ 
+ from . import gpu, vital
++from .distro import HOST
+ from .ui import label
+ 
+ 
+@@ -20,7 +21,7 @@ class HardwarePicker(Gtk.Box):
+         self.devs, self.held, self.has, self.changed, self.quiet, self.ticks = devs, held or {}, set(has), changed, False, {}
+         cards, rest = gpu.gpus(devs), [d for d in devs.values() if not d.is_gpu and not d.is_bridge] if every else gpu.others(devs)
+         for d in cards:
+-            self._add(d, self, " (Ubuntu's screen uses it now)" if d.displays or d.boot_vga else "")
++            self._add(d, self, f" ({HOST}'s screen uses it now)" if d.displays or d.boot_vga else "")
+         if not cards:
+             self.pack_start(label("There is no graphics card that a VM could have."), False, False, 0)
+         # Few people need these, and there can be many, so they are folded. They open by themselves when one of them is ticked already.
+diff --git a/virtmenu/possible.py b/virtmenu/possible.py
+index 5cabdeb..4e1b49b 100644
+--- a/virtmenu/possible.py
++++ b/virtmenu/possible.py
+@@ -2,6 +2,7 @@
+ import re
+ 
+ from . import assistant as ai
++from .distro import HOST
+ 
+ 
+ def _sizes(values, low, high, now):
+@@ -81,7 +82,7 @@ def choices(s, f, networks=()):
+         f"the least that {title} runs with" if v == low_mem and v != best else
+         (f"fits next to what runs now, {free} GiB are free" if free is not None and v <= free < min(top, max(8, f["memory"] // 2 if heavy else 8)) else
+          "half of the computer, for games and big programs" if heavy else "enough for everyday use") if v == best else
+-        "leaves Ubuntu little" if v > f["memory"] * 0.75 else f"more than the {free} GiB that are free now" if free is not None and v > free else ""), v == best) for v in rows], "GiB"))
++        f"leaves {HOST} little" if v > f["memory"] * 0.75 else f"more than the {free} GiB that are free now" if free is not None and v > free else ""), v == best) for v in rows], "GiB"))
+ 
+     best = min(f["threads"], max(low_cpu, f["threads"] // 2 if heavy else 4))
+     best = max(low_cpu, min(best, f["threads"] - taken))
+@@ -89,7 +90,7 @@ def choices(s, f, networks=()):
+     best = min(rows, key=lambda v: (abs(v - best), v))
+     out.append(("vcpus", "Processor threads", [(v, str(v), (
+         f"other VMs use {taken} of {f['threads']} now" if taken and best > f["threads"] - taken - 1 else "half of the computer" if heavy else "good for everyday use") if v == best else
+-        "all of them, Ubuntu then has to share" if v == f["threads"] else "", v == best) for v in rows], "threads"))
++        f"all of them, {HOST} then has to share" if v == f["threads"] else "", v == best) for v in rows], "threads"))
+ 
+     best = max(good_disk, 200 if heavy else 0)
+     rows = _sizes((25, 40, 60, 80, 100, 200, 500, 1000), low_disk, 65536, s["size"])
+diff --git a/virtmenu/room.py b/virtmenu/room.py
+index d7b13a5..360606c 100644
+--- a/virtmenu/room.py
++++ b/virtmenu/room.py
+@@ -1,6 +1,7 @@
+ """Whether a VM's memory fits into this computer now, and what to offer when it does not: less memory, for this start only."""
+ from . import assistant as ai
+ from .details import mib, system_of
++from .distro import HOST
+ 
+ LEAST = 512                                     # MiB. Less than this is never offered
+ 
+@@ -39,7 +40,7 @@ def gib(n):
+ 
+ def words(name, s):
+     """(question, explanation, the button for less or "", the button for all of it)"""
+-    who = f"{' and '.join(s['who'])} {'hold' if len(s['who']) > 1 else 'holds'} {gib(s['held'] * 1024)}, and Ubuntu needs some itself." if s["who"] else "Other programs and Ubuntu itself use the rest."
++    who = f"{' and '.join(s['who'])} {'hold' if len(s['who']) > 1 else 'holds'} {gib(s['held'] * 1024)}, and {HOST} needs some itself." if s["who"] else f"Other programs and {HOST} itself use the rest."
+     text = f"{name} is set to {gib(s['need'])}, but only {gib(s['spare'])} can go to it now. {who}\n\n"
+     if s["fits"]:
+         text += (f"It can start with {gib(s['fits'])} this time. Its setting stays {gib(s['need'])}, and it gets that again at the next start with enough free memory.")
+@@ -47,6 +48,6 @@ def words(name, s):
+             text += f"\n\n{s['title']} should have {gib(s['low'])} or more, so expect it to be slow."
+     else:
+         text += "What is free is too little for it. Shut down another VM or close programs first."
+-    text += "\n\nWith all of it, " + ("it may not start, or Ubuntu may become very slow and close programs, because a VM with a passed-through device takes its whole memory at once."
+-                                      if s["card"] else "Ubuntu may become very slow and close programs once the VM uses it.")
++    text += "\n\nWith all of it, " + (f"it may not start, or {HOST} may become very slow and close programs, because a VM with a passed-through device takes its whole memory at once."
++                                      if s["card"] else f"{HOST} may become very slow and close programs once the VM uses it.")
+     return (f"There is not enough free memory for {name}", text, f"Start with {gib(s['fits'])}" if s["fits"] else "", f"Start with all {gib(s['need'])}")
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index d2c3bb5..a6099ac 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -9,6 +9,7 @@ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+ 
+ from . import beyond, card_vnc, core, debug, displays, flip, full_screen, gpu, in_vm, keep_secret, like_here, qemu_line, qemu_screen, rdp_inside
+ from .displays import Pane
++from .distro import HOST
+ from .here import HERE
+ from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
+ from .usb_panel import UsbPanel
+@@ -127,7 +128,7 @@ class ScreenButtons(Gtk.Box):
+         self.app, self.uri, self.uuid = app, uri, uuid
+         self.view = None
+         self.keys = menu_button("Key", [(k, lambda n=n: self.send(n)) for k, n in displays.KEYS.items()])
+-        self.keys.set_tooltip_text("Send a key to the VM that Ubuntu would keep for itself, for example Ctrl+Alt+Delete")
++        self.keys.set_tooltip_text(f"Send a key to the VM that {HOST} would keep for itself, for example Ctrl+Alt+Delete")
+         self.pack_start(self.keys, False, False, 0)
+         # One button in two parts: the words enlarge the display, and the arrow chooses which of the VM's screens it shows.
+         both = Gtk.Box()
+@@ -1770,7 +1771,7 @@ class Screens:
+                 hint="Addresses the VM reports are in the list.")
+         self._login_rows(f, saved)
+         f.check("remember", "Sign in by itself from now on", saved.get("remember", False),
+-                "Keeps the password in Ubuntu's keyring. RDP then opens before SPICE and VNC, as soon as it answers.")
++                f"Keeps the password in {HOST}'s keyring. RDP then opens before SPICE and VNC, as soon as it answers.")
+         box = f.rows["host"][1]
+ 
+         def got(ips):
+@@ -1787,7 +1788,7 @@ class Screens:
+                 return
+             self.cfg.setdefault("rdp", {})[uuid] = {k: a[k] for k in ("host", "port", "user", "domain", "trust", "remember")}
+             if a["remember"]:
+-                self.bg(lambda: keep_secret.keep(uuid, v["name"], a["password"]), lambda ok: ok or self.message("The password was not kept", "Ubuntu's keyring did not take it, so you have to type it the next time."))
++                self.bg(lambda: keep_secret.keep(uuid, v["name"], a["password"]), lambda ok: ok or self.message("The password was not kept", f"{HOST}'s keyring did not take it, so you have to type it the next time."))
+             elif saved.get("remember"):
+                 self.bg(lambda: keep_secret.forget(uuid), lambda _r: None)
+             self.save()
+diff --git a/virtmenu/share_agent.py b/virtmenu/share_agent.py
+index 61ef9a7..c58d8fd 100644
+--- a/virtmenu/share_agent.py
++++ b/virtmenu/share_agent.py
+@@ -13,6 +13,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+ 
+ from . import __version__, copying, debug, gpu, share, share_desk, share_options  # noqa: E402
+ from .debug import log  # noqa: E402
++from .distro import HOST  # noqa: E402
+ from .scancodes import SCANCODES  # noqa: E402
+ from .share import SILENT  # noqa: E402
+ from .share_foreign import Others  # noqa: E402
+@@ -207,7 +208,7 @@ class Agent:
+                 guest.beat()
+         self.others.tick(self.config["others"])
+         if self.inside and not self.inside.alive():
+-            log.warning("Sharing the mouse: %s does not answer, so Ubuntu gets the mouse back.", self.name(self.inside.uuid))
++            log.warning(f"Sharing the mouse: %s does not answer, so {HOST} gets the mouse back.", self.name(self.inside.uuid))
+             self.leave()
+         self.changed()
+         return True
+diff --git a/virtmenu/share_grid.py b/virtmenu/share_grid.py
+index 1d00dad..df28734 100644
+--- a/virtmenu/share_grid.py
++++ b/virtmenu/share_grid.py
+@@ -8,6 +8,7 @@ gi.require_version("PangoCairo", "1.0")
+ from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+ 
+ from . import share  # noqa: E402
++from .distro import HOST  # noqa: E402
+ from .look import highlight  # noqa: E402
+ from .share_options import HERE  # noqa: E402
+ 
+@@ -419,7 +420,7 @@ class Grid(Gtk.DrawingArea):
+                 strong = self.drag and (x, y) == self.over and (self._free(self.over) if self.held else (x, y) != share.HERE)
+                 cr.set_source_rgba(*((blue.red, blue.green, blue.blue, 0.25) if strong else (ink.red, ink.green, ink.blue, 0.05)))
+                 cr.fill()
+-        self._screen(cr, *self._corner(share.HERE), "This computer", "Ubuntu", *shade(blue, 0.9))
++        self._screen(cr, *self._corner(share.HERE), "This computer", f"{HOST}", *shade(blue, 0.9))
+         # The chosen one is on top. Its frame is always there, not only with the keyboard on the grid: the buttons below are about this one, and after
+         # Add Deskflow it shows which one is new.
+         for uuid, v in sorted(self.vms.items(), key=lambda i: i[0] == self.chosen):
+diff --git a/virtmenu/share_options_pages.py b/virtmenu/share_options_pages.py
+index 915143e..2a7e40e 100644
+--- a/virtmenu/share_options_pages.py
++++ b/virtmenu/share_options_pages.py
+@@ -6,6 +6,7 @@ gi.require_version("Gtk", "3.0")
+ from gi.repository import Gdk, Gtk  # noqa: E402
+ 
+ from . import __version__, gpu, share, share_options  # noqa: E402
++from .distro import HOST  # noqa: E402
+ from .share_keys import key_id  # noqa: E402
+ from .share_options import HERE  # noqa: E402
+ from .ui import Row, Form, Page, button, label, row  # noqa: E402
+@@ -199,7 +200,7 @@ class ShareOptionsPages:
+         k.check("lock_off", "Scroll Lock does not lock the mouse", now["lock_off"], hint="Scroll Lock otherwise keeps the mouse in the screen that has it. With this, the other screen gets the key.")
+         note(k, "lock_off", "The mouse can then only be locked with a hotkey, which you can add below. Super+Shift+Escape still brings it back.")
+         k.check("lock_start", "Start with the mouse locked to this computer", now["lock_start"], hint="After every sign-in, the mouse stays here until you let it out.")
+-        note(k, "lock_start", "To let the mouse out, open Input under All VMs and click Let the mouse out again. Scroll Lock cannot do it here, because Ubuntu does not show the keys of this computer to other programs.")
++        note(k, "lock_start", f"To let the mouse out, open Input under All VMs and click Let the mouse out again. Scroll Lock cannot do it here, because {HOST} does not show the keys of this computer to other programs.")
+         k.check("relative", "Use relative mouse movements while locked", now["relative"], hint="Most games need this. Turn it off if the pointer jumps or does not follow in a program.")
+         p.heading("Copied text")
+         c = p.add_row(Form())
+@@ -239,7 +240,7 @@ class ShareOptionsPages:
+             save()
+             act()
+         p.heading("Hotkeys")
+-        p.add_row(label("They work while the mouse is on another screen. While it is on this computer, Ubuntu does not show its keys to other programs."))
++        p.add_row(label(f"They work while the mouse is on another screen. While it is on this computer, {HOST} does not show its keys to other programs."))
+         for n, h in enumerate(share_options.for_all(config)["hotkeys"]):
+             p.add_row(row(label(f"{share_options.shown(h['key'])}{' (when released)' if h['up'] else ''}:  {self.told_action(config, h)}"),
+                           button("Edit", lambda n=n: leave(lambda: self.go(f"hotkey|{n}"))), button("Remove", lambda n=n, h=h: leave(lambda: self.save_hotkey(n, h, None)))))
+diff --git a/virtmenu/share_others_pages.py b/virtmenu/share_others_pages.py
+index 8398dc0..d74b677 100644
+--- a/virtmenu/share_others_pages.py
++++ b/virtmenu/share_others_pages.py
+@@ -2,8 +2,9 @@
+ the page that sets up an empty square of the grid."""
+ from gi.repository import GLib
+ 
+-from . import __version__, gpu, share, share_foreign
++from . import __version__, distro, gpu, share, share_foreign
+ from .debug import log
++from .distro import HOST
+ from .names import ADD_HELPER
+ from .share_grid import Grid
+ from .ui import Form, Page, button, label, row
+@@ -20,7 +21,7 @@ TEXT_HINT = "Works with Windows and with KDE, such as Ubuntu Studio. GNOME insid
+ 
+ def firewall_on():
+     """Whether Ubuntu's own firewall keeps the port closed. It is off unless somebody turned it on."""
+-    return "ENABLED=yes" in gpu.read("/etc/ufw/ufw.conf")
++    return "ENABLED=yes" in gpu.read("/etc/ufw/ufw.conf") or distro.firewalld()
+ 
+ 
+ def addresses(networks):
+@@ -140,7 +141,7 @@ class ShareOthersPages:
+             share.save(now)
+         f = p.add_row(Form())
+         f.check("text", "Share copied text", config["text"], hint=TEXT_HINT).connect("toggled", switch, "text")
+-        f.check("unasked", "Start without Ubuntu's question", config["unasked"], hint=ASK_HINT).connect("toggled", switch, "unasked")
++        f.check("unasked", f"Start without {HOST}'s question", config["unasked"], hint=ASK_HINT).connect("toggled", switch, "unasked")
+         home = bool(share.running().get("home"))
+         p.add_row(row(button("Settings for all screens…", lambda: self.go("options")), button("Let the mouse out again" if home else "Lock the mouse to this computer", self.lock_home)))
+         if home:
+@@ -392,11 +393,11 @@ class ShareOthersPages:
+         if not status:
+             p.add_row(label("!  The program in the background does not run yet.", "caution"))
+         elif state in ("refused", "broken"):
+-            p.add_row(label("!  Ubuntu was told not to share the mouse and keyboard. Click Ask again, turn on the switch in Ubuntu's window and click Share." if state == "refused" else
+-                            "✗  Ubuntu does not hand over the mouse: " + (status.get("trouble") or "no reason was given"), "caution" if state == "refused" else "bad"))
++            p.add_row(label(f"!  {HOST} was told not to share the mouse and keyboard. Click Ask again, turn on the switch in {HOST}'s window and click Share." if state == "refused" else
++                            f"✗  {HOST} does not hand over the mouse: " + (status.get("trouble") or "no reason was given"), "caution" if state == "refused" else "bad"))
+             p.add_row(row(button("Ask again", self.ask_desktop_again, "suggested-action")))
+         elif state == "asking":
+-            p.add_row(label("!  Ubuntu asks for your permission now. Turn on the switch in its window, then click Share. To never see it again, tick Start without Ubuntu's question below.", "caution"))
++            p.add_row(label(f"!  {HOST} asks for your permission now. Turn on the switch in its window, then click Share. To never see it again, tick Start without {HOST}'s question below.", "caution"))
+ 
+     def waiting_rows(self, p, others, square=""):
+         """Computers that knocked and were not let in yet. The person decides, and the fingerprint shows whether it is really the one that they
+@@ -468,13 +469,13 @@ class ShareOthersPages:
+         if not self.ask("Let Deskflow and Barrier join?", text, "Turn on"):
+             return
+         if firewall_on():
+-            self.root_steps("Opening the port in Ubuntu's firewall", [(["share-port", "on", str(port)], None)], lambda _out: self.others_switch(True))
++            self.root_steps(f"Opening the port in {HOST}'s firewall", [(["share-port", "on", str(port)], None)], lambda _out: self.others_switch(True))
+         else:
+             self.others_switch(True)
+ 
+     def others_off(self):
+         if firewall_on():
+-            self.root_steps("Closing the port in Ubuntu's firewall", [(["share-port", "off", str(share.load()["port"])], None)], lambda _out: self.others_switch(False))
++            self.root_steps(f"Closing the port in {HOST}'s firewall", [(["share-port", "off", str(share.load()["port"])], None)], lambda _out: self.others_switch(False))
+         else:
+             self.others_switch(False)
+ 
+@@ -490,7 +491,7 @@ class ShareOthersPages:
+             share.save(config)
+             self.go("others")
+         if firewall_on():
+-            self.root_steps("Changing the port in Ubuntu's firewall", [(["share-port", "on", str(port)], None), (["share-port", "off", str(old)], None)], save)
++            self.root_steps(f"Changing the port in {HOST}'s firewall", [(["share-port", "on", str(port)], None), (["share-port", "off", str(old)], None)], save)
+         else:
+             save()
+ 
+diff --git a/virtmenu/share_pages.py b/virtmenu/share_pages.py
+index aa21328..16aab7b 100644
+--- a/virtmenu/share_pages.py
++++ b/virtmenu/share_pages.py
+@@ -7,15 +7,16 @@ gi.require_version("Gtk", "3.0")
+ from gi.repository import Gtk  # noqa: E402
+ 
+ from . import __version__, gpu, share, virtual_screen  # noqa: E402
++from .distro import HOST  # noqa: E402
+ from .names import ADD_HELPER  # noqa: E402
+ from .ui import Page, button, label, row  # noqa: E402
+ 
+-HOW = ("•  Push the pointer against the edge of Ubuntu's screens where the VM is in the grid. It comes out on the VM's monitor, and the keyboard goes with it. From there "
++HOW = (f"•  Push the pointer against the edge of {HOST}'s screens where the VM is in the grid. It comes out on the VM's monitor, and the keyboard goes with it. From there "
+        "it goes back, or on to the next screen in the grid.\n"
+        "•  Scroll Lock keeps the mouse in the VM, for games. Press it again to let go.\n"
+        "•  While a VM is in full screen, the edges of all your monitors stay closed, so that F11 and all other keys stay with the VM. Press F11 first to go to another screen of the grid. Only monitors that you put in place under Arrange the screens of all VMs can be reached in full screen, too. The corners of the screens always stay closed, so that you can reach the buttons of a large window.\n"
+-       "•  Super+Shift+Escape always brings the mouse back to Ubuntu. If a VM hangs, it comes back by itself after about three seconds.\n"
+-       "•  Ubuntu asks at every start if Virt Menu may do this. Turn on the switch in that window, then click Share. On the page with the grid, tick Start without Ubuntu's question, and it does not ask.\n"
++       f"•  Super+Shift+Escape always brings the mouse back to {HOST}. If a VM hangs, it comes back by itself after about three seconds.\n"
++       f"•  {HOST} asks at every start if Virt Menu may do this. Turn on the switch in that window, then click Share. On the page with the grid, tick Start without {HOST}'s question, and it does not ask.\n"
+        "•  Quit Deskflow, Input Leap or Synergy on both sides, so that two programs don't fight over the mouse.")
+ 
+ 
+@@ -25,17 +26,17 @@ def state_text(status, uuid, name, on):
+     if not status:
+         return "caution", f"!  The program in the background does not run. {ADD_HELPER} starts it again."
+     if state == "refused":
+-        return "caution", "!  Ubuntu was told not to share the mouse and keyboard. Click Ask again, turn on the switch in Ubuntu's window and click Share."
++        return "caution", f"!  {HOST} was told not to share the mouse and keyboard. Click Ask again, turn on the switch in {HOST}'s window and click Share."
+     if state == "broken":
+-        return "bad", "✗  Ubuntu does not hand over the mouse: " + (status.get("trouble") or "no reason was given")
++        return "bad", f"✗  {HOST} does not hand over the mouse: " + (status.get("trouble") or "no reason was given")
+     if not on:
+         return "", f"Starts to work when {name} is on."
+     if not size:
+         return "caution", f"!  Waiting for the helper in {name}. It answers soon after the VM's desktop is up."
+     if state in ("starting", "waiting"):        # nothing to click: the question is switched off, or did not come up yet
+-        return "caution", "!  Connecting to Ubuntu's desktop."
++        return "caution", f"!  Connecting to {HOST}'s desktop."
+     if state != "ready":
+-        return "caution", "!  Ubuntu asks for your permission now. Turn on the switch in its window, then click Share."
++        return "caution", f"!  {HOST} asks for your permission now. Turn on the switch in its window, then click Share."
+     if status.get("inside") == uuid:
+         return "good", f"✓  The mouse is in {name} now" + (", locked with Scroll Lock." if status.get("locked") else ".")
+     return "good", f"✓  Ready. {name} has {size[0]} x {size[1]} pixels."
+@@ -47,7 +48,7 @@ class SharePages:
+         """Shows whether the VM has the mouse connection and how it goes at the moment. The places of all screens are on the page Mouse and keyboard for all. Setting up needs
+         root, for the VM's extra network card and the helper in its disk, so it asks first."""
+         v = self.vm(uri, uuid)
+-        p = Page("Mouse and keyboard", "Use this computer's mouse and keyboard on the VM's own monitor, as if it stood next to Ubuntu's. Virt Menu's own helper does the work of Deskflow.")
++        p = Page("Mouse and keyboard", f"Use this computer's mouse and keyboard on the VM's own monitor, as if it stood next to {HOST}'s. Virt Menu's own helper does the work of Deskflow.")
+         if not v or uri != gpu.URI:
+             p.add_row(label("This works only for VMs on this computer."))
+             return p
+diff --git a/virtmenu/sound.py b/virtmenu/sound.py
+index 6691fae..f6889fd 100644
+--- a/virtmenu/sound.py
++++ b/virtmenu/sound.py
+@@ -15,13 +15,17 @@ import time
+ import uuid as uuids
+ import xml.etree.ElementTree as ET
+ 
++from . import distro
++from .distro import HOST
+ from .gpu import P, GpuError, log
+ 
+ LOG = logging.getLogger("virtmenu")
+ FOLDER = "/run/virtmenu/sound"
+-MODULES = "/usr/lib/*/qemu/audio-{}.so"
+-LD_CONF = "/etc/ld.so.conf.d/pipewire-jack-x86_64-linux-gnu.conf"
+-LD_TEXT = "/usr/lib/x86_64-linux-gnu/pipewire-0.3/jack/\n"
++MODULES = "/usr/lib*/{}qemu/audio-{}.so"           # Ubuntu has one more folder in between
++# Fedora's and openSUSE's packages bring this very file themselves
++LIBS = "/usr/lib/x86_64-linux-gnu" if os.path.isdir("/usr/lib/x86_64-linux-gnu") or not os.path.isdir("/usr/lib64/pipewire-0.3") else "/usr/lib64"
++LD_CONF = f"/etc/ld.so.conf.d/pipewire-jack-{'x86_64' if LIBS == '/usr/lib64' else 'x86_64-linux-gnu'}.conf"
++LD_TEXT = f"{LIBS}/pipewire-0.3/jack/\n"
+ QEMU = "{http://libvirt.org/schemas/domain/qemu/1.0}"
+ ENV = {"PIPEWIRE_RUNTIME_DIR", "PIPEWIRE_LATENCY"}
+ ASK = re.compile(r"\bpipewire\b|\bjack\b|\bich9\b|\b(sound|audio|music)\b.{0,60}\b(lag|delay|latency|crackl\w*|choppy|stutter\w*|best|setting|settings|work|works|card|choose)\b"
+@@ -32,7 +36,7 @@ KNOWN = ("For a VM's sound with little delay, give it a sound card of the model
+          "A VM inside a VM works the same way: the outer VM needs an ICH9 sound card, and PipeWire inside the outer VM takes the inner VM's sound. Virt Menu inside the outer VM checks that "
+          "under Check this computer, and can shorten the delay there.")
+ NAMES = {"pipewire": "PipeWire", "jack": "JACK", "spice": "SPICE", "none": "No sound"}
+-WHAT = {"pipewire": "Goes straight to Ubuntu's sound system. Little delay, and it plays without an open window.",
++WHAT = {"pipewire": f"Goes straight to {HOST}'s sound system. Little delay, and it plays without an open window.",
+         "jack": "For music programs. The VM shows up as a JACK client that you can connect to others, for example in qpwgraph.",
+         "spice": "Travels with SPICE's screen. More lag, and it plays only while the VM's screen is open in Virt Menu.",
+         "none": "Nothing of the VM is heard here. A graphics card or USB headset that belongs to the VM keeps its own sound."}
+@@ -210,7 +214,7 @@ def ready(xml, run=subprocess.run, wait=12):
+                 pass                            # an older PipeWire's
+             open(target, "a").close() if not os.path.exists(target) else None
+             bind(fd, target)
+-        got = run(["setfacl", "-m", "u:libvirt-qemu:rw", f"/proc/self/fd/{fd}"], check=False, capture_output=True, text=True, pass_fds=[fd])
++        got = run(["setfacl", "-m", f"u:{distro.vm_user()}:rw", f"/proc/self/fd/{fd}"], check=False, capture_output=True, text=True, pass_fds=[fd])
+         if got.returncode:
+             raise GpuError("QEMU could not be allowed to use PipeWire. " + (got.stderr or "").strip())
+         log(f"This VM's sound goes to the PipeWire of account {uid}.")
+@@ -223,7 +227,7 @@ def set_up_jack():
+     from .gpu import put_files
+     if not os.path.exists(P(LD_TEXT.strip())):
+         log("Installing pipewire-jack")
+-        subprocess.run(["apt-get", "install", "-y", "-q", "pipewire-jack"], check=True, env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
++        subprocess.run(distro.install_command("pipewire-jack"), check=True, env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+     put_files({LD_CONF: (LD_TEXT, 0o644)})
+     subprocess.run(["ldconfig"], check=True)
+ 
+@@ -253,10 +257,10 @@ def look(kind, uid=None):
+     """What is in the way of a kind of sound on this computer: (text, fix). fix: "", "start" or "jack"."""
+     if kind not in ("pipewire", "jack"):
+         return "", ""
+-    if not glob.glob(MODULES.format(kind)):
+-        return f"QEMU's part for {NAMES[kind]} is missing. In a terminal: sudo apt install qemu-system-gui", ""
++    if not any(glob.glob(MODULES.format(x, kind)) for x in ("", "*/")):
++        return f"QEMU's part for {NAMES[kind]} is missing. In a terminal: {distro.how_to_install('qemu-system-gui')}", ""
+     if not os.path.exists(f"/run/user/{os.getuid() if uid is None else uid}/pipewire-0"):
+-        return "PipeWire, the sound system of Ubuntu, does not run in your session.", "start"
++        return f"PipeWire, the sound system of {HOST}, does not run in your session.", "start"
+     if kind == "jack":
+         if running("jackd") or running("jackdbus"):
+             return ("A separate JACK server is running. It accepts only programs of your own account, and VMs run under another one. Stop it, and PipeWire takes "
+diff --git a/virtmenu/sound_pages.py b/virtmenu/sound_pages.py
+index c6bb860..d96b0f7 100644
+--- a/virtmenu/sound_pages.py
++++ b/virtmenu/sound_pages.py
+@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
+ from gi.repository import GLib, Gtk
+ 
+ from . import compare, core, debug, host_sound, sound
++from .distro import HOST
+ from .gpu import URI
+ from .sound import LD_CONF, LD_TEXT, NAMES, change, current, found, least_lag, rows, survey
+ from .ui import Options, button, label, pretty, row
+@@ -278,7 +279,7 @@ class SoundPages:
+         after = host_sound.AFTER_SWITCH if on else host_sound.AFTER_BACK
+ 
+         def got(plan):
+-            text = "".join(f"{what} {', '.join(names)}.\n\n" for what, names in (("From Ubuntu, this is installed:", plan["add"]), ("This is removed:", plan["remove"])) if names)
++            text = "".join(f"{what} {', '.join(names)}.\n\n" for what, names in ((f"From {HOST}, this is installed:", plan["add"]), ("This is removed:", plan["remove"])) if names)
+             if on:
+                 text = "Programs made for PulseAudio keep working: PipeWire answers them in its place.\n\n" + text
+                 if own := host_sound.own_settings():
+@@ -293,7 +294,7 @@ class SoundPages:
+         """Make a kind of sound work on this computer, after the person agreed to exactly that."""
+         if fix == "start":
+             commands = "systemctl --user enable --now pipewire.socket pipewire.service wireplumber.service"
+-            if self.ask("Start PipeWire?", f"Virt Menu runs this in your session:\n\n{commands}\n\nPipeWire is Ubuntu's own sound system. It then starts by itself every time you sign in.",
++            if self.ask("Start PipeWire?", f"Virt Menu runs this in your session:\n\n{commands}\n\nPipeWire is {HOST}'s own sound system. It then starts by itself every time you sign in.",
+                         "Start it"):
+                 self.bg(lambda: subprocess.run(commands.split(), check=True, capture_output=True), lambda _r: GLib.timeout_add(1500, lambda: then() and False), "Starting PipeWire")
+             return
+@@ -302,7 +303,7 @@ class SoundPages:
+             with open(LD_CONF) as f:
+                 before = f.read()
+         why = ("Tells programs to find JACK in PipeWire. Without this line they look for a separate JACK server. "
+-               + ("" if os.path.exists(LD_TEXT.strip()) else "The package pipewire-jack is installed from Ubuntu first. ") + "Remove the file to undo it.")
++               + ("" if os.path.exists(LD_TEXT.strip()) else f"The package pipewire-jack is installed from {HOST} first. ") + "Remove the file to undo it.")
+         change_ = compare.Change(LD_CONF, before, LD_TEXT, lambda t: "" if t in (LD_TEXT, "") else "This file is written exactly as shown. Undo your edit, or cancel.", "sh")
+         if compare.review(self, "Make JACK work through PipeWire?", why, [change_], "Approve"):
+             self.root_steps("Setting up JACK", [(["sound-jack"], None)], lambda _o: then())
+diff --git a/virtmenu/terminal.py b/virtmenu/terminal.py
+index 209b25c..09a2734 100644
+--- a/virtmenu/terminal.py
++++ b/virtmenu/terminal.py
+@@ -15,6 +15,7 @@ from gi.repository import GLib, Gtk, Vte
+ 
+ from . import bootlog, core, debug, drivers, guest, winssh
+ from .displays import FIT, Pane, SerialPane, terminal_keys
++from .distro import HOST
+ from .gpu import GpuError
+ from .names import HELPER_DISC
+ from .ui import Form, Page, button, label, row
+@@ -524,7 +525,7 @@ class TerminalPages:
+                             "1. Installs OpenSSH Server if it is not there. Windows downloads it from Microsoft, which can take some minutes.\n"
+                             "2. Starts it now and with Windows.\n"
+                             "3. Lets only this computer reach it through the VM's firewall.\n"
+-                            f"4. Lets this account of Ubuntu sign in as {who} without a password, with a key that stays on this computer.", "Set it up"):
++                            f"4. Lets this account of {HOST} sign in as {who} without a password, with a key that stays on this computer.", "Set it up"):
+                 return
+ 
+             def ready(_r):
+diff --git a/virtmenu/usb.py b/virtmenu/usb.py
+index 4734e64..43ad7f4 100644
+--- a/virtmenu/usb.py
++++ b/virtmenu/usb.py
+@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
+ import libvirt
+ 
+ from . import debug, gpu
++from .distro import HOST
+ 
+ ROOT = "/sys/bus/usb/devices"
+ # What the parts of a device are for, by the class in its descriptors. Those that say nothing to people are left out.
+@@ -202,7 +203,7 @@ def state(r):
+         return "not plugged in"
+     if r["later"]:
+         return "not in this VM right now" if r["on"] else "goes in when this VM starts"
+-    return "Ubuntu uses it" if ubuntus(r) else "free"
++    return f"{HOST} uses it" if ubuntus(r) else "free"
+ 
+ 
+ def ubuntus(r):
+@@ -230,7 +231,7 @@ def stays(r):
+     if r["mine"]:
+         return "This VM already uses the drive in it as a disk."
+     if ours:
+-        return f"Ubuntu runs from this drive, as {listed(ours)}. Without it, Ubuntu and the VM itself would stop at once."
++        return f"{HOST} runs from this drive, as {listed(ours)}. Without it, {HOST} and the VM itself would stop at once."
+     if r["twin"] and not r["on"]:
+         return "Two devices of this model are plugged in, and a VM's settings cannot tell them apart. Start the VM, then add it."
+     return ""
+@@ -254,14 +255,14 @@ def loses(r):
+     """What Ubuntu loses when the VM gets this device, or "". It is said while the device is chosen, and holds nothing up."""
+     folders = [f for _d, f in (r["drives"] or {}).get("mounted", ())]
+     if folders:
+-        return f"Ubuntu has it open as {listed(folders)}. Virt Menu ejects it first, so that no files are damaged."
++        return f"{HOST} has it open as {listed(folders)}. Virt Menu ejects it first, so that no files are damaged."
+     if own := [k for k in ("keyboard", "mouse") if k in r["kinds"]]:
+-        return (f"Ubuntu can't use this {' and '.join(own)} while the VM has it. If you have no other one, you get it back by shutting the VM down "
++        return (f"{HOST} can't use this {' and '.join(own)} while the VM has it. If you have no other one, you get it back by shutting the VM down "
+                 "from inside it.")
+     if r["online"]:
+-        return "Ubuntu is connected to the network through it, and loses that connection while the VM has it."
++        return f"{HOST} is connected to the network through it, and loses that connection while the VM has it."
+     if "Bluetooth" in r["kinds"]:
+-        return "Everything that is connected to Ubuntu by Bluetooth loses the connection while the VM has it."
++        return f"Everything that is connected to {HOST} by Bluetooth loses the connection while the VM has it."
+     if r["drives"] is None and "storage" in r["kinds"]:
+         return "Virt Menu cannot see whether the other computer uses this drive. Eject it there first, or files on it can be damaged."
+     return ""
+@@ -272,7 +273,7 @@ def note(r):
+     if why := stays(r):
+         return why
+     if r["has"]:
+-        return "Ubuntu gets it back when you remove it" + (", or when the VM shuts down. The VM gets it again at every start." if r["later"] else
++        return f"{HOST} gets it back when you remove it" + (", or when the VM shuts down. The VM gets it again at every start." if r["later"] else
+                                                           " or when the VM shuts down. Two of this model are plugged in, so the VM does not get it by itself next time.")
+     if r["later"] and r["twin"] and not r["on"]:
+         return "Two devices of this model are plugged in, and the VM's settings cannot tell them apart. The VM starts only after you unplug one or remove this."
+@@ -410,11 +411,11 @@ def holds(host, drives):
+     """What keeps Ubuntu from letting go of a drive, in a sentence for the person."""
+     folders = [f for _p, f in drives["mounted"]]
+     if not folders:
+-        return "An encrypted or combined drive, or swap space, is still open on it in Ubuntu."
++        return f"An encrypted or combined drive, or swap space, is still open on it in {HOST}."
+     vms, who = vms_on(host, folders), programs(folders=folders)
+     said = [f"it is currently in use by the VM {listed(vms)}, which {'has its' if len(vms) == 1 else 'have their'} disk files there and would lose them"] if vms else []
+     said += [f"{listed(who) or 'a program'} still {'use' if len(who) > 1 else 'uses'} it"] if who or not vms else []
+-    return f"Ubuntu can't eject {listed(folders)}, because {listed(said)}."
++    return f"{HOST} can't eject {listed(folders)}, because {listed(said)}."
+ 
+ 
+ def let_go(host, r, force=False):
+@@ -441,7 +442,7 @@ def before_start(host, uuid, force=False):
+             continue
+         found = dict(ids=(d["vendor"], d["product"]), name=d["name"], never=False)
+         if ours := [f for _p, f in (d["drives"] or {}).get("mounted", ()) if f in SYSTEM]:
+-            out.append(dict(found, never=True, why=f"Ubuntu runs from it, as {listed(ours)}."))
++            out.append(dict(found, never=True, why=f"{HOST} runs from it, as {listed(ours)}."))
+             continue
+         try:
+             let_go(host, d, force)
+@@ -455,9 +456,9 @@ def start_question(name, held):
+     it = "it" if len(held) == 1 else "them"
+     why = "\n".join(f"{h['name']}: {h['why']}" for h in held)
+     if any(h["never"] for h in held):
+-        return f"Start {name} without its USB drive?", f"{why}\n\n{name} can't have it while Ubuntu runs from it. It stays in the VM's settings.", f"Start without {it}", ""
++        return f"Start {name} without its USB drive?", f"{why}\n\n{name} can't have it while {HOST} runs from it. It stays in the VM's settings.", f"Start without {it}", ""
+     return (f"Start {name} without its USB drive?", f"{why}\n\nWithout {it}, the VM starts as usual, and you can add {it} later below its screen. Starting with {it} anyway is like pulling {it} "
+-            "out of Ubuntu: what is not saved yet is lost, and programs that use it can crash.", f"Start without {it}", f"Start with {it} anyway")
++            f"out of {HOST}: what is not saved yet is lost, and programs that use it can crash.", f"Start without {it}", f"Start with {it} anyway")
+ 
+ 
+ def take_from_vm(host, r):
+@@ -520,7 +521,7 @@ def add(host, uuid, wanted, force=False):
+                     debug.log.warning("USB device not given back to %s: %s", dom.name(), again)
+             if not no_ports(e) or r["twin"]:
+                 who = programs([node(r)]) if host.local else []
+-                raise UsbError(refused(e) + (f"\n{listed(who)} in Ubuntu has it open." if who else "")) from e
++                raise UsbError(refused(e) + (f"\n{listed(who)} in {HOST} has it open." if who else "")) from e
+             if not r["later"]:
+                 save(host, uuid, r)             # raises its own words when that does not work either
+             raise UsbError("All USB ports of the VM are taken, and it cannot get more while it runs. Its settings have more now, with this device in one of them. "
+@@ -533,7 +534,7 @@ def add(host, uuid, wanted, force=False):
+             raise UsbError(f"The VM has it now, but does not get it by itself at the next start. {e}" if r["on"] else refused(e)) from e
+     # QEMU takes a device from the drivers of Ubuntu, but a program that speaks to the device itself keeps it, and QEMU does not say so
+     who = programs([node(r)]) if r["on"] and host.local else []
+-    return f"{listed(who)} in Ubuntu still has {r['name']} open. If it does not work in the VM, close that program, then remove the device and add it again." if who else ""
++    return f"{listed(who)} in {HOST} still has {r['name']} open. If it does not work in the VM, close that program, then remove the device and add it again." if who else ""
+ 
+ 
+ def node(r):
+diff --git a/virtmenu/usb_panel.py b/virtmenu/usb_panel.py
+index 5049428..c8a06b9 100644
+--- a/virtmenu/usb_panel.py
++++ b/virtmenu/usb_panel.py
+@@ -6,6 +6,7 @@ its own: what is special about a device while it is chosen, a question before a
+ from gi.repository import GLib, Gtk, Pango
+ 
+ from . import usb
++from .distro import HOST
+ from .ui import Sunken, add_line, beside, button, label
+ 
+ HINT = "Click a device to choose it. Hold Ctrl to choose several."
+@@ -51,7 +52,7 @@ class UsbPanel(Gtk.Box):
+         self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, vexpand=True)
+         self.scroll.add(self.list)
+         self.add_it = button("Add", self.add_chosen, tip="Give the chosen devices to this VM")
+-        self.remove_it = button("Remove", self.remove_chosen, tip="Take the chosen devices out of this VM and give them back to Ubuntu")
++        self.remove_it = button("Remove", self.remove_chosen, tip=f"Take the chosen devices out of this VM and give them back to {HOST}")
+         self.body.pack_start(beside(Sunken(self.scroll), self.add_it, self.remove_it), False, True, 0)
+         self.words = label("")
+         self.body.pack_start(self.words, False, False, 0)
+diff --git a/virtmenu/virtual_screen.py b/virtmenu/virtual_screen.py
+index 7d98286..562682f 100644
+--- a/virtmenu/virtual_screen.py
++++ b/virtmenu/virtual_screen.py
+@@ -14,6 +14,7 @@ from gi.repository import GLib, Gtk
+ from . import compare, core, card_reset, display, gpu, guest, identify, in_vm, keep_secret, patient, qemu_line, rdp_inside, tools_disc
+ from .debug import log
+ from .details import system_of
++from .distro import HOST
+ from .names import ADD_HELPER, HELPER_DISC
+ from .picture_memory import VIRTUAL
+ from .screens import EVERY_VIRTUAL, NAMES, SERVERS, STRAIGHT
+@@ -513,7 +514,7 @@ class VirtualScreenPages:
+                 user = users[0] if users else ""
+             else:
+                 if not self.ask(f"Turn on Remote Desktop in {name}?", "Virt Menu does this in the VM:\n\n1. Turns on GNOME's desktop sharing for whoever is signed in on the VM's own screen. "
+-                                "It shows the main screen.\n2. Gives it a long password of its own, which Ubuntu's keyring here keeps for you.\n\nIt works while somebody is signed in there "
++                                f"It shows the main screen.\n2. Gives it a long password of its own, which {HOST}'s keyring here keeps for you.\n\nIt works while somebody is signed in there "
+                                 "and the screen isn't locked.", "Turn on"):
+                     return
+                 password = secrets.token_urlsafe(24)
+diff --git a/virtmenu/vital.py b/virtmenu/vital.py
+index 003b554..a1a3e6b 100644
+--- a/virtmenu/vital.py
++++ b/virtmenu/vital.py
+@@ -10,6 +10,7 @@ import os
+ from collections import namedtuple
+ 
+ from . import gpu
++from .distro import HOST
+ 
+ # key: what kind of loss it is, so that a warning which is on the screen already is not given twice. text: for the person.
+ # grave: Ubuntu probably stops working or cannot be controlled any more. The window then asks "Do it anyway?" before it goes on.
+@@ -38,12 +39,12 @@ def about_disk(d):
+         return None
+     if set(places) & set(gpu.SYSTEM_PLACES):
+         where = listed([{"swap": "its swap space"}.get(p, p) for p in places if p in gpu.SYSTEM_PLACES])
+-        return Loss("disk", f"{d.name} ({d.addr}) holds Ubuntu itself: the disk {disk} is in use as {where}. When the VM starts, this computer freezes at once, files that are open "
++        return Loss("disk", f"{d.name} ({d.addr}) holds {HOST} itself: the disk {disk} is in use as {where}. When the VM starts, this computer freezes at once, files that are open "
+                     "can be damaged, and the VM does not get to run either. Never let such a VM start together with the computer, because it would then freeze at every start.", True, d.addr)
+     if not places:                              # ZFS spreads over disks without saying so in the list of mounts
+-        return Loss("disk", f"Ubuntu may be using the disk {disk} on {d.name} ({d.addr}). It is part of a combined or ZFS drive, and Virt Menu cannot see what is on it. If Ubuntu needs "
++        return Loss("disk", f"{HOST} may be using the disk {disk} on {d.name} ({d.addr}). It is part of a combined or ZFS drive, and Virt Menu cannot see what is on it. If {HOST} needs "
+                     "it, this computer can freeze when the VM starts, and files can be damaged.", True, d.addr)
+-    return Loss("disk", f"Ubuntu uses the disk {disk} on {d.name} ({d.addr}) as {listed(places)}. Virt Menu closes it there before the VM starts and opens it again afterwards. While files "
++    return Loss("disk", f"{HOST} uses the disk {disk} on {d.name} ({d.addr}) as {listed(places)}. Virt Menu closes it there before the VM starts and opens it again afterwards. While files "
+                 "on it are open, the VM does not start. A VM whose own disk is kept there cannot start either.", False, d.addr)
+ 
+ 
+@@ -53,8 +54,8 @@ def note(d):
+         return ""
+     _disk, places = ("", []) if d.chipset else gpu.disk_use(d.addr)
+     if places and not set(places) & set(gpu.SYSTEM_PLACES):
+-        return f"Ubuntu uses it as {listed(places)}"
+-    return f"vital to Ubuntu: {d.critical}"
++        return f"{HOST} uses it as {listed(places)}"
++    return f"vital to {HOST}: {d.critical}"
+ 
+ 
+ # ---------------------------------------------------------------- the network
+@@ -92,8 +93,8 @@ def about_network(devs, addrs, ports):
+     who = [devs[a] for a in addrs if any(behind(f"/sys/class/net/{c}/device", [a]) for c in taken)]
+     name, addr = listed([d.name for d in who]) or "a USB device", who[0].addr if len(who) == 1 else ""
+     if len(lost) < len(ways):
+-        return [Loss("network", f"Ubuntu loses the network connection {listed(lost)} on {name}. It still has {listed([n for n in ways if n not in lost])}.", False, addr)]
+-    return [Loss("network", f"Ubuntu's only network connection is on {name}. While the VM runs, Ubuntu has no internet, the other VMs that use its network have none either, and nobody "
++        return [Loss("network", f"{HOST} loses the network connection {listed(lost)} on {name}. It still has {listed([n for n in ways if n not in lost])}.", False, addr)]
++    return [Loss("network", f"{HOST}'s only network connection is on {name}. While the VM runs, {HOST} has no internet, the other VMs that use its network have none either, and nobody "
+                  "can reach this computer from another one.", True, addr)]
+ 
+ 
+@@ -127,17 +128,17 @@ def about_usb(devs, addrs, usb, screen_left):
+     if screen_left and not gpu.is_laptop():
+         none = [k for k in ("keyboard", "mouse") if any(k in d["kinds"] for d in here) and all(d in gone for d in here if k in d["kinds"])]
+         if none:
+-            out.append(Loss("control", f"The VM gets every {' and every '.join(none)} of this computer, so you cannot control Ubuntu while it runs. They come back when the VM is shut down "
++            out.append(Loss("control", f"The VM gets every {' and every '.join(none)} of this computer, so you cannot control {HOST} while it runs. They come back when the VM is shut down "
+                             "from inside it.", True, ""))
+     radio = [d["name"] for d in gone if "Bluetooth" in d["kinds"]]
+     if radio:
+-        out.append(Loss("bluetooth", f"{listed(radio)} goes to the VM. Everything that is connected to Ubuntu by Bluetooth loses the connection, such as a keyboard, a mouse or headphones.",
++        out.append(Loss("bluetooth", f"{listed(radio)} goes to the VM. Everything that is connected to {HOST} by Bluetooth loses the connection, such as a keyboard, a mouse or headphones.",
+                         False, ""))
+     for d in single:                            # drives behind a whole USB controller are found by about_disk()
+         drives = d["drives"] or {}
+         folders = [f for _part, f in drives.get("mounted", ()) if not f.startswith(OPENED)]
+         if folders or drives.get("deep"):
+-            out.append(Loss("disk", f"Ubuntu needs the drive in {d['name']} itself" + (f" and uses it as {listed(folders)}" if folders else ": an encrypted or combined drive or swap space on "
++            out.append(Loss("disk", f"{HOST} needs the drive in {d['name']} itself" + (f" and uses it as {listed(folders)}" if folders else ": an encrypted or combined drive or swap space on "
+                             "it is open") + ". Files on it can be damaged when the VM takes it.", True, ""))
+     return out, [d["port"] for d in single]
+ 
+@@ -152,13 +153,13 @@ def losses(devs, addrs, usb=()):
+     for a in addrs:
+         d = devs[a]
+         if d.chipset:
+-            out.append(Loss("chipset", f"{d.name} ({a}) is part of the motherboard's chipset. Without it, Ubuntu can lose sensors, power control or other devices, or freeze, and the VM may "
++            out.append(Loss("chipset", f"{d.name} ({a}) is part of the motherboard's chipset. Without it, {HOST} can lose sensors, power control or other devices, or freeze, and the VM may "
+                             "not start with it.", True, a))
+         elif d.critical and (loss := about_disk(d)):
+             out.append(loss)
+     cards, left = [devs[a] for a in addrs if devs[a].is_gpu], [d for d in gpu.gpus(devs) if d.addr not in addrs]
+     if cards and not left:                      # the usual thing with a single card, so it is said but not asked
+-        out.append(Loss("screen", f"{listed([d.name for d in cards])} {'is' if len(cards) == 1 else 'are'} all that Ubuntu has for its screen. Its desktop and every open program close "
++        out.append(Loss("screen", f"{listed([d.name for d in cards])} {'is' if len(cards) == 1 else 'are'} all that {HOST} has for its screen. Its desktop and every open program close "
+                         "when the VM starts, and the desktop comes back when the VM stops.", False, ""))
+     more, ports = about_usb(devs, addrs, usb, bool(left))
+     out += about_network(devs, addrs, ports) + more
+@@ -171,11 +172,11 @@ SHORT = {"disk": "a disk that is in use", "network": "a network connection", "co
+ 
+ def headline(found):
+     """One line for the top of the advice. The lines below it have the details, so they are not repeated there."""
+-    return f"Careful: this VM takes something that Ubuntu needs: {listed([SHORT[x.key] for x in found])}. The advice below says what happens. You can still go on." if found else ""
++    return f"Careful: this VM takes something that {HOST} needs: {listed([SHORT[x.key] for x in found])}. The advice below says what happens. You can still go on." if found else ""
+ 
+ 
+ def words(found):
+     """All of it as one text for the AI's page, or "" when nothing vital goes."""
+     if not found:
+         return ""
+-    return "\n".join(["Careful: this VM takes something that Ubuntu needs. You can still go on.", *("•  " + x.text for x in found)])
++    return "\n".join([f"Careful: this VM takes something that {HOST} needs. You can still go on.", *("•  " + x.text for x in found)])
+diff --git a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+index 2bc0c4c..dedb982 100644
+--- a/virtmenu/vm_pages.py
++++ b/virtmenu/vm_pages.py
+@@ -14,6 +14,7 @@ from . import bootlog, bridge, builder, core, debug, devices, discs, drivers, fi
+ from .advice import better, from_records, tip
+ from .cards import ask_card
+ from .details import device_keys, kind_of, mib, put_part, system_of, take_part, thread_count
++from .distro import HOST
+ from .draft import OVERVIEW, Draft, driver_tick
+ from .gpu_pages import UsbPicker
+ from .graphs import VM_GRAPHS, Graphs, vm_sampler
+@@ -473,7 +474,7 @@ class VmPages:
+             devs, held = gpu.scan(), self.using(uri)
+             hardware = HardwarePicker(devs, [*(given.get("cards") or ()), *(given.get("devices") or ())], held["cards"])
+             d.add_part("card", "video-display-symbolic", "Graphics card and hardware", "Tick one, several or all. What the motherboard wires together always goes together. The system is "
+-                       "installed on the virtual screen first. The last page then offers to pass the hardware through, because that also changes files of Ubuntu.", hardware)
++                       f"installed on the virtual screen first. The last page then offers to pass the hardware through, because that also changes files of {HOST}.", hardware)
+             usb = UsbPicker(given.get("usb") or (), held=held["usb"])
+             d.add_part("usb", "media-removable-symbolic", "USB devices", "Tick what belongs to the VM while it runs.", usb)
+         go = d.finish("Create this VM", lambda: make())
+@@ -1366,7 +1367,7 @@ class VmPages:
+             add(label("This VM has no virtual disk that can be deleted." if disks else "This VM has no virtual disk.", "dim-label"), 28)
+         warn = add(label("", "caution"))
+         notes = ([f"{name} is on and is turned off at once."] if v["state"] != "shut off" else []) + (
+-            ["Its passthrough is undone first, so that Ubuntu gets the hardware back. That needs your password."] if plan else [])
++            [f"Its passthrough is undone first, so that {HOST} gets the hardware back. That needs your password."] if plan else [])
+         if notes:
+             add(label("\n".join(notes), "caution"))
+ 
+@@ -1436,7 +1437,7 @@ class VmPages:
+             if problems:
+                 self.message("The VM is gone, but some files are still there.", "\n".join(problems))
+             if restart:
+-                self.offer_restart("Ubuntu gets the VM's hardware back at the next restart.")
++                self.offer_restart(f"{HOST} gets the VM's hardware back at the next restart.")
+ 
+         def undo(_r):
+             if not plan:
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index 463796b..1316e2c 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -13,6 +13,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk
+ 
+ from . import __version__, gpu, in_vm, like_here, mesh, mesh_list, miniatures, own_monitors, patient, share, share_desk, spread, wall
+ from .debug import log
++from .distro import HOST
+ from .guest import answers
+ from .lend_pages import HELPER
+ from .names import ADD_HELPER
+@@ -177,11 +178,11 @@ class WallPages:
+         if status.get("home"):
+             return "The mouse stays on this computer's monitors now, because it was brought back with the hotkey. The same hotkey lets it go again."
+         if status.get("state") == "asking":
+-            return "Ubuntu asks whether Virt Menu may share the mouse. Its question can be behind another window. The mouse goes on to the monitor once you allow it."
++            return f"{HOST} asks whether Virt Menu may share the mouse. Its question can be behind another window. The mouse goes on to the monitor once you allow it."
+         if status.get("state") != "ready":
+-            return f"The mouse can't go there, because Ubuntu does not hand it over: {status.get('trouble') or status.get('state') or 'no reason was given'}."
++            return f"The mouse can't go there, because {HOST} does not hand it over: {status.get('trouble') or status.get('state') or 'no reason was given'}."
+         if not status.get("fits", True):
+-            return "The mouse can't go there, because Ubuntu reports other places for this computer's monitors than this page has."
++            return f"The mouse can't go there, because {HOST} reports other places for this computer's monitors than this page has."
+         found = self.wall_pieces()
+         own, mine = [wall.area(p) for p in found if p.mine], [wall.area(p) for p in found if p.owner == uuid and p.where is not None]
+         if not any(share_desk._side_of(a, b) for a in own for b in mine):
+@@ -407,7 +408,7 @@ class WallPages:
+         # Both steps are always one click away, whichever is open, and whatever Virt Menu knows or doesn't know at the moment. The open one is coloured
+         layout = button("1. Layout", lambda: place_again(), tip="Where each monitor stands")
+         screens = button("2. Screens", lambda: placed_all(), tip="What each monitor shows")
+-        clear = button("Clear the layout", lambda: cleared(), tip="Every monitor at a VM's card waits for its place again. This computer's own ones stay as Ubuntu has them")
++        clear = button("Clear the layout", lambda: cleared(), tip=f"Every monitor at a VM's card waits for its place again. This computer's own ones stay as {HOST} has them")
+         undo = button("Bring the layout back", lambda: uncleared(), tip="As it was before Clear the layout")
+         empty = button("Clear the screens", lambda: keep({}), tip="Nothing is chosen any more, so every monitor shows its own desktop. The layout stays")
+         # The same as Delete and as the menu of a right click. It is never grey: without a chosen monitor it says what to do

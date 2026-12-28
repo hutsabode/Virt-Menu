@@ -1,0 +1,114 @@
+diff --git a/README.md b/README.md
+index 3772106..a966347 100644
+--- a/README.md
++++ b/README.md
+@@ -446,7 +446,7 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   drag even while its VM is off. A monitor with cables to both this computer and a VM's card is there once. If you have two of the same kind, click it and press *There are two of this kind*.
+ - Each screen is there once: a screen that you put on a monitor leaves the list below. Drag it from monitor to monitor to move it. To clear one monitor, right-click it, press *Delete* or *Clear
+   this monitor*, or drag the screen off the grid. The screen is in the list again then, also when you put another one in its place.
+-- Several VMs can take turns with a graphics card. Its monitors then go with the VM that runs with the card. When nothing can show there, the page names the card, the VM and what is missing.
++- Several VMs can take turns with a graphics card. Its monitors then go with the VM that runs with the card. When nothing can show there, the page names the card, the VM and what is missing. Click the monitor: *Connect* leads to the page that brings the VM a newer helper, and *Start* starts the VM. Direct Access works with older helpers than this page does, so a VM can show its picture and still not tell of its monitors.
+ - The mouse wheel only scrolls. It never changes a list, a number or a slider that comes under the pointer, on no page.
+ - *Make it the main screen* on a VM's own monitor moves its taskbar there. If the mouse doesn't go to a monitor, a click on that monitor says why.
+ - Small pictures: each screen in the rows shows what is on it now, a new picture about every two seconds, and so does the monitor where you drop it. A MeshCentral computer has one only while its
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index d7d8140..7bf0c4e 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -13,6 +13,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk
+ 
+ from . import __version__, gpu, in_vm, like_here, mesh_list, miniatures, own_monitors, patient, share, share_desk, spread, wall
+ from .debug import log
++from .guest import answers
+ from .lend_pages import HELPER
+ from .names import ADD_HELPER
+ from .ui import Page, button, label, menu_button, row
+@@ -298,7 +299,7 @@ class WallPages:
+             d = self.data.get(uri)
+             for v in d["vms"] if isinstance(d, dict) else ():
+                 order = self.wall_order(v["uuid"]) if self.sends_main(uri, v["uuid"]) else [0]
+-                state = "" if v["state"] == "running" else "is off" if v["state"] == "off" else v["state"]
++                state = "" if v["state"] == "running" else v["state"]
+                 # The first one stands for the main screen, whichever that is later, and not for its number
+                 tiles = [(wall.vm_source(uri, v["uuid"], i if k else None), f"Screen {k + 1}" if len(order) > 1 else "Its screen", "main" if len(order) > 1 and not k else "") for k, i in enumerate(order)]
+                 out.append((v["name"] + (f"  ({state})" if state else ""), COLOURS[n % len(COLOURS)], tiles))
+@@ -442,6 +443,8 @@ class WallPages:
+         def special(key):
+             """The same with whether it shows, and why the mouse doesn't go there, when it doesn't."""
+             m = of(key)
++            if m and m.owner and m.number is None and (why := self.card_why(m.owner, key)):
++                return why                      # "Press Show" and what the mouse needs would only lead away from the one thing that is missing
+             return " ".join(t for t in (by_now(key), about_it(key), self.mouse_said(m.owner) if m and m.owner and m.where is not None else "") if t)
+ 
+         def paint():
+@@ -508,7 +511,7 @@ class WallPages:
+                 choices.append((now, name_of(now)[0]))
+             line.set_visible(bool(m))
+             pick.set_visible(not state["placing"])
+-            wanted = m, tuple(choices), now, bool(m and m.owner and m.where), state["placing"], bool(m) and self.is_main(m)
++            wanted = m, tuple(choices), now, bool(m and m.owner and m.where), state["placing"], bool(m) and self.is_main(m), bool(m and m.owner and m.number is None) and (self.vm(gpu.URI, m.owner) or {}).get("state")
+             if m and wanted != state.get("line"):
+                 state["line"], state["filling"] = wanted, True
+                 about.set_text(m.name + ("" if state["placing"] else " shows"))
+@@ -524,6 +527,9 @@ class WallPages:
+                 if m.mine:
+                     tools.pack_start(button("Display settings", self.wall_settings, tip="This computer's own monitors stand as they do there"), False, False, 0)
+                 else:
++                    if wanted[-1]:              # its VM is there but doesn't tell of this monitor: the way to what is missing
++                        tools.pack_start(button(f"Connect {owner(m)}", lambda: self.go(f"share|{gpu.URI}|{m.owner}"), "suggested-action", tip=f"To its page Mouse and keyboard, where {ADD_HELPER} brings the helper")
++                                         if wanted[-1] in ("running", "paused") else button(f"Start {owner(m)}", lambda: self.launch(gpu.URI, m.owner), "suggested-action"), False, False, 0)
+                     if m.number is not None and m.where is not None and not self.is_main(m):
+                         tools.pack_start(button("Make it the main screen", lambda: main(m), tip=f"{owner(m)} then has its taskbar there and opens new windows there"), False, False, 0)
+                     if m.number is not None:
+@@ -816,7 +822,7 @@ class WallPages:
+ 
+         def owners_on(chosen):
+             """Before something goes to monitors at VMs' cards: only a running VM can show it there, so offer to start those that are off. False when the person stops here."""
+-            off = {m.owner for m in state["found"] if m.owner and chosen.get(m.key, wall.HERE) != wall.HERE and (v := self.vm(gpu.URI, m.owner)) and v["state"] == "off"}
++            off = {m.owner for m in state["found"] if m.owner and chosen.get(m.key, wall.HERE) != wall.HERE and (v := self.vm(gpu.URI, m.owner)) and v["state"] in ("shut off", "crashed", "no state")}
+             for uuid in off:
+                 name = self.vm(gpu.URI, uuid)["name"]
+                 said = self.ask(f"Start {name}?", f"You chose monitors that are plugged into a graphics card of {name}. Only {name} can put a picture on them, and it is off. Once it runs and "
+@@ -1023,21 +1029,38 @@ class WallPages:
+             elif self.lender and self.lender.trouble:
+                 text = f"in {v['name']}. Virt Menu can't listen for its helper: {self.lender.trouble}. A second Virt Menu that is open can be the reason."
+             else:
++                self.ask_version(uuid)
+                 have = self.helpers_now.get(uuid)
+                 old = f" It is {'.'.join(map(str, have)) if have else '2.6.3 or older'}, and this needs {HELPER}." if have is not None and tuple(have) < tuple(map(int, HELPER.split("."))) else ""
+-                text = f"in {v['name']}, whose helper hasn't told its monitors.{old} It does so when somebody is signed in there. If that is so, set the helper up again under Direct Access."
++                text = f"in {v['name']}, whose helper hasn't told its monitors.{old} " + (f"Press {ADD_HELPER} on its page Mouse and keyboard. That brings the new one." if old else
++                    f"It does so when somebody is signed in there. If that is so, press {ADD_HELPER} on its page Mouse and keyboard. That brings the newest helper.")
+             lines.append(f"{name} ({a}): {text}")
+         if lines != self.wall_said:
+             self.wall_said = lines
+             log.info("Cards for VMs: %s", " | ".join(lines) or "none")
+         return lines
+ 
+-    def card_why(self, owner):
+-        """Why nothing can show on a monitor of this VM now, with what the person can do about it. The names of the card and of the VM that has it are in there."""
++    version_asked = {}                          # {uuid: when its helper was last asked for its version}
++
++    def ask_version(self, uuid):
++        """Direct Access works with older helpers than the monitors on this page. So a VM can show its picture everywhere, and nothing says why its monitors are missing here. Ask in the
++        background, and not often, because each time takes some seconds. The answer is in the text of the next look."""
++        if time.monotonic() - self.version_asked.get(uuid, -100) < 20:
++            return
++        self.version_asked = {**self.version_asked, uuid: time.monotonic()}
++
++        def told(version):
++            if version and version != self.helpers_now.get(uuid):
++                log.info("The helper in VM %s is %s. Its monitors need %s", uuid[:8], ".".join(map(str, version)), HELPER)
++                self.helpers_now = {**self.helpers_now, uuid: version}
++        self.bg(lambda: answers(self.hosts[gpu.URI].dom(uuid)), told, failed=lambda _e: None)
++
++    def card_why(self, owner, key=None):
++        """Why nothing can show on a monitor of this VM now, with what the person can do about it. The names of the card and of the VM that has it are in there. key: only about this monitor."""
+         found, cards = self.wall_pieces(), self.cards_of_vms()
+         said = dict(zip(cards, self.cards_said(cards, found)))
+         for p in found:
+-            if p.owner == owner and p.number is None and p.card:
++            if p.owner == owner and p.number is None and p.card and key in (None, p.key):
+                 lines = [said[a] for a, (name, _u) in cards.items() if wall.brand(name) == wall.brand(p.card)]
+                 if len(lines) == 1:
+                     return f"{p.name} stays as it is. {lines[0]}"

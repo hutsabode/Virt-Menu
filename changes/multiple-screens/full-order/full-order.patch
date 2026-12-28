@@ -1,0 +1,264 @@
+diff --git a/README.md b/README.md
+index 44a7c72..984b471 100644
+--- a/README.md
++++ b/README.md
+@@ -615,7 +615,10 @@ A note says this for a few seconds each time that full screen starts. The deskto
+ 
+ If this computer has more than one monitor, full screen opens on another one than the main one, or on the one that you gave the VM under *Arrange*. Only the VM's picture goes there, and Virt Menu
+ stays where it is, ready to use. If Virt Menu's window is on that monitor itself, the window becomes the full screen. Virt Menu's window is never moved to another monitor. RDP and SPICE have one connection, so their picture itself goes to the other monitor meanwhile and comes back afterwards. The arrow beside *Full screen* lets you choose a monitor for
+-each VM, also the main one, and Virt Menu keeps that. *Arrange* still starts on the main monitor.
++each VM, also the main one, and Virt Menu keeps that.
++
++If this computer has only one monitor and you chose nothing for the VM, full screen looks for another place in this order: a monitor at the graphics card of another running VM, where nothing else shows; the monitor at the VM's own card, where the VM is already,
++so Virt Menu says so and offers to fill this computer's monitor as well; and then this computer's monitor. For monitors at VMs' cards, the helper has to run in the VM that has the card. F11 ends it, in Virt Menu and on that monitor. With RDP, it is always this computer's monitor. *Arrange* still starts on the main monitor.
+ 
+ ## Virt Menu on a VM's own monitors
+ 
+diff --git a/tests/test_lend.py b/tests/test_lend.py
+index 8b5c3d9..b4cf2f2 100644
+--- a/tests/test_lend.py
++++ b/tests/test_lend.py
+@@ -366,3 +366,20 @@ def test_a_vm_is_asked_for_the_monitors_size():
+             vnc.update(screens(16, 9) if does else screens(8, 40, 1))
+         threading.Thread(target=answer, daemon=True).start()
+         assert lend.resized(vnc.connect, (16, 9), 1) == ((16, 9) if does else (8, 40))
++
++
++def test_f11_at_the_monitor_ends_full_screen():
++    """The shown VM doesn't get the key then, neither down nor up, whether a Windows or a Linux VM has the monitor. Without full screen it does."""
++    from types import SimpleNamespace as NS
++    sent, ended = [], []
++    loan = lend.Loan.__new__(lend.Loan)
++    loan.on, loan.source, loan.guest = True, NS(send=lambda *a: sent.append(a)), NS(lender=None)
++    loan.f11 = lambda: ended.append(1)
++    for down in (1, 0):
++        loan.input(lend.KEY, 0x57, down, 0)             # Windows: the PC scan code
++        loan.input(lend.KEY | lend.F11 << 16, 0, down, 0)       # Linux: its own number
++    assert len(ended) == 2 and not sent
++    loan.input(lend.KEY, 0x58, 1, 0)
++    loan.f11 = None
++    loan.input(lend.KEY, 0x57, 1, 0)
++    assert len(sent) == 2
+diff --git a/tests/test_spread.py b/tests/test_spread.py
+index d7e0e59..d42ba74 100644
+--- a/tests/test_spread.py
++++ b/tests/test_spread.py
+@@ -87,3 +87,12 @@ def test_the_window_starts_on_the_main_monitor():
+     assert on_main([100, 1130, 800, 600], [main, up]) == [100, 1130, 800, 600]
+     assert on_main([5000, 50, 800, 600], [main, up]) is None        # its monitor is gone: the usual place
+     assert on_main(None, [main, up]) is None
++
++
++def test_a_free_monitor_at_a_card():
++    """With one monitor here, full screen goes to another VM's card first. What is used now or can't be reached is left out."""
++    from virtmenu.wall import Piece
++    p = lambda key, owner, number=0, size=(1920, 1080): Piece(key, key, (0, 0), size, "" if owner else key, owner, number)
++    found = [p("main", ""), p("arranged", "b"), p("free", "c"), p("busy", "c", 1), p("off", "d", None), p("own", "a")]
++    others, own = spread.free_monitors(found, "a", {"busy"}, {"arranged": "here"})
++    assert [x.key for x in others] == ["free", "arranged"] and [x.key for x in own] == ["own"]
+diff --git a/virtmenu/lend.py b/virtmenu/lend.py
+index 58c4565..3fb847e 100644
+--- a/virtmenu/lend.py
++++ b/virtmenu/lend.py
+@@ -460,11 +460,15 @@ ECHO = 0.25                                     # seconds after a click from ano
+ TURN = 8                                        # seconds that a loan waits for the one before it on the same monitor
+ 
+ 
++F11 = 87                                        # Linux' number of that key
++
++
+ class Loan:
+     """One monitor that shows something else."""
+     followed = False                            # whether another loan takes over the monitor. Then it isn't given back in between, or the VM's own desktop would flash up
+     into = ""                                   # the address of the VM that is shown, when it is one with a helper on this computer
+     turns = False                               # whether what is shown comes back to where it began, see Lender.goes_round()
++    f11 = None                                  # called when F11 is pressed at that monitor, where it ends full screen like everywhere else. None: the shown screen gets the key
+     only_picture = False                        # whether the mouse and keys on this monitor are left alone, see LendPages.lend_now()
+ 
+     def __init__(self, guest, monitor, source, ended, title="", before=None):
+@@ -507,6 +511,10 @@ class Loan:
+         self.flying = len(self.sent_at)
+ 
+     def input(self, kind, a, b, c):
++        if self.f11 and self.on and kind & 0xffff == KEY and (kind >> 16 or LINUX.get(a | (c & 1) << 7, 0)) == F11:
++            if b:                               # its release is nobody's business either
++                self.f11()
++            return
+         if self.source and self.on and not self.only_picture:
+             if self.into and (lender := self.guest.lender):
+                 # Two VMs show each other. A click for one lands on the window there that shows the other one, which sends it back here, and so on without an end. The helper lets it through
+diff --git a/virtmenu/spread.py b/virtmenu/spread.py
+index ceadce8..c90a419 100644
+--- a/virtmenu/spread.py
++++ b/virtmenu/spread.py
+@@ -64,6 +64,15 @@ def best_monitor(areas, main, here, chosen=None):
+     return min(others, key=lambda m: (-areas[m][2] * areas[m][3], areas[m][:2])) if others else here
+ 
+ 
++def free_monitors(found, uuid, busy, arranged):
++    """Where a full screen goes by itself when this computer has only its main monitor: (monitors at other running VMs' cards, the best first, those at this VM's own card). found: wall.Piece
++    list, busy: keys of those that show something else now, arranged: keys of those that got something under Arrange, which come last, since they have a purpose. A monitor without a number
++    belongs to a VM that is off or has no helper, so it can't be reached."""
++    there = [p for p in found if p.owner and p.number is not None and p.key not in busy]
++    others = sorted((p for p in there if p.owner != uuid), key=lambda p: (p.key in arranged, -p.size[0] * p.size[1], p.where is None, p.where or (0, 0), p.key))
++    return others, [p for p in there if p.owner == uuid]
++
++
+ def usable(chosen, monitors, screens):
+     """{monitor: screen of the VM} without what is not there now: a monitor that is off, or a screen that the VM does not have. chosen comes from the
+     settings file, so nothing about its form is taken for granted."""
+@@ -415,7 +424,11 @@ class Spread:
+     def changed(self):
+         """The person chose something else while full screen is on: do it now. With RDP, look_rdp() sees it by itself."""
+         for uuid, one in list(self.elsewhere.items()):
+-            if self.only_elsewhere(uuid):
++            if one.given:                       # it went there by itself, and goes on until this VM gets a choice
++                if self.app.cfg["spread"].get(uuid) is None and self.app.cfg["full_on"].get(uuid) is None:
++                    continue
++                self.elsewhere.pop(uuid).end()
++            elif self.only_elsewhere(uuid):
+                 one.anew()
+             else:                               # this computer's monitors take part now, or nothing was left of the choice
+                 self.elsewhere.pop(uuid).end()
+@@ -434,7 +447,10 @@ class Spread:
+         """Start full screen. On the monitor with the main window, this window itself becomes the full screen, and True is the answer. On another one only the picture opens, in a window of
+         its own, and the main window stays where it is and can be used, because nobody but the person moves it."""
+         if not in_vm.SHOWN_IN:
++            fresh = not self.app.lender
+             self.app.start_lending()            # the helpers tell which monitors are at their cards, see desk_of()
++            if self.no_choice(view) and self.to_a_card(view, fresh):
++                return False
+         at, monitors, here = self.chosen(view), monitors_of(self.app.get_display()), self.main_monitor()
+         # What was chosen for several monitors goes first. "As if it ran here" may not know its places yet, and is about all monitors, the main one too
+         to = here if here in at or not at and self.way(view) else next(iter(at)) if at else self.one_monitor(view, monitors, here)
+@@ -453,6 +469,60 @@ class Spread:
+         self.app.fullscreen()
+         return True
+ 
++    def no_choice(self, view):
++        """Whether nothing says where this full screen goes, and this computer has no second monitor for it. The order is then: a monitor at another VM's card, the one at this VM's own card,
++        and this computer's main one. A choice in the arrow beside Full screen comes before all of that, also when it is this very monitor."""
++        uuid = view.node.split("|")[-1]
++        return len(monitors_of(self.app.get_display())) == 1 and self.app.cfg["spread"].get(uuid) is None and self.app.cfg["full_on"].get(uuid) is None
++
++    def to_a_card(self, view, fresh):
++        """Try the monitors at VMs' cards for such a full screen. fresh: Virt Menu began to listen for the helpers just now. Returns whether this settled it. If not, this computer's monitor is next."""
++        kind, uri, *_ = *view.node.split("|"), ""
++        # RDP locks the VM's own desktop, so its card has nothing to send. A VM on another computer can't send its picture to one here either
++        if self.single(view) and not isinstance(view.pane, SpicePane) or kind == "terminalview" or kind != "mesh" and uri != gpu.URI:
++            return False
++        if fresh and self.app.cards_of_vms():   # the helpers call within a second, and without waiting for them it would go to the wrong monitor the first time
++            self.app.say("Looking for a monitor at a VM's card…")
++            GLib.timeout_add(1500, lambda: not self.app.covers_all() and self.app.visible_view() is view and self.app.toggle_fullscreen("the button, after the helpers had time to call") and False)
++            return True
++        source = next((s for _m, s in self.places_beside(view, {"": None})), None)
++        if not source:
++            return False
++        uuid, found, guests = view.node.split("|")[-1], self.app.wall_pieces(), self.app.wall_guests()
++        busy = {p.key for p in found if p.owner and p.number is not None and (p.owner, p.number) in self.app.lent}
++        # What QEMU simulates is no monitor that anybody sits at
++        busy |= {p.key for p in found if p.number is not None and p.number < len(guests.get(p.owner, ())) and wall.simulated(guests[p.owner][p.number])}
++        others, own = free_monitors(found, uuid, busy, wall.shown(self.app.cfg["wall"], found))
++        log.info("Full screen without a choice and with one monitor here. At other VMs' cards: %s. At its own: %s", ", ".join(p.name for p in others) or "none", ", ".join(p.name for p in own) or "none")
++        for p in others:
++            if self.lend_beside(view, p, source):
++                self.app.say(f"{view.title} fills {p.name}. F11 ends it, here and there")
++                return True
++        return bool(own) and self.at_its_own(view, own, source, found, guests)
++
++    def lend_beside(self, view, piece, source):
++        """Full screen on this one monitor at a VM's card. Returns whether it got it."""
++        _kind, uri, uuid = view.node.split("|")[:3]
++        one = self.elsewhere[uuid] = Elsewhere(self, uri, uuid, {piece.key: source})
++        if one.loans:
++            return True
++        self.elsewhere.pop(uuid).end()
++        return False
++
++    def at_its_own(self, view, own, source, found, guests):
++        """The VM has a monitor at its own card and shows itself there already. When it is known to show another screen of the VM there, it gets this one. Otherwise nothing would be seen to
++        happen, so this says where the picture is, and offers this computer's monitor. Returns whether that settled it."""
++        uuid, pane = view.node.split("|")[-1], view.pane
++        there = wall.itself(found, uuid, guests.get(uuid, ()), pane.stands()) if hasattr(pane, "stands") else {}
++        now = pane.alone if hasattr(pane, "share_out") and pane.alone is not None else pane.order()[0] if hasattr(pane, "share_out") and pane.order() else None
++        if there and now is not None and now not in there.values() and self.lend_beside(view, own[0], source):
++            self.app.say(f"{view.title} shows this screen on {own[0].name}, at its own card. F11 ends it")
++            return True
++        names = " and ".join(p.name for p in own)
++        return not self.app.ask(f"{view.title} is on {names} already.", f"{'These monitors are' if len(own) > 1 else 'This monitor is'} at the VM's own graphics card, so the VM fills "
++                                f"{'them' if len(own) > 1 else 'it'} without Virt Menu.\n\nThis computer has no second monitor. You can have the VM here as well, over Virt Menu. To always have it here, "
++                                "choose this monitor in the arrow beside Full screen.", "Full screen here")
++
+     @staticmethod
+     def is_whole(view):
+         """Whether all screens of the VM show in one picture now."""
+@@ -522,7 +592,7 @@ class Spread:
+         now = now if now == STAYS or now in monitors else None      # one that is unplugged now is not forgotten, but the rule counts meanwhile
+         names = {p.mine: p.name for p in self.app.wall_pieces() if p.mine}
+         return [(text, lambda to=to: pick(to), one and to == now) for text, to in (
+-            ("Full screen beside this computer's main monitor, if there is another one", None), ("Full screen on the monitor with Virt Menu's window", STAYS),
++            ("Full screen where a monitor is free, beside this computer's main one", None), ("Full screen on the monitor with Virt Menu's window", STAYS),
+             *((f"Full screen on {names[m]} ({m})" if names.get(m, m) != m else f"Full screen on {m}", m) for m in monitors))]
+ 
+     def keep_place(self, uuid, to):
+@@ -668,8 +738,9 @@ class Elsewhere:
+     """Full screen of one VM on monitors at other VMs' cards alone. It is apart from the rest of Spread, which goes with the main window: this goes on while the person opens other
+     pages or programs, and several VMs can do it at once."""
+ 
+-    def __init__(self, spread, uri, uuid):
+-        self.spread, self.app, self.uri, self.uuid = spread, spread.app, uri, uuid
++    def __init__(self, spread, uri, uuid, given=None):
++        """given: {key of a monitor: source} when Virt Menu picked the monitor by itself, see Spread.to_a_card(). Otherwise it goes by what the person chose."""
++        self.spread, self.app, self.uri, self.uuid, self.given = spread, spread.app, uri, uuid, given
+         self.loans, self.over, self.missing = [], {}, {}
+         self.timer = GLib.timeout_add_seconds(ASK_AGAIN, self.again)
+         self.begin()
+@@ -677,7 +748,7 @@ class Elsewhere:
+     def begin(self):
+         """Show it on the chosen monitors, and say so, because on this computer's own monitors nothing is to be seen of it."""
+         self.over = self.spread.over(self.uuid)
+-        chosen = {k: wall.vm_source(self.uri, self.uuid, s) for k, s in self.over.items()}
++        chosen = self.given or {k: wall.vm_source(self.uri, self.uuid, s) for k, s in self.over.items()}
+         found = self.app.wall_pieces()
+         # Also monitors at the VM's own card, when they are to show another of its screens
+         self.missing = {p.key: chosen[p.key] for p in found if p.key in chosen and wall.plan([p], {p.key: chosen[p.key]})[1]}
+@@ -689,12 +760,28 @@ class Elsewhere:
+                 self.app.message("Nothing opens on this computer's monitors.", ("The monitors at the VM's own graphics card show it by themselves. " if itself else "No monitor is chosen for "
+                                  "this VM. ") + "To see it on another monitor, too, open Choose where each screen goes… beside Full screen and drag a screen onto that monitor.", Gtk.MessageType.INFO)
+             return
+-        loans, trouble = self.spread.lend_these(self.missing)
+-        self.loans += loans
++        loans, trouble = self.lend_missing()
+         log.info("Full screen only on monitors at VMs' cards: %d show the VM. %s", len(self.loans), " ".join(trouble))
+         # What is in the way comes first. It is tried again, since a helper can take a few seconds to call
++        if self.given:                          # to_a_card() says where it went, or tries the next monitor
++            return
+         self.app.say(" ".join(trouble) if trouble else "It shows on the chosen monitors. F11 on this page ends it")
+ 
++    def lend_missing(self):
++        """Try what is still to come. F11 at such a monitor ends all of it, as it does at every monitor that shows a full screen."""
++        loans, trouble = self.spread.lend_these(self.missing)
++        for loan in loans:
++            loan.f11 = lambda: GLib.idle_add(self.by_f11)       # it comes from the thread that listens to the VM
++        self.loans += loans
++        return loans, trouble
++
++    def by_f11(self):
++        if self.spread.elsewhere.get(self.uuid) is self:
++            log.info("Full screen on monitors at VMs' cards: F11 there")
++            self.spread.elsewhere.pop(self.uuid).end()
++            self.app.say("The monitors at the other cards are given back")
++        return False
++
+     def again(self):
+         """Try those that are still to come. When every monitor was given back, by Scroll Lock there or because a VM went off, it is over, and the button starts it anew."""
+         if self.spread.elsewhere.get(self.uuid) is not self or self.app.closed:
+@@ -703,7 +790,7 @@ class Elsewhere:
+         try:
+             self.loans = self.spread.lost(self.loans, self.missing)
+             if self.missing:
+-                self.loans += self.spread.lend_these(self.missing)[0]
++                self.lend_missing()
+         except Exception:                       # a timer whose function fails would never run again
+             log.exception("Full screen on monitors at VMs' cards")
+         if not self.missing and not any(loan.on for loan in self.loans):

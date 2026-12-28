@@ -1,0 +1,180 @@
+diff --git a/README.md b/README.md
+index c24cb26..e1a2b8f 100644
+--- a/README.md
++++ b/README.md
+@@ -444,7 +444,7 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   *Full screen*. F11 ends it. From then on, this VM's full screen always uses these monitors. A monitor at the VM's own card shows its own screen by itself, so just put it where it stands. One
+   at another VM's card can show a screen of this VM, too. If you choose only such monitors, nothing opens on this computer's own, and Virt Menu stays as it is; F11 on the VM's page
+   ends it. With helper 2.9.0, the VM's desktop is arranged like your monitors until full screen ends, so the mouse goes on over every edge,
+-  also onto the monitors at VMs' cards and back. Beside the middle of the upper edge it goes up to a monitor above; the middle calls the bar. With RDP, Windows makes a screen for each of
++  also onto the monitors at VMs' cards and back. Where a monitor stands above, it goes up along the whole edge, and the bar comes when the pointer rests at the middle of the edge for a moment. With RDP, Windows makes a screen for each of
+   this computer's monitors that you chose. SPICE and VNC use one monitor. Tried with simulated monitors so far.
+ - MeshCentral computers in the arrangement: the page shows the servers first. Double-click one for its groups, and a group for its computers. That connects to none of them.
+ - *Scroll Lock* keeps the mouse in the VM for games. *Super+Shift+Escape* always brings it back. A VM that hangs loses it after about three seconds.
+diff --git a/tests/test_share_desk.py b/tests/test_share_desk.py
+index a5f5403..dc3fde4 100644
+--- a/tests/test_share_desk.py
++++ b/tests/test_share_desk.py
+@@ -30,10 +30,9 @@ def test_only_edges_where_a_monitor_of_a_vm_stands_are_ways_out():
+     assert DESK.ways_out(set()) == []
+ 
+ 
+-def test_the_middle_of_an_upper_edge_stays_for_the_bar():
++def test_an_upper_edge_is_open_along_its_whole_length():
+     d = Desk([MID], [Spot("a", (0, 0, 1920, 1080), (0, 0), (1920, 1080))])
+     assert d.ways_out({"a"}) == [("top", (0, 1080, 1919, 1080))]
+-    assert d.ways_out({"a"}, bar=True) == [("top", (0, 1080, 383, 1080)), ("top", (1536, 1080, 1919, 1080))]
+ 
+ 
+ def test_a_desk_that_is_not_like_the_desktops_own_zones_is_not_used():
+@@ -87,8 +86,8 @@ def test_a_monitor_that_full_screen_reaches_itself_has_no_second_way():
+     """Two ways over one edge would fight for the mouse."""
+     desk = share_desk.Desk([share_desk.Spot(share.HERE, (0, 0, 1920, 1080))],
+                            [share_desk.Spot("a", (1920, 0, 1920, 1080)), share_desk.Spot("b", (-1920, 0, 1920, 1080))])
+-    assert {side for side, _line in desk.ways_out({"a", "b"}, True)} == {"left", "right"}
+-    assert {side for side, _line in desk.ways_out({"a", "b"}, True, {(1920, 0, 1920, 1080)})} == {"left"}
++    assert {side for side, _line in desk.ways_out({"a", "b"})} == {"left", "right"}
++    assert {side for side, _line in desk.ways_out({"a", "b"}, {(1920, 0, 1920, 1080)})} == {"left"}
+ 
+ 
+ def test_full_screen_that_says_nothing_keeps_the_edges_closed(monkeypatch):
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 8b2db09..133b1b1 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -958,7 +958,10 @@ class FullScreenTab(Gtk.Window):
+             crossing = self.monitor_above(mid, top)
+             if crossing and self.went_up(before and (before[0] - mid, before[1] - top), (x - mid, y - top), here):
+                 self.drop.call(time.monotonic())
+-            self.drop.look(time.monotonic(), self.place_of(x - mid, y - top, crossing) if here else "away", crossing)
++            place = self.place_of(x - mid, y - top, crossing) if here else "away"
++            if crossing and place != "away" and y - top <= self.WIDER and self.app.mouse_away():
++                place = "away"                  # it only seems to rest here: the mouse is on a VM's monitor above
++            self.drop.look(time.monotonic(), place, crossing)
+         if self.drop.out and not self.get_mapped():
+             self.move(mid - self.width // 2, top)
+             self.show()
+@@ -996,9 +999,9 @@ class FullScreenTab(Gtk.Window):
+     gone = False                                # whether the pointer was somewhere else at the last look
+ 
+     def monitor_above(self, x, top):
+-        """Whether another monitor of this computer begins right above this place, so that the pointer can go on there."""
++        """Whether another monitor begins right above this place, so that the pointer can go on there: one of this computer's, or one of a VM's on the desk."""
+         d = self.get_display()
+-        return any(g.x <= x < g.x + g.width and g.y <= top - 1 < g.y + g.height for g in (d.get_monitor(i).get_geometry() for i in range(d.get_n_monitors())))
++        return self.app.desk_above(x, top - 1) or any(g.x <= x < g.x + g.width and g.y <= top - 1 < g.y + g.height for g in (d.get_monitor(i).get_geometry() for i in range(d.get_n_monitors())))
+ 
+     def pointer_here(self):
+         """Whether the X server has the pointer over any window. With Wayland it stops hearing of the pointer when that goes to a window
+diff --git a/virtmenu/share_agent.py b/virtmenu/share_agent.py
+index ea3ccb9..515b48d 100644
+--- a/virtmenu/share_agent.py
++++ b/virtmenu/share_agent.py
+@@ -336,7 +336,7 @@ class Agent:
+             full, arranged = share.filled(), share.arranged()
+             # Monitors that stand on the desk are like this computer's own, so the mouse also reaches them out of full screen. Only the grid stays closed then
+             keeps = share.kept() if full and not arranged else ()
+-            ways = self.desk.ways_out(self.on_desk(), bool(full), keeps) if not self.home and keeps is not None else ()
++            ways = self.desk.ways_out(self.on_desk(), keeps) if not self.home and keeps is not None else ()
+             self.capture.use([] if self.home else here, full, {c: mine["corner"] for c in mine["corners"]} if mine else None, ways)
+         status = {"pid": os.getpid(), "version": __version__, "state": self.state, "trouble": self.trouble, "locked": self.locked, "home": self.home,
+                   "inside": self.inside.uuid if self.inside else None,
+diff --git a/virtmenu/share_desk.py b/virtmenu/share_desk.py
+index 59a5220..a538db2 100644
+--- a/virtmenu/share_desk.py
++++ b/virtmenu/share_desk.py
+@@ -14,7 +14,6 @@ from collections import namedtuple
+ from . import share
+ 
+ TOUCH = 8                                       # pixels between two monitors that still count as standing side by side
+-BAR = 0.3                                       # beside the middle of an upper edge, as a part of the width: the middle calls the bar while a VM or the arranged screens fill it
+ 
+ # vm: whose monitor it is, share.HERE for this computer's. at: (x, y, width, height) on the desk. inside: (x, y) on the VM's desktop, whose whole size is `of`.
+ Spot = namedtuple("Spot", "vm at inside of", defaults=((0, 0), (1, 1)))
+@@ -92,8 +91,9 @@ class Desk:
+     def vms(self):
+         return {s.vm for s in self.others}
+ 
+-    def ways_out(self, here, bar=False, but=()):
+-        """[(side, (x1, y1, x2, y2))]: the pieces of this computer's edges where a VM's monitor stands, in the form of share.edge(). bar: leave the middle of upper edges alone.
++    def ways_out(self, here, but=()):
++        """[(side, (x1, y1, x2, y2))]: the pieces of this computer's edges where a VM's monitor stands, in the form of share.edge(). The whole length of an edge
++        counts, as between this computer's own monitors. Where one stands above, the bar of full screen comes when the pointer rests at the edge, see Drop in screens.py.
+         but: places of monitors that are reached in another way now, see full_screen.keep()."""
+         out = []
+         for mine in self.own:
+@@ -103,11 +103,8 @@ class Desk:
+                 if not touch or any(o is not mine and (t := _side_of(mine.at, o.at)) and t[0] == touch[0] and t[1] < touch[2] and t[2] > touch[1] for o in self.own):
+                     continue                    # one of this computer's own monitors stands there, and no edge of the desktop is
+                 side, a, b = touch
+-                pieces = [(a, b)]
+-                if bar and side == "top":
+-                    pieces = [(a, min(b, round(x + w * (0.5 - BAR)))), (max(a, round(x + w * (0.5 + BAR))), b)]
+                 line = {"left": x, "right": x + w, "top": y, "bottom": y + h}[side]
+-                out += [(side, (line, p, line, q - 1) if side in ("left", "right") else (p, line, q - 1, line)) for p, q in pieces if q - p > 1]
++                out += [(side, (line, a, line, b - 1) if side in ("left", "right") else (a, line, b - 1, line))] if b - a > 1 else []
+         return out
+ 
+     def beside(self, side, x, y, here):
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index 511d9a3..8f0a9d3 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -5,6 +5,7 @@ The same page for one VM says where its screens go in full screen. It has the sa
+ at a VM's card stands has to be told only once, on either page.
+ 
+ What is chosen counts at once and is kept, as everywhere in the grid for the mouse. While it shows, a change is seen on the monitors right away."""
++import json
+ import time
+ 
+ from gi.repository import Gio, GLib, Gtk
+@@ -98,6 +99,16 @@ class WallPages:
+             GLib.timeout_add_seconds(2, self.desk_tell)
+ 
+     desk_told = None
++    desk_others = ()                            # the places of the VMs' monitors that the mouse goes to over an edge
++
++    def desk_above(self, x, y):
++        """Whether a VM's monitor stands at this place, right above an upper edge. The pointer can go on there, so the bar of full screen must not come at the first touch."""
++        return any(left <= x < left + w and top <= y < top + h for left, top, w, h in self.desk_others)
++
++    @staticmethod
++    def mouse_away():
++        """Whether a VM or another computer has the shared mouse. This computer's pointer then waits at the edge where it went out, which calls nothing."""
++        return bool(share.running().get("inside"))
+ 
+     def desk_welcome(self, uuid, asked):
+         """A VM whose monitor stands on the desk gets the mouse without more ado, so it needs its square in the grid. asked: the person has just put the monitor there. Otherwise a VM that
+@@ -139,6 +150,7 @@ class WallPages:
+             if text != self.desk_told:
+                 share_desk.write(text)
+                 self.desk_told = text
++                self.desk_others = [s.at for s in share_desk.load(json.loads(text))[1]]
+         except Exception:                       # a timer whose function fails would never run again
+             log.exception("The places of the monitors for the mouse")
+         return True
+diff --git a/virtmenu/wall_windows.py b/virtmenu/wall_windows.py
+index 3aa7f2c..2a6d1cb 100644
+--- a/virtmenu/wall_windows.py
++++ b/virtmenu/wall_windows.py
+@@ -177,6 +177,8 @@ class Bar(Gtk.Window):
+         if calling and not self.get_mapped():
+             self.on = w
+         above = bool(w) and self.owner.monitor_above(w)
++        if above and calling and self.owner.app.mouse_away():       # it only seems to rest at the edge: the mouse is on a VM's monitor above
++            calling = inside = False
+         self.drop.look(now, "bar" if inside else "edge" if calling else "away", above)
+         show = self.drop.out and self.on is not None and self.on in self.owner.windows.values()
+         if show and not self.get_mapped():
+@@ -352,9 +354,9 @@ class Wall:
+         return next((w for w in self.windows.values() if 0 <= x - w.area[0] < w.area[2] and 0 <= y - w.area[1] < w.area[3]), None)
+ 
+     def monitor_above(self, w):
+-        """Whether one of this computer's monitors begins right above, so that the pointer doesn't stop at the edge."""
++        """Whether a monitor begins right above, this computer's or a VM's on the desk, so that the pointer doesn't stop at the edge."""
+         x, y = w.area[0] + w.area[2] // 2, w.area[1] - 1
+-        return any(ax <= x < ax + aw and ay <= y < ay + ah for _n, (ax, ay, aw, ah) in monitors_of(self.app.get_display()).values())
++        return self.app.desk_above(x, y) or any(ax <= x < ax + aw and ay <= y < ay + ah for _n, (ax, ay, aw, ah) in monitors_of(self.app.get_display()).values())
+ 
+     # -- what a source is
+ 

@@ -1,0 +1,121 @@
+--- hs0/stills.h	2026-12-25 02:28:16.404116163 +0000
++++ hs/stills.h	2026-12-25 02:28:16.413925256 +0000
+@@ -15,13 +15,19 @@
+ struct msg {
+     uint32_t kind, index, width, height;
+     int32_t x, y;                    /* where the monitor is on the VM's desktop, if known */
+-    uint32_t size, zero;             /* bytes that follow: BGRA rows without gaps, or UTF-8 text */
++    uint32_t size;                   /* bytes that follow: BGRA rows without gaps, or UTF-8 text */
++    uint32_t desk;                   /* Linux, where each monitor can have a scale of its own: the size of the whole desktop, and then x and y, too, are in
++                                        pixels of this monitor. Width in the lower half, height in the upper. 0: not known, or x and y are in
++                                        pixels that all monitors share (Windows) */
+     char name[64];
+ };
+ _Static_assert(sizeof(struct msg) == 96, "layout");
+ 
+ void link_wait(void);                /* returns when the computer wants pictures */
+ int link_picture(uint32_t index, uint32_t w, uint32_t h, int32_t x, int32_t y, const char *name, const void *bgra);
++#ifndef _WIN32
++extern uint32_t link_desk;          /* what goes into desk with the next picture */
++#endif
+ void link_text(const char *text);    /* why a monitor is missing, shown to the user */
+ void link_end(void);
+ void link_close(void);
+--- hs0/stills.c	2026-12-25 02:28:16.404107683 +0000
++++ hs/stills.c	2026-12-25 02:28:16.414051854 +0000
+@@ -111,9 +111,16 @@
+     }
+ }
+ 
++#ifndef _WIN32
++uint32_t link_desk;
++#endif
++
+ int link_picture(uint32_t index, uint32_t w, uint32_t h, int32_t x, int32_t y, const char *name, const void *bgra)
+ {
+     struct msg m = {.kind = MSG_PICTURE, .index = index, .width = w, .height = h, .x = x, .y = y, .size = w * h * 4};
++#ifndef _WIN32
++    m.desk = link_desk;
++#endif
+     strncpy(m.name, name, sizeof m.name - 1);
+     return put(&m, sizeof m) && put(bgra, (size_t)w * h * 4);
+ }
+--- hs0/linux.c	2026-12-25 02:28:16.403925603 +0000
++++ hs/linux.c	2026-12-25 02:28:16.414619775 +0000
+@@ -1466,7 +1466,10 @@
+     }
+ }
+ 
+-static int shoot_plane(int fd, const char *node, const struct plane *p, uint32_t index)
++static int take_places(const struct monitor *list, int n, int afresh, uint32_t *made);
++
++/* desk: where the monitor sits on the desktop, or NULL */
++static int shoot_plane(int fd, const char *node, const struct plane *p, uint32_t index, const struct desk *desk)
+ {
+     struct buffer b;
+     char name[64], text[200];
+@@ -1481,8 +1484,9 @@
+     uint32_t x = w == b.w ? 0 : (uint32_t)p->sx, y = h == b.h ? 0 : (uint32_t)p->sy;    /* monitors may share a buffer */
+     uint8_t *out = malloc((size_t)w * h * 4);
+     b.light = p->light;
++    link_desk = desk ? (uint32_t)lround(desk->w) | (uint32_t)lround(desk->h) << 16 : 0;
+     if (out && read_buffer(node, &b, x, y, w, h, out))
+-        ok = link_picture(index, w, h, (int32_t)x, (int32_t)y, name, out);
++        ok = link_picture(index, w, h, desk ? (int32_t)lround(desk->x) : (int32_t)x, desk ? (int32_t)lround(desk->y) : (int32_t)y, name, out);
+     else {
+         snprintf(text, sizeof text, "%s: this picture format (%.4s, layout %llx) cannot be read.", name, (char *)&b.format,
+                  (unsigned long long)b.modifier);
+@@ -1497,6 +1501,9 @@
+ {
+     uint32_t done = 0;
+     int cards = 0;
++    struct monitor list[16];
++    int n = find_monitors(list, 16), told = take_places(list, n, 0, NULL) == 1;     /* it runs in a process of its own, so "common" is, too */
++    alarm(25);                                      /* the desktop may have taken long to answer */
+     for (int i = 0; i < 16; i++) {
+         char node[64];
+         uint32_t ids[128];
+@@ -1515,7 +1522,12 @@
+             for (uint32_t j = 0; j < r.count_planes && j < 128; j++)
+                 if (read_plane(fd, ids[j], &p) && p.primary) {
+                     if (use_gl < 0) use_gl = has_3d(fd) ? start_gl(node, 0) : 0;
+-                    done += (uint32_t)shoot_plane(fd, node, &p, done);
++                    const struct desk *desk = NULL;
++                    for (int k = 0; told && k < n && !desk; k++)
++                        if (list[k].crtc == p.crtc && !strcmp(list[k].node, node)) desk = &common->spot[k].desk;
++                    if (desk && desk->w < 0) continue;      /* it still shows an old picture, but the desktop does not use it */
++                    if (desk && (desk->w < 1 || desk->h < 1 || desk->w > 65535 || desk->h > 65535)) desk = NULL;
++                    done += (uint32_t)shoot_plane(fd, node, &p, done, desk);
+                 }
+         close(fd);
+     }
+@@ -1856,7 +1868,8 @@
+ }
+ 
+ /* Where the person who sits at the VM put its monitors, from the desktop's own settings. 0: this desktop does not say.
+- * -1: it did not answer at all, which also happens to one that does say, when it is busy. */
++ * -1: it did not answer at all, which also happens to one that does say, when it is busy.
++ * made: the monitor that was just made the main one. NULL: nobody needs to know which one that is. */
+ static int take_places(const struct monitor *list, int n, int afresh, uint32_t *made)
+ {
+     static char said[200];
+@@ -1870,7 +1883,7 @@
+      * card when it sleeps. The mouse goes across the whole desktop, so without its real size every movement would be stretched. */
+     if (n < 1 || n > 16 || !who_is_there(&uid, &gid)) return 0;
+     count = ask_gnome(uid, gid, out, 16);
+-    if (!count && (count = ask_kde(uid, gid, out, 16))) rank_kde(uid, gid, out, count, afresh);
++    if (!count && (count = ask_kde(uid, gid, out, 16)) && made) rank_kde(uid, gid, out, count, afresh);
+     if (!count) return -1;
+     int seen = 0;                                   /* how many of our monitors the desktop knows */
+     for (int i = 0; i < n; i++) {
+@@ -1887,8 +1900,8 @@
+         if (out[of[i]].main) flags |= 1u << i;
+     }
+     if (!seen) return 0;                            /* this desktop has names of its own */
+-    atomic_store(&common->main, chief_of(flags, *made));
+-    *made = 0;
++    atomic_store(&common->main, chief_of(flags, made ? *made : 0));
++    if (made) *made = 0;
+     for (int i = 0; i < n; i++) {
+         if (of[i] < 0) continue;
+         struct output *o = &out[of[i]];

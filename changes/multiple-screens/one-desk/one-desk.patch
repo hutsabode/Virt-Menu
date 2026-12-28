@@ -1,0 +1,377 @@
+diff --git a/README.md b/README.md
+index c44e25e..c24cb26 100644
+--- a/README.md
++++ b/README.md
+@@ -421,7 +421,8 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+ - Ubuntu's desktop asks at every start, so after each sign-in and each update of Virt Menu. Turn on the switch in its window, then click *Share*. GNOME 50 cannot
+   remember the answer. Tick *Start without Ubuntu's question*, and Virt Menu takes the mouse from GNOME directly. That changes no setting of Ubuntu. If GNOME does
+   not offer it, for example after an upgrade, the question comes back.
+-- While Virt Menu shows a VM in full screen, the edges of all monitors stay closed, and the keyboard stays with the VM. Press F11 first to go to another screen of the grid.
++- While Virt Menu shows a VM in full screen, the edges of all monitors stay closed, and the keyboard stays with the VM. Press F11 first to go to another screen of the grid. Only
++  the monitors that you put in place under *Arrange the screens of all VMs* can be reached in full screen, too.
+ - The corners of your screens stay closed as well, about 90 pixels from each end. The buttons of a large window are there.
+ - The edge of full screen: the arrow beside *Full screen* lets you choose what the mouse does at the left, right or lower edge when the VM has another screen there. It stays, it goes on
+   to a real monitor at the VM's card, or this monitor shows the VM's next screen. From the VM's own monitor the mouse comes back the same way, or with *Scroll Lock*. The upper edge is always the bar's.
+@@ -436,7 +437,8 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   it. You are asked before the first time. A MeshCentral computer can go there, too. Its keys then go by their place on
+   the keyboard. RDP doesn't work on this page yet.
+ - The mouse on all monitors: a VM's monitor that was put in place there is reached like one of this computer's. Push the mouse over the edge where it stands, and it goes on at the same height,
+-  with the keyboard, and on to the next VM's monitor or back. This works without full screen, and while the arranged screens show. The VM must be in the grid under *All VMs*, *Input*. The delay and
++  with the keyboard, and on to the next VM's monitor or back. This works without full screen, and while a VM or the arranged screens fill
++  your monitors. Putting the monitor in place is enough: a VM with the helper then gets its square under *All VMs*, *Input* by itself. The delay and
+   double tap chosen there don't count between these monitors. *Super+Shift+Escape* always brings the mouse back. A tick box on the page turns it off.
+ - Choose where each screen goes: the same arrow has *Choose where each screen goes…*, for every VM. It opens the same grid with this VM's screens below. Drag them onto your monitors and press
+   *Full screen*. F11 ends it. From then on, this VM's full screen always uses these monitors. A monitor at the VM's own card shows its own screen by itself, so just put it where it stands. One
+diff --git a/tests/test_share.py b/tests/test_share.py
+index 32af069..e7bf808 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -268,6 +268,7 @@ def test_the_pointer_goes_to_the_monitors_on_the_desk_and_back(agent, monkeypatc
+     agent.on_entered_desk("left", 0, 400)
+     did = len(agent.guests["a"].did)
+     monkeypatch.setattr(share, "arranged", lambda: True)
++    monkeypatch.setattr(share, "filled", lambda: {(0, 0, 1920, 1080)})
+     agent.on_key(87, True)
+     assert agent.inside is None and agent.capture.back == (3, 400) and [d[0] for d in agent.guests["a"].did[did:]] == ["leave"]
+     # a VM that goes off gives the mouse back where it went out, and is no way any more
+@@ -304,6 +305,7 @@ def test_the_desk_and_the_grid_together(agent, monkeypatch):
+     agent.do({"do": "screen", "to": "a", "keys": None})
+     assert agent.inside.uuid == "a" and agent.pointer.at == (2880, 540)          # a hotkey: into the middle of the monitor
+     monkeypatch.setattr(share, "arranged", lambda: True)
++    monkeypatch.setattr(share, "filled", lambda: {(0, 0, 1920, 1080)})
+     agent.on_key(87, True)
+     assert agent.inside is None
+     agent.config["own"]["a"] = {**share_options.SCREEN, "corners": ["tl"], "corner": 100}
+diff --git a/tests/test_share_desk.py b/tests/test_share_desk.py
+index 1bef928..a5f5403 100644
+--- a/tests/test_share_desk.py
++++ b/tests/test_share_desk.py
+@@ -81,3 +81,17 @@ def test_the_grid_leaves_the_places_of_the_desk_alone():
+     assert share.without([(0, 0, 0, 2159)], [(0, 1080, 0, 1799)]) == [(0, 0, 0, 1079), (0, 1800, 0, 2159)]
+     assert share.without([(0, 0, 1919, 0)], [(500, 0, 600, 0)]) == [(0, 0, 499, 0), (601, 0, 1919, 0)]
+     assert share.without([(0, 0, 0, 100)], [(0, 0, 0, 100)]) == [] and share.without([(0, 0, 0, 100)], [(5, 0, 5, 100)]) == [(0, 0, 0, 100)]
++
++
++def test_a_monitor_that_full_screen_reaches_itself_has_no_second_way():
++    """Two ways over one edge would fight for the mouse."""
++    desk = share_desk.Desk([share_desk.Spot(share.HERE, (0, 0, 1920, 1080))],
++                           [share_desk.Spot("a", (1920, 0, 1920, 1080)), share_desk.Spot("b", (-1920, 0, 1920, 1080))])
++    assert {side for side, _line in desk.ways_out({"a", "b"}, True)} == {"left", "right"}
++    assert {side for side, _line in desk.ways_out({"a", "b"}, True, {(1920, 0, 1920, 1080)})} == {"left"}
++
++
++def test_full_screen_that_says_nothing_keeps_the_edges_closed(monkeypatch):
++    for said, want in (({}, None), ({"keeps": None}, None), ({"keeps": "x"}, None), ({"keeps": []}, set()), ({"keeps": [[0, 0, 5, 5]]}, {(0, 0, 5, 5)})):
++        monkeypatch.setattr(share, "read", lambda _p, said=said: said)
++        assert share.kept() == want
+diff --git a/tests/test_spread.py b/tests/test_spread.py
+index 86c7141..abf5283 100644
+--- a/tests/test_spread.py
++++ b/tests/test_spread.py
+@@ -61,6 +61,6 @@ def told(own, over, monitors=("HDMI-1", "DP-1"), monkeypatch=None):
+     ({}, {"far": 1}, True),                     # only the monitor at the other card, so this computer's stay as they are
+     ({"HDMI-1": 0}, {"far": 1}, False),
+     ({"gone": 0}, {"far": 1}, True),            # unplugged, and no reason to take another one instead
+-    ({}, {}, False), (None, {"far": 1}, False), ("here", {"far": 1}, False)])
++    ({}, {}, True), (None, {"far": 1}, False), ("here", {"far": 1}, False)])
+ def test_this_computers_monitors_are_left_alone(own, over, only, monkeypatch):
+     assert told(own, over, monkeypatch=monkeypatch) is only
+diff --git a/virtmenu/full_screen.py b/virtmenu/full_screen.py
+index 8d44861..b576e00 100644
+--- a/virtmenu/full_screen.py
++++ b/virtmenu/full_screen.py
+@@ -34,6 +34,16 @@ def watch(window, arranged=False):
+     window.connect("destroy", lambda _w: tell(window, []))
+ 
+ 
++def keep(areas):
++    """The VM that fills the monitors takes the mouse to these places on the desk itself, see beyond.py, so the shared mouse must not go there as well. To every other monitor
++    on the desk it may go. None: no VM's display is in full screen, and then all edges stay closed."""
++    if areas != _keeps[0]:
++        _keeps[0] = areas
++        if _filled:
++            say([m for some in _filled.values() for m in some])
++
++
++_keeps = [None]
+ _arranged = set()                               # the windows of watch() with arranged
+ _filled, _said = {}, [None]                     # {window: the monitors that it fills}, and what was written last, with whether arranged screens were among them
+ 
+@@ -55,7 +65,7 @@ def say(monitors):
+     path = share.full_path()
+     try:
+         if monitors:
+-            share.write(path, json.dumps({"pid": os.getpid(), "monitors": monitors, "arranged": bool(_arranged)}) + "\n")
++            share.write(path, json.dumps({"pid": os.getpid(), "monitors": monitors, "arranged": bool(_arranged), "keeps": _keeps[0]}) + "\n")
+         elif share.read(path).get("pid") == os.getpid():        # not the one of a second Virt Menu
+             os.unlink(path)
+     except OSError as e:
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index 1b6921a..7f25301 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -288,6 +288,16 @@ def arranged():
+     return bool(filled()) and read(full_path()).get("arranged") is True
+ 
+ 
++def kept():
++    """The places on the desk that the VM in full screen takes the mouse to by itself, as {(x, y, width, height)}. None when nothing may be reached, because what fills the
++    monitors didn't say it."""
++    said = read(full_path()).get("keeps")
++    try:
++        return None if said is None else {tuple(int(n) for n in a) for a in said}
++    except (TypeError, ValueError):
++        return None
++
++
+ def say(status):
+     write(status_path(), json.dumps(status) + "\n")
+ 
+diff --git a/virtmenu/share_agent.py b/virtmenu/share_agent.py
+index a9e8958..ea3ccb9 100644
+--- a/virtmenu/share_agent.py
++++ b/virtmenu/share_agent.py
+@@ -334,7 +334,9 @@ class Agent:
+         if self.capture:
+             mine = self.config["own"].get(share_options.HERE)
+             full, arranged = share.filled(), share.arranged()
+-            ways = self.desk.ways_out(self.on_desk(), arranged) if not self.home and (arranged or not full) else ()
++            # Monitors that stand on the desk are like this computer's own, so the mouse also reaches them out of full screen. Only the grid stays closed then
++            keeps = share.kept() if full and not arranged else ()
++            ways = self.desk.ways_out(self.on_desk(), bool(full), keeps) if not self.home and keeps is not None else ()
+             self.capture.use([] if self.home else here, full, {c: mine["corner"] for c in mine["corners"]} if mine else None, ways)
+         status = {"pid": os.getpid(), "version": __version__, "state": self.state, "trouble": self.trouble, "locked": self.locked, "home": self.home,
+                   "inside": self.inside.uuid if self.inside else None,
+@@ -575,8 +577,8 @@ class Agent:
+         self.stop_repeating()
+         if self.hotkey(code, down, mask):
+             return
+-        if code == F11 and share.arranged() and isinstance(self.pointer, share_desk.Pointer):
+-            if down:                            # F11 ends the arranged screens, and Virt Menu's window hears it only while the mouse is here. So the way out begins with this
++        if code == F11 and share.filled() and isinstance(self.pointer, share_desk.Pointer):
++            if down:                            # F11 ends full screen, and Virt Menu's window hears it only while the mouse is here. So the way out begins with this
+                 self.leave()
+             return
+         if code == SCROLL_LOCK and not share_options.for_all(self.config)["lock_off"]:
+diff --git a/virtmenu/share_desk.py b/virtmenu/share_desk.py
+index 883ed04..59a5220 100644
+--- a/virtmenu/share_desk.py
++++ b/virtmenu/share_desk.py
+@@ -14,7 +14,7 @@ from collections import namedtuple
+ from . import share
+ 
+ TOUCH = 8                                       # pixels between two monitors that still count as standing side by side
+-BAR = 0.3                                       # beside the middle of an upper edge, as a part of the width: the middle calls the bar while the arranged screens show
++BAR = 0.3                                       # beside the middle of an upper edge, as a part of the width: the middle calls the bar while a VM or the arranged screens fill it
+ 
+ # vm: whose monitor it is, share.HERE for this computer's. at: (x, y, width, height) on the desk. inside: (x, y) on the VM's desktop, whose whole size is `of`.
+ Spot = namedtuple("Spot", "vm at inside of", defaults=((0, 0), (1, 1)))
+@@ -92,13 +92,14 @@ class Desk:
+     def vms(self):
+         return {s.vm for s in self.others}
+ 
+-    def ways_out(self, here, bar=False):
+-        """[(side, (x1, y1, x2, y2))]: the pieces of this computer's edges where a VM's monitor stands, in the form of share.edge(). bar: leave the middle of upper edges alone."""
++    def ways_out(self, here, bar=False, but=()):
++        """[(side, (x1, y1, x2, y2))]: the pieces of this computer's edges where a VM's monitor stands, in the form of share.edge(). bar: leave the middle of upper edges alone.
++        but: places of monitors that are reached in another way now, see full_screen.keep()."""
+         out = []
+         for mine in self.own:
+             x, y, w, h = mine.at
+             for s in self.others:
+-                touch = _side_of(mine.at, s.at) if s.vm in here else None
++                touch = _side_of(mine.at, s.at) if s.vm in here and s.at not in but else None
+                 if not touch or any(o is not mine and (t := _side_of(mine.at, o.at)) and t[0] == touch[0] and t[1] < touch[2] and t[2] > touch[1] for o in self.own):
+                     continue                    # one of this computer's own monitors stands there, and no edge of the desktop is
+                 side, a, b = touch
+diff --git a/virtmenu/share_pages.py b/virtmenu/share_pages.py
+index aa0c49b..aa21328 100644
+--- a/virtmenu/share_pages.py
++++ b/virtmenu/share_pages.py
+@@ -13,7 +13,7 @@ from .ui import Page, button, label, row  # noqa: E402
+ HOW = ("•  Push the pointer against the edge of Ubuntu's screens where the VM is in the grid. It comes out on the VM's monitor, and the keyboard goes with it. From there "
+        "it goes back, or on to the next screen in the grid.\n"
+        "•  Scroll Lock keeps the mouse in the VM, for games. Press it again to let go.\n"
+-       "•  While a VM is in full screen, the edges of all your monitors stay closed, so that F11 and all other keys stay with the VM. Press F11 first to go to another screen of the grid. The corners of the screens always stay closed, so that you can reach the buttons of a large window.\n"
++       "•  While a VM is in full screen, the edges of all your monitors stay closed, so that F11 and all other keys stay with the VM. Press F11 first to go to another screen of the grid. Only monitors that you put in place under Arrange the screens of all VMs can be reached in full screen, too. The corners of the screens always stay closed, so that you can reach the buttons of a large window.\n"
+        "•  Super+Shift+Escape always brings the mouse back to Ubuntu. If a VM hangs, it comes back by itself after about three seconds.\n"
+        "•  Ubuntu asks at every start if Virt Menu may do this. Turn on the switch in that window, then click Share. On the page with the grid, tick Start without Ubuntu's question, and it does not ask.\n"
+        "•  Quit Deskflow, Input Leap or Synergy on both sides, so that two programs don't fight over the mouse.")
+diff --git a/virtmenu/spread.py b/virtmenu/spread.py
+index 6247882..14482b0 100644
+--- a/virtmenu/spread.py
++++ b/virtmenu/spread.py
+@@ -20,7 +20,7 @@ import time
+ 
+ from gi.repository import Gdk, GLib, Gtk
+ 
+-from . import gpu, in_vm, like_here, wall
++from . import full_screen, gpu, in_vm, like_here, wall
+ from .debug import log
+ from .flip import WHEEL
+ from .glass import Glass
+@@ -199,6 +199,20 @@ class Spread:
+         mine = every.get(uuid) if isinstance(every, dict) else None
+         return {k: s for k, s in mine.items() if isinstance(s, int) and s >= 0} if isinstance(mine, dict) else {}
+ 
++    def tell_mouse(self):
++        """Say which places on the desk the display in full screen takes the mouse to by itself. The program that shares the mouse opens the edges to all others."""
++        full_screen.keep(None if not self.view else [list(a) for a in self.reaches(self.view)])
++
++    def reaches(self, view):
++        """Those places. When nothing was chosen for this VM, it takes the mouse nowhere, and then the shared mouse can go to its own monitors as well. If the person
++        chose what happens at the edge, that counts."""
++        uuid = view.node.split("|")[-1]
++        chosen = isinstance(self.app.cfg["spread"].get(uuid), dict)
++        if not self.app.cfg["spread"].get(uuid) and not chosen and uuid not in self.app.cfg["at_edge"]:
++            return []
++        over = self.over(uuid) if chosen else {}
++        return [wall.area(p) for p in self.app.wall_pieces() if not p.mine and p.where is not None and (p.owner == uuid or p.key in over)]
++
+     def matches(self, view):
+         """Whether the VM's own desktop shall stand like the monitors while full screen is on. For an arrangement by hand the person can switch it off."""
+         keep = self.app.cfg["wall"].get("keep_desktop")
+@@ -242,10 +256,10 @@ class Spread:
+         return made, trouble
+ 
+     def only_elsewhere(self, uuid):
+-        """Whether this VM's full screen was told to use monitors at VMs' cards and none of this computer's. Then the main window has to stay as it is, because the person
++        """Whether this VM's full screen was told to use none of this computer's monitors, only those at VMs' cards. Then the main window has to stay as it is, because the person
+         wants to go on working on this computer's own monitors."""
+         own = self.app.cfg["spread"].get(uuid)
+-        return isinstance(own, dict) and bool(self.over(uuid)) and not any(m in own for m in monitors_of(self.app.get_display()))
++        return isinstance(own, dict) and (not own or bool(self.over(uuid))) and not any(m in own for m in monitors_of(self.app.get_display()))
+ 
+     def toggle_elsewhere(self, view):
+         """The button and F11 for such a VM: show it there, or end it. Nothing changes on this computer's monitors."""
+@@ -381,6 +395,7 @@ class Spread:
+         if view is not self.view:
+             self.drop()
+             self.view, self.aside = view, None
++            self.tell_mouse()
+             if view and self.lent_to is not view:
+                 GLib.idle_add(lambda: self.view is view and self.lent_to is not view and self.borrow(view) and False)       # it may ask, and this must not wait for the answer
+         if not view:
+@@ -512,7 +527,12 @@ class Elsewhere:
+         # The VM's own screens on monitors at its own card are there by themselves, so plan() leaves them out
+         self.missing = {p.key: chosen[p.key] for p in found if p.key in chosen and wall.plan([p], {p.key: chosen[p.key]})[1]}
+         if not self.missing:
+-            self.app.say("The chosen monitor shows this VM by itself" if any(p.key in chosen for p in found) else "The chosen monitors are not there now")
++            if chosen:
++                self.app.say("The chosen monitors are not there now")
++            else:                               # a note at the lower edge is easily missed when nothing else happens
++                itself = any(p.owner == self.uuid for p in found)
++                self.app.message("Nothing opens on this computer's monitors.", ("The monitors at the VM's own graphics card show it by themselves. " if itself else "No monitor is chosen for "
++                                 "this VM. ") + "To see it on another monitor, too, open Choose where each screen goes… beside Full screen and drag a screen onto that monitor.", Gtk.MessageType.INFO)
+             return
+         loans, trouble = self.spread.lend_these(self.missing)
+         self.loans += loans
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index 2976f32..511d9a3 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -9,8 +9,9 @@ import time
+ 
+ from gi.repository import Gio, GLib, Gtk
+ 
+-from . import gpu, in_vm, like_here, mesh_list, own_monitors, share, share_desk, spread, wall
++from . import __version__, gpu, in_vm, like_here, mesh_list, own_monitors, share, share_desk, spread, wall
+ from .debug import log
++from .names import ADD_HELPER
+ from .ui import Page, button, label, menu_button, row
+ from .wall_board import COLOURS, Desk, Folder, Rows
+ 
+@@ -98,6 +99,19 @@ class WallPages:
+ 
+     desk_told = None
+ 
++    def desk_welcome(self, uuid, asked):
++        """A VM whose monitor stands on the desk gets the mouse without more ado, so it needs its square in the grid. asked: the person has just put the monitor there. Otherwise a VM that
++        they took out of the grid stays out."""
++        config = share.load()
++        if uuid in config["vms"] or uuid in config["out"] and not asked:
++            return
++        v, address = self.vm(gpu.URI, uuid), self.link_address(uuid)
++        if v and address:                       # without an address its helper can't call, see special() on the page
++            share.place(config, uuid, v["name"], address)
++            share.save(config)
++            share.keep_running(__version__)
++            log.info("Sharing the mouse: a monitor of %s stands on the desk, so it is in the grid now", v["name"])
++
+     def desk_tell(self):
+         """Write it down when it is new. The program in the background goes on with it also when this window is closed."""
+         try:
+@@ -106,6 +120,9 @@ class WallPages:
+                 return True                     # nobody has put a monitor on the desk, so nothing needs to listen either
+             self.start_lending()                # the helpers say where their monitors stand on the VMs' desktops
+             found, guests = self.wall_pieces(), self.wall_guests()
++            for uuid in {p.owner for p in found if p.owner and not p.mine and p.where is not None} if self.cfg["wall"].get("mouse", True) else ():
++                self.desk_welcome(uuid, False)
++            self.spread.tell_mouse()            # monitors can come and go during full screen
+             before = {(s.vm, s.at): s for s in share_desk.load({**share.read(share_desk.path()), "on": True})[1]}
+             monitors = []
+             for p in found:
+@@ -165,19 +182,21 @@ class WallPages:
+         own, every = self.cfg["spread"].get(uuid), self.cfg["wall"].get("over")
+         if isinstance(own, dict):               # {} when only monitors at VMs' cards were chosen
+             return wall.of_vm(found, uri, uuid, own, every.get(uuid) if isinstance(every, dict) else None)
++        if any(p.owner == uuid for p in found):         # its own monitors show it already, so this computer's are left alone until the person drags a screen onto one
++            return {}
+         view, monitors = self.panes.get(f"gpuview|{uri}|{uuid}"), spread.monitors_of(self.get_display())
+         order = self.wall_order(uuid) if self.sends_main(uri, uuid) else [0]
+         start = (self.spread.like_here(view.pane, monitors) if view and view.pane else {}) or spread.suggested(monitors, self.spread.main_monitor(), order)
+         return wall.of_vm(found, uri, uuid, start, None)
+ 
+     def spread_keep(self, uuid, found, chosen):
+-        """Save it. chosen: {} for one monitor only, as at first."""
++        """Save it. chosen: {key: source} as the page shows it, and {} is none of this computer's monitors. None: one monitor only, as at first."""
+         every = self.cfg["wall"].get("over")
+         every = every if isinstance(every, dict) else {}
+-        own, over = wall.split(found, chosen, self.cfg["spread"].get(uuid), every.get(uuid)) if chosen else ({}, {})
+-        self.cfg["spread"] = {**{u: c for u, c in self.cfg["spread"].items() if u != uuid}, **({uuid: own} if own or over else {})}      # {}: none of this computer's
++        own, over = wall.split(found, chosen, self.cfg["spread"].get(uuid), every.get(uuid)) if chosen is not None else ({}, {})
++        self.cfg["spread"] = {**{u: c for u, c in self.cfg["spread"].items() if u != uuid}, **({uuid: own} if chosen is not None else {})}      # {}: none of this computer's
+         self.wall_keep({**self.cfg["wall"], "over": {**{u: c for u, c in every.items() if u != uuid}, **({uuid: over} if over else {})}})
+-        log.info("Full screen of a VM: %s, and at cards of VMs %s", own or ("none of this computer's monitors" if over else "one monitor"), over or "nothing")
++        log.info("Full screen of a VM: %s, and at cards of VMs %s", own or ("none of this computer's monitors" if chosen is not None else "one monitor"), over or "nothing")
+         self.spread.changed()
+ 
+     def mesh_group(self, place):
+@@ -295,7 +314,9 @@ class WallPages:
+             if one and what and any(s == current()[key] and note == "not there now" for _t, _c, tiles in state["groups"] for s, _n, note in tiles):
+                 return f"{vm_name} doesn't have this screen now, so the monitor stays as it is until it does. With RDP, Windows makes the screen when full screen begins."
+             if m.owner and m.where and self.cfg["wall"].get("mouse", True) and m.owner not in share.load()["vms"]:
+-                return f"The mouse can't go to this monitor yet, because {owner(m)} is not in the grid under All VMs, Input."
++                if self.link_address(m.owner):
++                    return f"The mouse doesn't go to this monitor, because {owner(m)} was taken out of the grid under All VMs, Input. Move the monitor here, and it goes there again."
++                return f"The mouse can't go to this monitor yet, because {owner(m)} has no connection for it. Press {ADD_HELPER} on its page Mouse and keyboard."
+             if m.owner and not what:
+                 return f"This monitor is plugged into a card that {owner(m)} has. It shows that VM's own desktop while the VM runs."
+             if m.owner and what[0] == "vm" and what[2] == m.owner:
+@@ -393,7 +414,7 @@ class WallPages:
+             self.spread.changed()
+ 
+         def only_one():
+-            self.spread_keep(one[1], state["found"], {})
++            self.spread_keep(one[1], state["found"], None)
+             self.say("Full screen uses one monitor")
+             self.go(f"screen|{one[0]}|{one[1]}")
+ 
+@@ -428,6 +449,8 @@ class WallPages:
+                 tell(special(key))
+                 return
+             now = {k: s for k, s in all_kept().items() if k != key}
++            if one and m and m.owner and not isinstance(self.cfg["spread"].get(one[1]), dict):
++                now = {}                        # what was drawn on this computer's monitors was only a suggestion. Someone who picks another one doesn't mean these, too
+             keep(now if source == wall.HERE else {**now, key: source})
+ 
+         def picked(key):
+@@ -451,6 +474,8 @@ class WallPages:
+             """A VM's monitor got a place on the desk, or None: it waits beside it again."""
+             places = {k: s for k, s in (self.cfg["wall"].get("places") if isinstance(self.cfg["wall"].get("places"), dict) else {}).items() if k != key}
+             self.wall_keep({**self.cfg["wall"], "places": {**places, **({key: list(spot)} if spot else {})}})
++            if spot and (m := of(key)) and m.owner:
++                self.desk_welcome(m.owner, True)
+             draw()
+ 
+         def as_the_vm(uuid):

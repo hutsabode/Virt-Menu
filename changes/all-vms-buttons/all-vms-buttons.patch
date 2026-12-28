@@ -1,0 +1,656 @@
+diff -ruN a/README.md b/README.md
+--- a/README.md	2026-12-25 23:34:09.958610060 +0000
++++ b/README.md	2026-12-25 23:45:20.034856138 +0000
+@@ -30,10 +30,13 @@
+ The VM's screen keeps its size in every display. While you look at SPICE, which can only show the virtual screen, that one repeats the picture of the card in the same size. RDP asks the VM for the size that Direct Access showed last.
+ If the VM's system shows the same picture on several monitors, the arrow beside *Full screen* says so at that screen.
+ 
+-- Four buttons stay above the menu: **All VMs**, **This VM**, **Networking** and **Computer**. Each has a short tree of its own, one layer deep. Opening a branch closes the others.
++- Four buttons stay at the bottom of the menu: **All VMs**, **This VM**, **Networking** and **Computer**. Each has a short tree of its own, one layer deep. Opening a branch closes the others.
++- **Between the list and those four** are four more buttons, on every screen. **Create** makes a virtual machine, and asks on which computer when you have several connections. **Input** is the mouse and keyboard for all VMs.
++  **RemoteDesktop** lists the connections you saved, and **RDP/VNC/SPICE** makes a new one.
+ - **The list of VMs** has the oldest on top and the newest at the bottom. For VMs that were there before Virt Menu 1.23, that order is an
+   estimate from their files. Right-click a VM and pick **Higher in the list** or **Lower in the list** to correct it.
+ - **Every list looks and works the same**: it lies in an opening of the panel, a click highlights the whole line, and the buttons for the chosen line are at its right.
++- **The list of VMs** has columns for the name and the state. In a very narrow list, the state stands behind the name.
+ - **In the lists of VMs** the names are blue. A VM that runs is green on a green bar for as long as it runs. Where the highlighted line is on a running VM, it is red instead of your desktop's colour.
+ - **Click a VM** in the list to see its display. A list of its hardware comes up between the list of VMs and the display. It names the real things, with the cards and USB devices of this computer that the VM gets at the top. **Double-click** it to give it another title, which every list and page then shows instead of its name. Enter saves it, Esc leaves it as it was, and an empty title brings the name back. The name itself does not change, so this also works while the VM runs. Press Enter on a VM, or choose **This VM**, for a screen of its own, with **Display** and **Details** at the top. The display is as wide there as in the list of VMs, with the hardware beside it in both. That is the largest it gets outside full screen, also while the menu is hidden. A VM that is off has a dark screen with **Start** in the same place and of the same size. **Display** has every way to see
+   and use the VM. **Details** has its hardware, passthrough and tools. The menu is the same for every VM. The arrow at the top left goes back to the screen you were on before, step by step, and names it.
+@@ -53,7 +56,7 @@
+ - **All VMs** says how much memory the running VMs hold. They give it back when they are shut down.
+ - When a VM needs more memory than is free, Virt Menu asks before it starts. It can start with less, for this time only. The VM's setting stays as it is.
+ - The title bar shows the version. After an update, a window that was open offers to restart as the new version.
+-- **Create a virtual machine** asks for a name and the system, and fills in the rest. The arrow at the top goes on.
++- **Create**, below the list of All VMs, asks for a name and the system, and fills in the rest. The arrow at the top goes on.
+ - **Details > Disks** has every disk, drive, floppy and USB stick of the VM on one page. You put images in, swap them and take them out while the VM runs. Drives and sticks are added at its end.
+ - **More**, below a VM's screen, leads to the snapshots, a shared folder, the BIOS setup, and to clone, move or delete.
+ - **Terminal** opens a command prompt inside a running VM, also when it has no working screen. In a Linux VM with the guest agent it is a root shell.
+@@ -79,7 +82,7 @@
+ 
+ ## Build a whole VM
+ 
+-**Virtual machines > Create a virtual machine** goes from a system and a name to a finished VM.
++**All VMs > Create** goes from a system and a name to a finished VM.
+ 
+ 1. After the system and the name, the build screen opens with everything filled in for that system. For one that installs itself, only
+    your account is left to choose. Click a part to change it, or go through them with *Next*. Each part has its XML one tab away. A warning
+@@ -220,7 +223,7 @@
+ 
+ ## VMs that start with the computer
+ 
+-**All VMs** has a column **Starts at boot** with a tick box for each VM, and buttons to tick all or none. Virt Menu says when two of them need the same disk or graphics card, because those can't run together.
++**All VMs** has a tick box for each VM that says whether it starts with the computer: under **Boot**, before the name. The page beside the list has buttons to tick all or none, and a right click on the VM has the same for one. Virt Menu says when two of them need the same disk or graphics card, because those can't run together.
+ 
+ **This computer** stands below the VMs in the same list. Its page leads to its own screen, its hardware, storage and settings. It can also be suspended, restarted or shut down there. Virt Menu asks first and names the VMs that would stop with it.
+ 
+@@ -419,7 +422,7 @@
+ - The grid shows this computer in the middle, the VMs, and computers with Deskflow or Barrier. The pointer goes from each screen straight to the next one in its
+   row or column. It passes over gaps and over whatever is off. There is always a free row and column around what is there, and more come while you hold a screen at
+   the edge. The squares shrink so that all of them stay in the window, as far as the names stay readable. Beyond that, the grid scrolls. Point at a square to see its
+-  whole name. The grid is under **All VMs**, **Mouse and keyboard for all**.
++  whole name. The grid is under **All VMs**, **Input**.
+ - A VM is shown with its title, also when it joins with Deskflow or Barrier, and the grid follows when you change the title. Copies of a VM, which have the same name and certificate, get a square each. A VM that joined with the helper and with Deskflow counts once.
+ - To remove a VM or computer, click it in the grid, then click **Remove** below the grid. The Delete key does the same, and so does **Remove** in the menu of a right click. It asks first. A VM itself is not deleted.
+ - A VM with Virt Menu's helper is in the grid by itself, unless you removed it there. When **Add Deskflow** has put the helper into a new VM, Virt Menu
+diff -ruN a/tests/test_menu.py b/tests/test_menu.py
+--- a/tests/test_menu.py	2026-12-25 23:34:09.962931684 +0000
++++ b/tests/test_menu.py	2026-12-25 23:45:20.033461485 +0000
+@@ -106,3 +106,23 @@
+     m.current, m.focus = "remote|0", ("run", ())
+     m.rebuild_parts()
+     assert not m.parts_box.on and m.lists_shown() == 2      # a remote desktop gets no more room than a VM
++
++
++def test_what_has_a_button_below_the_list_is_not_in_it():
++    """The list of All VMs has computers only. Each button opens a page of that same screen, or it would vanish under the pointer."""
++    m = menu.Menu()
++    m.hosts, m.data = {"qemu:///system": None}, {"qemu:///system": dict(vms=[dict(uuid="u", name="v", state="running")])}
++    m.cfg, m.here_row, m.drafts_kept, m.mesh_rows = {"remotes": [dict(name="pc", host="h", type="rdp")]}, lambda _u: [], lambda _u: [], lambda: []
++    assert [r[0] for r in m.rows_run()] == ["vms|qemu:///system", f"vm|{AT}", "sep-run"]
++    assert [text for _key, text, _tip in menu.TOOLS] == ["Create", "Input", "RemoteDesktop", "RDP/VNC/SPICE"]
++    assert {menu.area_of(key) for key, *_x in menu.TOOLS} | {menu.area_of(page) for page in menu.TOOL_PAGES} == {"run"}
++
++
++def test_the_columns_of_the_list_of_vms():
++    m = menu.Menu()
++    m.data = {"qemu:///system": dict(vms=[dict(uuid="u", name="Games  (old)", state="running", boot=True)])}
++    m.vm = lambda uri, uuid: next(v for v in m.data[uri]["vms"] if v["uuid"] == uuid)
++    assert m.vm_cells(f"vm|{AT}", "x") == ("Games  (old)", "running", "1")
++    assert m.vm_cells("mesh|s|n", "Shop  (till)  (off)") == ("Shop  (till)", "off", "")
++    assert m.vm_cells("here", "pc  (this computer)") == ("pc  (this computer)", "running", "")       # the bracket is no state
++    assert m.vm_cells("meshes", "MeshCentral  (not connected)") == ("MeshCentral  (not connected)", "", "")
+diff -ruN a/virtmenu/app.py b/virtmenu/app.py
+--- a/virtmenu/app.py	2026-12-25 23:34:09.972526614 +0000
++++ b/virtmenu/app.py	2026-12-25 23:45:20.032432902 +0000
+@@ -64,7 +64,9 @@
+ .picture-line label { color: #eee; }
+ .picture-line button label { color: @theme_text_color; }
+ .menu-tree { padding: 6px 0; }
+-.menu-tab { padding: 4px 6px; }
++.menu-tree.vm-list { padding: 0; }
++.menu-tool { padding: 2px 4px; min-height: 0; min-width: 0; }
++flowboxchild { padding: 0; }
+ .statusbar { padding: 4px 12px; }
+ button.in-line { padding: 0 10px; min-height: 0; }
+ button.choice { background: @theme_base_color; border: 1px solid @borders; border-radius: 8px; padding: 9px 12px; box-shadow: none; text-shadow: none; color: @theme_text_color; }
+@@ -164,8 +166,8 @@
+         bar.pack_start(self.menu_toggle)
+         bar.pack_start(self.make_modes())
+ 
+-        self.store = Gtk.TreeStore(str, str, str)       # id, label, icon
+-        self.tree = lean_tree(self.store)
++        self.store = Gtk.TreeStore(*[str] * 6)          # id, label, icon, and for the list of VMs the name, the state and the box, see lean_tree()
++        self.tree = lean_tree(self.store, tick=self.tick_boot)
+         self.tree.get_selection().connect("changed", self._selected)
+         self.tree.connect("button-press-event", self.tree_clicked)
+         self.tree.connect("popup-menu", self.tree_menu_key)
+@@ -173,7 +175,6 @@
+         self.tree.connect("row-expanded", self.fold, True)
+         self.tree.connect("row-collapsed", self.fold, False)
+         self.side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+-        self.side.pack_start(self.make_tabs(), False, False, 0)
+         self.side.pack_start(self.make_lists(), True, True, 0)
+ 
+         self.stack = Gtk.Stack(hexpand=True, vexpand=True)
+diff -ruN a/virtmenu/details.py b/virtmenu/details.py
+--- a/virtmenu/details.py	2026-12-25 23:34:09.972840488 +0000
++++ b/virtmenu/details.py	2026-12-25 23:45:20.036646522 +0000
+@@ -414,6 +414,8 @@
+                 ("Open its own screen", lambda: self.go(f"own|{uri}|{uuid}"), True), ("Edit title", lambda: self.title_from_menu(uri, uuid), True),
+                 ("Clone…", lambda: self.go(f"clone|{uri}|{uuid}"), off), ("Move…", lambda: self.go(f"move|{uri}|{uuid}"), True),
+                 ("Higher in the list", lambda: self.shift_vm(uri, uuid, -1), uuid != order[0]), ("Lower in the list", lambda: self.shift_vm(uri, uuid, 1), uuid != order[-1]),
++                # the same as the box in the list of VMs, also for whoever works with the keyboard or is in another list
++                ("Don't start at boot" if v.get("boot") else "Start at boot", lambda: self.boot_with(uri, [v], not v.get("boot")), True),
+                 ("Delete…", lambda: self.ask_delete(uri, v), True), None,
+                 ("Terminal", lambda: self.go(f"terminal|{uri}|{uuid}"), on), ("Edit XML", lambda: self.go(f"xml|{uri}|{uuid}"), True)]
+ 
+@@ -487,10 +489,10 @@
+         """The menu key, or Shift and F10, on the chosen row."""
+         model, it = tree.get_selection().get_selected()
+         if it and model[it][0] == HERE:
+-            self.here_menu(widget=tree, rect=tree.get_cell_area(model.get_path(it), tree.get_column(0)))
++            self.here_menu(widget=tree, rect=tree.get_cell_area(model.get_path(it), tree.names))
+             return True
+         found = self.tree_vm(model.get_path(it)) if it else None
+         if not found:
+             return False
+-        self.vm_menu(*found, widget=tree, rect=tree.get_cell_area(model.get_path(it), tree.get_column(0)))
++        self.vm_menu(*found, widget=tree, rect=tree.get_cell_area(model.get_path(it), tree.names))
+         return True
+diff -ruN a/virtmenu/look.py b/virtmenu/look.py
+--- a/virtmenu/look.py	2026-12-25 23:34:09.971835769 +0000
++++ b/virtmenu/look.py	2026-12-25 23:46:05.221806115 +0000
+@@ -321,7 +321,7 @@
+         """Give every window of the program the chosen text size."""
+         size = self.points()
+         Gtk.Settings.get_default().set_property("gtk-font-name", f"{self.family} {size:.1f}")
+-        self.list_css.load_from_data(f".menu-tree {{ font-size: {self.list_points():.1f}pt; }}".encode())
++        self.list_css.load_from_data(f".menu-tree, .menu-tool {{ font-size: {self.list_points():.1f}pt; }} .menu-tree.large {{ font-size: {size:.1f}pt; }}".encode())
+         XmlEditor.extra = size - self.usual
+         for e in list(XmlEditor.open):
+             e.dress()
+diff -ruN a/virtmenu/menu.py b/virtmenu/menu.py
+--- a/virtmenu/menu.py	2026-12-25 23:34:09.970257649 +0000
++++ b/virtmenu/menu.py	2026-12-25 23:46:05.222042602 +0000
+@@ -16,6 +16,14 @@
+          ("vm", "This VM", "The display and the details of one virtual machine"),
+          ("net", "Networking", "Networks, bridges and Wi-Fi for VMs"),
+          ("pc", "Computer", "This computer: passthrough, storage, checks and preferences")]
++# Buttons below the list: (key, text, what it does in full). They stand there and not among the VMs, so that the list of All VMs has nothing but
++# computers, and they stay in sight however long it gets. The texts are short because two of them share the width of one list.
++TOOLS = [("create", "Create", "Create a virtual machine"),
++         ("others", "Input", "Mouse and keyboard for all"),
++         ("remotes", "RemoteDesktop", "Remote desktops: the connections that you have saved"),
++         ("newremote", "RDP/VNC/SPICE", "Connect to RDP, VNC or SPICE")]
++# Which of them is lit on pages that have another id than the button: the pages of the grid, and a saved remote desktop.
++TOOL_PAGES = {"square": "others", "edit": "others", "options": "others", "hotkey": "others", "remote": "remotes"}
+ STATE_ICONS = {"running": "media-playback-start-symbolic", "paused": "media-playback-pause-symbolic"}
+ GAP = 6                     # the panel around the buttons and the lists of the menu, in pixels
+ OFF_ICON = "media-playback-stop-symbolic"
+@@ -45,12 +53,30 @@
+     return "pc" if kind in PC_NODES or kind.startswith("gpu-") else "run"
+ 
+ 
+-def lean_tree(store, headed=False):
++def every_row(rows):
++    """All rows of a tree's store, also those in branches."""
++    for r in rows:
++        yield r
++        yield from every_row(r.iterchildren()) if hasattr(r, "iterchildren") else ()
++
++
++def split_state(text):
++    """The name and the state in a line such as "debian-13  (running)", which is how each line of the list is worded: (name, state). A line without
++    a state has "" for it. The last bracket counts, because a name can have brackets of its own."""
++    name, gap, rest = text.rpartition("  (")
++    return (name, rest[:-1]) if gap and rest.endswith(")") else (text, "")
++
++
++def lean_tree(store, headed=False, tick=None):
+     """A tree or list that gets along with little width, since whatever it takes is missing beside it for the VM's picture.
+ 
+     store: rows of (id, text, icon name). The icons are not drawn, because the names need the room: a VM's state is there in words, and the
+     names say what a device is. headed: the first line of a text is a heading for the lines below it, and bold.
+ 
++    tick: a function(id, on) for the tree that can also be the list of all VMs. Its store has three more values in a row: the name, the state, and
++    "1", "0" or "" for a tick box that is on, off or not there. tree.as_vms(True) turns it into a table with headings, with the box before the
++    name. tree.names is the column with the names, in either look.
++
+     Long names continue on a second line. Cutting them off would save the same room, but names of
+     VMs often differ only at the end. GTK wraps the text of a cell only at a width that is given in pixels, so that width follows the
+     width of the tree, also while the person drags the border."""
+@@ -64,6 +90,7 @@
+     col.set_fixed_width(60)
+     col.set_expand(True)
+     col.pack_start(text, True)
++    apart = lambda: tick is not None and state_col.get_visible()       # whether the state has a column of its own now
+     if headed:
+         def show(_col, cell, model, it, _data):
+             first, *rest = (GLib.markup_escape_text(x) for x in model[it][1].split("\n"))
+@@ -74,10 +101,73 @@
+             return row[2] == STATE_ICONS["running"] if row[0].split("|")[0] in ("vm", "own", "mesh", "here") else None
+ 
+         def show(_col, cell, model, it, _data):
+-            vm_look(tree, cell, model[it][1], tree.get_selection().iter_is_selected(it), running(model[it]))
++            vm_look(tree, cell, model[it][3 if apart() else 1], tree.get_selection().iter_is_selected(it), running(model[it]))
+         watch_cursor(tree, running)
+     col.set_cell_data_func(text, show)
+-    tree.append_column(col)
++    tree.names = col
++    if tick:
++        # The same cells as in ui.Table, so that both lists look the same.
++        box, rest, state = Gtk.CellRendererToggle(xalign=0, yalign=0, xpad=SIDE, ypad=ABOVE), Gtk.CellRendererText(), Gtk.CellRendererText(xpad=SIDE, ypad=ABOVE, yalign=0)
++        box_col, state_col = Gtk.TreeViewColumn("Boot"), Gtk.TreeViewColumn("State")
++        box_col.pack_start(box, False)
++        box_col.pack_start(rest, True)          # a line without a box is not drawn there, and the green bar would have a hole
++        state_col.pack_start(state, True)
++        col.set_title("Name")
++
++        def show_box(_col, cell, model, it, _data):
++            cell.set_property("visible", model[it][5] != "")
++            cell.set_active(model[it][5] == "1")
++            cell.set_property("cell-background-set", False)
++            if running(model[it]) and not tree.get_selection().iter_is_selected(it):
++                cell.set_property("cell-background-rgba", tree.get_style_context().lookup_color("vm_bar")[1])
++        box_col.set_cell_data_func(box, show_box)
++        for c, cell, n in ((box_col, rest, None), (state_col, state, 4)):
++            c.set_cell_data_func(cell, lambda _c, cell, model, it, n: vm_look(tree, cell, model[it][n] if n else "", tree.get_selection().iter_is_selected(it), running(model[it])), n)
++        for c in (box_col, col, state_col):
++            tree.append_column(c)
++        for c in (box_col, state_col):
++            c.set_visible(False)
++        tree.set_expander_column(col)           # with several computers, the little arrow belongs to the name
++        box_col.get_button().set_tooltip_text("Ticked: the VM starts when its computer starts")
++
++        def clicked(_tree, ev):
++            """A click on a box changes only that. The line is not chosen, or the VM's display would open, too."""
++            at = tree.get_path_at_pos(int(ev.x), int(ev.y)) if ev.button == 1 and ev.window == tree.get_bin_window() else None
++            if not at or at[1] is not box_col or store[at[0]][5] == "":
++                return False
++            if ev.type == Gdk.EventType.BUTTON_PRESS:       # a double click comes as two of these, and once more as a double click
++                tick(store[at[0]][0], store[at[0]][5] != "1")
++            return True
++        tree.connect("button-press-event", clicked)
++
++        def room():
++            """The state has a column of its own as long as some twelve letters are left for the names. In a narrower list it stands behind the name,
++            as it does in the menu's other lists, and the text has their smaller size.
++
++            It is measured in the program's font and not in the one that the tree has now. That one depends on the answer, which would go back and forth."""
++            def width(text):
++                layout.set_markup(f"<b>{GLib.markup_escape_text(text)}</b>")
++                return layout.get_pixel_size()[0]
++            layout = tree.create_pango_layout("")
++            layout.set_font_description(Pango.FontDescription(Gtk.Settings.get_default().get_property("gtk-font-name")))
++            return tree.get_allocated_width() - box_col.get_width() - max(map(width, {"State", *(r[4] for r in every_row(store))})) - 4 * SIDE >= width("n" * 12)
++
++        def split(on):
++            """Give the state its column, or take it away."""
++            state_col.set_visible(on)
++            (tree.get_style_context().add_class if on else tree.get_style_context().remove_class)("large")
++
++        def as_vms(on):
++            if on != box_col.get_visible():
++                box_col.set_visible(on)
++                tree.set_headers_visible(on)
++                (tree.get_style_context().add_class if on else tree.get_style_context().remove_class)("vm-list")
++                split(on and room())
++                GLib.idle_add(fit)
++        tree.as_vms = as_vms
++    else:
++        tree.append_column(col)
++
+     def tip(_tree, x, y, keyboard, tooltip):
+         """The whole text of a line. Not with set_tooltip_column(), which reads it as markup and shows nothing for a title with an "&"."""
+         found, *_at, model, _path, it = tree.get_tooltip_context(x, y, keyboard)
+@@ -103,10 +193,15 @@
+             if not waiting:
+                 waiting.append(GLib.timeout_add(200, later))
+             return False
+-        row = next((r.path for r in store if not r[0].startswith("sep-")), None)
+-        if row is None:
++        if tick and box_col.get_visible() and state_col.get_visible() != (wide := room()):
++            split(wide)
++            for row in every_row(store):        # their names are written differently now
++                store.row_changed(row.path, row.iter)
++        # With several computers, the VMs are indented below theirs, and the one with the least room counts. A closed branch has no width.
++        areas = [a for r in every_row(store) if not r[0].startswith("sep-") and (a := tree.get_cell_area(r.path, col)).width > 0 and a.height > 0]
++        if not areas:
+             return False
+-        area, (start, _width) = tree.get_cell_area(row, col), col.cell_get_position(text)
++        area, (start, _width) = min(areas, key=lambda a: a.width), col.cell_get_position(text)
+         wide = max(area.width - start - 4, 40)
+         if wide != text.get_property("wrap-width"):
+             text.set_property("wrap-width", wide)
+@@ -114,7 +209,7 @@
+             # when that was still narrow, would get a line too many.
+             text.set_property("width", wide)
+             col.queue_resize()
+-            for row in store:                   # the heights of the rows were worked out for the width before
++            for row in every_row(store):                   # the heights of the rows were worked out for the width before
+                 store.row_changed(row.path, row.iter)
+         return False
+     tree.connect("size-allocate", lambda *_: GLib.idle_add(fit) and None)       # not during the layout, which this would start again
+@@ -130,20 +225,57 @@
+     dragging = None                             # where the border was when the person took hold of it, None while nobody holds it
+     _opened_at = 0
+ 
+-    def make_tabs(self):
+-        """The buttons above the tree. They stay in the same place on every screen."""
+-        self.last, self.tabs = {}, {}
+-        grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=True, row_spacing=4, column_spacing=4, margin=GAP)
+-        first = None
+-        for i, (area, text, tip) in enumerate(AREAS):
+-            b = Gtk.RadioButton(label=text, draw_indicator=False, tooltip_text=tip)        # words only: icons made the whole menu wider
+-            b.get_style_context().add_class("menu-tab")
++    def make_buttons(self):
++        """All buttons below the list: what one can do with VMs and other computers, see TOOLS, and at the very bottom the four screens, see AREAS.
++        They stay in the same place on every screen. One more line in TOOLS is all that another button needs.
++
++        All have the same width, and together they are as wide as the list above. There are two in a row, and one where the person made the list
++        so narrow that two don't fit. A Gtk.Grid can't do that: it would keep the list from getting narrower than two buttons."""
++        self.last, self.tabs, self.tools, first = {}, {}, {}, None
++        self.button_box = Gtk.FlowBox(homogeneous=True, min_children_per_line=1, max_children_per_line=2, row_spacing=4, column_spacing=4,
++                                      selection_mode=Gtk.SelectionMode.NONE, margin=GAP, margin_top=0)
++        for key, text, tip in TOOLS:
++            # Toggle buttons, so that the one whose page is open stays lit, as its line in the list was.
++            b = self.tools[key] = Gtk.ToggleButton(label=text, tooltip_text=tip)
++            b.get_accessible().set_name(tip)            # a screen reader says it in full
++            b.connect("clicked", lambda b, k=key: self.open_tool(k, b))
++        for area, text, tip in AREAS:
++            b = self.tabs[area] = Gtk.RadioButton(label=text, draw_indicator=False, tooltip_text=tip)      # words only: icons made the whole menu wider
+             b.join_group(first)
+             first = first or b
+             b.connect("clicked", lambda _b, a=area: self.open_area(a))
+-            grid.attach(b, i % 2, i // 2, 1, 1)
+-            self.tabs[area] = b
+-        return grid
++        for b in (*self.tools.values(), *self.tabs.values()):
++            b.get_style_context().add_class("menu-tool")
++            place = Gtk.FlowBoxChild(can_focus=False)   # the Tab key goes to the button itself, not to the place around it, too
++            place.add(b)
++            self.button_box.add(place)
++        return self.button_box
++
++    def open_tool(self, key, button):
++        """A click on one of the buttons below the list. A new VM needs to know on which computer it is made. With one connection that is clear,
++        and with several a small menu asks, because the button stands for all of them."""
++        if self._quiet:                                 # show_tools() lights a button, which GTK reports as a click
++            return
++        if key != "create":
++            self.go(key)
++        elif len(self.hosts) < 2:
++            self.go(f"create|{next(iter(self.hosts))}" if self.hosts else "connections")
++        else:
++            menu = Gtk.Menu(attach_widget=button)
++            for uri, host in self.hosts.items():
++                item = Gtk.MenuItem(label=f"On {host.label}")
++                item.connect("activate", lambda _i, u=uri: self.go(f"create|{u}"))
++                menu.append(item)
++            menu.connect("selection-done", lambda m: m.destroy())
++            menu.show_all()
++            menu.popup_at_widget(button, Gdk.Gravity.NORTH_WEST, Gdk.Gravity.SOUTH_WEST, None)
++        self.show_tab()                                 # the click has turned the light over, also when the page did not change
++
++    def show_tools(self):
++        """Light the button whose page is open. Only for show_tab(), which keeps the clicks of set_active() quiet."""
++        kind = (self.current or "").split("|")[0]
++        for key, b in self.tools.items():
++            b.set_active(key == TOOL_PAGES.get(kind, kind))
+ 
+     def make_modes(self):
+         """Display and Details of one VM, like the two buttons in virt-manager."""
+@@ -177,8 +309,12 @@
+         self.show_tab()
+ 
+     def open_area(self, area):
+-        """A click on one of the four buttons above the tree."""
+-        if self._quiet or self.focus and self.tab_of(self.focus[0]) == area:
++        """A click on one of the four buttons for the screens, below the tree."""
++        # Create, Input and the remote desktops belong to All VMs, so its button is lit there, too. It then leads back to the list, or it would
++        # seem dead beside the buttons that opened them.
++        kind = (self.current or "").split("|")[0]
++        from_tool = area == "run" and TOOL_PAGES.get(kind, kind) in self.tools
++        if self._quiet or self.focus and self.tab_of(self.focus[0]) == area and not from_tool:
+             return
+         node, uri = self.last.get(area), next(iter(self.hosts), "") if gpu.URI not in self.hosts else gpu.URI
+         if area == "vm":
+@@ -196,6 +332,7 @@
+         """Make the tabs and the back arrow fit the open page."""
+         before, self._quiet = self._quiet, True
+         self.tabs[self.tab_of(self.focus[0])].set_active(True)
++        self.show_tools()
+         self.mode_box.set_visible(self.focus[1][:1] == ("vm",))
+         if not self.moving:                     # else the screen before this one is not written down yet
+             self.show_arrow()
+@@ -262,7 +399,8 @@
+             yield from rows(uri, d, top)
+ 
+     def rows_run(self):
+-        """The tree with all VMs, those that are not built yet, and the remote desktops."""
++        """The list of all VMs, those that are not built yet, and the computers of MeshCentral. What else belongs here has a button below the list,
++        see TOOLS."""
+         def rows(uri, d, top):
+             for v in d["vms"]:
+                 at = f"{uri}|{v['uuid']}"
+@@ -271,15 +409,8 @@
+                 yield i, top, text, STATE_ICONS[state]
+             for s in self.drafts_kept(uri):
+                 yield f"later|{s['uuid']}", top, f"{s['name']}  ({self.kept_state(s)})", "document-edit-symbolic"
+-            yield f"create|{uri}", top, "Create a virtual machine", "list-add-symbolic"
+-        yield from self.each_host("vms", "All virtual machines", "view-list-symbolic", rows)
++        yield from self.each_host("vms", "All VMs", "view-list-symbolic", rows)
+         yield "sep-run", None, "", ""
+-        if gpu.URI in self.hosts:
+-            yield "others", None, "Mouse and keyboard for all", "input-mouse-symbolic"
+-        yield "remotes", None, "Remote desktops", "preferences-desktop-remote-desktop-symbolic"
+-        yield "newremote", "remotes", "Connect to RDP, VNC or SPICE", "list-add-symbolic"
+-        for i, r in enumerate(self.cfg["remotes"]):
+-            yield f"remote|{i}", "remotes", f"{r['name'] or r['host']}  ({r['type'].upper()})", ""
+         yield from self.mesh_rows()
+ 
+     def top_rows(self, uri, v, page):
+@@ -429,7 +560,7 @@
+         self.cfg["menu_open"] = [n for n in now if n not in names] + ([self.branch_name(self.store[it][0])] if opened else [])
+ 
+     def make_lists(self):
+-        """What is below the buttons: the tree, which is the list of VMs when a display is open, and beside it the hardware of that VM.
++        """What is above the buttons: the tree, which is the list of VMs when a display is open, and beside it the hardware of that VM.
+ 
+         The hardware is in a list of its own and not in the tree, so that both can be seen at the same time without scrolling, and each
+         VM keeps its place when another one is chosen."""
+@@ -441,7 +572,7 @@
+         view.connect("row-activated", lambda _v, path, _c: GLib.idle_add(lambda node: self.go(node) and False, self.parts[path][0]))
+         view.get_accessible().set_name("Hardware of the VM")
+         scrolls = [Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True) for _ in range(2)]
+-        # Each lies in an opening of its own, with some of the panel around it, as wide as around the buttons above.
++        # Each lies in an opening of its own, with some of the panel around it, as wide as around the buttons below.
+         self.parts_box, self.list_box = (Sunken(s, margin=GAP) for s in scrolls)
+         scrolls[0].add(view)
+         scrolls[1].add(self.tree)
+@@ -450,7 +581,11 @@
+             w.show()                            # show_all() does not reach them while the box is hidden
+         self.lists = Gtk.Box(homogeneous=True)     # both have the same width
+         self.lists.pack_start(self.parts_box, True, True, 0)
+-        self.lists.pack_start(self.list_box, True, True, 0)
++        # The buttons are part of this column, so that the hardware beside it keeps its full height.
++        self.list_column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
++        self.list_column.pack_start(self.list_box, True, True, 0)
++        self.list_column.pack_start(self.make_buttons(), False, False, 0)
++        self.lists.pack_start(self.list_column, True, True, 0)
+         return self.lists
+ 
+     def rebuild_parts(self):
+@@ -547,21 +682,21 @@
+         self.rebuild_parts()
+         # The little arrows need room in front of every row. The list of VMs has branches only when there are several computers.
+         self.tree.set_show_expanders(self.focus[0] != "run" or len(self.hosts) > 1)
+-        want = list(self.menu_rows(self.focus))
+-        shape = [(i, p) for i, p, _, _ in want]
++        self.tree.as_vms(self.focus[0] == "run")
++        want = [(i, p, (i, text, icon, *self.vm_cells(i, text))) for i, p, text, icon in self.menu_rows(self.focus)]
++        shape = [(i, p) for i, p, _ in want]
+         if shape == self.shape:                 # only names or states changed
+-            for i, _, text, icon in want:
++            for i, _, now in want:
+                 row = self.store[self.nodes[i].get_path()]
+-                if row[1] != text:
+-                    row[1] = text
+-                if row[2] != icon:
+-                    row[2] = icon
++                for n, x in enumerate(now):
++                    if row[n] != x:
++                        row[n] = x
+             return
+         self.shape, self.nodes, its = shape, {}, {}
+         self._quiet = self._building = True
+         self.store.clear()
+-        for i, parent, text, icon in want:
+-            its[i] = self.store.append(its.get(parent), [i, text, icon])
++        for i, parent, now in want:
++            its[i] = self.store.append(its.get(parent), list(now))
+             self.nodes[i] = Gtk.TreeRowReference.new(self.store, self.store.get_path(its[i]))
+         for i, ref in self.nodes.items():
+             if self.branch_name(i) in self.open_branches():
+@@ -570,12 +705,27 @@
+         self._mark(self.current)
+         self._quiet = False
+ 
++    def vm_cells(self, node, text):
++        """What the columns of the list of VMs say in a row: (name, state, "1", "0" or "" for the box Starts at boot). Only a VM has that box."""
++        kind, *args = node.split("|")
++        v = self.vm(*args) if kind == "vm" else None
++        if v:
++            return v["name"], core.shown(v["state"]), "1" if v.get("boot") else "0"
++        if kind == "here":                      # its bracket says which computer it is and not how it is
++            return text, core.shown("running"), ""
++        return (*(split_state(text) if kind in ("mesh", "later") else (text, "")), "")
++
++    def tick_boot(self, node, on):
++        """A click on a box in the list of VMs."""
++        _kind, uri, uuid = node.split("|")
++        self.boot_with(uri, [self.vm(uri, uuid)], on)
++
+     def row_of(self, node):
+         """The row that stands for a page. A page without one of its own belongs to the nearest."""
+         kind, *args = (node or "home").split("|")
+         at = "|".join(args[:2])
+         near = [node, {"picture": f"virtual|{at}", "add": f"add|{at}", "netxml": f"net|{at}", "poolxml": f"pool|{at}", "awake": "gpu-status",
+-                       "images": "gpu-status", "square": "others", "edit": "others", "options": "others", "hotkey": "others", "others": "others"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
++                       "images": "gpu-status"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
+         return next((self.nodes[n] for n in near if n in self.nodes), None)
+ 
+     def up_from(self, node):
+@@ -612,7 +762,7 @@
+     def edit_in_menu(self, node):
+         """Let the person change the title of the VM in this row of the menu."""
+         _kind, uri, uuid = node.split("|")
+-        col = self.tree.get_column(0)
++        col = self.tree.names
+         self.start_title(uri, self.vm(uri, uuid), (self.tree, self.nodes[node].get_path(), col, col.get_cells()[0]))
+ 
+     def _activated(self, tree, path, _col):
+diff -ruN a/virtmenu/screens.py b/virtmenu/screens.py
+--- a/virtmenu/screens.py	2026-12-25 23:34:09.973017943 +0000
++++ b/virtmenu/screens.py	2026-12-25 23:45:19.988307801 +0000
+@@ -12,7 +12,7 @@
+ from .here import HERE
+ from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
+ from .usb_panel import UsbPanel
+-from .ui import Form, Page, button, label, menu_button, row
++from .ui import Facts, Form, Page, button, label, menu_button, row
+ 
+ SERVERS = ("spice", "vnc")                     # the virtual screens, the one to open first
+ 
+@@ -1678,7 +1678,12 @@
+         self.show_view(node, title, make, [("Disconnect", leave)], desk)
+ 
+     def page_remotes(self):
++        """The saved remote desktops. They are listed here and not in the menu, where they would stand between the VMs."""
+         p = Page("Remote desktops", "Open the screen of any computer or VM that offers RDP, VNC or SPICE.")
++        # A click opens the connection's page. What stands at the right is the kind, and that its screen is open now.
++        saved = [(r["name"] or r["host"], r["type"].upper() + (", open" if f"remote|{i}" in self.panes else ""), lambda i=i: self.go(f"remote|{i}"), False)
++                 for i, r in enumerate(self.cfg["remotes"])]
++        p.add_row(Facts(saved) if saved else label("No connection is saved yet."))
+         p.add_row(button("New connection", lambda: self.go("newremote"), "suggested-action")
+                   ).set_halign(Gtk.Align.START)
+         return p
+@@ -1704,7 +1709,7 @@
+                        r.get("type", "rdp"))
+         f.entry("host", "Address", r.get("host", ""))
+         self._login_rows(f, r)
+-        f.entry("name", "Name in the menu", r.get("name", ""))
++        f.entry("name", "Name in the list", r.get("name", ""))
+ 
+         def kind_changed(_w=None, first=False):
+             k = f["type"]
+diff -ruN a/virtmenu/share_options_pages.py b/virtmenu/share_options_pages.py
+--- a/virtmenu/share_options_pages.py	2026-12-25 23:34:09.971710809 +0000
++++ b/virtmenu/share_options_pages.py	2026-12-25 23:31:31.368308777 +0000
+@@ -184,7 +184,7 @@
+         k.check("lock_off", "Scroll Lock does not lock the mouse", now["lock_off"], hint="Scroll Lock otherwise keeps the mouse in the screen that has it. With this, the other screen gets the key.")
+         note(k, "lock_off", "The mouse can then only be locked with a hotkey, which you can add below. Super+Shift+Escape still brings it back.")
+         k.check("lock_start", "Start with the mouse locked to this computer", now["lock_start"], hint="After every sign-in, the mouse stays here until you let it out.")
+-        note(k, "lock_start", "To let the mouse out, open Mouse and keyboard for all and click Let the mouse out again. Scroll Lock cannot do it here, because Ubuntu does not show the keys of this computer to other programs.")
++        note(k, "lock_start", "To let the mouse out, open Input under All VMs and click Let the mouse out again. Scroll Lock cannot do it here, because Ubuntu does not show the keys of this computer to other programs.")
+         k.check("relative", "Use relative mouse movements while locked", now["relative"], hint="Most games need this. Turn it off if the pointer jumps or does not follow in a program.")
+         p.heading("Copied text")
+         c = p.add_row(Form())
+diff -ruN a/virtmenu/share_others_pages.py b/virtmenu/share_others_pages.py
+--- a/virtmenu/share_others_pages.py	2026-12-25 23:34:09.971648601 +0000
++++ b/virtmenu/share_others_pages.py	2026-12-25 23:31:31.368565059 +0000
+@@ -248,7 +248,7 @@
+                 self.by_disc = None
+                 if self.current == f"screen|{gpu.URI}|{self.fresh}" and not share.filled():     # nobody is torn out of anything else
+                     self.show_in_grid(self.fresh)
+-            self.say(f"{' and '.join(name for _u, name, _a in found)} can use the mouse and keyboard now. See Mouse and keyboard for all")
++            self.say(f"{' and '.join(name for _u, name, _a in found)} can use the mouse and keyboard now. See Input under All VMs")
+         return True
+ 
+     fresh = ""                                  # the VM that Add Deskflow brought into the grid last. The page with the grid says so
+diff -ruN a/virtmenu/trail.py b/virtmenu/trail.py
+--- a/virtmenu/trail.py	2026-12-25 23:34:09.970897261 +0000
++++ b/virtmenu/trail.py	2026-12-25 23:31:31.368738751 +0000
+@@ -52,6 +52,9 @@
+         v = self.vm(*args[:2]) if kind in VM_NODES else None
+         if kind == "facts":
+             text = "Details"
++        elif kind == "remote" and int(args[0]) < len(self.cfg["remotes"]):      # its live screen has no title that could be read
++            r = self.cfg["remotes"][int(args[0])]
++            text = f"{r['name'] or r['host']}  ({r['type'].upper()})"
+         elif desk:
+             text = desk.buttons[desk.kind].get_label() if desk.kind in desk.buttons else "Display"
+         else:
+diff -ruN a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+--- a/virtmenu/vm_pages.py	2026-12-25 23:34:09.972394890 +0000
++++ b/virtmenu/vm_pages.py	2026-12-25 23:47:35.251667441 +0000
+@@ -16,7 +16,6 @@
+ from .draft import OVERVIEW, Draft, driver_tick
+ from .gpu_pages import UsbPicker
+ from .graphs import VM_GRAPHS, Graphs, vm_sampler
+-from .here import HERE
+ from .host_pages import MACS, isos
+ from .ui import Facts, Form, Lines, Options, Page, Sunken, Table, XmlEditor, XmlPage, add_line, beside, button, clear, edit_title, label, menu_button, row
+ 
+@@ -163,17 +162,19 @@
+         return p
+ 
+     def page_vms(self, uri):
+-        """The table with all VMs, also those that are not built yet. Two VMs that start at boot and need the same thing are pointed out, because
+-        only one of them would run."""
++        """The page beside the list of all VMs: what one can do with all of them, and what is to be said about them. The VMs themselves, with their state
++        and the boxes for the start with the computer, are only in that list, see Menu.rows_run(). Two VMs that start at boot and need the same
++        thing are pointed out, because only one of them would run."""
+         p = Page("Virtual machines")
+         d = self.data[uri]
+-        rows = [((v["name"], core.shown(v["state"]), "1" if v.get("boot") else "0"), v) for v in d["vms"]] + [((text, state, ""), dict(here=True)) for _i, text, state in self.here_row(uri)] + [((s["name"], self.kept_state(s), ""), dict(kept=s["uuid"])) for s in self.drafts_kept(uri)]
+-        table = Table(["Name", "State", "Starts at boot"], rows, ticks={2: lambda v, on: self.boot_with(uri, [v], on)}, on_open=lambda v: self.go(HERE if "here" in v else f"later|{v['kept']}" if "kept" in v else f"own|{uri}|{v['uuid']}"), height=320,
+-                      running=lambda v: True if "here" in v else None if "kept" in v else v["state"] == "running",
+-                      on_name=lambda v, place: self.go(HERE if "here" in v else f"later|{v['kept']}") if "kept" in v or "here" in v else self.start_title(uri, self.vm(uri, v["uuid"]) or v, place),
+-                      on_menu=lambda v, ev, w: self.here_menu(ev, w) if "here" in v else self.kept_menu(v["kept"], ev, w) if "kept" in v else self.vm_menu(uri, self.vm(uri, v["uuid"]) or v, ev, w))
+-        p.add_row(beside(table, *([button("Start all at boot", lambda: self.boot_with(uri, d["vms"], True)), button("Start none at boot", lambda: self.boot_with(uri, d["vms"], False))] if d["vms"] else [])), True)
+-        p.add_row(label("Double-click a VM, here or in the menu, to change its title. Press Enter for the VM's own screen. Right-click it to run, suspend, clone, move, delete or edit it.", "dim-label"))
++        # In the first line, so that the buttons stay where they are whatever is said below them.
++        last = p.add_row(row(button("Create a virtual machine", lambda: self.go(f"create|{uri}"), "suggested-action")))
++        if d["vms"]:
++            # Hollis's own words. The rest is said when the mouse rests on a button, because "start" alone sounds as if the VMs would start now.
++            at = "this computer" if self.hosts[uri].local else self.hosts[uri].label
++            p.add_row(label("Select for start at boot"))
++            p.add_row(row(button("Start all at boot", lambda: self.boot_with(uri, d["vms"], True), tip=f"Ticks every VM under Boot in the list. They then start by themselves when {at} starts. None starts now"),
++                          button("Start none at boot", lambda: self.boot_with(uri, d["vms"], False), tip=f"Clears every box under Boot in the list. No VM then starts by itself when {at} starts. None stops now")))
+         clash = p.add_row(label("", "caution"))
+         clash.set_no_show_all(True)
+ 
+@@ -183,10 +184,11 @@
+                 clash.show()
+         if any(v.get("boot") for v in d["vms"]):
+             self.bg(self.hosts[uri].boot_clashes, clashes, failed=lambda _e: None)
++        p.add_row(label("Click a VM in the list to see its screen. Double-click its name to change its title. Press Enter for the VM's own screen. "
++                        "Right-click it to run, suspend, clone, move, delete or edit it.", "dim-label"))
+         held = p.add_row(label("", "dim-label")) if self.hosts[uri].local else None
+         if held:
+             self.bg(self.hosts[uri].in_use, lambda now: held.get_parent() and held.set_text(memory_held(now)), failed=lambda _e: None)
+-        last = p.add_row(row(button("Create a virtual machine", lambda: self.go(f"create|{uri}"), "suggested-action")))
+ 
+         def offer(found):
+             if found and last.get_parent():

@@ -1,0 +1,190 @@
+diff --git a/tests/test_hold_keys.py b/tests/test_hold_keys.py
+new file mode 100644
+index 0000000..8004455
+--- /dev/null
++++ b/tests/test_hold_keys.py
+@@ -0,0 +1,55 @@
++"""Keys such as Super go to the VM while the pointer is over its picture, and to this computer's desktop otherwise."""
++import types
++
++import gi
++
++gi.require_version("Gtk", "3.0")
++from gi.repository import Gdk, Gtk  # noqa: E402
++
++from virtmenu import displays  # noqa: E402
++
++
++class Seat:
++    taken = 0
++
++    def grab(self, *_):
++        self.taken += 1
++        return Gdk.GrabStatus.SUCCESS
++
++    def ungrab(self):
++        self.taken = 0
++
++
++def test_every_key_goes_to_the_vm_only_while_the_pointer_is_over_it(monkeypatch):
++    seat, state = Seat(), {"focus": True, "active": True}
++    top = Gtk.Window()
++    monkeypatch.setattr(top, "is_active", lambda: state["active"])
++    keys = displays.HoldKeys(Gtk.DrawingArea())
++    keys.w = types.SimpleNamespace(get_toplevel=lambda: top, has_focus=lambda: state["focus"], get_window=lambda: None)
++    monkeypatch.setattr(keys, "_seat", lambda: seat)
++    cross = lambda over, mode=Gdk.CrossingMode.NORMAL: keys._crossed(None, types.SimpleNamespace(mode=mode), over)  # noqa: E731
++    cross(True)
++    assert keys.held and seat.taken == 1
++    cross(False, Gdk.CrossingMode.GRAB)         # the grab itself makes this one up
++    assert keys.held
++    keys.look()
++    assert seat.taken == 1
++    keys.look(True)                             # the pointer's own grab ended it
++    assert seat.taken == 2
++    cross(False)
++    assert not keys.held and not seat.taken
++    cross(True)
++    for what in ("focus", "active"):            # another window came in front, or a button has the keyboard
++        state[what] = False
++        keys.look()
++        assert not keys.held and not seat.taken
++        state[what] = True
++        keys.look()
++        assert keys.held
++    monkeypatch.setattr(keys, "_in_front", lambda: False)      # a click elsewhere, of which XWayland said nothing
++    assert keys._check() is False and not keys.held and not seat.taken
++    keys._moved()                               # back over the picture, also without a word
++    assert keys.held
++    keys.pause = True                           # Scroll Lock takes mouse and keyboard together
++    keys.look()
++    assert not keys.held
+diff --git a/virtmenu/displays.py b/virtmenu/displays.py
+index 19aea6b..e98e338 100644
+--- a/virtmenu/displays.py
++++ b/virtmenu/displays.py
+@@ -29,6 +29,70 @@ KEYS = {"Ctrl+Alt+Delete": ["Control_L", "Alt_L", "Delete"],
+         "Print Screen": ["Print"]}
+ 
+ 
++class HoldKeys:
++    """While the pointer is over the picture of a VM that has the keyboard, every key goes there. Else this computer's desktop acts on some
++    of them, too: the Super key opened its own menu, which then swallowed the next press. A click elsewhere always ends it, because the
++    window or the picture loses the focus then. SPICE's widget does this by itself."""
++
++    def __init__(self, widget):
++        self.w, self.over, self.held, self.pause, self.timer = widget, False, False, False, 0
++        widget.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK | Gdk.EventMask.FOCUS_CHANGE_MASK)
++        widget.connect("enter-notify-event", self._crossed, True)
++        widget.connect("leave-notify-event", self._crossed, False)
++        widget.connect("motion-notify-event", self._moved)      # XWayland leaves out some crossings
++        for name in ("focus-in-event", "focus-out-event"):
++            widget.connect_after(name, lambda *_: self.look())
++        for name in ("unmap", "unrealize"):
++            widget.connect(name, lambda *_: self.release())
++
++    def _crossed(self, _w, event, over):
++        if event.mode == Gdk.CrossingMode.NORMAL:       # not the ones that a grab makes up
++            self.over = over
++            self.look()
++        return False
++
++    def _moved(self, *_):
++        if not self.over:
++            self.over = True
++            self.look()
++        return False
++
++    def look(self, again=False):
++        """Take the keyboard or give it back, as it should be now. "again": something else may have ended it."""
++        top = self.w.get_toplevel()
++        want = self.over and not self.pause and self.w.has_focus() and isinstance(top, Gtk.Window) and top.is_active()
++        if want and (again or not self.held):
++            self.held = self._seat().grab(self.w.get_window(), Gdk.SeatCapabilities.KEYBOARD, True, None, None, None) == Gdk.GrabStatus.SUCCESS
++            if self.held and not self.timer:
++                self.timer = GLib.timeout_add(200, self._check)
++        elif not want:
++            self.release()
++        return False
++
++    def _check(self):
++        """While the keyboard is held, XWayland does not say that another window became the active one. The desktop does."""
++        if self.held and not self._in_front():
++            self.over = False
++            self.release()
++        if not self.held:
++            self.timer = 0
++        return self.held
++
++    def _in_front(self):
++        active, mine = self.w.get_screen().get_active_window(), self.w.get_toplevel().get_window()
++        if not hasattr(mine, "get_xid"):                # without XWayland, the desktop says it itself
++            return self.w.get_toplevel().is_active()
++        return bool(active) and active.get_xid() == mine.get_xid()
++
++    def release(self):
++        if self.held:
++            self.held = False
++            self._seat().ungrab()
++
++    def _seat(self):
++        return self.w.get_display().get_default_seat()
++
++
+ class Pane(Gtk.Box):
+     """Base class. on_end(message) is called once when the session is over."""
+     can_send_keys = can_screenshot = True
+@@ -174,7 +238,9 @@ class VncPane(Beside):
+         v = self.vnc = GtkVnc.Display()
+         v.set_keep_aspect_ratio(True)
+         v.set_pointer_local(True)
+-        v.set_keyboard_grab(True)
++        self.keys = HoldKeys(v)
++        for name in ("vnc-pointer-grab", "vnc-pointer-ungrab"):         # either one ends the keyboard's
++            v.connect(name, lambda *_: GLib.idle_add(self.keys.look, True))
+         v.set_pointer_grab(True)
+         v.connect("vnc-auth-credential", self._credential)
+         v.connect("vnc-auth-failure", lambda _w, msg: self.end(f"The VNC server refused: {msg}"))
+diff --git a/virtmenu/picture.py b/virtmenu/picture.py
+index 292a041..100bab0 100644
+--- a/virtmenu/picture.py
++++ b/virtmenu/picture.py
+@@ -12,7 +12,7 @@ from gi.repository import Gdk, GLib, Gtk
+ from OpenGL import GL
+ 
+ from .debug import log
+-from .displays import FIT, Beside
++from .displays import FIT, Beside, HoldKeys
+ from .link import LinkMemory
+ from .picture_memory import BUTTON, CURSOR_PIXELS, KEY, MONITOR, MOVE_BY, MOVE_TO, READING, WHEEL, Memory
+ from .scancodes import SCANCODES
+@@ -69,6 +69,7 @@ class PicturePane(Beside):
+         a.connect("focus-out-event", self._focus_out)
+         a.connect("enter-notify-event", lambda *_: self._show_shape(True))
+         a.add_tick_callback(self._tick)
++        self.keys = HoldKeys(a)
+         over.add(a)
+         self.held = set()
+         box = self.waiting = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=24, halign=Gtk.Align.CENTER,
+@@ -390,9 +391,13 @@ class PicturePane(Beside):
+     def lock(self, on):
+         """For games: the mouse and every key go to the VM until Scroll Lock is pressed again."""
+         seat = self.get_display().get_default_seat()
++        self.keys.pause = on
++        self.keys.release()
+         if on:
+             blank = Gdk.Cursor.new_from_name(self.get_display(), "none")
+             if seat.grab(self.area.get_window(), Gdk.SeatCapabilities.ALL, True, blank, None, None) != Gdk.GrabStatus.SUCCESS:
++                self.keys.pause = False
++                self.keys.look()
+                 return
+             a = self.area.get_allocation()
+             self.last = (a.width / 2, a.height / 2)
+@@ -401,6 +406,7 @@ class PicturePane(Beside):
+         else:
+             seat.ungrab()
+             self.locked = False
++            self.keys.look()
+         self._show_shape(True)
+         self.area.queue_render()
+ 

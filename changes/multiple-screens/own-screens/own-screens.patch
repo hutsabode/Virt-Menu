@@ -1,0 +1,323 @@
+diff --git a/tests/test_own_screen.py b/tests/test_own_screen.py
+new file mode 100644
+index 0000000..9383b08
+--- /dev/null
++++ b/tests/test_own_screen.py
+@@ -0,0 +1,56 @@
++"""A VM's own screen on another monitor of the same VM, see lend.OwnScreen."""
++import pytest
++
++from virtmenu import lend
++
++# Three in a row and one above the middle, as the VM's desktop has them. The numbers of the monitors go from left to right
++ROOM = [lend.monitor_of(x, y, 1920, 1080, x == -1920, b"") for x, y in ((-1920, 0), (0, -1080), (0, 0), (1920, 0))]
++
++
++@pytest.mark.parametrize("place,shows", [((0, 1080, 5760, 2160), 0), ((1920, 0, 5760, 2160), 1), ((1920, 1080, 5760, 2160), 2), ((3839, 1081, 5760, 2160), 3), ((1920, 540, 2880, 1080), 3)])
++def test_a_screen_is_the_monitor_that_stands_in_the_same_place(place, shows):
++    """The last one is of a VM whose picture has half the size. All other monitors can show the screen."""
++    assert [lend.same_place(place, ROOM, n) for n in range(4)] == [n == shows for n in range(4)]
++
++
++@pytest.mark.parametrize("place,monitors", [(None, ROOM), ((0, 0, 5760, 2160), []), ((0, 0, 3840, 1080), ROOM)])
++def test_it_is_unknown_when_the_two_do_not_fit(place, monitors):
++    assert lend.same_place(place, monitors, 0) is None
++
++
++class Memory:
++    """What OwnScreen needs of a screen of the helper."""
++    base, at = 0, (1920, 0, 5760, 2160)
++    state = lambda self: (1, 1920, 1080, 1, 7, 0)
++    frame = lambda self, *_: 0
++    place = lambda self: self.at
++
++
++@pytest.fixture
++def own(monkeypatch):
++    m = Memory()
++
++    class Source:
++        def __init__(self, *_): pass
++        follow = lambda self, now: None
++        screens = lambda self: {1: m}
++    monkeypatch.setattr(lend, "Source", Source)
++    return lambda n: (lend.OwnScreen("", 0, None, 1, lambda: ROOM, n), m)
++
++
++def test_another_monitor_gets_the_picture_and_the_same_one_never(own):
++    assert own(0)[0].state(0)[:3] == (7, 1920, 1080)
++    with pytest.raises(lend.AlreadyThere):
++        own(1)[0].state(0)
++
++
++def test_nothing_is_shown_while_the_place_is_unknown(own):
++    s, m = own(0)
++    m.at = None
++    assert s.state(10) is None and s.state(12) is None
++    m.at = Memory.at
++    assert s.state(13)                          # it was only being arranged
++    m.at = None
++    assert s.state(20) is None
++    with pytest.raises(OSError):
++        s.state(20 + lend.PATIENCE + 1)
+diff --git a/tests/test_wall.py b/tests/test_wall.py
+index 0a3fbfa..d76c783 100644
+--- a/tests/test_wall.py
++++ b/tests/test_wall.py
+@@ -139,11 +139,11 @@ def test_sources_have_names(source, what):
+ 
+ 
+ def test_each_monitor_is_reached_in_its_own_way():
+-    """This computer's get a window, a VM's card shows another VM through that VM, and the VM's own screen is there without help."""
++    """This computer's get a window, a VM's card shows another VM through that VM, also when it is another screen of the same VM."""
+     found = wall.pieces(OWN, MARKS, {"win": [at(ACER)], "ubu": [at(DELL)]}, {})
+     of = lambda u, n=None: wall.vm_source("q", u, n)
+     chosen = {LG[0]: of("win", 1), HP[0]: "here", ACER[0]: of("ubu"), DELL[0]: of("ubu")}
+-    assert wall.plan(found, chosen) == ([("HDMI-1", of("win", 1))], [("win", 0, of("ubu"))])
++    assert wall.plan(found, chosen) == ([("HDMI-1", of("win", 1))], [("win", 0, of("ubu")), ("ubu", 0, of("ubu"))])
+ 
+ 
+ def test_what_was_chosen_for_a_missing_monitor_is_left_out_but_kept():
+diff --git a/virtmenu/lend.py b/virtmenu/lend.py
+index 6d1eade..40dd2c8 100644
+--- a/virtmenu/lend.py
++++ b/virtmenu/lend.py
+@@ -141,6 +141,57 @@ class FromHelper:
+         self.source.close()
+ 
+ 
++class AlreadyThere(OSError):
++    """The monitor shows that screen by itself."""
++
++
++def same_place(place, monitors, number):
++    """Whether a screen of a VM is the one that this monitor of the VM shows by itself. None: it can't be said.
++
++    place: card_vnc's (x, y, width and height of the whole desktop) of the screen, monitors: all monitors of the VM as its helper lists them. Two parts of the helper count them
++    in different orders, so only the place tells. The two can also differ in scale, which is taken out by the size of the whole desktop."""
++    if not place or number >= len(monitors):
++        return None
++    left, top = min(m.x for m in monitors), min(m.y for m in monitors)
++    wide, high = max(m.x + m.width for m in monitors) - left, max(m.y + m.height for m in monitors) - top
++    x, y, w, h = place
++    if abs(wide * h - high * w) > 0.02 * wide * h:      # not the same desktop, such as while the monitors are being arranged anew
++        return None
++    m = monitors[number]
++    return abs(x * wide / w - (m.x - left)) <= NEAR and abs(y * high / h - (m.y - top)) <= NEAR
++
++
++NEAR = 24                                       # pixels by which the two may differ, because the places are rounded on their way
++PATIENCE = 6                                    # seconds until it has to be known where the screen stands
++
++
++class OwnScreen(FromHelper):
++    """A VM's own screen for another monitor of the same VM.
++
++    It must never be the screen of that monitor itself: the helper would send the picture that has just been put there, again and again. So each picture is preceded by a look at where
++    both stand, since the person can rearrange the VM's desktop at any time."""
++
++    def __init__(self, path, size, end, screen, monitors, number):
++        """monitors: a function that returns the VM's monitors as they are now. number: the one that shows this, from 0."""
++        super().__init__(path, size, end, screen)
++        self.monitors_now, self.number, self.unknown = monitors, number, None
++
++    def state(self, now):
++        found = super().state(now)
++        if not found:
++            return None
++        same = same_place(self.memory.place(), self.monitors_now(), self.number)
++        if same:
++            raise AlreadyThere("It shows that screen by itself.")
++        if same is None:                        # wait a little, but show nothing that could be a picture of itself
++            self.unknown = self.unknown or now
++            if now - self.unknown > PATIENCE:
++                raise OSError("The helper in the VM doesn't say where its screens stand, so Virt Menu can't tell them apart.")
++            return None
++        self.unknown = None
++        return found
++
++
+ class FromVnc:
+     """The picture of a VNC server without a password, on this computer. Receives in a thread of its own."""
+ 
+@@ -319,6 +370,7 @@ class FromVnc:
+ 
+ class Loan:
+     """One monitor that shows something else."""
++    only_picture = False                        # whether the mouse and keys on this monitor are left alone, see LendPages.lend_now()
+ 
+     def __init__(self, guest, monitor, source, ended, title=""):
+         """title: what is shown where, for the report. source: a function that makes the picture's source. It can take seconds, so it runs in this loan's thread. ended(why): called once, from that thread.
+@@ -352,7 +404,7 @@ class Loan:
+         self.flying = len(self.sent_at)
+ 
+     def input(self, kind, a, b, c):
+-        if self.source and self.on:
++        if self.source and self.on and not self.only_picture:
+             if kind & 0xffff == KEY:            # Windows names keys by their PC scan code, Linux by its own number. A VM of either kind needs both
+                 code = kind >> 16 or LINUX.get(a | (c & 1) << 7, 0)
+                 if not code:
+diff --git a/virtmenu/lend_pages.py b/virtmenu/lend_pages.py
+index ec821b9..1d4f132 100644
+--- a/virtmenu/lend_pages.py
++++ b/virtmenu/lend_pages.py
+@@ -6,7 +6,7 @@ import os
+ 
+ from gi.repository import GLib, Gtk
+ 
+-from . import gpu, in_vm, lend
++from . import gpu, in_vm, lend, wall
+ from .core import libvirt
+ from .debug import log
+ from .names import ADD_HELPER
+@@ -120,7 +120,8 @@ class LendPages:
+             return
+         shown, fine = v["name"] if v else self.wall.title_of(what) if far else "Virt Menu", self.cfg["lend_ok"].get(uuid, [])
+         kind = "vm" if v else "mesh" if far else MENU
+-        if kind not in fine:
++        # A VM learns nothing new from its own picture, so there is nothing to warn of
++        if kind not in fine and what != uuid:
+             from .in_vm_pages import warning
+             text = through(name, shown) if v or far else warning(name) + "\n\nScroll Lock on that monitor, or Give back here, ends it."
+             if not self.ask(f"Show {shown} on a monitor of {name}?", text, "Show it", danger=True):
+@@ -128,7 +129,7 @@ class LendPages:
+             self.cfg["lend_ok"][uuid] = [*fine, kind]
+             self.save()
+         try:
+-            source = self.far_source(what) if far else self.menu_source(uuid, n, m) if not v else self.vm_source(what, screen)
++            source = self.far_source(what) if far else self.menu_source(uuid, n, m) if not v else self.own_source(uuid, n, m, screen) if what == uuid else self.vm_source(what, screen)
+         except (OSError, RuntimeError, libvirt.libvirtError) as e:
+             self.message(f"{shown} can't be shown there.", str(e), Gtk.MessageType.INFO)
+             return
+@@ -146,6 +147,8 @@ class LendPages:
+                 return False
+             GLib.idle_add(tell)
+         loan = guest.lend(n, source, ended, f"Monitor {n + 1} of {name} shows {shown}")
++        # The VM has only one mouse pointer. If a move here went on to the screen that is shown, the pointer would jump there, away from the hand
++        loan.only_picture = what == uuid
+         self.lent[key] = what, loan
+         log.info("Lending: monitor %d of %s shows %s", n + 1, name, shown)
+         self.say(f"Monitor {n + 1} of {name} shows {shown}")
+@@ -160,6 +163,21 @@ class LendPages:
+                 return lambda: lend.FromHelper(path, window["mib"] << 20, gpu.link_end(window), screen)
+         return None
+ 
++    def own_source(self, uuid, n, m, screen):
++        """The same for another monitor of that VM itself: n, m, as in lend_now(). It must not be the picture of that very monitor, see lend.OwnScreen."""
++        if self.sends_main(gpu.URI, uuid) and self.helper_source(uuid, screen):
++            plan, address = self.gpu_plans()[uuid], self.in_vm_address(uuid)
++            window = plan["window"]
++
++            def monitors():
++                """As the helper says it now. Empty when it has gone."""
++                guest = self.lender and self.lender.guests.get(address)
++                return list(guest.monitors) if guest else []
++            return lambda: lend.OwnScreen(gpu.P(gpu.frame_path(plan)), window["mib"] << 20, gpu.link_end(window), screen, monitors, n)
++        if wall.simulated(m):                   # VNC brings the simulated screen, and this is it
++            raise RuntimeError("This monitor is that screen already.")
++        return self.vm_source(uuid, screen)
++
+     def vm_source(self, uuid, screen=None):
+         """A function that opens the picture of a running VM: its card's, straight from its helper, or else its simulated screen over VNC. screen: as in lend_now()."""
+         host = self.hosts[gpu.URI]
+diff --git a/virtmenu/spread.py b/virtmenu/spread.py
+index b2c34ec..4ba9bc3 100644
+--- a/virtmenu/spread.py
++++ b/virtmenu/spread.py
+@@ -528,7 +528,7 @@ class Elsewhere:
+         self.over = self.spread.over(self.uuid)
+         chosen = {k: wall.vm_source(self.uri, self.uuid, s) for k, s in self.over.items()}
+         found = self.app.wall_pieces()
+-        # The VM's own screens on monitors at its own card are there by themselves, so plan() leaves them out
++        # Also monitors at the VM's own card, when they are to show another of its screens
+         self.missing = {p.key: chosen[p.key] for p in found if p.key in chosen and wall.plan([p], {p.key: chosen[p.key]})[1]}
+         if not self.missing:
+             if chosen:
+diff --git a/virtmenu/wall.py b/virtmenu/wall.py
+index 787b044..b5c3b51 100644
+--- a/virtmenu/wall.py
++++ b/virtmenu/wall.py
+@@ -396,7 +396,8 @@ def plan(found, chosen):
+     """How to show it: (windows, loans).
+ 
+     windows: [(monitor of this computer, source)]. loans: [(VM that owns the monitor, its number there, source)] for monitors that this computer can only reach through that
+-    VM, see lend.py. A VM's own screen on its own monitor needs neither: it is there by itself."""
++    VM, see lend.py. That can be one of the VM's own screens, on a monitor that would show another one of them. Whether it is that very screen, which is there by itself, only
++    the helper's picture tells, so lend.OwnScreen looks."""
+     windows, loans = [], []
+     for p in found:
+         source = chosen.get(p.key)
+@@ -405,7 +406,7 @@ def plan(found, chosen):
+             continue
+         if p.mine:
+             windows.append((p.mine, source))
+-        elif what[0] == "mesh" or what[2] != p.owner:
++        else:
+             loans.append((p.owner, p.number, source))
+     return windows, loans
+ 
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index 4c7b33d..767ae4b 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -362,7 +362,7 @@ class WallPages:
+             chosen, own, out = current(), by_itself(), {}
+             for m in state["found"]:
+                 size = f"{m.size[0]} x {m.size[1]}" + (", main screen" if self.is_main(m) else "") + (f", {m.mine}" if m.mine and m.mine != m.name else "")
+-                if one and m.owner == one[1]:   # it is a screen of this VM, so it has its colour
++                if one and m.owner == one[1] and m.key not in chosen:       # it is a screen of this VM, so it has its colour
+                     out[m.key] = (f"Screen {own[m.key]}" if m.key in own else "Its own screen", size), COLOURS[0]
+                 elif m.key in chosen:
+                     what, colour = name_of(chosen[m.key])
+@@ -389,9 +389,6 @@ class WallPages:
+                 v = self.vm(gpu.URI, double[0])
+                 return (f"This monitor seems to have a second cable, to a card that {v['name'] if v else 'a VM'} has, so it is here only once. If you have two monitors of this kind, press "
+                         "There are two of this kind.")
+-            if one and m.owner == one[1]:
+-                return (f"This monitor is plugged into {vm_name}'s own card, so it shows that screen by itself. Put it where it really stands. The mouse then goes on to it from "
+-                        "the monitors beside it.")
+             if one and what and any(s == current()[key] and note == "not there now" for _t, _c, tiles in state["groups"] for s, _n, note in tiles):
+                 return f"{vm_name} doesn't have this screen now, so the monitor stays as it is until it does. With RDP, Windows makes the screen when full screen begins."
+             if key.startswith("card:"):
+@@ -399,9 +396,10 @@ class WallPages:
+                     return "Virt Menu can't see this monitor yet, so nothing can show on it. Its graphics card is hidden from this computer, and no VM has it."
+                 return f"Virt Menu can't see this monitor yet, so nothing can show on it. Start {owner(m)} with the helper in it, and the real monitor takes this place, with what you chose for it."
+             if m.owner and not what:
+-                return f"This monitor is plugged into a card that {owner(m)} has. It shows that VM's own desktop while the VM runs."
++                return f"This monitor is plugged into a card that {owner(m)} has. It shows that VM's own desktop while the VM runs, until you put another screen on it."
+             if m.owner and what[0] == "vm" and what[2] == m.owner:
+-                return f"{owner(m)} shows its own desktop here by itself."
++                return (f"In full screen this monitor shows a picture of that screen of {owner(m)}, or its own if it is the same one. It is only a picture, because {owner(m)} has one mouse "
++                        "pointer: click and type on the screen itself. To move the taskbar here instead, press Make it the main screen.")
+             if m.owner:
+                 return CARD.format(owner=owner(m)) + f" {owner(m)} has to run, and could see what is on this monitor."
+             if what and what[0] == "vm" and not self.wall.by_card(*what[1:3]) and sum(wall.parsed(s)[:3] == what[:3] for s in current().values()) > 1:
+@@ -419,7 +417,7 @@ class WallPages:
+             of_desk = {}
+             if not state["placing"]:
+                 own = own_screens()
+-                on = {**{k: wall.vm_source(*one, i) for k, i in own.items()}, **{k: s for k, s in current().items() if k not in own}}
++                on = {**{k: wall.vm_source(*one, i) for k, i in own.items()}, **current()}       # what was chosen covers what is there by itself
+                 of_desk = {k: shot for k, s in on.items() if (shot := self.miniature(s))}
+             for drawing, shots in ((rows, of_rows), (desk, of_desk)):
+                 if shots != drawing.shots:      # each picture is an object of its own, so a new one differs
+@@ -451,7 +449,7 @@ class WallPages:
+             m = of(desk.chosen)
+             now = current().get(desk.chosen, wall.HERE)
+             if one and m and m.owner == one[1]:
+-                choices = [(wall.HERE, "that screen of its own")]
++                choices[0] = wall.HERE, "its own screen"
+             elif m and m.owner:
+                 choices[0] = wall.HERE, f"{owner(m)}'s own desktop"
+             if now not in dict(choices):        # deleted, or its server doesn't answer. It stays chosen until the person changes it
+@@ -621,10 +619,6 @@ class WallPages:
+             """A screen goes on a monitor."""
+             desk.chosen = key
+             m = of(key)
+-            if one and m and m.owner == one[1]:
+-                draw()
+-                tell(special(key))
+-                return
+             now = {k: s for k, s in all_kept().items() if k != key}
+             if one and m and m.owner and not isinstance(self.cfg["spread"].get(one[1]), dict):
+                 now = {}                        # what was drawn on this computer's monitors was only a suggestion. Someone who picks another one doesn't mean these, too

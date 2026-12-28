@@ -1,0 +1,197 @@
+diff --git a/tests/test_own_screen.py b/tests/test_own_screen.py
+index 9332106..34f97fd 100644
+--- a/tests/test_own_screen.py
++++ b/tests/test_own_screen.py
+@@ -217,3 +217,45 @@ def test_a_monitor_gives_away_what_it_shows_and_can_be_cleared():
+     for key, what in ((Gdk.KEY_Delete, "clear"), (Gdk.KEY_Menu, "menu")):
+         desk._key(None, N(keyval=key, state=Gdk.ModifierType(0)))
+         assert said.pop() == (what, "b")
++
++
++def test_the_covered_main_window_rests_and_comes_back():
++    """Its drawing held up the pictures on all monitors. It must draw again as soon as a part of it can be seen, or it would stay a dead picture."""
++    import types
++
++    from virtmenu import wall_windows
++
++    calls = []
++    surface = types.SimpleNamespace(freeze_updates=lambda: calls.append("rest"), thaw_updates=lambda: calls.append("draw"), is_destroyed=lambda: False)
++    app = types.SimpleNamespace(get_window=lambda: surface, is_active=lambda: False, queue_draw=lambda: None)
++    w, hidden = wall_windows.Wall(app), [True]
++    w.covered = lambda: hidden[0]
++    w.rest_main()
++    assert calls == []                          # nothing is shown
++    w.windows = {"DP-1": object()}
++    w.rest_main()
++    w.rest_main()
++    assert calls == ["rest"]
++    hidden[0] = False
++    w.rest_main()
++    assert calls == ["rest", "draw"]
++    hidden[0], app.is_active = True, lambda: True      # the person brought it to the front
++    w.rest_main()
++    assert calls == ["rest", "draw"]
++
++
++def test_short_stops_get_into_the_log(monkeypatch):
++    """A second at a time was too short for the line about a window that doesn't answer, so the log of a slow showing had nothing about it."""
++    import time
++
++    from virtmenu import debug
++    beats, lines = [], []
++    monkeypatch.setattr(debug, "SHORT", 0.3)
++    monkeypatch.setattr(debug.log, "warning", lambda text, *a: lines.append(text % a))
++    monkeypatch.setattr(debug.time, "monotonic", lambda real=time.monotonic: real() + 100)
++    debug.watch(beats.append)
++    beats[0]()
++    assert not lines
++    time.sleep(0.8)
++    beats[0]()
++    assert len(lines) == 1 and "1 times" in lines[0] and "time.sleep" in lines[0]
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 5efbeda..fcf5175 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -829,7 +829,7 @@ def main():
+             if not issubclass(kind, KeyboardInterrupt):
+                 app.went_wrong(value)
+     sys.excepthook = busy_or_wrong
+-    debug.watch(lambda fn: GLib.timeout_add(700, fn))
++    debug.watch(lambda fn: GLib.timeout_add(200, fn))
+     Gtk.main()
+     if app.again:
+         os.execv(sys.executable, [sys.executable, *sys.argv])
+diff --git a/virtmenu/debug.py b/virtmenu/debug.py
+index c32f338..1f9a1dd 100644
+--- a/virtmenu/debug.py
++++ b/virtmenu/debug.py
+@@ -54,24 +54,40 @@ def start(which=""):
+     threading.excepthook = lambda a: seen(a.exc_type, a.exc_value, a.exc_traceback)
+ 
+ 
++SHORT = 0.7                                     # seconds between two signs of life, which come five times a second, that count as a short stop
++
++
+ def watch(alive, limit=2.5):
+     """Write down what the window is doing whenever it does not answer for a while. alive(fn) runs fn on the window's thread."""
+     main, seen, told = threading.main_thread().ident, [time.monotonic()], [0.0]
++    short, said = [], [0.0]                     # the short stops since the last line about them, and when that was
++
++    caught = [""]
++
++    def doing():
++        return "".join(traceback.format_stack(sys._current_frames().get(main))[-14:])
+ 
+     def beat():
+         if told[0]:
+             log.warning("The window answers again after %.0f seconds.", time.monotonic() - seen[0])
+             told[0] = 0.0
++        elif time.monotonic() - seen[0] > SHORT:
++            short.append(time.monotonic() - seen[0])
++        if short and time.monotonic() - said[0] > 20:       # many short ones feel as bad as a long one, but a line for each would fill the log
++            log.warning("The window stood still for a moment, %d times, %.1f seconds at most. The last time it was doing this:\n%s", len(short), max(short), caught[0])
++            short.clear()
++            said[0] = time.monotonic()
+         seen[0] = time.monotonic()
+         return True
+ 
+     def look():
+         while True:
+-            time.sleep(1)
++            time.sleep(0.2)
++            if time.monotonic() - seen[0] > SHORT and not told[0]:
++                caught[0] = doing()
+             if not told[0] and time.monotonic() - seen[0] > limit:
+                 told[0] = seen[0]
+-                stack = "".join(traceback.format_stack(sys._current_frames().get(main))[-14:])
+-                log.warning("The window does not answer. It is doing this:\n%s", stack)
++                log.warning("The window does not answer. It is doing this:\n%s", doing())
+     alive(beat)
+     threading.Thread(target=look, daemon=True).start()
+ 
+diff --git a/virtmenu/wall_windows.py b/virtmenu/wall_windows.py
+index e7b944b..759f572 100644
+--- a/virtmenu/wall_windows.py
++++ b/virtmenu/wall_windows.py
+@@ -211,6 +211,7 @@ class Wall:
+         self.next, self.tries = 0, 0
+         self.aside = set()                      # {(this computer's monitor, source)} of what was taken off in the bar, until the next Show
+         self.asks = full_screen.Upward()        # whether the pointer is still over a window that the X server knows
++        self.frozen, self.began = None, 0.0     # the main window's surface while it must not draw, see rest_main(), and when this showing began
+ 
+     @property
+     def on(self):
+@@ -245,10 +246,13 @@ class Wall:
+         if windows:
+             if self.app.covers_all():
+                 self.app.leave_full("the arranged screens")
++            if not stay:
++                self.began = time.monotonic()
+             self.wanted = sorted(windows, key=lambda one: one[0] not in stay or not stay[one[0]].view)   # a display that is open stays the one that others of its VM draw from, see look()
+             self.there = {s: self.available(s) for _m, s in windows}
+             log.info("Arranged screens: %s", "; ".join(f"{m} {'still shows' if m in stay else 'shows'} {self.title_of(s)}" for m, s in windows))
+             self.look()
++            self.rest_main()
+             self.timers = [GLib.timeout_add(STEP, self.pointer)]
+         self.timers.append(GLib.timeout_add(LOOK, self.again))
+         return trouble
+@@ -339,6 +343,8 @@ class Wall:
+         for w in sorted((w for m, w in self.windows.items() if m not in stay), key=lambda w: w.leader is None):     # those that draw from another one's display first
+             w.close_down()
+         self.windows = {m: w for m, w in self.windows.items() if m in stay}
++        if not self.windows:
++            self.rest_main()                    # it is in sight again
+         for m in [m for m in self.bars if m not in stay]:
+             self.bars.pop(m).destroy()
+         if not self.windows:
+@@ -363,6 +369,11 @@ class Wall:
+             return False
+         log.info("Arranged screens: %s is taken off %s in its bar", self.title_of(source), monitor)
+         self.aside.add((monitor, source))
++        # The answer to the click comes first: closing the display and arranging the rest can take a moment, and until then the click seemed to be lost
++        for w in (self.bars.get(monitor), self.windows.get(monitor)):
++            if w:
++                w.hide()
++        self.app.get_display().flush()
+         found = self.app.wall_pieces()
+         loans = wall.plan(found, wall.shown(self.app.cfg["wall"], found))[1] if self.hopes or self.loans else []
+         rest = [one for one in self.wanted if one[0] != monitor]
+@@ -458,6 +469,7 @@ class Wall:
+             # keyboard when the mouse stands still after the click on Show
+             if (moved or self.app.is_active() and w and w.get_mapped()) and w and not held and not locked and not w.is_active():
+                 w.active()
++            self.rest_main()
+             if self.bars and not locked:
+                 here = moved or self.asks.pointer_here()        # a pointer that moves is there for sure
+                 for m, bar in self.bars.items():
+@@ -471,6 +483,30 @@ class Wall:
+ 
+     failed = False
+ 
++    def covered(self):
++        """Whether nothing of the main window is in sight, because each monitor that it reaches has one of these windows."""
++        (x, y), (wide, high) = self.app.get_position(), self.app.get_size()
++        reached = [m for m, (_n, (left, top, w, h)) in monitors_of(self.app.get_display()).items() if x < left + w and left < x + wide and y < top + h and top < y + high]
++        return bool(reached) and all(m in self.windows and self.windows[m].get_mapped() for m in reached)
++
++    def rest_main(self):
++        """The main window doesn't draw while it is covered. In a Wayland session, a window that nobody sees is told about once a second that its picture was shown, and OpenGL waits for that
++        after each picture. All windows here share one thread, so the pictures on the monitors, the bar and every click waited along with it. This is most likely what left both monitors black
++        at first; it could not be measured on a real graphics card.
++        It draws when it has the keyboard, apart from the first seconds, when it still has that from the click on Show, and while one of its questions is open."""
++        app = self.app
++        asks = any(t.get_visible() and t.get_transient_for() is app for t in Gtk.Window.list_toplevels())
++        still = bool(self.windows) and not asks and (not app.is_active() or time.monotonic() - self.began < 3) and self.covered()
++        if still and not self.frozen and app.get_window():
++            self.frozen = app.get_window()
++            self.frozen.freeze_updates()        # with it rests the window's clock, which asks the VM for pictures, as on a page that isn't open
++            log.info("Arranged screens: the main window is covered, so it draws nothing")
++        elif self.frozen and not still:
++            window, self.frozen = self.frozen, None
++            if not window.is_destroyed():
++                window.thaw_updates()
++                app.queue_draw()
++
+     def window_at(self, x, y):
+         return next((w for w in self.windows.values() if 0 <= x - w.area[0] < w.area[2] and 0 <= y - w.area[1] < w.area[3]), None)
+ 

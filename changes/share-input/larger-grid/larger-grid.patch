@@ -1,0 +1,423 @@
+diff --git a/README.md b/README.md
+index e31f1fc..80d3a58 100644
+--- a/README.md
++++ b/README.md
+@@ -282,7 +282,9 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+ - Ubuntu's desktop asks once after every sign-in. Turn on the switch in its window, then click *Share*. GNOME does not remember the answer.
+ - *Scroll Lock* keeps the mouse in the VM for games. *Super+Shift+Escape* always brings it back. A VM that hangs loses it after about three seconds.
+ - The grid shows this computer in the middle, the VMs, and computers with Deskflow or Barrier. The pointer goes from each screen straight to the next one in its
+-  row or column. It passes over gaps and over whatever is off. The same grid is under **Mouse and keyboard** in the main menu.
++  row or column. It passes over gaps and over whatever is off. There is always a free row and column around what is there, and more come while you hold a screen at
++  the edge. The squares shrink so that all of them stay in the window, as far as the names stay readable. Beyond that, the grid scrolls. Point at a square to see its
++  whole name. The same grid is under **Mouse and keyboard** in the main menu.
+ - Copied text goes along with Windows and KDE, not with GNOME inside the VM.
+ - The VM's part can only send copied text right after the mouse was in it, and nothing else. It needs the helper 2.1.0 or newer.
+ 
+diff --git a/tests/test_share.py b/tests/test_share.py
+index 376ba04..2cc9b24 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -45,7 +45,7 @@ def test_the_sides_of_1_10_become_spots(home):
+     assert {u: v["spot"] for u, v in share.load()["vms"].items()} == {"a": [-1, 0], "other:F:b": [0, -1]}
+ 
+ 
+-@pytest.mark.parametrize("spot", [[0, 0], [9, 0], [1], "ab", [1.5, 0], [True, 0], None])
++@pytest.mark.parametrize("spot", [[0, 0], [99, 0], [1], "ab", [1.5, 0], [True, 0], None])
+ def test_a_spot_that_is_none_is_ignored(home, spot):
+     share._write(share.config_path(), json.dumps({"vms": {"a": {"name": "A", "spot": spot, "address": "10.213.77.2"}}}))
+     assert share.load()["vms"] == {}
+@@ -301,12 +301,12 @@ def test_dragging_in_the_grid():
+     from gi.repository import Gdk, Gtk
+     if not Gtk.init_check([])[0]:
+         pytest.skip("needs a display")
+-    from virtmenu.share_grid import HIGH, WIDE, Grid
++    from virtmenu.share_grid import Grid
+     moves = []
+     grid = Grid({"a": {"name": "A", "spot": [1, 0]}, "b": {"name": "B", "spot": [-1, 0]}}, lambda u, spot: moves.append((u, spot)))
+ 
+     def hand(fn, spot, button=1):
+-        e = type("E", (), {"x": (spot[0] + 2.5) * WIDE, "y": (spot[1] + 1.5) * HIGH, "button": button, "type": Gdk.EventType.BUTTON_PRESS})
++        e = type("E", (), {"x": (spot[0] + grid.room["left"] + 0.5) * grid.wide, "y": (spot[1] + grid.room["top"] + 0.5) * grid.high, "button": button, "type": Gdk.EventType.BUTTON_PRESS})
+         fn(None, e)
+ 
+     def drag(start, end):
+@@ -324,3 +324,28 @@ def test_dragging_in_the_grid():
+     hand(grid._press, (-1, 0))
+     grid._key(None, type("E", (), {"keyval": Gdk.KEY_Right}))
+     assert grid.vms["a"]["spot"] == [1, 0], "over this computer"
++    assert grid.room == {"left": 3, "right": 3, "top": 2, "bottom": 2}
++    drag((1, 0), (3, 2))
++    assert grid.room == {"left": 3, "right": 4, "top": 2, "bottom": 3}, "always a free row and column around it"
++    hand(grid._press, (3, 2))
++    hand(grid._motion, (-3, 0))
++    held = [(p - c) / grid.wide for p, c in zip(grid.drag, grid._corner((3, 2)))]
++    grid.grow("left")
++    assert grid.room["left"] == 4 and grid.vms["a"]["spot"] == [3, 2]
++    assert [(p - c) / grid.wide for p, c in zip(grid.drag, grid._corner((3, 2)))] == pytest.approx(held), "still in the hand"
++    grid.frame.get_allocated_width = lambda: 900
++    for _ in range(30):
++        grid.grow("left")
++    assert grid.wide == grid._smallest() and grid.wide * grid.columns() > 3000, "names stay readable"
++    grid._stop()
++
++
++def test_far_apart():
++    spots = {(0, 0): "here", (40, 0): "a", (40, -30): "b", (12, 0): "c"}
++    assert share.neighbour(spots, (0, 0), "right") == "c" and share.neighbour(spots, (12, 0), "right") == "a"
++    assert share.neighbour(spots, (40, 0), "top") == "b" and share.neighbour(spots, (40, -30), "bottom") == "a"
++    assert share.neighbour(spots, (40, 0), "left") == "c" and share.neighbour(spots, (0, 0), "top") is None
++    many = {}
++    for i in range(60):
++        many[str(i)] = {"spot": share.free_spot(many)}
++    assert len({tuple(v["spot"]) for v in many.values()}) == 60 and share.out_of_reach(many) == []
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index fba42b2..bba9317 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -23,7 +23,8 @@ HEAD = struct.Struct("<IiiI")                   # kind, a, b, and how many bytes
+ BEAT, TO, BY, BUTTON, WHEEL, KEY, ENTER, LEAVE, TEXT, SCREEN = range(1, 11)
+ MOST_TEXT = 1 << 20
+ SIDES = {"left": (-1, 0), "right": (1, 0), "top": (0, -1), "bottom": (0, 1)}      # and where in the grid that is: right, down
+-HERE, ACROSS, UP_DOWN = (0, 0), 2, 1             # this computer in the middle of the grid, and how far it goes each way. As big as Deskflow's
++HERE, ACROSS, UP_DOWN = (0, 0), 3, 2             # this computer, and how far the grid goes from it each way at first. It grows with what is in it
++FARTHEST = 50                                   # so that a damaged file cannot make it endless
+ OPPOSITE = {"left": "right", "right": "left", "top": "bottom", "bottom": "top"}
+ NEEDED = {"linux": (2, 1, 0), "windows": (2, 1, 0)}
+ AGENT = "/usr/lib/virtmenu/virtmenu-share"
+@@ -98,14 +99,14 @@ def place(config, uuid, name, address, spot=None):
+ 
+ def in_grid(spot):
+     return isinstance(spot, (list, tuple)) and len(spot) == 2 and all(type(n) is int for n in spot) and \
+-        abs(spot[0]) <= ACROSS and abs(spot[1]) <= UP_DOWN and tuple(spot) != HERE
++        max(abs(n) for n in spot) <= FARTHEST and tuple(spot) != HERE
+ 
+ 
+ def free_spot(vms, wish=None):
+     """The wish if it is free, else a spot beside this computer, else one that the pointer can reach over the others."""
+     used = {tuple(v["spot"]) for v in vms.values()}
+     beside = [(1, 0), (-1, 0), (0, -1), (0, 1)]
+-    others = sorted(((x, y) for x in range(-ACROSS, ACROSS + 1) for y in range(-UP_DOWN, UP_DOWN + 1)), key=lambda s: (abs(s[1]), abs(s[0]), -s[0]))
++    others = ((side * n, y) for y in (0, -1, 1) for n in range(1, FARTHEST + 1) for side in (1, -1))        # first the row of this computer
+     return list(next((s for s in [wish and tuple(wish), *beside, *others] if s and s != HERE and s not in used), (1, 0)))
+ 
+ 
+@@ -113,11 +114,8 @@ def neighbour(spots, spot, side):
+     """What the pointer meets when it leaves this spot on one side: the next one in the row or column, over any gap.
+     spots: {spot: what is there}, this computer included. None when there is nothing."""
+     (x, y), (right, down) = spot, SIDES[side]
+-    for _ in range(2 * max(ACROSS, UP_DOWN)):
+-        x, y = x + right, y + down
+-        if (x, y) in spots:
+-            return spots[x, y]
+-    return None
++    ahead = [((a - x) * right + (b - y) * down, there) for (a, b), there in spots.items() if (a == x if down else b == y)]
++    return min((s for s in ahead if s[0] > 0), key=lambda s: s[0], default=(0, None))[1]
+ 
+ 
+ def out_of_reach(vms):
+diff --git a/virtmenu/share_grid.py b/virtmenu/share_grid.py
+index b0d2ee6..927c489 100644
+--- a/virtmenu/share_grid.py
++++ b/virtmenu/share_grid.py
+@@ -5,24 +5,34 @@ import gi
+ 
+ gi.require_version("Gtk", "3.0")
+ gi.require_version("PangoCairo", "1.0")
+-from gi.repository import Gdk, Gtk, Pango, PangoCairo  # noqa: E402
++from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+ 
+ from . import share  # noqa: E402
+ from .look import highlight  # noqa: E402
+ 
+-WIDE, HIGH, GAP = 150, 84, 8
++WIDE, HIGH = 150, 84                            # a spot at its largest, unless the text needs more
+ ARROWS = {Gdk.KEY_Left: "left", Gdk.KEY_Right: "right", Gdk.KEY_Up: "top", Gdk.KEY_Down: "bottom"}
+ 
+ 
+ class Grid(Gtk.DrawingArea):
+     """Drag a screen to another spot. On a spot that is taken, the two change places. The arrow keys move the chosen one.
+-    on_move(uuid, spot) hears about it."""
++    on_move(uuid, spot) hears about it. There is always a free row and column around what is there, and more come while a screen is held
++    at the edge. The spots shrink so that all of it stays in the window, as far as the names stay readable. Then it scrolls.
++    "frame" is what goes on the page."""
+ 
+     def __init__(self, vms, on_move, chosen=None):
+-        super().__init__(can_focus=True, halign=Gtk.Align.START)
++        super().__init__(can_focus=True, halign=Gtk.Align.START, valign=Gtk.Align.START)
+         self.vms, self.on_move, self.chosen, self.drag, self.over = vms, on_move, chosen, None, None
+         self.sizes, self.inside = {}, None
+-        self.set_size_request((2 * share.ACROSS + 1) * WIDE, (2 * share.UP_DOWN + 1) * HIGH)
++        self.room = {"left": share.ACROSS, "right": share.ACROSS, "top": share.UP_DOWN, "bottom": share.UP_DOWN}
++        self.wide, self.timer, self.waited, self.placed = WIDE, 0, 0, False
++        self.set_property("has-tooltip", True)
++        self.connect("query-tooltip", self._tell)
++        self.frame = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.AUTOMATIC, overlay_scrolling=False)
++        self.frame.add(self)
++        self.frame.connect("size-allocate", self._sized)
++        self.fit()
++        self.connect("unrealize", lambda *_: self._stop())
+         self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.KEY_PRESS_MASK)
+         for signal, fn in (("draw", self._draw), ("button-press-event", self._press), ("motion-notify-event", self._motion),
+                            ("button-release-event", self._release), ("key-press-event", self._key)):
+@@ -41,13 +51,133 @@ class Grid(Gtk.DrawingArea):
+             return ", ".join(t for t in (f"{abs(x)} {'left' if x < 0 else 'right'}" if x else "", f"{abs(y)} {'up' if y < 0 else 'down'}" if y else "") if t)
+         self.get_accessible().set_description("Seen from this computer: " + ("; ".join(f"{v['name']}: {where(*v['spot'])}" for v in self.vms.values()) or "nothing yet"))
+ 
++    # -- how large it is
++
++    def fit(self):
++        """Make room around everything. What was there stays until the page is opened again, so that nothing jumps."""
++        for side, (right, down) in share.SIDES.items():
++            most = max((v["spot"][0] * right + v["spot"][1] * down for v in self.vms.values()), default=0)
++            self.room[side] = min(max(self.room[side], most + 1), share.FARTHEST)
++        self._sized()
++
++    def columns(self):
++        return self.room["left"] + self.room["right"] + 1
++
++    def rows(self):
++        return self.room["top"] + self.room["bottom"] + 1
++
++    @property
++    def high(self):
++        return self.wide * HIGH / WIDE
++
++    def _smallest(self):
++        """The narrowest spot that still shows two lines of text, in the size that the person chose for all text."""
++        wide, high = self.create_pango_layout("1920×1200").get_pixel_size()
++        return max(wide + 12, math.ceil((2 * high + 10) * WIDE / HIGH))
++
++    def _sized(self, *_):
++        """As large as fits into the width of the page, and into the window's height with a few lines of text."""
++        width, top = self.frame.get_allocated_width() - 2, self.frame.get_toplevel()
++        tall = max(top.get_allocated_height() - 330, 250) if isinstance(top, Gtk.Window) else 420
++        least = self._smallest()
++        self.wide = max(least, min(max(WIDE, least), int(tall / self.rows() * WIDE / HIGH), width // self.columns() if width > 1 else WIDE))
++        need = self.columns() * self.wide, math.ceil(self.rows() * self.high)
++        seen = min(need[1], int(tall)) + 2 + (self.frame.get_hscrollbar().get_preferred_height()[1] if need[0] > width else 0)
++        if (*self.get_size_request(), self.frame.get_size_request()[1]) != (*need, seen):
++            GLib.idle_add(self._ask, need, seen)
++        elif width > 1 and not self.placed:     # this computer in the middle of what can be seen
++            self.placed = True
++            GLib.idle_add(self._to_middle)
++        self.queue_draw()
++
++    def _ask(self, need, seen):
++        self.set_size_request(*need)
++        self.frame.set_size_request(-1, seen)
++        return False
++
++    def bars(self):
++        return self.frame.get_hadjustment(), self.frame.get_vadjustment()
++
++    def _show(self, spot, seen):
++        """What was seen stays where it is, except that all of this spot has to be there."""
++        for bar, value, at, size in zip(self.bars(), seen, self._corner(spot), (self.wide, self.high)):
++            bar.set_value(value)
++            bar.clamp_page(at, at + size)
++        return False
++
++    def _to_middle(self):
++        for bar, at, size in zip(self.bars(), self._corner(share.HERE), (self.wide, self.high)):
++            bar.set_value(at + size / 2 - bar.get_page_size() / 2)
++        return False
++
++    def _at_edge(self):
++        """Ten times a second while a screen is dragged. At the edge of what can be seen it scrolls, and at the grid's own edge the grid grows."""
++        end = False
++        for i, (bar, size) in enumerate(zip(self.bars(), (self.wide, self.high))):
++            now, seen, last = bar.get_value(), bar.get_page_size(), bar.get_upper() - bar.get_page_size()
++            at, sides = self.drag[2 + i] - now, ("left", "right") if i == 0 else ("top", "bottom")
++            step = -size / 4 if at < size / 2 and now > 0 else size / 4 if at > seen - size / 2 and now < last - 1 else 0
++            if step:
++                bar.set_value(now + step)
++                d = list(self.drag)             # the grid moves below the pointer, which is still at the same place of the screen
++                d[2 + i] += bar.get_value() - now
++                self.drag = tuple(d)
++                self.over = self.spot_at(*d[2:])
++                self.queue_draw()
++                continue
++            for side in sides:
++                if self.over and sum(a * b for a, b in zip(self.over, share.SIDES[side])) == self.room[side] < share.FARTHEST:
++                    end = True
++                    if self.waited >= 5:
++                        self.grow(side)
++        self.waited = self.waited + 1 if end and self.waited < 5 else 0
++        return True
++
++    def grow(self, side):
++        """One more row or column there, during a drag."""
++        old, spot = self.wide, self.vms[self.chosen]["spot"]
++        corner = self._corner(spot)
++        self.room[side] += 1
++        self._sized()
++        new, much = self._corner(spot), self.wide / old
++        x, y, *now = self.drag                  # the screen stays with the pointer, held at the same place
++        self.drag = new[0] + (x - corner[0]) * much, new[1] + (y - corner[1]) * much, *now
++        self.over = self.spot_at(*now)
++
++    def _stop(self):
++        if self.timer:
++            GLib.source_remove(self.timer)
++            self.timer = 0
++
++    def _state(self, uuid):
++        size = self.sizes.get(uuid)
++        return "has the mouse" if uuid == self.inside else "not in line" if uuid in share.out_of_reach(self.vms) else f"{size[0]}×{size[1]}" if size else "offline"
++
++    def _tell(self, _w, x, y, _keyboard, tip):
++        """The whole name, for which a square can be too small."""
++        spot = self.spot_at(x, y)
++        uuid = self.at(spot)
++        if self.drag or not uuid and spot != share.HERE:
++            return False
++        tip.set_text(f"{self.vms[uuid]['name']}\n{self._state(uuid)}" if uuid else "This computer")
++        tip.set_tip_area(self._area(spot))
++        return True
++
++    def _area(self, spot):
++        area = Gdk.Rectangle()
++        left, top = self._corner(spot)
++        area.x, area.y, area.width, area.height = int(left), int(top), int(self.wide), int(self.high)
++        return area
++
+     # -- hands
+ 
+-    @staticmethod
+-    def spot_at(x, y):
++    def spot_at(self, x, y):
+         """The spot under the pointer, or None outside the grid."""
+-        spot = math.floor(x / WIDE) - share.ACROSS, math.floor(y / HIGH) - share.UP_DOWN
+-        return spot if abs(spot[0]) <= share.ACROSS and abs(spot[1]) <= share.UP_DOWN else None
++        spot = math.floor(x / self.wide) - self.room["left"], math.floor(y / self.high) - self.room["top"]
++        return spot if self._has(spot) else None
++
++    def _has(self, spot):
++        return -self.room["left"] <= spot[0] <= self.room["right"] and -self.room["top"] <= spot[1] <= self.room["bottom"]
+ 
+     def at(self, spot):
+         return next((u for u, v in self.vms.items() if tuple(v["spot"]) == spot), None)
+@@ -58,6 +188,10 @@ class Grid(Gtk.DrawingArea):
+         if other := self.at(spot):
+             self.vms[other]["spot"] = self.vms[uuid]["spot"]
+         self.vms[uuid]["spot"] = list(spot)
++        room, seen = dict(self.room), [bar.get_value() for bar in self.bars()]
++        self.fit()
++        more = (self.room["left"] - room["left"]) * self.wide, (self.room["top"] - room["top"]) * self.high
++        GLib.idle_add(self._show, spot, [a + b for a, b in zip(seen, more)], priority=GLib.PRIORITY_LOW)
+         self._describe()
+         self.queue_draw()
+         self.on_move(uuid, spot)
+@@ -75,6 +209,8 @@ class Grid(Gtk.DrawingArea):
+         if self.drag:
+             self.drag = (*self.drag[:2], e.x, e.y)
+             self.over = self.spot_at(e.x, e.y)
++            if not self.timer:
++                self.timer, self.waited = GLib.timeout_add(100, self._at_edge), 0
+             self.queue_draw()
+         window = self.get_window()
+         if window:
+@@ -85,6 +221,7 @@ class Grid(Gtk.DrawingArea):
+     def _release(self, _w, e):
+         if self.drag and e.button == 1:
+             self.drag, self.over = None, None
++            self._stop()
+             self.queue_draw()
+             self.move(self.chosen, self.spot_at(e.x, e.y))
+         return True
+@@ -98,7 +235,7 @@ class Grid(Gtk.DrawingArea):
+         spot = x + right, y + down
+         if spot == share.HERE:                  # over this computer
+             spot = spot[0] + right, spot[1] + down
+-        if abs(spot[0]) <= share.ACROSS and abs(spot[1]) <= share.UP_DOWN:
++        if self._has(spot):
+             self.move(self.chosen, spot)
+         return True
+ 
+@@ -116,9 +253,8 @@ class Grid(Gtk.DrawingArea):
+ 
+         def shade(colour, strength):            # on the page, and as readable as all other text
+             return highlight(tuple(c * strength + p * (1 - strength) for c, p in zip((colour.red, colour.green, colour.blue), (page.red, page.green, page.blue))))
+-        lost = share.out_of_reach(self.vms)
+-        for x in range(-share.ACROSS, share.ACROSS + 1):
+-            for y in range(-share.UP_DOWN, share.UP_DOWN + 1):
++        for x in range(-self.room["left"], self.room["right"] + 1):
++            for y in range(-self.room["top"], self.room["bottom"] + 1):
+                 self._box(cr, *self._corner((x, y)))
+                 strong = self.drag and (x, y) == self.over and (x, y) != share.HERE
+                 cr.set_source_rgba(*((blue.red, blue.green, blue.blue, 0.25) if strong else (ink.red, ink.green, ink.blue, 0.05)))
+@@ -128,19 +264,16 @@ class Grid(Gtk.DrawingArea):
+             left, top = self._corner(v["spot"])
+             if self.drag and uuid == self.chosen:
+                 left, top = left + self.drag[2] - self.drag[0], top + self.drag[3] - self.drag[1]
+-            size = self.sizes.get(uuid)
+-            below = "has the mouse" if uuid == self.inside else "out of reach" if uuid in lost else f"{size[0]} x {size[1]}" if size else "not connected"
+-            self._screen(cr, left, top, v["name"], below, *(shade(blue, 0.3) if uuid == self.inside else shade(ink, 0.18 if size else 0.09)),
++            self._screen(cr, left, top, v["name"], self._state(uuid), *(shade(blue, 0.3) if uuid == self.inside else shade(ink, 0.18 if uuid in self.sizes else 0.09)),
+                          blue if uuid == self.chosen and (self.has_focus() or self.drag) else None)
+         return False
+ 
+-    @staticmethod
+-    def _corner(spot):
+-        return (spot[0] + share.ACROSS) * WIDE, (spot[1] + share.UP_DOWN) * HIGH
++    def _corner(self, spot):
++        return (spot[0] + self.room["left"]) * self.wide, (spot[1] + self.room["top"]) * self.high
+ 
+-    @staticmethod
+-    def _box(cr, left, top):
+-        x, y, w, h, r = left + GAP / 2, top + GAP / 2, WIDE - GAP, HIGH - GAP, 7
++    def _box(self, cr, left, top):
++        gap = self.wide * 8 / WIDE
++        x, y, w, h, r = left + gap / 2, top + gap / 2, self.wide - gap, self.high - gap, gap
+         cr.new_sub_path()
+         for cx, cy, turn in ((x + w - r, y + r, -1), (x + w - r, y + h - r, 0), (x + r, y + h - r, 1), (x + r, y + r, 2)):
+             cr.arc(cx, cy, r, turn * math.pi / 2, (turn + 1) * math.pi / 2)
+@@ -154,14 +287,19 @@ class Grid(Gtk.DrawingArea):
+         cr.set_line_width(2.5 if ring else 1)
+         cr.stroke()
+         lines = [self.create_pango_layout(text) for text in (name, below)]      # in the size that the person chose for all text
+-        for words, most in zip(lines, (2, 1)):  # names of VMs often differ only at the end
+-            words.set_width((WIDE - GAP - 8) * Pango.SCALE)
+-            words.set_height(-most)
++        for words in lines:
++            words.set_width((self.wide - 12) * Pango.SCALE)
+             words.set_wrap(Pango.WrapMode.WORD_CHAR)
+             words.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
++            words.set_height(-1)
+             words.set_alignment(Pango.Alignment.CENTER)
+-        tall = [words.get_pixel_size()[1] for words in lines]
+-        for words, down in zip(lines, ((HIGH - sum(tall)) / 2, (HIGH - sum(tall)) / 2 + tall[0])):
++        one = lines[1].get_pixel_size()[1]
++        if self.high - 8 < 3 * one and lines[0].is_ellipsized():     # the name matters more. The colour and a touch of the pointer tell the rest
++            lines.pop()
++        lines[0].set_height(-2)                 # names of VMs often differ only at the end
++        y = top + (self.high - sum(words.get_pixel_size()[1] for words in lines)) / 2
++        for words in lines:
+             cr.set_source_rgba(*ink, 1)
+-            cr.move_to(left + GAP / 2 + 4, top + down)
++            cr.move_to(left + 6, y)
+             PangoCairo.show_layout(cr, words)
++            y += words.get_pixel_size()[1]
+diff --git a/virtmenu/share_others_pages.py b/virtmenu/share_others_pages.py
+index 7d5d3a4..c49c399 100644
+--- a/virtmenu/share_others_pages.py
++++ b/virtmenu/share_others_pages.py
+@@ -35,7 +35,7 @@ class ShareOthersPages:
+         """The grid with all screens. What is dragged counts at once."""
+         config = share.load()
+         p.heading("Where the screens are")
+-        p.add_row(label("Drag the VMs and computers to where their monitors stand. The pointer goes from each one to the next in its row or column."))
++        p.add_row(label("Drag the VMs and computers to where their monitors stand. The pointer goes from each one to the next in its row or column. For more squares, hold one at the edge of the grid."))
+         lost = label("", "caution")
+ 
+         def look():
+@@ -55,7 +55,8 @@ class ShareOthersPages:
+                     now["vms"][u]["spot"] = v["spot"]
+             share.save(now)
+             tell()
+-        grid = p.add_row(Grid(config["vms"], moved, chosen))
++        grid = Grid(config["vms"], moved, chosen)
++        p.add_row(grid.frame)
+         p.add_row(lost)
+         lost.set_no_show_all(True)
+         tell()

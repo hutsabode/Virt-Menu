@@ -1,0 +1,1604 @@
+diff --git a/README.md b/README.md
+index 6dfe80f..84f8363 100644
+--- a/README.md
++++ b/README.md
+@@ -284,6 +284,16 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+ - Up to four VMs, one on each side. Copied text goes along with Windows and KDE, not with GNOME inside the VM.
+ - The VM's part can only send copied text right after the mouse was in it, and nothing else. It needs the helper 2.1.0 or newer.
+ 
++### Computers and VMs with Deskflow or Barrier
++
++Off until you turn it on under **Deskflow and Barrier** in the menu. Then Virt Menu is the server for clients with Deskflow, Barrier 2.4 or newer, or
++Input Leap, on VMs and on other computers. Type the address that the page shows into the client, and allow the client on the page.
++
++- It listens on port 24800. A computer that you have not allowed gets nothing. Each one is known by its certificate.
++- From outside this computer, only encrypted connections count. A VM on a network that ends inside this computer may do without.
++- Mouse, keys and copied text work. Files do not. Each VM or computer needs a side of its own, so there are four at most.
++- Deskflow 1.26 on X11 scrolls two steps for each one. That is a mistake in Deskflow, which newer versions have corrected.
++
+ ## Windows drivers
+ 
+ **Windows drivers** in the menu is for Fedora's virtio drivers, which make the fast types of
+diff --git a/debian/control b/debian/control
+index 0f53407..fcddd12 100644
+--- a/debian/control
++++ b/debian/control
+@@ -4,10 +4,10 @@ Architecture: amd64
+ Maintainer: Virt Menu <noreply@localhost>
+ Section: admin
+ Priority: optional
+-Depends: python3 (>= 3.12), python3-gi, python3-gi-cairo, python3-xlib, python3-libvirt, gir1.2-gtk-3.0, gir1.2-gtk-vnc-2.0, gir1.2-spiceclientgtk-3.0, gir1.2-vte-2.91, gir1.2-gtksource-4, gir1.2-nm-1.0, gir1.2-secret-1, qemu-system-gui, freerdp3-x11, libvirt-daemon-system, libvirt-clients, virtinst, qemu-system-x86, qemu-system-modules-spice, qemu-utils, ovmf, swtpm-tools, virtiofsd, pkexec, polkitd, pciutils, openssh-client, libosinfo-bin, python3-opengl, libarchive-tools, openssl, acl, mtools, dosfstools, libguestfs0t64, python3-guestfs, ntfs-3g, 7zip, xorriso, gpgv, ubuntu-keyring, libei1, xdg-desktop-portal
++Depends: python3 (>= 3.12), python3-gi, python3-gi-cairo, python3-xlib, python3-libvirt, gir1.2-gtk-3.0, gir1.2-gtk-vnc-2.0, gir1.2-spiceclientgtk-3.0, gir1.2-vte-2.91, gir1.2-gtksource-4, gir1.2-nm-1.0, gir1.2-secret-1, qemu-system-gui, freerdp3-x11, libvirt-daemon-system, libvirt-clients, virtinst, qemu-system-x86, qemu-system-modules-spice, qemu-utils, ovmf, swtpm-tools, virtiofsd, pkexec, polkitd, pciutils, openssh-client, libosinfo-bin, python3-opengl, libarchive-tools, openssl, acl, mtools, dosfstools, libguestfs0t64, python3-guestfs, ntfs-3g, 7zip, xorriso, gpgv, ubuntu-keyring, libei1, libxkbcommon0, python3-openssl, iproute2, xdg-desktop-portal
+ Conflicts: virtmenu-looking-glass
+ Replaces: virtmenu-looking-glass
+-Recommends: virtmenu-drivers, llama.cpp-tools, network-manager, iproute2, iputils-ping, gstreamer1.0-plugins-good, spice-client-glib-usb-acl-helper, dnsmasq-base
++Recommends: virtmenu-drivers, llama.cpp-tools, network-manager, iputils-ping, gstreamer1.0-plugins-good, spice-client-glib-usb-acl-helper, dnsmasq-base
+ Description: menu-driven virtual machine manager with GPU passthrough
+  Creates and runs KVM virtual machines from a tree of menus, and shows their
+  SPICE, VNC and RDP screens inside the same resizable window. Sets up single
+diff --git a/tests/test_share.py b/tests/test_share.py
+index 139cc7a..1c676c2 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -21,7 +21,7 @@ def home(tmp_path, monkeypatch):
+ 
+ 
+ def test_nothing_is_chosen_at_first_and_a_damaged_file_does_no_harm(home):
+-    empty = {"text": True, "asked": 0, "vms": {}}
++    empty = {"text": True, "asked": 0, "others": False, "vms": {}}
+     assert share.load() == empty
+     for text in ("", "[]", '{"vms": 3}', '{"vms": {"a": {"side": "up", "address": "10.213.77.2"}, "b": {"side": "left", "address": "1.2.3.4"}}}'):
+         share._write(share.config_path(), text)
+diff --git a/tests/test_share_foreign.py b/tests/test_share_foreign.py
+new file mode 100644
+index 0000000..c7610f4
+--- /dev/null
++++ b/tests/test_share_foreign.py
+@@ -0,0 +1,268 @@
++"""Deskflow and Barrier as the other side. The clients here are small copies of what Deskflow's ProtocolTypes.h describes."""
++import ipaddress
++import os
++import socket
++import ssl
++import struct
++import subprocess
++import time
++
++import pytest
++
++from virtmenu import share, share_foreign
++from virtmenu.share_foreign import Foreign, Others, message
++
++pytest.importorskip("OpenSSL")
++from gi.repository import GLib  # noqa: E402
++
++
++class Agent:
++    def __init__(self):
++        self.config, self.guests, self.texts = {"text": True, "others": True, "vms": {}}, {}, []
++
++    def changed(self):
++        pass
++
++    def lost(self, guest):
++        self.guests.pop(guest.uuid, None)
++
++    def text_from(self, _guest, text):
++        self.texts.append(text)
++
++
++def turn(seconds=0.05):
++    until, loop = time.monotonic() + seconds, GLib.MainContext.default()
++    while time.monotonic() < until:
++        if not loop.iteration(False):
++            time.sleep(0.002)
++
++
++@pytest.fixture
++def others(tmp_path, monkeypatch):
++    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
++    monkeypatch.setattr(share_foreign, "PATIENCE", 0.02)
++    o = Others(Agent())
++    yield o
++    o.close()
++
++
++def pair():
++    listener = socket.create_server(("127.0.0.1", 0))
++    ours = socket.create_connection(listener.getsockname())
++    theirs, _ = listener.accept()
++    listener.close()
++    ours.settimeout(0.2)
++    return ours, theirs
++
++
++def join(others, trusted=True):
++    client, there = pair()
++    guest = Foreign(others, there, "192.168.122.5", trusted)
++    others.guests.append(guest)
++    return client, guest
++
++
++def codes(sock):
++    """Everything that came, as [(code, rest)]."""
++    data = b""
++    try:
++        while piece := sock.recv(1 << 16):
++            data += piece
++    except (TimeoutError, ssl.SSLWantReadError):
++        pass
++    out = []
++    while data:
++        size = struct.unpack(">I", data[:4])[0]
++        out.append((data[4:8], data[8:4 + size]))
++        data = data[4 + size:]
++    return out
++
++
++HELLO_BACK = message(b"Barrier", "hhI", 1, 6, 4, data=b"desk")
++
++
++def connected(others):
++    client, guest = join(others)
++    turn()
++    assert codes(client) == [(b"Barr", b"ier\0\1\0\6")]
++    client.sendall(HELLO_BACK)
++    turn()
++    others.agent.config["vms"][guest.key] = {"name": "desk", "side": "right", "address": ""}
++    others.look()
++    turn()
++    client.sendall(message(b"DINF", "hhhhhhh", 10, 20, 1920, 1080, 0, 0, 0))
++    turn()
++    return client, guest
++
++
++def test_a_stranger_only_waits(others):
++    client, guest = join(others)
++    turn()
++    codes(client)
++    client.sendall(HELLO_BACK)
++    turn()
++    others.look()
++    assert codes(client) == [] and guest.key == "other:192.168.122.5:desk" and others.status()["waiting"][0]["name"] == "desk"
++    client.sendall(message(b"DINF", "hhhhhhh", 0, 0, 9, 9, 0, 0, 0) + message(b"DCLP", "BIBI", 0, 0, 1, 1, data=b"5"))
++    turn()
++    assert guest.size is None and others.agent.texts == []
++
++
++def test_an_allowed_one_gets_the_mouse_and_keys(others):
++    client, guest = connected(others)
++    assert guest.size == (1920, 1080) and [c for c, _ in codes(client)] == [b"QINF", b"CIAK", b"CROP", b"DSOP"]
++    pointer = share.Pointer("right", guest.size, 0.5)
++    guest.enter(pointer, 0x1000)
++    guest.press(30, True, 0x61, 0)
++    guest.scroll(0, 60)
++    guest.scroll(120, 60)
++    guest.click(3, True)
++    guest.leave(True)
++    turn()
++    got = codes(client)
++    assert got[0] == (b"CINN", struct.pack(">hhIH", 10, 560, 1, 0x1000))
++    assert got[1] == (b"DKDN", struct.pack(">HHH", 0x61, 0, 38))
++    assert got[2:4] == [(b"DMWM", struct.pack(">hh", 120, 0)), (b"DMWM", struct.pack(">hh", 0, -120))]
++    # What was held is let go before it leaves.
++    assert got[4:] == [(b"DMDN", b"\3"), (b"DKUP", struct.pack(">HHH", 0x61, 0, 38)), (b"DMUP", b"\3"), (b"COUT", b"")]
++
++
++def test_copied_text_both_ways(others):
++    client, guest = connected(others)
++    codes(client)
++    text = "äöü €\n" * 60000                    # more than one piece
++    guest.text(text.encode())
++    turn(0.1)
++    got = codes(client)
++    assert got[0][0] == b"CCLP"
++    box = b"".join(rest[10:] for code, rest in got if code == b"DCLP" and rest[5] == 2)
++    assert share_foreign.text_of(box) == text
++    client.sendall(message(b"DCLP", "BIBI", 0, 0, 1, 3, data=b"999") + message(b"DCLP", "BIBI", 0, 0, 2, 14, data=struct.pack(">III", 1, 0, 2) + b"hi")
++                   + message(b"DCLP", "BIBI", 0, 0, 3, 0))
++    turn()
++    assert others.agent.texts == ["hi"]
++
++
++@pytest.mark.parametrize("bad", [struct.pack(">I", 5 << 20), b"\0\0\0\7GET / H", message(b"DINF", "h", 1), message(b"DINF", "hhhhhhh", 0, 0, -5, 3, 0, 0, 0)])
++def test_nonsense_ends_the_connection(others, bad):
++    _client, guest = connected(others)
++    if bad[4:7] == b"GET":
++        _client, guest = join(others)
++        turn()
++    _client.sendall(bad)
++    turn()
++    assert guest.sock is None and guest not in others.guests
++
++
++def client_certificate(folder):
++    path = os.path.join(folder, "c.pem")
++    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=x", "-keyout", path, "-out", path + "2"], check=True, capture_output=True)
++    with open(path, "a", encoding="ascii") as f, open(path + "2", encoding="ascii") as g:
++        f.write(g.read())
++    return path
++
++
++def encrypted(others, tmp_path, certificate):
++    share_foreign.certificate()
++    client, guest = join(others, trusted=False)
++    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
++    if certificate:
++        context.load_cert_chain(client_certificate(str(tmp_path)))
++    into, out = ssl.MemoryBIO(), ssl.MemoryBIO()
++    tls = context.wrap_bio(into, out)
++
++    def step(data=b""):
++        got = b""
++        if data:
++            tls.write(data)
++        for _ in range(4):
++            try:
++                tls.do_handshake()
++            except ssl.SSLWantReadError:
++                pass
++            if out.pending:
++                client.sendall(out.read())
++            turn(0.02)
++            try:
++                into.write(client.recv(1 << 16))
++            except (TimeoutError, OSError):
++                pass
++            try:
++                got += tls.read(1 << 16)
++            except (ssl.SSLWantReadError, ssl.SSLZeroReturnError):
++                pass
++        return got
++    return step, guest
++
++
++def test_a_computer_outside_is_known_by_its_certificate(others, tmp_path):
++    step, guest = encrypted(others, tmp_path, True)
++    assert step() == message(b"Barrier", "hh", 1, 6)
++    step(HELLO_BACK)
++    assert len(guest.mark) == 64 and guest.key == f"other:{guest.mark}:desk"
++
++
++def test_a_computer_outside_without_a_certificate_is_sent_away(others, tmp_path):
++    step, guest = encrypted(others, tmp_path, False)
++    step()
++    step(HELLO_BACK)
++    assert guest.sock is None and "certificate" in others.status()["away"]["192.168.122.5"]
++
++
++def test_a_computer_outside_has_to_encrypt(others):
++    client, guest = join(others, trusted=False)
++    turn()
++    assert guest.sock is None and "TLS" in others.status()["away"]["192.168.122.5"]
++    assert codes(client) == []
++
++
++def test_the_key_file_is_private(others):
++    path = share_foreign.certificate()
++    assert os.stat(path).st_mode & 0o777 == 0o600 and len(share_foreign.own_mark()) == 64
++    assert share_foreign.certificate() == path
++
++
++def test_which_networks_end_inside_this_computer(tmp_path):
++    for bridge, port, real in (("virbr0", "vnet0", False), ("br0", "enp5s0", True)):
++        os.makedirs(tmp_path / bridge / "brif" / port)
++        os.makedirs(tmp_path / port / "device" if real else tmp_path / port)
++    os.makedirs(tmp_path / "wlan0")
++    assert [share_foreign.ends_here(c, str(tmp_path)) for c in ("lo", "virbr0", "br0", "wlan0")] == [True, True, False, False]
++    there = [("virbr0", "192.168.122.1", ipaddress.ip_network("192.168.122.0/24"), True), ("wlan0", "192.168.1.5", ipaddress.ip_network("192.168.1.0/24"), False)]
++    assert share_foreign.inside("192.168.122.9", there) and not share_foreign.inside("192.168.1.9", there)
++
++
++def test_what_keys_mean():
++    from virtmenu import share_keys
++    named = {0x61: 0x61, 0xff0d: 0xef0d, 0xffbe: 0xefbe, 0xfe20: 0xee20, 0xfe03: 0xef7e, 0xfe51: 0x301, 0x1008ff13: 0xe0af, 0xffe1: 0xefe1}
++    assert {sym: share_keys.key_id(sym) for sym in named} == named
++    assert share_keys.key_id(0x20ac, 0x20ac) == 0x20ac and share_keys.key_id(0x1001f600, 0x1f600) == 0
++
++
++def test_a_german_keyboard():
++    from virtmenu import share_keys
++    try:
++        done = subprocess.run(["xkbcli", "compile-keymap", "--layout", "de"], capture_output=True, check=False)
++        keys = share_keys.Keys()
++    except OSError:
++        pytest.skip("no xkbcli here")
++    if done.returncode or not keys.layout(done.stdout):
++        pytest.skip("no layouts here")
++    assert keys.key(40, True) == (0xe4, 0) and keys.key(40, False) == (0xe4, 0)     # ä
++    keys.key(42, True)
++    assert keys.key(40, True) == (0xc4, 1)                                          # Ä
++    keys.key(42, False)
++    assert keys.key(40, False) == (0xc4, 0), "it comes up as what it went down as"
++    keys.key(100, True)
++    assert keys.key(18, True) == (0x20ac, 0x20)                                     # AltGr and e: €
++
++
++def test_only_deskflow_keeps_the_program_running(tmp_path, monkeypatch):
++    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
++    config = share.load()
++    share.place(config, "other:AB:desk", "desk", "left", "")
++    share.save(config)
++    assert "other:AB:desk" in share.load()["vms"] and not share.wanted(share.load())
++    share.save(config | {"others": True})
++    assert share.wanted(share.load())
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index a38c72a..4817ffa 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -29,6 +29,7 @@ from .nested_pages import InsidePages  # noqa: E402
+ from .networks import NetworkPages  # noqa: E402
+ from .problem_pages import ProblemPages  # noqa: E402
+ from .screens import Screens  # noqa: E402
++from .share_others_pages import ShareOthersPages  # noqa: E402
+ from .share_pages import SharePages  # noqa: E402
+ from .sound_pages import SoundPages  # noqa: E402
+ from .terminal import TerminalPages  # noqa: E402
+@@ -66,7 +67,7 @@ GPU_MENU = [("gpu-auto", "Automatic setup"), ("gpu-single", "Single GPU"),
+             ("gpu-undo", "Undo passthrough")]
+ 
+ 
+-class App(Gtk.Window, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, LaterPages, InsidePages, SharePages, Look, Screens):
++class App(Gtk.Window, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, LaterPages, InsidePages, SharePages, ShareOthersPages, Look, Screens):
+     def __init__(self):
+         patient.for_window.on = True
+         super().__init__(title=f"Virt Menu {__version__}")
+@@ -520,6 +521,7 @@ class App(Gtk.Window, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, D
+                 g = add("gpu-home", top, "GPU passthrough", "video-display-symbolic")
+                 for key, text in GPU_MENU:
+                     add(key, g, text)
++                add("others", top, "Deskflow and Barrier", "input-mouse-symbolic")
+                 add("drivers", top, "Windows drivers", "application-x-firmware-symbolic")
+             nets = add(f"nets|{uri}", top, "Virtual networks", "network-wired-symbolic")
+             add(f"newnet|{uri}", nets, "Create a network", "list-add-symbolic")
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index 4b106b1..2356bb0 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -887,6 +887,14 @@ def share_unlink(uuid, conn):
+         link_network(conn, plans, shares)
+ 
+ 
++def share_port(on):
++    """Let Deskflow and Barrier through Ubuntu's own firewall, from home networks and VMs only."""
++    for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"):
++        code, out = run("ufw", *([] if on else ["delete"]), "allow", "from", net, "to", "any", "port", "24800", "proto", "tcp")[:2]
++        if code and on:
++            raise GpuError(f"The firewall did not take the rule: {out}")
++
++
+ def link_guests(conn, but=""):
+     """The numbers of the VMs that have a card on the private network, whoever gave it to them."""
+     found = set()
+@@ -1959,6 +1967,8 @@ USAGE = """usage: virtmenu-gpu COMMAND
+   share VM-UUID, share-off VM-UUID
+                   give a VM the network card that brings it this computer's
+                   mouse and keyboard, or take it out
++  share-port on|off
++                  open or close port 24800 in Ubuntu's firewall, for Deskflow and Barrier
+   drivers-get [VERSION]           download Fedora's virtio drivers for Windows, the newest without VERSION
+   drivers-look VM-UUID            say which of them a Windows VM has
+   drivers-put VM-UUID [VERSION]   put them into a Windows VM
+@@ -2015,6 +2025,9 @@ def main(argv):
+             print("READY")
+         elif cmd == "share" and args and UUID_RE.match(args[0]):
+             print("RESTART" if share_link(args[0], connect()) else "READY")
++        elif cmd == "share-port" and args and args[0] in ("on", "off"):
++            share_port(args[0] == "on")
++            print("READY")
+         elif cmd == "share-off" and args and UUID_RE.match(args[0]):
+             share_unlink(args[0], connect())
+             print("READY")
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index 91df7d2..c707718 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -7,10 +7,14 @@ alone keeps track of where the pointer is, so a VM that hangs or cheats can neve
+ import json
+ import os
+ import re
++import socket
+ import struct
+ import subprocess
++import time
+ import xml.etree.ElementTree as ET
+ 
++from gi.repository import GLib
++
+ from . import gpu
+ 
+ PORT = 48055                                    # within the range that gpu.link_firewall opens. The same for all VMs
+@@ -19,9 +23,11 @@ HEAD = struct.Struct("<IiiI")                   # kind, a, b, and how many bytes
+ BEAT, TO, BY, BUTTON, WHEEL, KEY, ENTER, LEAVE, TEXT, SCREEN = range(1, 11)
+ MOST_TEXT = 1 << 20
+ SIDES = {"left": "Left of Ubuntu's screens", "right": "Right of Ubuntu's screens", "top": "Above them", "bottom": "Below them"}
++SHORT = {"left": "left", "right": "right", "top": "above", "bottom": "below"}
+ OPPOSITE = {"left": "right", "right": "left", "top": "bottom", "bottom": "top"}
+ NEEDED = {"linux": (2, 1, 0), "windows": (2, 1, 0)}
+ AGENT = "/usr/lib/virtmenu/virtmenu-share"
++SILENT = 3.0                                    # seconds without a sign of life, until a VM counts as hung
+ 
+ 
+ # ------------------------------------------------ what is chosen
+@@ -59,12 +65,18 @@ def _write(path, text):
+ 
+ 
+ def load():
+-    """{"text": share copied text, "asked": counts up when the person wants to be asked again, "vms": {uuid: {"name", "side", "address"}}}"""
++    """{"text": share copied text, "asked": counts up when the person wants to be asked again, "vms": {uuid: {"name", "side", "address"}},
++    "others": let Deskflow and Barrier in}. Those are among the VMs, with "other:" in front of what they are known by, and no address."""
+     data = _read(config_path())
+     vms = data.get("vms")
+     good = {u: v for u, v in vms.items() if isinstance(v, dict) and v.get("side") in SIDES and
+-            re.fullmatch(r"10\.213\.7[79]\.\d{1,3}", str(v.get("address")))} if isinstance(vms, dict) else {}
+-    return {"text": data.get("text") is not False, "asked": int(data.get("asked") or 0), "vms": good}
++            (v.get("address") == "" if u.startswith("other:") else re.fullmatch(r"10\.213\.7[79]\.\d{1,3}", str(v.get("address"))))} if isinstance(vms, dict) else {}
++    return {"text": data.get("text") is not False, "asked": int(data.get("asked") or 0), "others": data.get("others") is True, "vms": good}
++
++
++def wanted(config):
++    """Whether the program in the background has something to do."""
++    return config["others"] or any(not u.startswith("other:") for u in config["vms"])
+ 
+ 
+ def save(config):
+@@ -107,16 +119,16 @@ def say(status):
+ 
+ def keep_running(version=""):
+     """Have the background program run now and after every sign-in while a VM is chosen, and not otherwise."""
+-    wanted, now = bool(load()["vms"]), running()
+-    if wanted:
++    needed, now = wanted(load()), running()
++    if needed:
+         _write(autostart_path(), "[Desktop Entry]\nType=Application\nName=Virt Menu: mouse and keyboard for VMs\nIcon=virtmenu\n"
+                                  f"Exec={AGENT}\nTryExec={AGENT}\nNoDisplay=true\n")
+     elif os.path.exists(autostart_path()):
+         os.unlink(autostart_path())
+-    if now and (not wanted or (version and now.get("version") != version)):     # after an update, the new one takes over
++    if now and (not needed or (version and now.get("version") != version)):     # after an update, the new one takes over
+         os.kill(now["pid"], 15)
+         now = {}
+-    if wanted and not now:
++    if needed and not now:
+         subprocess.Popen([AGENT], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+ 
+ 
+@@ -178,3 +190,76 @@ def key_message(code, down, scancodes):
+     """Both numbers of a key: Linux VMs use the first, Windows the PC scancode."""
+     scan, extended = scancodes.get(code, (code, 0) if code <= 88 else (0, 0))
+     return packed(KEY, code, int(bool(down)) | scan << 8 | extended << 16)
++
++
++class Line:
++    """A connection that never waits. Below it, _take() reads self.read and raises ValueError for nonsense, and gone(why) hears the end."""
++    left = float("-inf")                        # when the mouse was in it last
++    uuid = None
++
++    def __init__(self, sock):
++        self.sock, self.size, self.heard = sock, None, time.monotonic()
++        self.read, self.plain, self.unsent, self.writing = bytearray(), bytearray(), bytearray(), 0
++        sock.setblocking(False)
++        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++        self.reading = GLib.io_add_watch(sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR, self._in)
++
++    def alive(self):
++        return self.size is not None and time.monotonic() - self.heard < SILENT
++
++    def send(self, data):
++        if self.sock is None:
++            return
++        self.unsent += data
++        if len(self.unsent) > 3 * MOST_TEXT:
++            self.close("it takes nothing any more")
++        elif not self.writing and self._out():
++            self.writing = GLib.io_add_watch(self.sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.OUT, self._more)
++
++    def _out(self):
++        """Returns whether something is left."""
++        try:
++            while self.unsent:
++                del self.unsent[:self.sock.send(self.unsent)]
++        except BlockingIOError:
++            pass
++        except OSError as e:
++            self.close(str(e))
++        return bool(self.sock and self.unsent)
++
++    def _more(self, _fd, _condition):
++        if self.sock and self._out():
++            return True
++        self.writing = 0
++        return False
++
++    def _in(self, _fd, _condition):
++        try:
++            data = self.sock.recv(1 << 16)
++        except BlockingIOError:
++            return True
++        except OSError:
++            data = b""
++        if not data:
++            self.reading = 0
++            self.close("the other side closed it")
++            return False
++        self.read += data
++        try:
++            self._take()
++        except ValueError as e:
++            self.reading = 0
++            self.close(str(e))
++            return False
++        return self.sock is not None
++
++    def close(self, why):
++        if self.sock is None:
++            return
++        for source in (self.reading, self.writing):
++            if source:
++                GLib.source_remove(source)
++        self.reading = self.writing = 0
++        self.sock.close()
++        self.sock = None
++        self.gone(why)
+diff --git a/virtmenu/share_agent.py b/virtmenu/share_agent.py
+index 3d2cd78..dec9083 100644
+--- a/virtmenu/share_agent.py
++++ b/virtmenu/share_agent.py
+@@ -14,74 +14,21 @@ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+ from . import __version__, debug, share  # noqa: E402
+ from .debug import log  # noqa: E402
+ from .scancodes import SCANCODES  # noqa: E402
++from .share import SILENT  # noqa: E402
++from .share_foreign import Others  # noqa: E402
+ from .share_input import Capture  # noqa: E402
+ 
+ BUTTONS = {0x110: 1, 0x112: 2, 0x111: 3, 0x113: 4, 0x114: 5}
+ SCROLL_LOCK = 70
+ MODIFIERS = {29, 42, 54, 56, 58, 69, 97, 100, 125, 126}
+-SILENT = 3.0                                    # seconds without a sign of life, until a VM counts as hung
+ 
+ 
+-class Guest:
++class Guest(share.Line):
+     """The connection to the helper in one VM. Whatever it says is checked, because a VM is not trusted."""
+ 
+     def __init__(self, agent, uuid, sock):
+-        self.agent, self.uuid, self.sock = agent, uuid, sock
+-        self.size, self.heard, self.known, self.read, self.unsent, self.writing = None, time.monotonic(), False, bytearray(), bytearray(), 0
+-        sock.setblocking(False)
+-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+-        self.reading = GLib.io_add_watch(sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR, self._in)
+-
+-    left = float("-inf")                        # when the mouse was in it last
+-
+-    def alive(self):
+-        return self.size is not None and time.monotonic() - self.heard < SILENT
+-
+-    def send(self, message):
+-        if self.sock is None:
+-            return
+-        self.unsent += message
+-        if len(self.unsent) > 2 * share.MOST_TEXT:
+-            self.close("it takes nothing any more")
+-        elif not self.writing and self._out():
+-            self.writing = GLib.io_add_watch(self.sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.OUT, self._more)
+-
+-    def _out(self):
+-        """Returns whether something is left."""
+-        try:
+-            while self.unsent:
+-                del self.unsent[:self.sock.send(self.unsent)]
+-        except BlockingIOError:
+-            pass
+-        except OSError as e:
+-            self.close(str(e))
+-        return bool(self.unsent)
+-
+-    def _more(self, _fd, _condition):
+-        if self.sock and self._out():
+-            return True
+-        self.writing = 0
+-        return False
+-
+-    def _in(self, _fd, _condition):
+-        try:
+-            data = self.sock.recv(1 << 16)
+-        except BlockingIOError:
+-            return True
+-        except OSError:
+-            data = b""
+-        if not data:
+-            self.reading = 0
+-            self.close("the VM closed it")
+-            return False
+-        self.read += data
+-        try:
+-            self._take()
+-        except ValueError as e:
+-            self.reading = 0
+-            self.close(str(e))
+-            return False
+-        return self.sock is not None
++        self.agent, self.uuid, self.known = agent, uuid, False
++        super().__init__(sock)
+ 
+     def _take(self):
+         if not self.known:
+@@ -111,22 +58,45 @@ class Guest:
+             elif kind != share.BEAT:
+                 raise ValueError(f"unexpected message {kind}")
+ 
+-    def close(self, why):
+-        if self.sock is None:
+-            return
+-        for source in (self.reading, self.writing):
+-            if source:
+-                GLib.source_remove(source)
+-        self.reading = self.writing = 0
+-        self.sock.close()
+-        self.sock = None
++    def gone(self, why):
+         log.info("Sharing the mouse: %s is gone: %s", self.agent.name(self.uuid), why)
+         self.agent.lost(self)
+ 
++    # -- what the agent wants of it. share_foreign.Foreign has the same
++
++    def beat(self):
++        self.send(share.packed(share.BEAT))
++
++    def enter(self, pointer, _mask=0):
++        self.send(share.packed(share.ENTER))
++        self.move(pointer)
++
++    def leave(self, texts):
++        self.send(share.packed(share.LEAVE, int(texts)))
++
++    def move(self, pointer):
++        self.send(share.packed(share.TO, *pointer.place()))
++
++    def by(self, x, y):
++        self.send(share.packed(share.BY, x, y))
++
++    def click(self, button, down):
++        self.send(share.packed(share.BUTTON, button, int(down)))
++
++    def scroll(self, right, down):
++        self.send(share.packed(share.WHEEL, -down, right))
++
++    def press(self, code, down, _what=0, _mask=0, again=False):  # noqa: ARG002
++        self.send(share.key_message(code, down, SCANCODES))
++
++    def text(self, data):
++        self.send(share.packed(share.TEXT, data=data))
++
+ 
+ class Agent:
+-    def __init__(self):
+-        self.config = share.load()
++    def __init__(self, stop):
++        self.stop, self.config = stop, share.load()
++        self.others = Others(self)
+         self.guests, self.doors, self.capture = {}, {}, None        # uuid -> Guest, address here -> (socket, source)
+         self.inside = self.pointer = None       # the VM that has the mouse
+         self.locked, self.state, self.trouble, self.said = False, "waiting", "", None
+@@ -154,12 +124,13 @@ class Agent:
+                 guest.close("not chosen any more")
+         if self.inside and self.config["vms"].get(self.inside.uuid, {}).get("side") != self.pointer.side:
+             self.leave()
+-        if not self.config["vms"]:
+-            Gtk.main_quit()
++        if not share.wanted(self.config):
++            self.stop()
++        self.others.look()
+         self.changed()
+ 
+     def tick(self):
+-        hosts = {v["address"].rpartition(".")[0] + ".1" for v in self.config["vms"].values()}
++        hosts = {v["address"].rpartition(".")[0] + ".1" for v in self.config["vms"].values() if v["address"]}
+         for host in set(self.doors) - hosts:
+             door, source = self.doors.pop(host)
+             GLib.source_remove(source)
+@@ -177,7 +148,9 @@ class Agent:
+             self.doors[host] = door, GLib.io_add_watch(door.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN, self._called, door)
+             log.info("Sharing the mouse: waiting for VMs at %s", host)
+         for guest in list(self.guests.values()):
+-            guest.send(share.packed(share.BEAT))
++            if isinstance(guest, Guest):
++                guest.beat()
++        self.others.tick(self.config["others"])
+         if self.inside and not self.inside.alive():
+             log.warning("Sharing the mouse: %s does not answer, so Ubuntu gets the mouse back.", self.name(self.inside.uuid))
+             self.leave()
+@@ -215,6 +188,7 @@ class Agent:
+             self.capture.use(here)
+         status = {"pid": os.getpid(), "version": __version__, "state": self.state, "trouble": self.trouble, "locked": self.locked,
+                   "inside": self.inside.uuid if self.inside else None,
++                  "others": self.others.status() if self.config["others"] else {},
+                   "vms": {u: g.size for u, g in self.guests.items() if g.alive()}}
+         if status != self.said:
+             self.said = status
+@@ -251,8 +225,7 @@ class Agent:
+             self.capture.release(side, along)
+             return
+         self.inside, self.pointer, self.locked = guest, share.Pointer(side, guest.size, along), False
+-        guest.send(share.packed(share.ENTER))
+-        guest.send(share.packed(share.TO, *self.pointer.place()))
++        guest.enter(self.pointer, self.capture.keys.mask() if self.capture.keys else 0)
+         if self.config["text"] and self.clipboard:
+             self.clipboard.request_text(lambda _c, text: self.text_to(guest, text))
+         self.changed()
+@@ -268,7 +241,7 @@ class Agent:
+         if not guest:
+             return
+         guest.left = time.monotonic()
+-        guest.send(share.packed(share.LEAVE, int(self.config["text"])))
++        guest.leave(self.config["text"])
+         p = self.pointer
+         if along is None:
+             along = p.y / p.h if p.side in ("left", "right") else p.x / p.w
+@@ -284,13 +257,13 @@ class Agent:
+             x, y = int(self.rest[0]), int(self.rest[1])
+             self.rest = self.rest[0] - x, self.rest[1] - y
+             if x or y:
+-                self.inside.send(share.packed(share.BY, x, y))
++                self.inside.by(x, y)
+             return
+         along = self.pointer.move(dx, dy)
+         if along is not None and not self.held:
+             self.leave(along)
+         else:
+-            self.inside.send(share.packed(share.TO, *self.pointer.place()))
++            self.inside.move(self.pointer)
+ 
+     held = frozenset()                          # mouse buttons that are down: what is dragged stays in the VM
+     rest = (0.0, 0.0)
+@@ -298,13 +271,13 @@ class Agent:
+     def on_click(self, button, down):
+         if self.inside and button in BUTTONS:
+             self.held = self.held | {button} if down else self.held - {button}
+-            self.inside.send(share.packed(share.BUTTON, BUTTONS[button], int(down)))
++            self.inside.click(BUTTONS[button], down)
+ 
+     def on_scrolled(self, right, down):
+         if self.inside:
+-            self.inside.send(share.packed(share.WHEEL, -down, right))
++            self.inside.scroll(right, down)
+ 
+-    def on_key(self, code, down):
++    def on_key(self, code, down, what=0, mask=0):
+         if not self.inside:
+             return
+         self.stop_repeating()
+@@ -314,8 +287,7 @@ class Agent:
+                 log.info("Sharing the mouse: %s", "locked into the VM" if self.locked else "free again")
+                 self.changed()
+             return
+-        message = share.key_message(code, down, SCANCODES)
+-        self.inside.send(message)
++        self.inside.press(code, down, what, mask)
+         if down and code not in MODIFIERS:      # Windows does not repeat keys that a program presses. Linux ignores ours
+             def again():
+                 self.repeat = GLib.timeout_add(33, more)
+@@ -323,7 +295,7 @@ class Agent:
+ 
+             def more():
+                 if self.inside:
+-                    self.inside.send(message)
++                    self.inside.press(code, True, what, mask, again=True)
+                 return self.inside is not None
+             self.repeat = GLib.timeout_add(500, again)
+ 
+@@ -339,7 +311,7 @@ class Agent:
+     def text_to(self, guest, text):
+         if text and len(data := text.encode("utf-8", "replace")) <= share.MOST_TEXT and self.texts.get(guest.uuid) != text:
+             self.texts[guest.uuid] = text
+-            guest.send(share.packed(share.TEXT, data=data))
++            guest.text(data)
+ 
+     def text_from(self, guest, text):
+         """Only right after the mouse was in the VM. At other times, a VM has no business with what is copied here."""
+@@ -352,6 +324,7 @@ class Agent:
+     def close(self):
+         for guest in list(self.guests.values()):
+             guest.close("Virt Menu stops sharing")
++        self.others.close()
+         if self.capture:
+             self.capture.stop()
+         try:
+@@ -372,12 +345,13 @@ def main():
+             time.sleep(0.1)
+     else:
+         return 0
+-    if not share.load()["vms"]:
++    if not share.wanted(share.load()):
+         return 0
+-    agent = Agent()
++    loop = GLib.MainLoop()                      # not Gtk.main: on its way out, that can wait for the desktop for ever
++    agent = Agent(loop.quit)
+     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+-        GLib.unix_signal_add(GLib.PRIORITY_HIGH, s, Gtk.main_quit)
+-    Gtk.main()
++        GLib.unix_signal_add(GLib.PRIORITY_HIGH, s, loop.quit)
++    loop.run()
+     agent.close()
+     Gio.bus_get_sync(Gio.BusType.SESSION).flush_sync()
+     return 0
+diff --git a/virtmenu/share_foreign.py b/virtmenu/share_foreign.py
+new file mode 100644
+index 0000000..568979c
+--- /dev/null
++++ b/virtmenu/share_foreign.py
+@@ -0,0 +1,457 @@
++"""Computers and VMs without our helper: they run Deskflow, Barrier or Input Leap as the client, and we are its server.
++
++Protocol 1.6, which every one of them speaks (Deskflow's ProtocolTypes.h describes it). A message is its length, 4 letters and
++numbers, the highest byte first. Off until the person turns it on, because it opens a port on the network. Then:
++- A computer that the person has not allowed gets nothing, not even an answer to its name. It waits on Virt Menu's page.
++- From outside this computer, only encrypted connections count, and only with a certificate, which is how a computer is known again.
++- A VM on a network that ends inside this computer may do without, because nobody else can listen there.
++"""
++import hashlib
++import ipaddress
++import json
++import os
++import re
++import socket
++import ssl
++import struct
++import subprocess
++import time
++
++from gi.repository import GLib
++
++from . import share
++from .debug import log
++
++PORT = 24800
++PATIENCE = 0.4                                  # an encrypted client speaks first, at once. One without encryption waits for us
++FEW, WAITING = 1024, 8                          # bytes a stranger may send at a time, and how many strangers may wait
++MOST = 4 << 20                                  # the protocol's own limit for a message
++PIECE = 256 << 10
++
++
++def certificate_path():
++    return os.path.join(os.path.dirname(share.config_path()), "share.pem")
++
++
++def certificate():
++    """Our certificate, made on the first use. The other side shows its fingerprint once."""
++    path = certificate_path()
++    if not os.path.exists(path):
++        os.makedirs(os.path.dirname(path), exist_ok=True)
++        new = path + ".new"
++        if os.path.exists(new):
++            os.unlink(new)
++        os.close(os.open(new, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
++        done = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "36500", "-subj", "/CN=Virt Menu",
++                               "-keyout", new, "-out", new + ".crt"], capture_output=True, text=True, check=False)
++        if done.returncode:
++            raise OSError(f"no certificate: {done.stderr[-200:]}")
++        with open(new, "a", encoding="ascii") as f, open(new + ".crt", encoding="ascii") as crt:
++            f.write(crt.read())
++        os.unlink(new + ".crt")
++        os.replace(new, path)
++    return path
++
++
++def own_mark():
++    """The fingerprint of our certificate."""
++    with open(certificate_path(), encoding="ascii") as f:
++        return fingerprint(ssl.PEM_cert_to_DER_cert(re.search(r"-----BEGIN CERT.*?-----END CERTIFICATE-----", f.read(), re.S)[0]))
++
++
++def fingerprint(der):
++    return hashlib.sha256(der).hexdigest().upper()
++
++
++def in_pairs(text):
++    return ":".join(text[i:i + 2] for i in range(0, len(text), 2))
++
++
++def networks():
++    """[(name, address, network, whether it ends inside this computer)] for IPv4."""
++    try:
++        cards = json.loads(subprocess.run(["ip", "-j", "-4", "addr"], capture_output=True, text=True, timeout=5, check=False).stdout or "[]")
++    except (OSError, ValueError, subprocess.TimeoutExpired):
++        return []
++    return [(c["ifname"], a["local"], ipaddress.ip_network(f"{a['local']}/{a['prefixlen']}", False), ends_here(c["ifname"]))
++            for c in cards for a in c.get("addr_info", ()) if a.get("family") == "inet"]
++
++
++def ends_here(card, base="/sys/class/net"):
++    """A bridge that only has VMs on it. One with a real network card on it leads outside."""
++    if card == "lo":
++        return True
++    try:
++        return not any(os.path.exists(f"{base}/{port}/device") for port in os.listdir(f"{base}/{card}/brif"))
++    except OSError:                             # not a bridge
++        return False
++
++
++def inside(peer, there):
++    """Whether this address belongs to a VM here, or to this computer. there: networks()"""
++    return any(ends and ipaddress.ip_address(peer) in net for _n, _a, net, ends in there)
++
++
++def message(code, form="", *values, data=b""):
++    body = code + struct.pack(">" + form, *values) + data
++    return struct.pack(">I", len(body)) + body
++
++
++def text_of(clipboard):
++    """The plain text in a clipboard as the protocol packs it, or ""."""
++    try:
++        count, at = struct.unpack_from(">I", clipboard)[0], 4
++        for _ in range(min(count, 16)):
++            kind, size = struct.unpack_from(">II", clipboard, at)
++            if kind == 0:
++                return clipboard[at + 8:at + 8 + size].decode("utf-8", "replace")
++            at += 8 + size
++    except struct.error:
++        pass
++    return ""
++
++
++def small(n):
++    return min(max(int(n), -32768), 32767)
++
++
++class Foreign(share.Line):
++    """One computer with Deskflow or Barrier. The agent treats it like the helper in a VM (share_agent.Guest)."""
++
++    def __init__(self, others, sock, address, trusted_way):
++        self.others, self.address, self.trusted_way = others, address, trusted_way
++        self.name = self.key = self.tls = self.size = self.mark = None
++        self.corner, self.greeted, self.asked, self.turn, self.clip, self.born = (0, 0), False, False, 0, None, time.monotonic()
++        self.pressed, self.clicked = {}, set()
++        super().__init__(sock)
++        self.start = GLib.timeout_add(int(PATIENCE * 1000), self._greet)
++
++    rest = (0, 0)
++
++    def label(self):
++        return self.name or self.address
++
++    # -- getting to know each other
++
++    def _greet(self):
++        """Nothing came: this one does not encrypt, and waits for the server's hello."""
++        self.start = 0
++        if self.sock and not self.tls:
++            if self.trusted_way:
++                self._hello()
++            else:
++                self.others.sent_away(self.address, "It does not encrypt. Turn on TLS (SSL) in its Deskflow or Barrier.")
++                self.close("it does not encrypt")
++        return False
++
++    def _hello(self):
++        self.greeted = True
++        self.write(message(b"Barrier", "hh", 1, 6))       # Deskflow takes this name, too
++
++    def _encrypt(self):
++        from OpenSSL import SSL
++        self.tls = SSL.Connection(self.others.context())
++        self.tls.set_accept_state()
++
++    def _stop_waiting(self):
++        if self.start:
++            GLib.source_remove(self.start)
++            self.start = 0
++
++    # -- the wire
++
++    def write(self, data):
++        if self.tls and self.sock:
++            try:
++                self.tls.sendall(data)
++                self._flush()
++            except self.others.ssl().Error as e:
++                self.close(f"encryption: {e}")
++        else:
++            self.send(data)
++
++    def _flush(self):
++        """What the encryption has made goes on its way."""
++        try:
++            while True:
++                self.send(self.tls.bio_read(1 << 16))
++        except self.others.ssl().WantReadError:
++            pass
++
++    def _take(self):
++        """self.read has something new."""
++        if not self.tls and not self.greeted:
++            if self.read[0] != 0x16:
++                raise ValueError("this is neither Deskflow nor Barrier")
++            self._stop_waiting()
++            self._encrypt()
++        if not self.tls:
++            self._messages()
++            return
++        lib = self.others.ssl()
++        self.tls.bio_write(bytes(self.read))
++        self.read.clear()
++        try:
++            if not self.greeted:
++                self.tls.do_handshake()
++                self._hello()
++            while self.sock:
++                self.plain += self.tls.recv(1 << 16)
++                self._messages()
++        except lib.WantReadError:
++            pass
++        except lib.ZeroReturnError as e:
++            raise ValueError("it said goodbye") from e
++        except lib.Error as e:
++            if not self.greeted:
++                self.others.sent_away(self.address, "The encryption did not work. If it has a certificate that it doesn't trust, remove the old "
++                                                    "fingerprint there. Barrier has to be 2.4 or newer.")
++            raise ValueError(f"encryption: {e}") from e
++        if self.sock:
++            self._flush()
++
++    def _messages(self):
++        box = self.plain if self.tls else self.read
++        while self.sock and len(box) >= 4:
++            size = struct.unpack_from(">I", box)[0]
++            if size > (MOST if self.asked else FEW):
++                raise ValueError(f"a message of {size} bytes")
++            if len(box) < 4 + size:
++                return
++            body = bytes(box[4:4 + size])
++            del box[:4 + size]
++            self.heard = time.monotonic()
++            try:
++                self._said(body)
++            except struct.error as e:
++                raise ValueError("a broken message") from e
++
++    def _said(self, body):
++        if self.name is None:
++            if body[:7] not in (b"Barrier", b"Synergy"):
++                raise ValueError("this is neither Deskflow nor Barrier")
++            major, minor, size = struct.unpack_from(">hhI", body, 7)
++            if (major, minor) < (1, 6):
++                self.write(message(b"EICV", "hh", 1, 6))
++                raise ValueError(f"it only speaks version {major}.{minor}")
++            name = re.sub(r"[^\w .()-]", "?", body[15:15 + size].decode("utf-8", "replace"))[:64].strip() or self.address
++            proof = self.tls.get_peer_certificate(as_cryptography=False) if self.tls else None
++            if proof is not None:
++                from OpenSSL import crypto
++                mark = fingerprint(crypto.dump_certificate(crypto.FILETYPE_ASN1, proof))
++            elif self.trusted_way:
++                mark = ""
++            else:
++                self.others.sent_away(self.address, f"{name} has no certificate to be known by. Update its Barrier to 2.4 or newer, or use Deskflow.")
++                raise ValueError("it has no certificate")
++            self.mark, self.key = mark, f"other:{mark or self.address}:{name}"
++            self.name = name
++            self.others.met(self)
++            return
++        code = body[:4]
++        if code == b"DINF" and self.asked:
++            x, y, w, h = struct.unpack_from(">hhhh", body, 4)
++            if w <= 0 or h <= 0:
++                raise ValueError("impossible size")
++            first, self.corner, self.size = self.size is None, (x, y), (w, h)
++            self.write(message(b"CIAK"))
++            if first:
++                self.write(message(b"CROP") + message(b"DSOP", "I", 0))
++                log.info("Sharing the mouse: %s has %d x %d", self.name, w, h)
++            self.others.agent.changed()
++        elif code == b"DCLP" and self.asked:
++            self._clipboard(body)
++        elif code in (b"EBAD", b"CBYE"):
++            raise ValueError("it hung up")
++        # CNOP, CALV, CCLP: signs of life
++
++    def _clipboard(self, body):
++        """Comes in pieces: 1 how much, 2 some of it, 3 that was all. Board 0 is what was copied, 1 what is selected."""
++        board, _turn, step, size = struct.unpack_from(">BIBI", body, 4)
++        data = body[14:14 + size]
++        if board:
++            return
++        if step == 1:
++            self.clip = bytearray()
++        elif step == 2 and self.clip is not None:
++            self.clip += data
++            if len(self.clip) > 2 * share.MOST_TEXT:        # pictures and the like
++                self.clip = None
++        elif step == 3 and self.clip is not None:
++            text, self.clip = text_of(bytes(self.clip)).replace("\0", ""), None
++            if len(text.encode()) <= share.MOST_TEXT:
++                self.others.agent.text_from(self, text)
++
++    def allow(self, uuid):
++        """The person agreed. Now it is asked for its screen."""
++        self.uuid, self.asked = uuid, True
++        self.write(message(b"QINF"))
++
++    def gone(self, why):
++        self._stop_waiting()
++        log.info("Sharing the mouse: %s is gone: %s", self.label(), why)
++        self.others.lost(self)
++
++    # -- what the agent wants of it
++
++    def beat(self):
++        if self.name is not None:
++            self.write(message(b"CALV"))
++
++    def enter(self, pointer, mask=0):
++        self.turn, self.rest = self.turn + 1, [0, 0]
++        self.write(message(b"CINN", "hhIH", *self._at(pointer), self.turn, mask))
++
++    def _at(self, pointer):
++        return small(pointer.x + self.corner[0]), small(pointer.y + self.corner[1])
++
++    def leave(self, _texts):
++        """Nothing stays pressed over there. Barrier does not see to that by itself."""
++        for code, what in list(self.pressed.items()):
++            self.press(code, False, what, 0)
++        for button in list(self.clicked):
++            self.click(button, False)
++        self.write(message(b"COUT"))
++
++    def move(self, pointer):
++        self.write(message(b"DMMV", "hh", *self._at(pointer)))
++
++    def by(self, x, y):
++        self.write(message(b"DMRM", "hh", small(x), small(y)))
++
++    def click(self, button, down):
++        (self.clicked.add if down else self.clicked.discard)(button)
++        self.write(message(b"DMDN" if down else b"DMUP", "B", button))
++
++    def scroll(self, right, down):
++        """Whole steps only, and one direction at a time. Some versions make a whole step of the smallest movement."""
++        self.rest = [self.rest[0] + right, self.rest[1] - down]
++        x, y = (int(n / 120) * 120 for n in self.rest)
++        self.rest = [self.rest[0] - x, self.rest[1] - y]
++        if x:
++            self.write(message(b"DMWM", "hh", small(x), 0))
++        if y:
++            self.write(message(b"DMWM", "hh", 0, small(y)))
++
++    def press(self, code, down, what, mask, again=False):
++        if again:
++            self.write(message(b"DKRP", "HHHH", what, mask, 1, code + 8))
++        else:
++            if down:
++                self.pressed[code] = what
++            else:
++                self.pressed.pop(code, None)
++            self.write(message(b"DKDN" if down else b"DKUP", "HHH", what, mask, code + 8))
++
++    def text(self, data):
++        box = struct.pack(">III", 1, 0, len(data)) + data
++        steps = [(1, str(len(box)).encode()), *((2, box[i:i + PIECE]) for i in range(0, len(box), PIECE)), (3, b"")]
++        self.write(message(b"CCLP", "BI", 0, self.turn) +
++                   b"".join(message(b"DCLP", "BIBI", 0, self.turn, step, len(part), data=part) for step, part in steps))
++
++
++class Others:
++    """The door for Deskflow and Barrier."""
++
++    def __init__(self, agent):
++        self.agent, self.door, self.source, self.trouble = agent, None, 0, ""
++        self.guests, self.away, self._context, self.next_try = [], {}, None, 0.0
++
++    @staticmethod
++    def ssl():
++        from OpenSSL import SSL
++        return SSL
++
++    def context(self):
++        if self._context is None:
++            lib = self.ssl()
++            c = lib.Context(lib.TLS_SERVER_METHOD)
++            c.set_min_proto_version(lib.TLS1_2_VERSION)
++            c.use_privatekey_file(certificate_path())
++            c.use_certificate_file(certificate_path())
++            # Ask for a certificate and take any: the person says whose it is, and we know it again by its fingerprint.
++            c.set_verify(lib.VERIFY_PEER, lambda *_: True)
++            c.set_session_cache_mode(lib.SESS_CACHE_OFF)
++            self._context = c
++        return self._context
++
++    def tick(self, on):
++        if not on:
++            self.close()
++            return
++        now = time.monotonic()
++        if not self.door and now >= self.next_try:
++            self.next_try = now + 5
++            self._open()
++        for guest in list(self.guests):
++            if guest.name is None and now - guest.born > 10 or guest.name is not None and now - guest.heard > 9:
++                guest.close("it says nothing")
++            else:
++                guest.beat()
++
++    def _open(self):
++        try:
++            certificate()
++            self.context()
++            self.door = socket.create_server(("0.0.0.0", PORT), backlog=8)
++        except ImportError:
++            self.trouble = "The package python3-openssl is missing."
++        except OSError as e:
++            self.trouble = "Another program uses the port already. Quit Deskflow, Barrier or Input Leap on this computer." if e.errno == 98 else str(e)
++        except Exception as e:                  # a damaged certificate
++            self.trouble = f"The certificate {certificate_path()} cannot be used: {e}"
++        else:
++            self.trouble = ""
++            self.door.setblocking(False)
++            self.source = GLib.io_add_watch(self.door.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN, self._called)
++            log.info("Sharing the mouse: open for Deskflow and Barrier")
++
++    def _called(self, _fd, _condition):
++        try:
++            sock, peer = self.door.accept()
++        except OSError:
++            return True
++        if sum(g.uuid is None for g in self.guests) >= WAITING:
++            sock.close()
++            return True
++        self.guests.append(Foreign(self, sock, peer[0], inside(peer[0], networks())))
++        return True
++
++    def met(self, guest):
++        """It said its name."""
++        for other in [g for g in self.guests if g is not guest and g.key == guest.key]:
++            other.close("it called again")
++        self.away.pop(guest.address, None)
++        log.info("Sharing the mouse: %s at %s would like to join", guest.name, guest.address)
++        self.look()
++        self.agent.changed()
++
++    def look(self):
++        """Let in those that the person has allowed by now."""
++        for guest in self.guests:
++            if guest.uuid is None and guest.key and guest.key in self.agent.config["vms"]:
++                self.agent.guests[guest.key] = guest
++                guest.allow(guest.key)
++
++    def sent_away(self, address, why):
++        self.away[address] = why
++        while len(self.away) > 4:
++            del self.away[next(iter(self.away))]
++
++    def lost(self, guest):
++        if guest in self.guests:
++            self.guests.remove(guest)
++        self.agent.lost(guest)
++
++    def status(self):
++        return {"open": bool(self.door), "trouble": self.trouble, "away": dict(self.away),
++                "waiting": [{"key": g.key, "name": g.name, "address": g.address, "mark": g.mark} for g in self.guests if g.uuid is None and g.key]}
++
++    def close(self):
++        for guest in list(self.guests):
++            guest.close("Virt Menu stops sharing")
++        if self.door:
++            GLib.source_remove(self.source)
++            self.door.close()
++            self.door = None
++        self.trouble, self.away, self.next_try = "", {}, 0.0
+diff --git a/virtmenu/share_input.py b/virtmenu/share_input.py
+index 48f8fec..b3b0c09 100644
+--- a/virtmenu/share_input.py
++++ b/virtmenu/share_input.py
+@@ -4,17 +4,19 @@ The desktop asks the person first. It hands over nothing until the pointer runs
+ always takes everything back. The events come through libei, which has no Python side, so it is called directly.
+ """
+ import ctypes
++import os
+ import secrets
+ 
+ from gi.repository import Gio, GLib
+ 
+ from .debug import log
+ from .share import edge
++from .share_keys import Keys
+ 
+ NAME, PATH, INPUT = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.InputCapture"
+ REQUEST, SESSION = "org.freedesktop.portal.Request", "org.freedesktop.portal.Session"
+ KEYBOARD, POINTER = 1, 2
+-(CONNECT, DISCONNECT, SEAT) = (1, 2, 3)
++(CONNECT, DISCONNECT, SEAT, DEVICE, MODIFIERS) = (1, 2, 3, 5, 9)
+ MOTION, CLICK, SCROLL, SCROLL_STEPS, KEY = 300, 500, 600, 603, 700
+ CAPS = (1 << 0, 1 << 2, 1 << 4, 1 << 5)         # pointer, keyboard, scroll, button
+ 
+@@ -29,6 +31,9 @@ def library():
+             ("ei_event_button_get_button", u, p), ("ei_event_button_get_is_press", ctypes.c_bool, p),
+             ("ei_event_scroll_get_dx", d, p), ("ei_event_scroll_get_dy", d, p),
+             ("ei_event_scroll_get_discrete_dx", ctypes.c_int32, p), ("ei_event_scroll_get_discrete_dy", ctypes.c_int32, p),
++            ("ei_event_get_device", p, p), ("ei_device_keyboard_get_keymap", p, p), ("ei_keymap_get_fd", i, p), ("ei_keymap_get_size", ctypes.c_size_t, p),
++            ("ei_event_keyboard_get_xkb_mods_depressed", u, p), ("ei_event_keyboard_get_xkb_mods_latched", u, p),
++            ("ei_event_keyboard_get_xkb_mods_locked", u, p), ("ei_event_keyboard_get_xkb_group", u, p),
+             ("ei_event_keyboard_get_key", u, p), ("ei_event_keyboard_get_key_is_press", ctypes.c_bool, p)):
+         f = getattr(ei, name)
+         f.restype, f.argtypes = result, args
+@@ -38,7 +43,7 @@ def library():
+ 
+ class Capture:
+     """on(what, ...) hears: ready(), refused(), broken(text), entered(side, along), taken_back(), moved(dx, dy), click(button, down),
+-    scrolled(right, down) in 120ths of a step, key(code, down)."""
++    scrolled(right, down) in 120ths of a step, key(code, down, what, mask), the last two from share_keys.py."""
+ 
+     def __init__(self, on):
+         self.on, self.bus = on, Gio.bus_get_sync(Gio.BusType.SESSION)
+@@ -47,6 +52,11 @@ class Capture:
+         self.zones, self.ways, self.sides, self.barriers, self.watches, self.asking = [], {}, set(), {}, [], False
+         self.rest = [0.0, 0.0]
+         self.stopping = self.armed = self.setting = False
++        try:
++            self.keys = Keys()
++        except (OSError, AttributeError) as e:  # only Deskflow and Barrier need it
++            log.warning("Sharing the mouse: no keyboard layout: %s", e)
++            self.keys = None
+ 
+     # -- D-Bus
+ 
+@@ -231,7 +241,8 @@ class Capture:
+                     self.on("moved", dx, dy)
+                     dx = dy = 0.0
+                 if kind == KEY:
+-                    self.on("key", lib.ei_event_keyboard_get_key(e), lib.ei_event_keyboard_get_key_is_press(e))
++                    code, down = lib.ei_event_keyboard_get_key(e), lib.ei_event_keyboard_get_key_is_press(e)
++                    self.on("key", code, down, *(self.keys.key(code, down) if self.keys else (0, 0)))
+                 elif kind == CLICK:
+                     self.on("click", lib.ei_event_button_get_button(e), lib.ei_event_button_get_is_press(e))
+                 elif kind == SCROLL_STEPS:
+@@ -246,6 +257,10 @@ class Capture:
+                         self.on("scrolled", right, down)
+                 elif kind == SEAT:
+                     lib.ei_seat_bind_capabilities(ctypes.c_void_p(lib.ei_event_get_seat(e)), *(ctypes.c_int(c) for c in CAPS), ctypes.c_void_p(None))
++                elif kind == DEVICE and self.keys:
++                    self._layout(lib.ei_event_get_device(e))
++                elif kind == MODIFIERS and self.keys:
++                    self.keys.held(*(getattr(lib, "ei_event_keyboard_get_xkb_" + n)(e) for n in ("mods_depressed", "mods_latched", "mods_locked", "group")))
+                 elif kind == DISCONNECT:
+                     lib.ei_event_unref(e)
+                     self._broken("The desktop closed the input connection.")
+@@ -255,6 +270,13 @@ class Capture:
+             self.on("moved", dx, dy)
+         return True
+ 
++    def _layout(self, device):
++        """The layout comes as a file with the keyboard."""
++        if layout := self.lib.ei_device_keyboard_get_keymap(device):
++            size = self.lib.ei_keymap_get_size(layout)
++            if not self.keys.layout(os.pread(self.lib.ei_keymap_get_fd(layout), size, 0).rstrip(b"\0")):
++                log.warning("Sharing the mouse: the keyboard layout could not be read")
++
+     def stop(self):
+         self.stopping, self.asking = True, False
+         for w in self.watches:
+diff --git a/virtmenu/share_keys.py b/virtmenu/share_keys.py
+new file mode 100644
+index 0000000..8fe2f6a
+--- /dev/null
++++ b/virtmenu/share_keys.py
+@@ -0,0 +1,75 @@
++"""What a key means on this computer: Deskflow and Barrier send "the letter ä", not "the third key in the second row".
++
++libxkbcommon does the work, with the keyboard layout that the desktop hands over. The numbers are X11's names for keys, with a few moved.
++"""
++import ctypes
++
++SPECIAL = {0xfe20: 0xee20, 0xfe03: 0xef7e, 0xfe08: 0xee08, 0xfe0a: 0xee0a,      # Shift+Tab, AltGr, next and previous layout
++           0xfe50: 0x300, 0xfe51: 0x301, 0xfe52: 0x302, 0xfe53: 0x303, 0xfe54: 0x304, 0xfe55: 0x306, 0xfe56: 0x307, 0xfe57: 0x308,
++           0xfe58: 0x30a, 0xfe59: 0x30b, 0xfe5a: 0x30c, 0xfe5b: 0x327, 0xfe5c: 0x328}                   # keys that wait for a letter
++MEDIA = {0x02: 0xe0b9, 0x03: 0xe0b8, 0x11: 0xe0ae, 0x12: 0xe0ad, 0x13: 0xe0af, 0x14: 0xe0b3, 0x15: 0xe0b2, 0x16: 0xe0b1, 0x17: 0xe0b0,
++         0x18: 0xe0ac, 0x19: 0xe0b4, 0x1b: 0xe0aa, 0x26: 0xe0a6, 0x27: 0xe0a7, 0x28: 0xe0a9, 0x29: 0xe0a8, 0x2c: 0xe001, 0x2f: 0xe05f,
++         0x30: 0xe0ab, 0x31: 0xe0b3, 0x32: 0xe0b5}
++MASKS = ((b"Shift", 1), (b"Control", 2), (b"Mod1", 4), (b"Mod4", 0x10), (b"Mod5", 0x20), (b"Lock", 0x1000), (b"Mod2", 0x2000))
++EFFECTIVE = 8
++
++
++def key_id(sym, letter=0):
++    """The number of a key for Deskflow. letter: what it types, in Unicode."""
++    if sym < 0x100:
++        return sym
++    if sym & 0xffffff00 == 0xff00:
++        return sym - 0x1000
++    if sym & 0xffffff00 == 0x1008ff00:
++        return MEDIA.get(sym & 0xff, 0)
++    return SPECIAL.get(sym) or (letter if 0x20 <= letter <= 0xffff else 0)      # there is no room for more than 16 bits
++
++
++def library():
++    xkb = ctypes.CDLL("libxkbcommon.so.0")
++    p, i, u = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32
++    for name, result, *args in (
++            ("xkb_context_new", p, i), ("xkb_keymap_new_from_buffer", p, p, ctypes.c_char_p, ctypes.c_size_t, i, i), ("xkb_state_new", p, p),
++            ("xkb_state_unref", None, p), ("xkb_keymap_unref", None, p), ("xkb_state_key_get_one_sym", u, p, u), ("xkb_state_update_key", i, p, u, i),
++            ("xkb_state_update_mask", i, p, u, u, u, u, u, u), ("xkb_state_mod_name_is_active", i, p, ctypes.c_char_p, i), ("xkb_keysym_to_utf32", u, u)):
++        f = getattr(xkb, name)
++        f.restype, f.argtypes = result, args
++    return xkb
++
++
++class Keys:
++    def __init__(self):
++        self.xkb = library()
++        self.context, self.map, self.state, self.told, self.down = self.xkb.xkb_context_new(0), None, None, False, {}
++
++    def layout(self, text):
++        """The layout of the desktop, as text."""
++        new = self.xkb.xkb_keymap_new_from_buffer(self.context, text, len(text), 1, 0)
++        if new:
++            if self.map:
++                self.xkb.xkb_state_unref(self.state)
++                self.xkb.xkb_keymap_unref(self.map)
++            self.map, self.state, self.told, self.down = new, self.xkb.xkb_state_new(new), False, {}
++        return bool(new)
++
++    def held(self, down, latched, locked, group):
++        """The desktop says what Shift and the others do, and which of the layouts is on."""
++        if self.state:
++            self.told = True
++            self.xkb.xkb_state_update_mask(self.state, down, latched, locked, 0, 0, group)
++
++    def mask(self):
++        return sum(bit for name, bit in MASKS if self.xkb.xkb_state_mod_name_is_active(self.state, name, EFFECTIVE) == 1) if self.state else 0
++
++    def key(self, code, down):
++        """(what it is, what is held with it). A key that comes up is what it was when it went down."""
++        if not self.state:
++            return 0, 0
++        mask = self.mask()
++        if down:
++            sym = self.xkb.xkb_state_key_get_one_sym(self.state, code + 8)
++            self.down[code] = key_id(sym, self.xkb.xkb_keysym_to_utf32(sym))
++        what = self.down.get(code, 0) if down else self.down.pop(code, 0)
++        if not self.told:                       # a desktop that does not say: work it out
++            self.xkb.xkb_state_update_key(self.state, code + 8, int(down))
++        return what, mask
+diff --git a/virtmenu/share_others_pages.py b/virtmenu/share_others_pages.py
+new file mode 100644
+index 0000000..7823231
+--- /dev/null
++++ b/virtmenu/share_others_pages.py
+@@ -0,0 +1,125 @@
++"""The page for computers and VMs that run Deskflow, Barrier or Input Leap instead of our helper."""
++from . import __version__, gpu, share, share_foreign
++from .ui import Form, Page, button, label, row
++
++HOW = ("1.  On the other computer or VM, open Deskflow, Barrier or Input Leap and choose Client (\"use another computer's mouse and keyboard\").\n"
++       "2.  Type the address from above as the server and start it. Leave TLS (SSL) on.\n"
++       "3.  It shows a fingerprint. If it is the one above, trust it.\n"
++       "4.  It appears on this page. Choose its side and click Allow.")
++
++
++def firewall_on():
++    """Whether Ubuntu's own firewall keeps the port closed. It is off unless somebody turned it on."""
++    return "ENABLED=yes" in gpu.read("/etc/ufw/ufw.conf")
++
++
++def addresses(networks):
++    """What to type on the other side: the address in the home network first, then one for each network of VMs."""
++    out = [f"{address}  for other computers in your network ({card})" for card, address, _net, ends in networks if not ends]
++    return out + [f"{address}  for VMs on {card}" for card, address, _net, ends in networks if ends and card not in ("lo", gpu.LINK_BRIDGE)]
++
++
++def summary(status, config):
++    """What decides how the page looks. When it changes, the page is made again."""
++    others = status.get("others") or {}
++    return (config["others"], bool(status), status.get("state"), others.get("trouble"), tuple(sorted((others.get("away") or {}).items())),
++            tuple(sorted((w["key"], w["name"], w["address"]) for w in others.get("waiting", ()))),
++            tuple(sorted((u, v["name"], v["side"], u in (status.get("vms") or {})) for u, v in config["vms"].items())))
++
++
++class ShareOthersPages:
++    def page_others(self):
++        config, status = share.load(), share.running()
++        others = status.get("others") or {}
++        p = Page("Deskflow and Barrier", "Computers and VMs without Virt Menu's helper can use this mouse and keyboard, too, with Deskflow, Barrier or Input Leap on them. "
++                                         "Virt Menu takes the place of the server.")
++        shown = summary(status, config)
++        self.every(1, lambda: summary(share.running(), share.load()) == shown or bool(self.go("others")))
++        if not config["others"]:
++            p.add_row(label("This is off. VMs on this computer with Virt Menu's helper do not need it."))
++            p.add_row(row(button("Turn on", self.others_on, "suggested-action")))
++            return p
++        if not status:
++            p.add_row(label("!  The program in the background does not run yet.", "caution"))
++        elif others.get("trouble"):
++            p.add_row(label("✗  " + others["trouble"], "bad"))
++        elif status.get("state") in ("refused", "broken"):
++            p.add_row(label("!  Ubuntu was told not to share the mouse and keyboard. Click Ask again, turn on the switch in Ubuntu's window and click Share.", "caution"))
++            p.add_row(row(button("Ask again", self.ask_desktop_again, "suggested-action")))
++        elif status.get("state") == "asking":
++            p.add_row(label("!  Ubuntu asks for your permission now. Turn on the switch in its window, then click Share.", "caution"))
++        else:
++            p.add_row(label("✓  On.", "good"))
++        p.heading("What to type on the other side")
++        p.add_row(label("\n".join(addresses(share_foreign.networks())) or "This computer has no network address now.", selectable=True))
++        try:
++            p.add_row(label("Fingerprint of this computer (SHA-256):\n" + share_foreign.in_pairs(share_foreign.own_mark()), selectable=True))
++        except (OSError, ValueError, KeyError):
++            pass                                # the background program makes the certificate, a moment from now
++        self.waiting_rows(p, config, others)
++        known = {u: v for u, v in config["vms"].items() if u.startswith("other:")}
++        if known:
++            p.heading("Allowed")
++        for key, v in known.items():
++            size = (status.get("vms") or {}).get(key)
++            p.add_row(label(f"{'✓' if size else '•'}  {v['name']} ({share.SHORT[v['side']]})" + (f": connected, {size[0]} x {size[1]} pixels" if size else ": not connected now"),
++                            "good" if size else ""))
++            p.add_row(row(*(button(f"Move it: {share.SHORT[s]}", lambda key=key, v=v, s=s: self.allow_other(key, v["name"], s)) for s in share.SIDES if s != v["side"]),
++                          button("Remove", lambda key=key: self.forget_other(key))))
++        p.heading("How to connect one")
++        p.add_row(label(HOW))
++        p.add_row(row(button("Turn off", self.others_off)))
++        return p
++
++    def waiting_rows(self, p, config, others):
++        used = {v["side"]: v["name"] for v in config["vms"].values()}
++        if others.get("waiting"):
++            p.heading("Would like to join")
++        for w in others.get("waiting", ()):
++            p.add_row(label(f"{w['name']}  at {w['address']}" + (f"\nIts fingerprint: {share_foreign.in_pairs(w['mark'])}" if w["mark"] else "\nNot encrypted, but it is a VM on this computer.")))
++            f = p.add_row(Form())
++            f.combo("side", "Its monitor is", [(s, text + (f" (now {used[s]})" if s in used else "")) for s, text in share.SIDES.items()],
++                    next((s for s in ("right", "left", "top", "bottom") if s not in used), "right"))
++            p.add_row(row(button("Allow", lambda w=w, f=f: self.allow_other(w["key"], w["name"], f["side"]), "suggested-action")))
++        if others.get("away"):
++            p.heading("Could not join")
++            p.add_row(label("\n".join(f"{address}: {why}" for address, why in others["away"].items())))
++
++    def allow_other(self, key, name, side):
++        config = share.load()
++        before = share.place(config, key, name, side, "")
++        share.save(config)
++        share.keep_running(__version__)
++        if before:
++            self.say(f"{before} gave up its side for {name}.")
++        self.go("others")
++
++    def forget_other(self, key):
++        config = share.load()
++        config["vms"].pop(key, None)
++        share.save(config)
++        self.go("others")
++
++    def others_on(self):
++        text = ("Virt Menu then listens on port 24800, so other computers in your network can ask to join. They get nothing until you allow them here. "
++                "Connections from outside this computer must be encrypted, and each computer is known by its certificate.\n\n"
++                "Quit Deskflow, Barrier or Input Leap on this computer first, because they use the same port.")
++        if not self.ask("Let Deskflow and Barrier join?", text, "Turn on"):
++            return
++        if firewall_on():
++            self.root_steps("Opening the port in Ubuntu's firewall", [(["share-port", "on"], None)], lambda _out: self.others_switch(True))
++        else:
++            self.others_switch(True)
++
++    def others_off(self):
++        if firewall_on():
++            self.root_steps("Closing the port in Ubuntu's firewall", [(["share-port", "off"], None)], lambda _out: self.others_switch(False))
++        else:
++            self.others_switch(False)
++
++    def others_switch(self, on):
++        config = share.load()
++        config["others"] = on
++        share.save(config)
++        share.keep_running(__version__)
++        self.go("others")
+diff --git a/virtmenu/share_pages.py b/virtmenu/share_pages.py
+index af4aeab..c5802b8 100644
+--- a/virtmenu/share_pages.py
++++ b/virtmenu/share_pages.py
+@@ -103,6 +103,7 @@ class SharePages:
+                 p.add_row(label("The VM still has the network card for this. All Shot and the picture of the VM's graphics card can use it too.", "dim-label"))
+                 p.add_row(row(button("Take the card out", lambda: self.root_steps(
+                     "Taking the card out", [(["share-off", uuid], None)], lambda _out: self.go(f"share|{uri}|{uuid}")))))
++        p.add_row(row(button("This VM has Deskflow or Barrier instead", lambda: self.go("others"))))
+         p.heading("Using it")
+         p.add_row(label(HOW))
+         return p

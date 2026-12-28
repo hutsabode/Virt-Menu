@@ -1,0 +1,413 @@
+/* Virt Menu Helper: installs itself as a service, which keeps the picture copier running on whichever
+ * session is on the screen. Started without arguments it installs. */
+#include <winsock2.h>
+#include <windows.h>
+#include <setupapi.h>
+#include <shellapi.h>
+#include <wtsapi32.h>
+#include <winioctl.h>
+#include <stdio.h>
+#include <initguid.h>
+#include "helper.h"
+
+#define SERVICE L"VirtMenuHelper"
+#define TITLE L"Virt Menu Helper"
+#define UNINST L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VirtMenuHelper"
+#define OTHER L"Looking Glass (host)"               /* would write to the same memory */
+
+/* The interface of Red Hat's ivshmem driver, which maps the shared memory. */
+DEFINE_GUID(IVSHMEM, 0xdf576976, 0x569d, 0x4672, 0x95, 0xa0, 0xf5, 0x7e, 0x4e, 0xa0, 0xb2, 0x10);
+#define IVSHMEM_MMAP_CALL CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IVSHMEM_UNMAP_CALL CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+struct ivshmem_map { UINT16 peer; UINT64 size; void *ptr; UINT16 vectors; };
+
+static BOOL quiet;
+static struct pic *window;                          /* where the log also goes */
+
+/* The log is next to the installed program. It holds what happened before there was shared memory. */
+static void log_path(wchar_t *path)
+{
+    if (!GetEnvironmentVariableW(L"ProgramW6432", path, MAX_PATH - 80))
+        GetEnvironmentVariableW(L"ProgramFiles", path, MAX_PATH - 80);
+    wcscat(path, L"\\Virt Menu Helper\\helper.log");
+}
+
+void note(const char *format, ...)
+{
+    static char before[400];
+    char text[400], line[480];
+    wchar_t path[MAX_PATH] = L"";
+    SYSTEMTIME t;
+    va_list a;
+    va_start(a, format);
+    vsnprintf(text, sizeof text, format, a);
+    va_end(a);
+    if (!strcmp(text, before))                      /* say each thing once */
+        return;
+    strcpy(before, text);
+    GetLocalTime(&t);
+    snprintf(line, sizeof line, "%04u-%02u-%02u %02u:%02u:%02u %s", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, text);
+    if (window)
+        pic_log(window, line);
+    log_path(path);
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    DWORD n;
+    if (GetFileSize(f, NULL) > 256 * 1024)
+        SetEndOfFile(f);                            /* start over */
+    SetFilePointer(f, 0, NULL, FILE_END);
+    strcat(line, "\r\n");
+    WriteFile(f, line, (DWORD)strlen(line), &n, NULL);
+    CloseHandle(f);
+}
+
+void note_memory(struct pic *memory)
+{
+    static char old[6001];
+    wchar_t path[MAX_PATH] = L"";
+    DWORD n = 0;
+    log_path(path);
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        if (GetFileSize(f, NULL) > sizeof old - 1)
+            SetFilePointer(f, -(LONG)(sizeof old - 1), NULL, FILE_END);
+        ReadFile(f, old, sizeof old - 1, &n, NULL);
+        CloseHandle(f);
+        old[n] = 0;
+        pic_log(memory, "-- the helper's log so far --");
+        pic_log(memory, old);
+        pic_log(memory, "-- now --");
+    }
+    window = memory;
+}
+
+static int say(const wchar_t *text, UINT icon)
+{
+    if (!quiet)
+        MessageBoxW(NULL, text, TITLE, icon);
+    return icon == MB_ICONERROR;
+}
+
+/* ---- finding the memory ---- */
+
+static void *open_memory(size_t *size)
+{
+    HDEVINFO set = SetupDiGetClassDevsW(&IVSHMEM, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    SP_DEVICE_INTERFACE_DATA di = {.cbSize = sizeof di};
+    void *first = NULL;
+    size_t first_size = 0;
+    int count = 0;
+    if (set == INVALID_HANDLE_VALUE)
+        return NULL;
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, NULL, &IVSHMEM, i, &di); i++) {
+        BYTE buf[2048];
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W *d = (void *)buf;
+        d->cbSize = sizeof *d;
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &di, d, sizeof buf, NULL, NULL))
+            continue;
+        HANDLE h = CreateFileW(d->DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE)
+            continue;
+        UINT8 cached = 1;
+        struct ivshmem_map m = {0};
+        DWORD got;
+        if (!DeviceIoControl(h, IVSHMEM_MMAP_CALL, &cached, sizeof cached, &m, sizeof m, &got, NULL)) {
+            CloseHandle(h);
+            continue;
+        }
+        count++;                                    /* the handle stays open: closing it ends the mapping */
+        if (m.size > 512 && !memcmp((char *)m.ptr + 256, PIC_HOST_MAGIC, 8)) {
+            SetupDiDestroyDeviceInfoList(set);
+            *size = (size_t)m.size;
+            return m.ptr;
+        }
+        if (!first) {
+            first = m.ptr;
+            first_size = (size_t)m.size;
+        }
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    *size = first_size;
+    return count == 1 ? first : NULL;               /* with several, wait until a window has marked its own */
+}
+
+static void *open_file(const wchar_t *path, size_t *size)   /* for tests */
+{
+    HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    LARGE_INTEGER n;
+    if (f == INVALID_HANDLE_VALUE || !GetFileSizeEx(f, &n))
+        return NULL;
+    HANDLE m = CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, 0, NULL);
+    *size = (size_t)n.QuadPart;
+    return m ? MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 0) : NULL;
+}
+
+static int run(const wchar_t *file)
+{
+    size_t size = 0;
+    void *mem = file ? open_file(file, &size) : open_memory(&size);
+    if (!mem && !file && link_possible()) {
+        note("No shared memory driver here, so the private network is used.");
+        mem = open_link(&size);
+    }
+    if (!mem) {
+        note("There is neither shared memory nor the private network card. Set up the GPU picture in Virt Menu.");
+        Sleep(2000);                                /* the service starts us again */
+        return 1;
+    }
+    return run_capture(mem, size);
+}
+
+/* ---- the service ---- */
+
+static void finish(SC_HANDLE m, SC_HANDLE s, const wchar_t *dir);
+static BOOL finished(void);
+static void add_drivers(const wchar_t *dir);
+static void target_dir(wchar_t *dir);
+
+static SERVICE_STATUS_HANDLE status;
+static HANDLE stop;
+
+static void report(DWORD state)
+{
+    SERVICE_STATUS s = {.dwServiceType = SERVICE_WIN32_OWN_PROCESS, .dwCurrentState = state,
+                        .dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0};
+    SetServiceStatus(status, &s);
+}
+
+static DWORD WINAPI control(DWORD c, DWORD type, void *data, void *ctx)
+{
+    (void)type; (void)data; (void)ctx;
+    if (c == SERVICE_CONTROL_STOP || c == SERVICE_CONTROL_SHUTDOWN) {
+        report(SERVICE_STOP_PENDING);
+        SetEvent(stop);
+    }
+    return NO_ERROR;
+}
+
+/* A copy of ourselves, as the system, on the desktop that the monitor shows. */
+static HANDLE launch(DWORD session)
+{
+    HANDLE mine, token = NULL;
+    wchar_t exe[MAX_PATH], cmd[MAX_PATH + 16];
+    STARTUPINFOW si = {.cb = sizeof si, .lpDesktop = L"winsta0\\default"};
+    PROCESS_INFORMATION pi = {0};
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    swprintf(cmd, sizeof cmd / sizeof *cmd, L"\"%ls\" run", exe);
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mine))
+        return NULL;
+    if (DuplicateTokenEx(mine, TOKEN_ALL_ACCESS, NULL, SecurityIdentification, TokenPrimary, &token) &&
+        SetTokenInformation(token, TokenSessionId, &session, sizeof session))
+        CreateProcessAsUserW(token, exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(mine);
+    if (token) CloseHandle(token);
+    if (pi.hThread) CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+
+static void WINAPI service_main(DWORD argc, wchar_t **argv)
+{
+    (void)argc; (void)argv;
+    status = RegisterServiceCtrlHandlerExW(SERVICE, control, NULL);
+    stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    report(SERVICE_RUNNING);
+    wchar_t dir[MAX_PATH];
+    target_dir(dir);
+    if (!finished()) {                              /* put in place while Windows was off: the rest is done now */
+        SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS), s = m ? OpenServiceW(m, SERVICE, SERVICE_ALL_ACCESS) : NULL;
+        quiet = TRUE;
+        if (s) {
+            finish(m, s, dir);
+            CloseServiceHandle(s);
+        }
+        if (m) CloseServiceHandle(m);
+    }
+    add_drivers(dir);
+    HANDLE child = NULL;
+    DWORD on = 0xffffffff;
+    while (WaitForSingleObject(stop, 1000) == WAIT_TIMEOUT) {
+        DWORD now = WTSGetActiveConsoleSessionId();
+        if (child && (now != on || WaitForSingleObject(child, 0) == WAIT_OBJECT_0)) {
+            TerminateProcess(child, 0);
+            CloseHandle(child);
+            child = NULL;
+        }
+        if (!child && now != 0xffffffff) {
+            child = launch(now);
+            note("Starting on session %lu: %s.", now, child ? "ok" : "failed");
+            on = now;
+        }
+    }
+    if (child)
+        TerminateProcess(child, 0);
+    report(SERVICE_STOPPED);
+}
+
+/* ---- installing ---- */
+
+static BOOL elevated(void)
+{
+    HANDLE t;
+    TOKEN_ELEVATION e = {0};
+    DWORD n;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t))
+        return FALSE;
+    GetTokenInformation(t, TokenElevation, &e, sizeof e, &n);
+    CloseHandle(t);
+    return e.TokenIsElevated;
+}
+
+static DWORD wait_for(wchar_t *cmd)
+{
+    STARTUPINFOW si = {.cb = sizeof si};
+    PROCESS_INFORMATION pi;
+    DWORD code = 1;
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+        return GetLastError();
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return code;
+}
+
+static void halt(SC_HANDLE s)
+{
+    SERVICE_STATUS st;
+    ControlService(s, SERVICE_CONTROL_STOP, &st);
+    for (int i = 0; i < 50 && QueryServiceStatus(s, &st) && st.dwCurrentState != SERVICE_STOPPED; i++)
+        Sleep(200);
+}
+
+static void set_text(const wchar_t *name, const wchar_t *v)
+{
+    RegSetKeyValueW(HKEY_LOCAL_MACHINE, UNINST, name, REG_SZ, v, (DWORD)((wcslen(v) + 1) * sizeof *v));
+}
+
+static void target_dir(wchar_t *dir)
+{
+    if (!GetEnvironmentVariableW(L"ProgramW6432", dir, MAX_PATH - 80))
+        GetEnvironmentVariableW(L"ProgramFiles", dir, MAX_PATH - 80);
+    wcscat(dir, L"\\Virt Menu Helper");
+}
+
+static BOOL finished(void)
+{
+    return RegGetValueW(HKEY_LOCAL_MACHINE, UNINST, L"DisplayName", RRF_RT_REG_SZ, NULL, NULL, NULL) == ERROR_SUCCESS;
+}
+
+/* Drivers that Virt Menu put next to us, such as Fedora's virtio drivers. Windows checks their signatures. */
+static void add_drivers(const wchar_t *dir)
+{
+    wchar_t cmd[MAX_PATH * 2], folder[MAX_PATH];
+    swprintf(folder, MAX_PATH, L"%ls\\drivers", dir);
+    if (GetFileAttributesW(folder) == INVALID_FILE_ATTRIBUTES)
+        return;
+    note("Installing the drivers from Virt Menu.");
+    swprintf(cmd, MAX_PATH * 2, L"cmd.exe /c pnputil.exe /add-driver \"%ls\\*.inf\" /subdirs /install > \"%ls\\drivers.log\" 2>&1", folder, dir);
+    DWORD code = wait_for(cmd);
+    note("Installing the drivers: result %lu%s", code, code == ERROR_SUCCESS_REBOOT_REQUIRED ? ". Restart Windows to finish." :
+         code && code != ERROR_NO_MORE_ITEMS ? ". See drivers.log in the helper's folder." : ".");
+    swprintf(cmd, MAX_PATH * 2, L"cmd.exe /c rmdir /s /q \"%ls\"", folder);     /* Windows keeps its own copy */
+    wait_for(cmd);
+}
+
+/* Everything besides the files and the service itself. */
+static void finish(SC_HANDLE m, SC_HANDLE s, const wchar_t *dir)
+{
+    wchar_t cmd[MAX_PATH * 2];
+    SC_HANDLE o = OpenServiceW(m, OTHER, SERVICE_ALL_ACCESS);
+    if (o) {
+        halt(o);
+        if (ChangeServiceConfigW(o, SERVICE_NO_CHANGE, SERVICE_DEMAND_START, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL,
+                                 NULL, NULL))
+            set_text(L"OtherService", L"1");            /* put back on uninstall */
+        CloseServiceHandle(o);
+    }
+    SC_ACTION again[] = {{SC_ACTION_RESTART, 2000}, {SC_ACTION_RESTART, 2000}, {SC_ACTION_RESTART, 10000}};
+    SERVICE_FAILURE_ACTIONSW fa = {.dwResetPeriod = 60, .cActions = 3, .lpsaActions = again};
+    ChangeServiceConfig2W(s, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
+    set_text(L"DisplayIcon", L"imageres.dll,-109");
+    set_text(L"InstallLocation", dir);
+    swprintf(cmd, MAX_PATH * 2, L"\"%ls\\virtmenu-helper.exe\" uninstall", dir);
+    set_text(L"UninstallString", cmd);
+    set_text(L"DisplayName", TITLE);
+}
+
+static int install(void)
+{
+    wchar_t me[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH], cmd[MAX_PATH * 2];
+    GetModuleFileNameW(NULL, me, MAX_PATH);
+    target_dir(dir);
+    swprintf(exe, MAX_PATH, L"%ls\\virtmenu-helper.exe", dir);
+
+    SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    if (!m)
+        return say(L"Windows did not allow installing a service.", MB_ICONERROR);
+    SC_HANDLE s = OpenServiceW(m, SERVICE, SERVICE_ALL_ACCESS);
+    if (s)
+        halt(s);
+    CreateDirectoryW(dir, NULL);
+    if (_wcsicmp(me, exe) && !CopyFileW(me, exe, FALSE))
+        return say(L"The program could not be copied to Program Files.", MB_ICONERROR);
+    SetFileAttributesW(exe, FILE_ATTRIBUTE_NORMAL);     /* discs mark everything read-only */
+    swprintf(cmd, MAX_PATH * 2, L"\"%ls\" service", exe);
+    if (!s)
+        s = CreateServiceW(m, SERVICE, TITLE, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                           SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
+    if (!s)
+        return say(L"The service could not be created.", MB_ICONERROR);
+    finish(m, s, dir);
+    if (!StartServiceW(s, 0, NULL) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
+        return say(L"The service did not start.", MB_ICONERROR);
+    say(L"Done. This computer's picture now shows in the Virt Menu window, and still on its own monitor.", MB_ICONINFORMATION);
+    return 0;
+}
+
+static int uninstall(void)
+{
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    static const wchar_t *files[] = {L"virtmenu-helper.exe", L"helper.log", L"drivers.log"};
+    SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS), s = m ? OpenServiceW(m, SERVICE, SERVICE_ALL_ACCESS) : NULL;
+    if (s) {
+        halt(s);
+        DeleteService(s);
+    }
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, UNINST, L"OtherService", RRF_RT_REG_SZ, NULL, NULL, NULL) == ERROR_SUCCESS &&
+        (s = OpenServiceW(m, OTHER, SERVICE_ALL_ACCESS)))
+        ChangeServiceConfigW(s, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, UNINST);
+    target_dir(dir);
+    for (int i = 0; i < 3; i++) {
+        swprintf(path, MAX_PATH, L"%ls\\%ls", dir, files[i]);
+        if (!DeleteFileW(path))                         /* this very program is still running */
+            MoveFileExW(path, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+    if (!RemoveDirectoryW(dir))
+        MoveFileExW(dir, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+    say(L"Virt Menu Helper is removed.", MB_ICONINFORMATION);
+    return 0;
+}
+
+int wmain(int argc, wchar_t **argv)
+{
+    const wchar_t *what = argc > 1 ? argv[1] : L"install";
+    quiet = argc > 2 && !_wcsicmp(argv[2], L"/quiet");
+    if (!wcscmp(what, L"service")) {
+        SERVICE_TABLE_ENTRYW t[] = {{SERVICE, service_main}, {NULL, NULL}};
+        return !StartServiceCtrlDispatcherW(t);
+    }
+    if (!wcscmp(what, L"run"))
+        return run(argc > 2 ? argv[2] : NULL);
+    if (wcscmp(what, L"install") && wcscmp(what, L"uninstall"))
+        return say(L"Use: virtmenu-helper.exe [install | uninstall] [/quiet]", MB_ICONERROR);
+    if (!elevated()) {
+        wchar_t me[MAX_PATH], args[64];
+        GetModuleFileNameW(NULL, me, MAX_PATH);
+        swprintf(args, 64, L"%ls%ls", what, quiet ? L" /quiet" : L"");
+        SHELLEXECUTEINFOW x = {.cbSize = sizeof x, .lpVerb = L"runas", .lpFile = me, .lpParameters = args, .nShow = SW_SHOW};
+        return !ShellExecuteExW(&x);
+    }
+    return !wcscmp(what, L"install") ? install() : uninstall();
+}

@@ -1,0 +1,382 @@
+diff --git a/README.md b/README.md
+index 88c3ca7..d5a6ba2 100644
+--- a/README.md
++++ b/README.md
+@@ -420,8 +420,8 @@ disk, network and memory work in Windows 10 and 11. Linux VMs have them already.
+ ## Full screen
+ 
+ **Full screen** shows only the VM's display. **F11** leads back to the normal window, also while the VM has the mouse and keyboard, and
+-also when the VM hangs. So does the mouse: move the pointer to the top edge of the screen and a tab drops down with *Back to normal window*,
+-at once in the middle and after a moment elsewhere. F11 also works while the mouse is locked for a game.
++also when the VM hangs. So does the mouse: move the pointer to the middle of the top edge of the screen and a bar drops down with *Back to normal window*.
++It goes again when the mouse leaves it, or rests on it beside the buttons, so that you get to the VM's own menus. F11 also works while the mouse is locked for a game.
+ A note says this for a few seconds each time that full screen starts. The desktop's own keys work, too, when you use them twice.
+ 
+ ## Text and screens
+diff --git a/tests/test_identify.py b/tests/test_identify.py
+index 831128f..f2e5e52 100644
+--- a/tests/test_identify.py
++++ b/tests/test_identify.py
+@@ -102,3 +102,38 @@ def test_the_middle_of_the_full_screen_bar_does_not_move():
+         side = side_width(whole, 750)
+         assert 0 <= whole - 750 - 2 * side <= 1
+     assert side_width(640, 750) == 0
++
++
++def test_where_the_bar_has_buttons():
++    from virtmenu.screens import near
++    spans = [(500, 1400), (1600, 1850)]
++    assert near(500, spans) and near(1700, spans) and not near(1500, spans) and not near(60, spans) and not near(5, [])
++
++
++def play(drop, start, *steps):
++    """[(place, seconds)] with a look every 40 ms. Returns whether the bar is out after each step, and how often it changed."""
++    now, changes, out = start, 0, []
++    for place, seconds, crossing in steps:
++        end = now + seconds
++        while now < end:
++            before = drop.out
++            changes += drop.look(now, place, crossing) != before
++            now += 0.04
++        out.append(drop.out)
++    return out, changes
++
++
++def test_the_bar_does_not_flicker_when_the_mouse_crosses_to_another_monitor():
++    from virtmenu.screens import Drop
++    drop = Drop(0, 0)
++    assert play(drop, 1, ("away", 1, True)) == ([False], 1)
++    passes = [("edge", 0.1, True), ("away", 0.1, True)] * 6
++    assert play(drop, 10, *passes) == ([False] * 12, 0)                          # only on its way
++    assert play(drop, 20, ("edge", 0.1, False))[0] == [True]                    # nothing behind the edge: at once
++    assert play(drop, 30, ("bar", 1, True), ("away", 0.2, True), ("bar", 9, True), ("away", 0.6, True)) == ([True, True, True, False], 1)
++
++
++def test_the_bar_gives_way_to_what_is_under_it():
++    from virtmenu.screens import Drop
++    drop = Drop(0, 6)                           # also in the first seconds, when it shows by itself
++    assert play(drop, 0, ("beside", 0.5, False), ("bar", 0.1, False), ("beside", 0.5, False), ("beside", 0.6, False))[0] == [True, True, True, False]
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 64e0fda..286690a 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -57,7 +57,6 @@ CSS = b"""
+ .picture-line button label { color: @theme_text_color; }
+ .menu-tree { padding: 6px 0; }
+ .menu-tab { padding: 4px 6px; }
+-.full-tab { border-bottom: 1px solid alpha(currentColor, 0.3); }
+ .statusbar { padding: 4px 12px; }
+ button.in-line { padding: 0 10px; min-height: 0; }
+ button.choice { background: @theme_base_color; border: 1px solid @borders; border-radius: 8px; padding: 9px 12px; box-shadow: none; text-shadow: none; color: @theme_text_color; }
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 546c741..86c3d46 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -4,6 +4,7 @@ import os
+ import socket
+ import time
+ 
++import cairo
+ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+ 
+ from . import card_vnc, core, debug, displays, gpu, keep_secret, rdp_inside
+@@ -512,7 +513,7 @@ def way_out(locked, old_helper):
+     """The lines that say how to leave full screen. locked: the mouse belongs to the VM alone. old_helper: the VM has one before the current one.
+     Those have to find out where the VM's screens are by moving the pointer, so the mouse can be beside its place for a while."""
+     return ["Full screen", *(["F11: back to the window", "Scroll Lock only gives the mouse back"] if locked else
+-                             ["F11: back to the window", "Or move the mouse to the top edge"]),
++                             ["F11: back to the window", "Or move the mouse to the middle of the top edge"]),
+             *(["Mouse off? The VM's helper is an older one, and Set up again helps"] if old_helper else [])]
+ 
+ 
+@@ -521,8 +522,46 @@ def side_width(whole, middle):
+     return max(0, (whole - middle) // 2)
+ 
+ 
++def near(x, spans):
++    """Whether x lies in one of these [(from, to)]."""
++    return any(a <= x <= b for a, b in spans)
++
++
++class Drop:
++    """Decides when the bar of full screen is out. It gets the time and where the pointer is, many times a second.
++
++    Every change needs the pointer to stay for a moment. Without that, one look at the wrong time was enough to turn the bar round while it
++    moved, above all when the mouse crossed to another monitor and touched the edge on its way.
++    """
++    CROSS = 0.25                                # seconds at an edge that leads to another monitor: longer than it takes to pass
++    GONE = 0.35                                 # seconds away from the bar until it goes
++    REST = 0.8                                  # seconds beside the buttons until it goes. That is enough to cross from the middle to the screens
++
++    def __init__(self, now, greet):
++        """The bar starts out, and shows for so many seconds wherever the pointer is."""
++        self.place, self.since = "", now
++        self.greet(now, greet)
++
++    def greet(self, now, seconds):
++        """Come out without being called, to show something."""
++        self.out, self.hold = True, now + seconds
++
++    def look(self, now, place, crossing=False):
++        """place: "edge" where the bar is called from, "bar" at its buttons, "beside" them, or "away". crossing: another monitor begins behind the edge."""
++        if place != self.place:
++            self.place, self.since = place, now
++        stays = now - self.since
++        if place == "edge" and stays >= (self.CROSS if crossing else 0):
++            self.out = True
++        elif place == "beside" and stays >= self.REST:      # also in the first seconds. The person wants what is under the bar
++            self.out, self.hold = False, now
++        elif place == "away" and stays >= self.GONE and now > self.hold:
++            self.out = False
++        return self.out
++
++
+ class FullScreenTab(Gtk.Window):
+-    """A bar across the whole top of the screen, which drops down when the pointer comes near the middle of the edge.
++    """A bar with angled ends across almost all of the top, which drops down when the pointer comes near the middle of the edge.
+ 
+     It is a window of its own because RDP and Direct Access are drawn over normal widgets. For the mouse it is the only way out of full
+     screen, so nothing in the VM may keep it from coming: it goes by where this computer's pointer is, and not by what the VM makes of that.
+@@ -531,10 +570,19 @@ class FullScreenTab(Gtk.Window):
+     the VM's name on the left, which is cut off when it is long, the same buttons for every VM in the middle, and on the right the VM's screens,
+     whose number differs. Both sides are equally wide whatever they hold. One bar also serves for all VMs until full screen ends, because a
+     new one would drop in again from the edge, away from the pointer.
++
++    A wide bar lies over what the VM itself has at the top: its menus, and the buttons that close its windows. So only the middle of the edge
++    calls it, and it goes when the pointer rests where it has no buttons, because the person then wants what is under it. The corners stay free.
++
++    The window stands still at the top of its monitor, and the bar slides inside of it. If the window itself moved in from above, it would
++    pass over a monitor that stands there, and the desktop would have to place it anew for each step, which looked jerky.
+     """
+     NEAR, STEP = 6, 40                          # pixels from the edge, milliseconds per check
+-    REST = 0.7                                  # seconds at the edge. Far from the middle, the mouse may only be on its way to a menu of the VM
++    WIDER = 16                                  # the same where another monitor begins behind the edge, because nothing stops the pointer there
++    OVER = 30                                   # pixels around the bar that still belong to it
++    SLIDE = 180                                 # milliseconds
+     GAP = 8                                     # pixels around and between the parts
++    SHORT, SLANT = 48, 28                       # pixels that stay free at each end of the edge, and how much further in the lower corners are
+ 
+     def __init__(self, app, view, greet=6):
+         """The bar at the top in full screen. greet: for how many seconds it shows at first."""
+@@ -555,13 +603,25 @@ class FullScreenTab(Gtk.Window):
+         self.left, self.right = Gtk.Box(), Gtk.Box()
+         self.left.pack_start(self.name, True, True, 6)
+         self.right.pack_end(self.which, False, False, 0)
+-        self.box = Gtk.Box(margin=self.GAP, spacing=self.GAP)
++        self.box = Gtk.Box(margin=self.GAP, margin_start=self.GAP + self.SLANT, margin_end=self.GAP + self.SLANT, spacing=self.GAP)
+         for part in (self.left, self.middle, self.right):
+             self.box.pack_start(part, False, False, 0)
+-        self.add(self.box)
+-        self.width = self.height = self.reach = 0
+-        self.shown = 0                          # how many pixels are out
+-        self.edge = None                        # since when the pointer is at the edge
++        self.slide = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN, valign=Gtk.Align.START)
++        self.slide.add(self.box)
++        self.add(self.slide)
++        self.slide.show()
++        self.screen_width = self.width = self.height = self.reach = 0
++        self.root = None                        # the X server's own view of the screen, see pointer_here()
++        self.drop = Drop(time.monotonic(), greet)
++        self.set_app_paintable(True)            # draw() paints the ground, so that the ends can be angled
++        visual = self.get_screen().get_rgba_visual()
++        self.clear = bool(visual and self.get_screen().is_composited())
++        if self.clear:
++            self.set_visual(visual)             # what is not drawn is then clear and the edges are smooth
++        self.slide.set_transition_duration(self.SLIDE if self.clear else 0)     # else the place that it slides over would be black
++        self.connect("draw", self.wipe)
++        self.box.connect("draw", self.draw_ground)
++        self.connect("size-allocate", self.cut)
+         self.follow(view, greet)
+         self.timer = GLib.timeout_add(self.STEP, self.again)
+ 
+@@ -571,8 +631,10 @@ class FullScreenTab(Gtk.Window):
+         self.was_locked = None                  # whether the mouse belonged to the VM at the last look
+         self.name.set_text(view.title)
+         self.name.set_tooltip_text(view.title)
+-        self.out, self.hold = True, time.monotonic() + greet
++        self.drop.greet(time.monotonic(), greet)
+         self.offer()
++        if self.get_mapped():
++            self.get_window().raise_()          # the new display may have come on top
+ 
+     def offer(self):
+         """What differs from VM to VM: its screens, to go from one to the other without leaving full screen, and whether it takes keys."""
+@@ -589,12 +651,64 @@ class FullScreenTab(Gtk.Window):
+             b.connect("toggled", lambda b, i=i: b.get_active() and self.view.show_only(i))
+             self.which.pack_start(b, False, False, 0)
+         self.box.show_all()
+-        self.arrange(self.width)
++        self.arrange(self.screen_width)
++
++    def outline(self, cr, w, h):
++        """The shape of the bar: full width at the edge of the screen, and angled ends below it."""
++        cr.move_to(0, 0)
++        cr.line_to(self.SLANT, h)
++        cr.line_to(w - self.SLANT, h)
++        cr.line_to(w, 0)
++
++    @staticmethod
++    def wipe(_w, cr):
++        """Make all of the window clear, before the bar is drawn as far as it is out."""
++        cr.set_operator(cairo.OPERATOR_SOURCE)
++        cr.set_source_rgba(0, 0, 0, 0)
++        cr.paint()
++        cr.set_operator(cairo.OPERATOR_OVER)
++        return False
++
++    def draw_ground(self, box, cr):
++        """The theme's own background within that shape, with a line around it. GTK then draws the buttons on top. It belongs to the box and
++        not to the window, so that it slides together with the buttons. The box is smaller than the bar, by its margin."""
++        w, h = self.width, self.height
++        cr.save()
++        cr.reset_clip()
++        cr.translate(-box.get_margin_start(), -box.get_margin_top())
++        look = self.get_style_context()
++        cr.save()
++        self.outline(cr, w, h)
++        cr.clip()
++        Gtk.render_background(look, cr, 0, 0, w, h)
++        cr.restore()
++        line = look.get_color(look.get_state())
++        cr.set_source_rgba(line.red, line.green, line.blue, 0.4)
++        cr.set_line_width(2)                    # half of it is outside of the shape at the ends and at the bottom
++        self.outline(cr, w, h)
++        cr.stroke()
++        cr.restore()
++        return False
+ 
+-    def arrange(self, whole):
++    def cut(self, _w, size):
++        """Cut the angled ends off for the mouse, too: a click beside them is for the VM. Without a compositor, nothing would be clear, so
++        the window itself then gets the shape."""
++        if not self.get_window():
++            return
++        picture = cairo.ImageSurface(cairo.FORMAT_A1, size.width, size.height)
++        cr = cairo.Context(picture)
++        self.outline(cr, size.width, size.height)
++        cr.fill()
++        shape = Gdk.cairo_region_create_from_surface(picture)
++        self.input_shape_combine_region(shape)
++        self.shape_combine_region(None if self.get_screen().is_composited() else shape)
++
++    def arrange(self, screen):
+         """Lay the bar out for a screen of this width."""
+         middle = self.middle.get_preferred_width()[1]
+-        side = side_width(whole, middle + 4 * self.GAP)
++        needed = middle + 4 * self.GAP + 2 * self.SLANT
++        whole = max(0, screen - 2 * min(self.SHORT, side_width(screen, needed)))        # on a small screen the buttons matter more than free ends
++        side = side_width(whole, needed)
+         choices = self.which.get_children()
+         for b in choices:
+             b.set_label(b.get_tooltip_text())   # the whole name, which an earlier and narrower layout may have cut
+@@ -603,7 +717,7 @@ class FullScreenTab(Gtk.Window):
+                 b.set_label(str(n) if n else "All")
+         for part in (self.left, self.right):
+             part.set_size_request(side, -1)
+-        self.width, self.reach = whole, middle // 2 + 60
++        self.screen_width, self.width, self.reach = screen, whole, middle // 2 + 60
+         self.height = self.box.get_preferred_height()[1]
+         if whole:
+             self.set_size_request(whole, self.height)
+@@ -611,7 +725,7 @@ class FullScreenTab(Gtk.Window):
+ 
+     def away(self):
+         """Go at once and not step by step, so that a screenshot does not show the bar. It comes back when the pointer goes to the edge again."""
+-        self.out, self.shown, self.hold = False, 0, 0
++        self.drop.out, self.drop.hold = False, 0
+         self.hide()
+ 
+     def again(self):
+@@ -640,35 +754,57 @@ class FullScreenTab(Gtk.Window):
+         if locked and self.was_locked is False:     # from now on the pointer cannot come up here
+             self.app.tell_way_out(self.view)
+         self.was_locked = locked
+-        mouse = self.get_display().get_default_seat().get_pointer()
+-        _s, x, y = mouse.get_position()
++        _s, x, y = self.get_display().get_default_seat().get_pointer().get_position()
+         _o, left, top = gdk.get_origin()
+-        wide = gdk.get_width()
+-        if wide != self.width:                  # full screen has only now got its size, or the monitor changed
+-            self.arrange(wide)
+-            self.shown = min(self.shown, self.height - 1)       # so that it is put in its place below
+-        mid = left + wide // 2
++        if gdk.get_width() != self.screen_width:        # full screen has only now got its size, or the monitor changed
++            self.arrange(gdk.get_width())
++        mid = left + self.screen_width // 2
++        here = self.pointer_here()
+         # Another program's window can be in front, and then the bar would be in its way. But the desktop is not always right about which window
+         # is the active one, so the pointer over our own window counts, too.
+-        if self.app.is_active() or self.shown or mouse.get_window_at_position()[0]:
+-            now, at_edge = time.monotonic(), left <= x < left + wide and top <= y <= top + self.NEAR
+-            self.edge = (self.edge or now) if at_edge else None
+-            if at_edge and abs(x - mid) <= self.reach:
+-                self.out = True
+-            elif at_edge and now - self.edge > self.REST:
+-                self.out, self.hold = True, now + 4     # time to get to it
+-            elif now > self.hold and not (left <= x < left + wide and top <= y <= top + self.height + 30):     # anywhere on the bar keeps it
+-                self.out = False
+-        want = self.height if self.out else 0
+-        if self.shown != want:
+-            step = max(8, self.height // 4)
+-            self.shown = min(want, self.shown + step) if want else max(0, self.shown - step)
+-            if self.shown:
+-                self.show()
+-                self.move(left, top + self.shown - self.height)
+-                self.get_window().raise_()
+-            else:
+-                self.hide()
++        if self.app.is_active() or self.get_mapped() or here and self.get_display().get_default_seat().get_pointer().get_window_at_position()[0]:
++            crossing = self.monitor_above(mid, top)
++            self.drop.look(time.monotonic(), self.place_of(x - mid, y - top, crossing) if here else "away", crossing)
++        if self.drop.out and not self.get_mapped():
++            self.move(mid - self.width // 2, top)
++            self.show()
++            self.get_window().raise_()
++        if self.drop.out != self.slide.get_reveal_child():
++            self.slide.set_reveal_child(self.drop.out)
++        elif not self.drop.out and self.get_mapped() and not self.slide.get_child_revealed():
++            self.hide()                         # it has slid in, and a window that is clear would still take the clicks
++
++    def place_of(self, x, y, crossing):
++        """Where the pointer is, for Drop. x: from the middle of the screen. y: from its upper edge."""
++        out, half = self.drop.out, self.width // 2
++        if 0 <= y <= (self.WIDER if crossing else self.NEAR) and abs(x) <= self.reach:
++            return "bar" if out else "edge"
++        if not out or not -self.OVER <= y <= self.height + self.OVER or abs(x) > half + self.OVER:
++            return "away"
++        # The buttons in the middle, and from the VM's screens on the right to the end of the bar.
++        choices = self.which.get_preferred_width()[1] if self.which.get_children() else 0
++        buttons = [(-self.reach, self.reach)] + ([(half - self.SLANT - self.GAP - choices - self.OVER, half + self.OVER)] if choices else [])
++        return "bar" if near(x, buttons) else "beside"
++
++    def monitor_above(self, x, top):
++        """Whether another monitor of this computer begins right above this place, so that the pointer can go on there."""
++        d = self.get_display()
++        return any(g.x <= x < g.x + g.width and g.y <= top - 1 < g.y + g.height for g in (d.get_monitor(i).get_geometry() for i in range(d.get_n_monitors())))
++
++    def pointer_here(self):
++        """Whether the X server has the pointer over any window. With Wayland it stops hearing of the pointer when that goes to a window
++        of a Wayland program or to an empty desktop, for example on the next monitor, and then it goes on telling the place where the pointer left.
++        That can be right at the edge, and the bar would think that it is still called. It then names no window, though, which GTK does not tell."""
++        try:
++            if self.root is None:
++                from Xlib import display
++                self.root = display.Display().screen().root
++            return bool(self.root.query_pointer().child)
++        except Exception as e:                  # an X server that says no, or none at all. Then GTK's answer has to do
++            if self.root is not False:
++                debug.log.info("The bar of full screen cannot ask the X server for the pointer: %s", e)
++            self.root = False
++            return True
+ 
+     def f11(self):
+         """FreeRDP takes the whole keyboard, so ask the X server whether F11 is down."""
+@@ -680,6 +816,8 @@ class FullScreenTab(Gtk.Window):
+ 
+     def close_tab(self):
+         GLib.source_remove(self.timer)
++        if self.root:
++            self.root.display.close()
+         self.destroy()
+ 
+ 

@@ -1,0 +1,219 @@
+diff --git a/README.md b/README.md
+index f84b818..75913a7 100644
+--- a/README.md
++++ b/README.md
+@@ -31,7 +31,7 @@ The virtual screen can be turned off, so that the VM uses only its card, and com
+   estimate from their files. Right-click a VM and pick **Higher in the list** or **Lower in the list** to correct it.
+ - **Every list looks and works the same**: it lies in an opening of the panel, a click highlights the whole line, and the buttons for the chosen line are at its right.
+ - **In the lists of VMs** the names are blue. A VM that runs is green on a green bar for as long as it runs. Where the highlighted line is on a running VM, it is red instead of your desktop's colour.
+-- **Click a VM** in the list to see its display. A list of its hardware comes up between the list of VMs and the display. It names the real things, with the cards and USB devices of this computer that the VM gets at the top. **Double-click** it to give it another title, which every list and page then shows instead of its name. Enter saves it, Esc leaves it as it was, and an empty title brings the name back. The name itself does not change, so this also works while the VM runs. Press Enter on a VM, or choose **This VM**, for a screen of its own, with **Display** and **Details** at the top. The display is as wide there as in the list of VMs, with the hardware beside it in both. That is the largest it gets outside full screen, also while the menu is hidden. **Display** has every way to see
++- **Click a VM** in the list to see its display. A list of its hardware comes up between the list of VMs and the display. It names the real things, with the cards and USB devices of this computer that the VM gets at the top. **Double-click** it to give it another title, which every list and page then shows instead of its name. Enter saves it, Esc leaves it as it was, and an empty title brings the name back. The name itself does not change, so this also works while the VM runs. Press Enter on a VM, or choose **This VM**, for a screen of its own, with **Display** and **Details** at the top. The display is as wide there as in the list of VMs, with the hardware beside it in both. That is the largest it gets outside full screen, also while the menu is hidden. A VM that is off has a dark screen with **Start** in the same place and of the same size. **Display** has every way to see
+   and use the VM. **Details** has its hardware, passthrough and tools. The menu is the same for every VM. The arrow at the top left goes back to the screen you were on before, step by step, and names it.
+ - **Details** groups the parts by kind: **Disks**, **Network**, **Cards and USB**, **Display and sound** and **Other devices**. Click a group for all its parts on one page, as
+   **Settings** or as **XML**. Under **Disks** you see what is in each CD drive, and change or eject it, also while the VM runs.
+diff --git a/tests/test_dark_screen.py b/tests/test_dark_screen.py
+new file mode 100644
+index 0000000..64203df
+--- /dev/null
++++ b/tests/test_dark_screen.py
+@@ -0,0 +1,54 @@
++"""The place of a VM's display stays the same while the VM is off."""
++from types import SimpleNamespace
++
++import pytest
++
++gi = pytest.importorskip("gi")
++gi.require_version("Gtk", "3.0")
++from gi.repository import Gtk  # noqa: E402
++
++screens = pytest.importorskip("virtmenu.screens")
++needs_screen = pytest.mark.skipif(not Gtk.init_check(None)[0], reason="needs a display, such as xvfb-run")
++
++
++class App(screens.Screens):
++    """The display area with one page and a row of 30 pixels above it, as a VM's row of buttons."""
++    def __init__(self, view):
++        self.full, self.stack = None, Gtk.Stack()
++        around = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
++        row = Gtk.DrawingArea()
++        row.set_size_request(-1, 30)
++        around.pack_start(row, False, False, 0)
++        around.pack_start(view, True, True, 0)
++        self.stack.add(around)
++        self.stack.show_all()
++        self.view = view
++
++    def visible_view(self):
++        return self.view
++
++
++@needs_screen
++def test_a_dark_screen_is_as_high_as_a_display():
++    app = App(screens.DarkScreen("win11", "Off", "", [Gtk.Button(label="Start")]))
++    assert app.picture_height(1600) == 900 + 30
++    app.full = True
++    assert app.picture_height(1600) is None
++    assert App(Gtk.Box()).picture_height(1600) is None          # any other page takes the room that it wants
++
++
++@needs_screen
++@pytest.mark.parametrize("state, first, says", (("shut off", "Start", "Off"), ("crashed", "Start", "Crashed"), ("starting", "Starting…", "Starting"), ("shutting down", "Force off", "Shutting down")))
++def test_a_dark_screen_says_what_the_vm_does(state, first, says):
++    labels = {"shut off": "Run", "crashed": "Run", "starting": "Starting…", "shutting down": "Force off"}
++    app = SimpleNamespace(power_buttons=lambda _uri, v: [Gtk.Button(label=labels[v["state"]])], vm_gpus=lambda *_: [])
++
++    def texts(w):
++        if isinstance(w, (Gtk.Label, Gtk.Button)):
++            return [w.get_label()]
++        return [t for c in w.get_children() for t in texts(c)]
++    v = dict(name="win11", uuid="u", state=state)
++    got = texts(screens.Screens.dark_screen(app, "q", v, ""))
++    assert got[:2] == ["win11", says] and got[-1] == first
++    if first == "Start":                        # SPICE was chosen, but is off for this VM
++        assert texts(screens.Screens.dark_screen(app, "q", v, "spice"))[2:] == ["SPICE is turned off for this VM.", "Start", "Turn on SPICE…"]
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 21e120b..63ea0ee 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -49,6 +49,8 @@ CSS = b"""
+ .vm-screen, .vm-screen viewport { background: @theme_bg_color; }
+ .vm-full .vm-screen, .vm-full .vm-screen viewport { background: #000; }
+ .vm-full .picture-note label { color: #ddd; }
++.dark-screen { background: #000; }
++.dark-screen > box > label { color: #ddd; }
+ .picture-note.whole { background: @theme_bg_color; padding: 6px; }
+ .vm-full .picture-note.whole { background: #000; }
+ .picture-note button label { color: @theme_text_color; }
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 546c741..2c8461d 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -347,6 +347,26 @@ class ScreenView(Gtk.Box):
+             self.app.say(" ".join(lines))
+ 
+ 
++class DarkScreen(Gtk.EventBox):
++    """What stands in the place of a VM's display while the VM is off, starts or shuts down: a black screen, like a monitor without a signal. It
++    has the size of the display, see Screens.picture_height(), so nothing else moves into that place and nothing moves when the VM starts."""
++
++    def __init__(self, name, state, text, buttons):
++        """state: a word or two, such as "Off". text: a line that says more, or "". buttons: what can be done now, in the middle."""
++        super().__init__()                      # an event box, since a plain box draws no background in every theme
++        self.get_style_context().add_class("dark-screen")
++        inside = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=12, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
++        acts = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER, margin_top=6)
++        for b in buttons:
++            acts.pack_start(b, False, False, 0)
++        for w in (label(name, "page-title"), label(state), *([label(text)] if text else [])):
++            w.set_xalign(0.5)
++            w.set_justify(Gtk.Justification.CENTER)
++            inside.pack_start(w, False, False, 0)
++        inside.pack_start(acts, False, False, 0)
++        self.add(inside)
++
++
+ class VmDesk(Gtk.Box):
+     """The display area of one VM. A row of buttons switches between its displays. What is not shown stays connected."""
+ 
+@@ -369,7 +389,7 @@ class VmDesk(Gtk.Box):
+         self.bar.pack_start(self.top, False, False, 0)
+         self.pack_start(self.bar, False, False, 0)
+         self.stack = Gtk.Stack(hexpand=True, vexpand=True)
+-        self.stack.connect("notify::visible-child", lambda *_: self.refresh())
++        self.stack.connect("notify::visible-child", lambda *_: (self.refresh(), self.dress()))
+         self.pack_start(self.stack, True, True, 0)
+         # What is to be said about the display is below it, together with the advice, so that a picture neither moves nor gets smaller when
+         # a text comes. See PageBox. First come the buttons, which so keep their place, too: what to do about the text, the helper, and More.
+@@ -408,7 +428,8 @@ class VmDesk(Gtk.Box):
+ 
+     def dress(self):
+         """Which lines are around the screen now."""
+-        full, alone = bool(self.app.full), self.kind == "terminal"
++        # A terminal has the page to itself. Without one, because the VM is off, everything stays where it is with the other views.
++        full, alone = bool(self.app.full), self.kind == "terminal" and not isinstance(self.stack.get_visible_child(), DarkScreen)
+         self.head.set_visible(alone and not full)
+         self.bar.set_visible(not alone and not full)
+         # All VMs have this in the same place, and only the one that is open shows its own.
+@@ -693,16 +714,16 @@ class Screens:
+         core.save_config(self.cfg)
+ 
+     def picture_height(self, width):
+-        """How high the page is while a live display is open: the display and the buttons around it. None when the page takes all there is:
+-        without a display, in a terminal, and in full screen.
++        """How high the page is while a display is open: the display and the buttons around it. The same for the dark screen of a VM that is off,
++        and while a display connects. None when the page takes all there is: without a display, in a terminal, and in full screen.
+ 
+         The display always gets the area of a 1920 x 1080 screen for the width of the page, whatever resolution the VM has. The picture is
+         scaled into it. So nothing in the window moves when a VM starts, changes its resolution, or when another VM is chosen."""
+         view = self.visible_view()
+-        pane = getattr(view, "pane", None)
+-        if not pane or self.full or view.node.startswith("terminalview|"):
++        dark = isinstance(view, DarkScreen)
++        if self.full or not dark and (not isinstance(view, ScreenView) or view.node.startswith("terminalview|")):
+             return None
+-        high, w = math.ceil(width * 1080 / 1920), pane
++        high, w = math.ceil(width * 1080 / 1920), view if dark else view.pane or view.slot
+         while w is not self.stack:              # outwards up to the page, adding what is beside it in each box
+             w, inner = w.get_parent(), w
+             if w is None:
+@@ -930,6 +951,18 @@ class Screens:
+             to = f"screen|{uri}|{v['uuid']}" if key[1] and not before[1] and not node.startswith("screen|") else node
+             GLib.idle_add(lambda: self.current == node and self.go(to) and False)
+ 
++    def dark_screen(self, uri, v, missing):
++        """The screen of a VM that isn't on. missing: SPICE or VNC, when the person chose that and the VM will not have it at the next start."""
++        state, text = {"starting": ("Starting", "The screen opens here by itself. With a graphics card or a lot of memory that can take a minute."),
++                       "shut off": ("Off", "")}.get(v["state"], (core.shown(v["state"]).capitalize(), ""))
++        buttons = self.power_buttons(uri, v)
++        if v["state"] in ("shut off", "crashed", "no state"):
++            buttons[0].set_label("Start")
++            if missing:
++                text = f"{missing.upper()} is turned off for this VM."
++                buttons.append(button(f"Turn on {missing.upper()}…", lambda: self.turn_server(uri, v["uuid"], missing, True, self.vm_gpus(uri, v["uuid"]), f"view|{uri}|{v['uuid']}|{missing}")))
++        return DarkScreen(v["name"], state, text, buttons)
++
+     def page_screen(self, uri, uuid, kind=None):
+         """The VM's display area, with the view that was open last or the given one."""
+         v = self.vm(uri, uuid)
+@@ -961,14 +994,10 @@ class Screens:
+         node = f"{kind}view|{uri}|{uuid}"
+         if on:
+             self.share_spice(uri, uuid, desk, kind, ready)
+-        if desk.missing:
++        if not on:
++            desk.put_page("off", self.dark_screen(uri, v, kind if desk.missing else ""))
++        elif desk.missing:
+             desk.put_page(kind, self.page_server_off(uri, uuid, kind, kind in later, bool(types)))
+-        elif not on:
+-            soon = {"starting": "This VM is starting. Its screen opens here by itself. With a graphics card or a lot of memory that can take a minute.",
+-                    "shutting down": "This VM is shutting down."}.get(v["state"])
+-            p = Page(v["name"], soon or "This VM is turned off, so there is no " + ("terminal to open." if kind == "terminal" else "screen to show."))
+-            p.add_row(self.power_row(uri, v))
+-            desk.put_page("off", p)
+         elif kind == "gpu" and not ready:
+             desk.put_page("gpu", self.page_picture(uri, uuid))
+         elif kind == "rdp" and desk.rdp and node not in self.panes:
+diff --git a/virtmenu/virtual_screen.py b/virtmenu/virtual_screen.py
+index aefa98c..edf6b8d 100644
+--- a/virtmenu/virtual_screen.py
++++ b/virtmenu/virtual_screen.py
+@@ -437,7 +437,7 @@ class VirtualScreenPages:
+         self.approve_settings(uri, uuid, "SPICE and VNC", lambda r: every_screen(r, port), lambda _r: self.screens_saved(uri, uuid, back))
+ 
+     def page_server_off(self, uri, uuid, kind, saved, other):
+-        """SPICE or VNC was chosen, but is off. saved: it comes on at the next start. other: the other one is on."""
++        """SPICE or VNC was chosen, but this running VM does not have it. For one that is off, see Screens.dark_screen(). saved: it comes on at the next start. other: the other one is on."""
+         h, v, cards, name = self.hosts[uri], self.vm(uri, uuid), self.vm_gpus(uri, uuid), kind.upper()
+         root, back = h.xml(uuid), f"view|{uri}|{uuid}|{kind}"
+         if saved:
+@@ -450,9 +450,7 @@ class VirtualScreenPages:
+             p.add_row(row(one, *([button("Turn on SPICE and VNC together…", lambda: self.turn_on_all(uri, uuid, back))] if both else [])))
+             if cards and state(root) != ON:
+                 p.add_row(label(two_monitors(root)))
+-        if v["state"] == "shut off":
+-            p.add_row(self.power_row(uri, v))
+-        elif not other and not cards:
++        if not other and not cards:
+             p.add_row(label("Nothing else shows this VM's screen now. What it writes while it starts is below, and a terminal may work too."))
+             p.add_row(self.boot_screen(uri, uuid).take_keys(), True)
+         return p

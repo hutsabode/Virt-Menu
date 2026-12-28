@@ -1,0 +1,71 @@
+exec(open('/tmp/tab/sim.py').read())
+CARD=[('HP','O')]; OWN=[('AMD','A')]
+def case(name, acts=('FS','FS','SS','SS'), show=False, split=True, **k):
+    print('\n#', name)
+    for seq in ([('FS','FS'),('SS','SS')] if split else [acts]):
+        a=mk(**k)
+        if show: print('   shown first:', go_all(a))
+        for x in seq: print('  ', x, go(a,x))
+def go_all(a):
+    f=a.wall_pieces(); w,l=wall.plan(f, wall.shown(a.cfg['wall'],f)); a.wall.show(w,l); return a.state()
+B2={'SECOND':S('B')}
+for disp in ('direct','vnc','spice','rdp'):
+    print('\n================', disp)
+    case('two monitors, A no place', disp=disp)
+    case('three monitors, SECOND arranged to B', disp=disp, mons=['MAIN','SECOND','THIRD'], now=B2)
+    case('two, B has SECOND, not shown', disp=disp, now=B2)
+    case('two, B has SECOND, shown', disp=disp, now=B2, show=True)
+    case('two, B on MAIN and SECOND, shown', disp=disp, now={'MAIN':S('B'),'SECOND':S('B',1)}, show=True)
+    case('A has SECOND', disp=disp, now={'SECOND':S('A')})
+    case('A has SECOND, shown', disp=disp, now={'SECOND':S('A')}, show=True)
+    case('A has MAIN', disp=disp, now={'MAIN':S('A')})
+    case('A has MAIN and SECOND', disp=disp, now={'MAIN':S('A'),'SECOND':S('A',1)})
+    case('A place unplugged, two there', disp=disp, now={'GONE':S('A')})
+    case('A place HP at card, O runs', disp=disp, now={'HP':S('A')}, cards=CARD)
+    case('A place HP at card, O off', disp=disp, now={'HP':S('A')}, cards=CARD, state={'O':'shutoff'})
+    case('one monitor, nothing', disp=disp, mons=['MAIN'])
+    case('one monitor, card O free', disp=disp, mons=['MAIN'], cards=CARD)
+    case('one monitor, card O arranged B, shown', disp=disp, mons=['MAIN'], cards=CARD, now={'HP':S('B')}, show=True)
+    case('one monitor, own card', disp=disp, mons=['MAIN'], cards=OWN)
+    case('one monitor, both', disp=disp, mons=['MAIN'], cards=CARD+OWN)
+    case('one monitor, A has MAIN', disp=disp, mons=['MAIN'], now={'MAIN':S('A')}, cards=CARD)
+    case('one monitor, A place unplugged', disp=disp, mons=['MAIN'], now={'GONE':S('A')}, cards=CARD)
+    case('Virt Menu on SECOND, A no place', disp=disp, here='SECOND')
+    case('Virt Menu on SECOND, A no place, three', disp=disp, here='SECOND', mons=['MAIN','SECOND','THIRD'])
+    case('Virt Menu on SECOND, A has SECOND', disp=disp, here='SECOND', now={'SECOND':S('A')})
+    case('Virt Menu on SECOND, A has MAIN', disp=disp, here='SECOND', now={'MAIN':S('A')})
+    case('stays', disp=disp, full_on={'A':'stays'}, now=B2)
+    case('free, A has MAIN', disp=disp, full_on={'A':'free'}, now={'MAIN':S('A')})
+    case('auto MAIN A', disp=disp, now={'MAIN':S('A')})
+    case('O off: view card owner, two monitors, own card', disp=disp, cards=OWN)
+    case('two monitors, B on MAIN, shown', disp=disp, now={'MAIN':S('B')}, show=True)
+
+def two(name, steps, **k):
+    """steps: [(VM that is open, action)]"""
+    print('\n#2', name); a=mk(**k)
+    for u,act in steps:
+        a.view=a.view if act=='x' else type(a.view).__new__(type(a.view)); a.view.node=f'screen|{U}|{u}'; a.view.title=u; a.view.pane=mk0(u); a.current=a.view.node
+        if act.startswith('off'): a.wall.take_off(act[4:]); print('   bar off',act[4:],a.state()); continue
+        if act=='die': a.vms[u]['state']='shutoff'; a.wall.renew(); print('   dies',u,a.state(),a.wall.under); continue
+        print('  ',u,act,go(a,act))
+def mk0(u): return NS(share_out=1, alone=None, monitors=[1, 0], heads=[NS(index=0, shape=lambda: 1)], order=lambda: [0], stands=lambda: {})
+print('\n================ sequences')
+two('A then B, no places, two monitors',[('A','FS'),('B','FS'),('B','FS'),('A','FS')])
+two('A then B, no places, SS',[('A','SS'),('B','SS'),('B','SS'),('A','SS')])
+two('three monitors A, B, O',[('A','FS'),('B','FS'),('O','FS'),('A','FS'),('O','FS')],mons=['MAIN','SECOND','THIRD'])
+two('A over B, then B FS',[('A','FS'),('B','FS'),('B','FS')],now={'SECOND':S('B')})
+two('B arranged shown, A over, B FS, B FS',[('B','SS'),('A','FS'),('B','FS'),('B','FS'),('B','FS')],now={'SECOND':S('B')})
+two('B arranged shown, A over, O over',[('B','SS'),('A','FS'),('O','FS'),('O','FS'),('O','FS')],now={'SECOND':S('B')})
+two('B arranged shown, A over, B SS, SS',[('B','SS'),('A','SS'),('B','SS'),('B','SS')],now={'SECOND':S('B')})
+two('one monitor, card O: A then B',[('A','FS'),('B','FS'),('A','FS')],mons=['MAIN'],cards=CARD)
+two('one monitor, O itself with own card and A there',[('A','FS'),('O','FS')],mons=['MAIN'],cards=CARD)
+two('one monitor, card arranged B, A over, B',[('B','SS'),('A','FS'),('B','FS'),('A','FS')],mons=['MAIN'],cards=CARD,now={'HP':S('B')})
+two('one monitor, B on MAIN shown, A SS',[('B','SS'),('A','SS')],mons=['MAIN'],now={'MAIN':S('B')})
+two('one monitor, B on MAIN shown, A FS',[('B','SS'),('A','FS'),('A','FS')],mons=['MAIN'],now={'MAIN':S('B')})
+two('B on MAIN shown, B FS from its page',[('B','SS'),('B','FS'),('B','FS'),('B','FS')],now={'MAIN':S('B')})
+two('A MAIN, B SECOND shown, A FS',[('A','SS'),('A','FS'),('A','FS')],now={'MAIN':S('A'),'SECOND':S('B')})
+two('A MAIN, B SECOND not shown, A FS',[('A','FS'),('A','FS')],now={'MAIN':S('A'),'SECOND':S('B')})
+two('off A, SS',[('A','SS')],now={'SECOND':S('A')},state={'A':'shutoff'})
+two('B on SECOND but off, A FS and SS',[('A','SS'),('A','SS')],now={'SECOND':S('B')},state={'B':'shutoff'})
+two('two monitors + card, second taken by A, then B',[('A','FS'),('B','FS')],cards=CARD)
+two('two monitors + card, HP free, B on SECOND shown, A',[('B','SS'),('A','FS')],cards=CARD,now={'SECOND':S('B')})

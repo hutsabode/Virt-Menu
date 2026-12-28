@@ -1,0 +1,163 @@
+diff --git a/README.md b/README.md
+index 88c3ca7..f84b818 100644
+--- a/README.md
++++ b/README.md
+@@ -31,7 +31,7 @@ The virtual screen can be turned off, so that the VM uses only its card, and com
+   estimate from their files. Right-click a VM and pick **Higher in the list** or **Lower in the list** to correct it.
+ - **Every list looks and works the same**: it lies in an opening of the panel, a click highlights the whole line, and the buttons for the chosen line are at its right.
+ - **In the lists of VMs** the names are blue. A VM that runs is green on a green bar for as long as it runs. Where the highlighted line is on a running VM, it is red instead of your desktop's colour.
+-- **Click a VM** in the list to see its display. A list of its hardware comes up between the list of VMs and the display. It names the real things, with the cards and USB devices of this computer that the VM gets at the top. **Double-click** it to give it another title, which every list and page then shows instead of its name. Enter saves it, Esc leaves it as it was, and an empty title brings the name back. The name itself does not change, so this also works while the VM runs. Press Enter on a VM, or choose **This VM**, for a screen of its own, with **Display** and **Details** at the top. **Display** has every way to see
++- **Click a VM** in the list to see its display. A list of its hardware comes up between the list of VMs and the display. It names the real things, with the cards and USB devices of this computer that the VM gets at the top. **Double-click** it to give it another title, which every list and page then shows instead of its name. Enter saves it, Esc leaves it as it was, and an empty title brings the name back. The name itself does not change, so this also works while the VM runs. Press Enter on a VM, or choose **This VM**, for a screen of its own, with **Display** and **Details** at the top. The display is as wide there as in the list of VMs, with the hardware beside it in both. That is the largest it gets outside full screen, also while the menu is hidden. **Display** has every way to see
+   and use the VM. **Details** has its hardware, passthrough and tools. The menu is the same for every VM. The arrow at the top left goes back to the screen you were on before, step by step, and names it.
+ - **Details** groups the parts by kind: **Disks**, **Network**, **Cards and USB**, **Display and sound** and **Other devices**. Click a group for all its parts on one page, as
+   **Settings** or as **XML**. Under **Disks** you see what is in each CD drive, and change or eject it, also while the VM runs.
+diff --git a/tests/test_menu.py b/tests/test_menu.py
+index 88b95c5..b8cae68 100644
+--- a/tests/test_menu.py
++++ b/tests/test_menu.py
+@@ -78,3 +78,31 @@ def test_the_short_hardware_list_names_the_real_devices_first(monkeypatch):
+ def test_short_names_of_cards():
+     assert details.plain_name("Advanced Micro Devices, Inc. [AMD/ATI] Navi 21 [Radeon RX 6800/6800 XT / 6900 XT]", "") == "Radeon RX 6800/6800 XT / 6900 XT"
+     assert details.plain_name("Intel Corporation Ethernet Controller I225-V", "") == "Intel Ethernet Controller I225-V"
++
++
++class Parts(menu.Menu):
++    """The menu with one VM and only what rebuild_parts() uses."""
++    def __init__(self):
++        seen = self.seen = []
++        self.parts = type("Rows", (list,), {})()
++        self.parts_box = SimpleNamespace(on=False, get_visible=lambda: self.parts_box.on, set_visible=lambda on: setattr(self.parts_box, "on", on))
++        self.parts_view = SimpleNamespace(get_selection=lambda: SimpleNamespace(unselect_all=lambda: None))
++        self.fit_side = lambda: seen.append(self.parts_box.on)
++        self.lists_shown = lambda: 2 if self.parts_box.on or self.shows_display() else 1
++
++    def vm(self, _uri, uuid):
++        return dict(name="v", uuid=uuid, short=())
++
++
++def test_a_display_has_the_hardware_beside_it_in_both_menus():
++    m = Parts()
++    for m.inside, m.current, there in ((None, f"screen|{AT}", True), (("qemu:///system", "u"), f"screen|{AT}", True), (("qemu:///system", "u"), f"terminal|{AT}", True),
++                                       (("qemu:///system", "u"), f"power|{AT}", False),
++                                       (("qemu:///system", "u"), f"facts|{AT}", False), (None, "vms|qemu:///system", False)):
++        m.focus = m.focus_of(m.current)
++        m.rebuild_parts()
++        assert (m.parts_box.on, bool(m.parts)) == (there, there), m.current
++    assert m.seen == [True, False]                  # nothing moves between the displays
++    m.current, m.focus = "remote|0", ("run", ())
++    m.rebuild_parts()
++    assert not m.parts_box.on and m.lists_shown() == 2      # a remote desktop gets no more room than a VM
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 64e0fda..21e120b 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -571,8 +571,9 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+         if self.focus_of(node) != self.focus:
+             self.focus, from_tree = self.focus_of(node), False
+             self.rebuild_tree()
+-        elif self.focus[0] == "run":
+-            # The menu is still the list of VMs, but the hardware beside it belongs to the VM that is shown, which may be another one now.
++        elif self.focus[0] in ("run", "show"):
++            # The menu is still the same, but the hardware beside it belongs to the VM that is shown, which may be another one now. In the
++            # VM's own menu, only its display has that list.
+             self.rebuild_tree()
+         self.show_tab()
+         if not from_tree:
+diff --git a/virtmenu/look.py b/virtmenu/look.py
+index 86f82dc..c8faf46 100644
+--- a/virtmenu/look.py
++++ b/virtmenu/look.py
+@@ -287,8 +287,9 @@ class Look:
+         return self.lists_shown() * round(AROUND + (chars or self.cfg["list_chars"]) * self.char_width())
+ 
+     def lists_shown(self):
+-        """How many lists are beside each other: one tree, or the VMs and the hardware of the chosen one."""
+-        return 2 if self.parts_box.get_visible() else 1
++        """For how many lists there is room beside each other: one tree, or the VMs and the hardware of the chosen one. A display always leaves
++        the room of two, so a remote desktop has one wide list. See fit_side()."""
++        return 2 if self.parts_box.get_visible() or self.shows_display() else 1
+ 
+     def fit_colours(self):
+         """Work out every colour of text from the background that it really has."""
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 170e64c..21ef552 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -451,9 +451,11 @@ class Menu:
+         return self.lists
+ 
+     def rebuild_parts(self):
+-        """Show the hardware of the VM whose display is open beside the list of VMs. On every other page there is no such VM, or the tree
+-        has its hardware already, and the list goes away to leave its room to the page."""
+-        shown = self.vm_of(self.current or "home") if self.focus[0] == "run" else None
++        """Show the hardware of the VM whose display is open, beside the list of VMs and beside the VM's own menu alike. So the display has the
++        same width under All VMs and This VM, and doesn't jump when the person changes between them. On every other page there is no such
++        VM, or the tree has its hardware already, and the list goes away to leave its room to the page."""
++        node = self.current or "home"
++        shown = self.vm_of(node) if node.split("|")[0] in (*LIST_NODES, "terminal") else None
+         want = [list(x) for x in self.short_rows(*shown)] if shown and self.vm(*shown) else []
+         if want != [list(r) for r in self.parts]:
+             self.parts.clear()
+@@ -462,25 +464,58 @@ class Menu:
+         if bool(want) != self.parts_box.get_visible():
+             self.parts_box.set_visible(bool(want))
+             self.parts_view.get_selection().unselect_all()
++        if self.fitted != (now := (self.lists_shown(), self.shows_display())):
++            self.fitted = now
+             self.fit_side()
+ 
++    fitted = None                               # what the widths were last worked out for, see rebuild_parts()
++    border = 1                                  # how wide the border between the menu and the page is, once it was seen
++
++    def shows_display(self):
++        """Whether the open page is the display of a VM or a remote desktop."""
++        return (self.current or "").split("|")[0] in ("screen", "view", "terminal", "remote")
++
+     def fit_side(self, *_):
+         """Give the menu its width. It depends on the text and on the person's wish only, not on the window or on the VM that is shown. So
+-        the lists stay as they are, and whatever a larger window adds goes to the VM's screen."""
++        the lists stay as they are, and whatever a larger window adds goes to the VM's screen.
++
++        A display is never wider than beside two lists, except in full screen: the person wants the size that it has in the list of VMs to be
++        the largest. So where only one list is there, it takes the room of both, see lists_shown(). While the menu is hidden, its room stays
++        empty beside a display. Every other page takes it."""
+         p, total = self.paned, self.paned.get_allocated_width()
+-        if total <= 600 or self.full or self.dragging is not None or not self.side.get_visible():
++        if self.full or not self.side.get_visible():
++            self.keep_free(0 if self.full or total <= 600 or not self.shows_display() else self.border + self.menu_width(total - self.border))
++            return False
++        self.keep_free(0)
++        if total <= 600 or self.dragging is not None:
+             return False                        # up to 600 the window is not there yet, and arrange() has set it
+         self.fit_lists()
+         handle = max(total - self.main.get_allocated_width() - self.side.get_allocated_width(), 0)
++        if handle < 20:                         # more is no border, but room that was kept free until now
++            self.border = handle
++        else:
++            handle = self.border
+         # The top row of a VM gets smaller text before the lists get narrower.
+         self.fit_top(max(total - handle - self.side_width(), round(PAGE * self.points())))
+-        page = max(self.main.get_preferred_width()[0], round(PAGE * self.points()))
+-        width = lists_width(self.side_width(), self.side_width(LEAST_CHARS), total - handle, page)
++        width = self.menu_width(total - handle)
+         at = width if p.get_child1() is self.side else total - handle - width
+         if abs(at - p.get_position()) > 1:      # rounding must not keep it moving
+             p.set_position(at)
+         return False
+ 
++    def menu_width(self, both):
++        """How wide the menu is, or would be if it were not hidden. both: what it shares with the page."""
++        least = self.main.get_preferred_width()[0] - self.main.get_margin_start() - self.main.get_margin_end()
++        return lists_width(self.side_width(), self.side_width(LEAST_CHARS), both, max(least, round(PAGE * self.points())))
++
++    def keep_free(self, width):
++        """Leave this much room empty beside the page, where the menu would be."""
++        left = self.cfg["lists_at"] == "near"
++        for now, put, want in ((self.main.get_margin_start, self.main.set_margin_start, width if left else 0),
++                               (self.main.get_margin_end, self.main.set_margin_end, 0 if left else width)):
++            if now() != want:                   # setting it starts the layout again, which comes back here
++                put(want)
++
+     def border_pressed(self, paned, e):
+         """The person takes hold of the border. Buttons in the page or the menu come by here as well, so the place is checked."""
+         self.dragging = paned.get_position() if e.window == paned.get_handle_window() else None

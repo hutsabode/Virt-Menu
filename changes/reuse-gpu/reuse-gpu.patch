@@ -1,0 +1,856 @@
+diff --git a/README.md b/README.md
+index 70e4c01..027c603 100644
+--- a/README.md
++++ b/README.md
+@@ -254,8 +254,11 @@ back through the bridge, everything is put back as it was.
+ - **Several GPUs:** Ubuntu keeps one. The others are reserved for VMs after a restart.
+ - **Your motherboard** names your board and shows where its BIOS settings are, with the maker's menu
+   names where they are known, general steps where they are not, and known problems. Each has its source.
+-- Virt Menu refuses to reserve the card that all of Ubuntu's monitors are connected to, and devices
+-  that the BIOS ties to fixed memory.
++- **One card for several VMs:** any VM can get a card that other VMs have. Under each card you see whose it is. All of them keep it, and one of them can run at a time. When you
++  start one while another is running, Virt Menu offers to shut that one down first. A card reaches all of its VMs in the same way, reserved from the start or handed over, so
++  a change there counts for all of them, and the page names them.
++- **The check only warns.** What probably goes wrong is red, for example when Ubuntu would have no picture left. *Do it anyway* does it, and the warning says how to get back.
++  Only what Linux itself can't do stays impossible, such as giving away the disk that Ubuntu runs from.
+ - **Choose hardware** lets you pick any device: cards, USB controllers, network, drives, sound.
+ 
+ **Changing hardware:** nothing is tied to a brand or model. Each choice remembers which
+diff --git a/tests/test_gpu.py b/tests/test_gpu.py
+index b43aa59..7e424cd 100644
+--- a/tests/test_gpu.py
++++ b/tests/test_gpu.py
+@@ -219,9 +219,14 @@ def test_group_shared_with_system_disk_is_refused(k):
+     assert "nvme0n1" in errors[0] and "ACS" in errors[1]
+ 
+ 
+-def test_boot_reservation_of_every_gpu_is_refused(k):
++def test_boot_reservation_of_every_gpu_is_a_risk_that_the_person_can_take(k):
+     nvidia(k, boot=True)
+-    assert any("without a screen" in e for e in gpu.review(plan(["0000:01:00.0"], "boot"))[1])
++    _all, errors, warnings = gpu.review(plan(["0000:01:00.0"], "boot"))
++    risk = next(w for w in warnings if "every graphics card" in w)
++    assert not errors and isinstance(risk, gpu.Risk) and "virtmenu_off" in risk and "SSH" in risk      # and how to get back
++    gpu.apply(plan(["0000:01:00.0"], "boot"), Conn())
++    rule = gpu.current_text(gpu.UDEV_RULE)
++    assert " spare " not in rule and "virtmenu_off" in rule     # the check that keeps the last card for Ubuntu would undo the decision
+ 
+ 
+ @pytest.mark.parametrize("cpu,table,fixable", [
+@@ -392,7 +397,7 @@ def test_memory_size_matches_the_manual():
+ def test_picture_needs_a_second_gpu(k):
+     nvidia(k, boot=True)
+     p = {**windowed(k), "mode": "switch"}
+-    assert any("needs a second GPU" in e for e in gpu.review(p)[1])
++    assert any("no graphics card is left for Ubuntu" in w and isinstance(w, gpu.Risk) for w in gpu.review(p)[2])
+ 
+ 
+ def test_picture_round_trip(k, monkeypatch):
+@@ -639,8 +644,8 @@ def test_the_card_with_all_monitors_stays(tmp_path, monkeypatch):
+     k.add("0000:04:00.0", "1002:73bf", 0x0300, 15, "amdgpu", False, "RX 6800 XT")
+     k.add("0000:14:00.0", "1002:164e", 0x0300, 22, "amdgpu", True, "Raphael", display="DP-4")
+     plan = dict(uuid="u", vm="v", mode="boot", usb=[])
+-    assert any("no picture after the restart" in e for e in gpu.review(dict(plan, devices=["0000:14:00.0"]), plans={})[1])
+-    assert not any("no picture" in e for e in gpu.review(dict(plan, devices=["0000:01:00.0", "0000:04:00.0"]), plans={})[1])
++    assert any("no picture after the restart" in w and isinstance(w, gpu.Risk) for w in gpu.review(dict(plan, devices=["0000:14:00.0"]), plans={})[2])
++    assert not any("no picture" in e for e in gpu.review(dict(plan, devices=["0000:01:00.0", "0000:04:00.0"]), plans={})[2])
+ 
+ 
+ def test_a_device_tied_to_fixed_memory_is_refused(tmp_path, monkeypatch):
+@@ -649,10 +654,10 @@ def test_a_device_tied_to_fixed_memory_is_refused(tmp_path, monkeypatch):
+     k.add("0000:01:00.0", "10de:2507", 0x0300, 12, "vfio-pci", False, "RTX 3050")
+     k.add("0000:14:00.0", "1002:164e", 0x0300, 22, "amdgpu", True, "Raphael", display="DP-4")
+     plan = dict(uuid="u", vm="v", mode="boot", usb=[], devices=["0000:01:00.0"])
+-    assert not gpu.review(plan, plans={})[1]
++    assert not any(isinstance(w, gpu.Risk) for w in gpu.review(plan, plans={})[2])
+     (tmp_path / "sys/kernel/iommu_groups/12/devices/0000:01:00.0").mkdir(parents=True, exist_ok=True)
+     (tmp_path / "sys/kernel/iommu_groups/12/reserved_regions").write_text("0x0 0xffff direct\n")
+-    assert any("fixed memory" in e for e in gpu.review(plan, plans={})[1])
++    assert any("fixed memory" in w and isinstance(w, gpu.Risk) for w in gpu.review(plan, plans={})[2])
+ 
+ 
+ class Other(Dom):
+diff --git a/tests/test_intent.py b/tests/test_intent.py
+index a55163f..3917dc9 100644
+--- a/tests/test_intent.py
++++ b/tests/test_intent.py
+@@ -120,9 +120,8 @@ def test_own_hook_is_explained_and_left_alone(before):
+     assert gpu.read("/etc/libvirt/hooks/qemu.d/win11/prepare/begin/start.sh") == HOOK.strip()
+ 
+ 
+-def test_the_screen_of_ubuntu_is_not_reserved(before):
+-    with pytest.raises(gpu.GpuError):
+-        intent.prepare([RAPHAEL])
++def test_reserving_the_screen_of_ubuntu_is_a_risk(before):
++    assert any(isinstance(w, gpu.Risk) for w in intent.prepare([RAPHAEL])[2])
+     for bad in ([], "x", ["../etc"], [1]):
+         with pytest.raises(gpu.GpuError):
+             intent.prepare(bad)
+@@ -203,8 +202,11 @@ def test_own_hook_can_stay_and_then_does_it_alone(setup, monkeypatch):
+ def test_one_script_for_all_vms_is_not_touched(setup, before):
+     conn, p = setup
+     before.put("etc/libvirt/hooks/qemu", 'if [ "$1" = "win11" ]; then\n  modprobe -r amdgpu\nfi\n')
+-    with pytest.raises(gpu.GpuError, match="one script for all VMs"):
+-        gpu.apply(p, conn, {})
++    risks = [w for w in gpu.review({**p, "vm": "win11"})[2] if isinstance(w, gpu.Risk)]
++    assert any("one script for all VMs" in w for w in risks)                 # the person is told, and may go on
++    script = gpu.read("/etc/libvirt/hooks/qemu")
++    gpu.apply(p, conn, {})
++    assert gpu.read("/etc/libvirt/hooks/qemu") == script
+     before.put("etc/libvirt/hooks/qemu", 'if [ "$1" = "win11-old" ]; then\n  virsh nodedev-detach pci_0000_04_00_0\nfi\n')
+     gpu.apply(p, conn, {})                                                   # that one is for another VM
+ 
+diff --git a/tests/test_reuse_card.py b/tests/test_reuse_card.py
+new file mode 100644
+index 0000000..30878be
+--- /dev/null
++++ b/tests/test_reuse_card.py
+@@ -0,0 +1,133 @@
++"""One graphics card for several VMs: every VM may keep it, and only the start sorts out whose turn it is."""
++import json
++import os
++import sys
++import types
++import xml.etree.ElementTree as ET
++
++import pytest
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from test_gpu import UUID, UUID2, Conn, k  # noqa: E402, F401
++
++from virtmenu import core, gpu, intent, possible  # noqa: E402
++
++UUID3 = "11111111-2222-3333-4444-777777777777"
++CARD, SOUND, SMALL = "0000:04:00.0", "0000:04:00.1", "0000:01:00.0"
++
++
++@pytest.fixture
++def pc(k):  # noqa: F811
++    """Built-in graphics with the monitor, and two cards that are reserved for VMs."""
++    k.add("0000:14:00.0", "1002:164e", 0x0300, 22, "amdgpu", True, "Raphael", display="DP-1")
++    k.add(CARD, "1002:73bf", 0x0300, 15, "vfio-pci", False, "Radeon")
++    k.add(SOUND, "1002:ab28", 0x0403, 16, "vfio-pci")
++    k.add(SMALL, "10de:2507", 0x0300, 12, "vfio-pci", False, "RTX 3050")
++    k.put("sys/class/iommu/dmar0/x", "")
++    return k
++
++
++def given(uuid, name, mode, *addrs):
++    return dict(uuid=uuid, vm=name, mode=mode, devices=list(addrs))
++
++
++def store(pc, *plans):
++    pc.put(gpu.PLANS[1:], json.dumps({p["uuid"]: p for p in plans}))
++
++
++@pytest.mark.parametrize("old", ["boot", "switch"])
++@pytest.mark.parametrize("new", ["boot", "switch"])
++def test_a_card_of_another_vm_is_never_refused(pc, old, new):
++    store(pc, given(UUID2, "old", old, CARD, SOUND))
++    _all, errors, warnings = gpu.review(given(UUID, "win11", new, CARD))
++    assert not errors
++    assert any(w.startswith("old has the same hardware and keeps it") for w in warnings)
++    assert any("This also changes old" in w for w in warnings) is (old != new)
++
++
++def test_a_vm_that_was_set_up_elsewhere_is_named_too(pc):
++    store(pc, given(UUID2, "real-name", "keep"))
++    users = {CARD: {UUID2: "Its title", UUID: "itself"}}
++    warnings = gpu.review(given(UUID, "win11", "boot", CARD), users=users)[2]
++    assert any("Its title has the same hardware" in w for w in warnings) and not any("itself" in w for w in warnings)
++    assert not any("same hardware" in w for w in gpu.review(given(UUID, "win11", "boot", SMALL), users=users)[2])
++
++
++@pytest.mark.parametrize("old, new", [("switch", "boot"), ("boot", "switch"), ("boot", "boot")])
++def test_the_setup_is_made_and_both_vms_keep_the_card(pc, old, new):
++    store(pc, given(UUID2, "old", old, CARD, SOUND))
++    conn = Conn()
++    gpu.apply(given(UUID, "win11", new, CARD), conn)
++    plans = gpu.load_plans()
++    assert {p["mode"] for p in plans.values()} == {new} and plans[UUID2]["devices"] == plans[UUID]["devices"] == [CARD, SOUND]
++    assert conn.dom.xml.count("<hostdev") == 2
++    assert bool(gpu.current_text(gpu.UDEV_RULE)) is (new == "boot")
++
++
++def test_undo_for_one_leaves_the_card_reserved_for_the_other(pc):
++    store(pc, given(UUID2, "old", "boot", CARD, SOUND))
++    conn = Conn()
++    gpu.apply(given(UUID, "win11", "boot", CARD), conn)
++    gpu.undo(UUID, conn)
++    assert list(gpu.load_plans()) == [UUID2] and CARD in gpu.current_text(gpu.UDEV_RULE) and "<hostdev" not in conn.dom.xml
++
++
++def test_a_change_reaches_vms_that_are_tied_together_by_a_third(pc):
++    """win11 gets the Radeon. "both" has it and the RTX, so "small", which has only the RTX, has to follow as well."""
++    plans = {p["uuid"]: p for p in (given(UUID2, "both", "boot", CARD, SMALL), given(UUID3, "small", "boot", SMALL))}
++    after, turned = gpu.one_mode(given(UUID, "win11", "switch"), [CARD], plans, gpu.scan())
++    assert sorted(turned) == ["both", "small"] and {p["mode"] for p in after.values()} == {"switch"}
++    assert {p["mode"] for p in plans.values()} == {"boot"}      # what is there now is not touched
++    after, turned = gpu.one_mode(given(UUID, "win11", "switch"), ["0000:14:00.0"], plans, gpu.scan())
++    assert not turned and after == plans
++
++
++def test_reserving_in_general_takes_the_vms_along(pc):
++    store(pc, given(UUID2, "old", "switch", CARD, SOUND))
++    intent.reserve([CARD])
++    assert gpu.load_plans()[UUID2]["mode"] == "boot" and gpu.load_reserved()["devices"] == [CARD, SOUND]
++
++
++def test_the_build_screen_recommends_the_way_the_card_has_already(pc):
++    devs = gpu.scan()
++    best = lambda now: [r[0] for r in possible.handover([devs[CARD]], [devs["0000:14:00.0"]], now) if r[3]]  # noqa: E731
++    assert (best(""), best("boot"), best("switch")) == (["boot"], ["boot"], ["switch"])
++
++
++class Vm:
++    """A VM of libvirt, as far as hardware_users() asks."""
++
++    def __init__(self, uuid, name, on, *addrs):
++        self.uuid, self.n, self.on = uuid, name, on
++        self.xml = "<domain><devices>" + "".join(f"<hostdev type='pci'><source>{ET.tostring(ET.Element('address', gpu._addr_attrs(a)), encoding='unicode')}</source></hostdev>"
++                                                  for a in addrs) + "<hostdev type='usb'><source/></hostdev></devices></domain>"
++
++    def UUIDString(self):
++        return self.uuid
++
++    def name(self):
++        return self.n
++
++    def isActive(self):
++        return self.on
++
++    def XMLDesc(self, _flags=0):
++        return self.xml
++
++
++def test_only_running_vms_with_the_same_hardware_are_in_the_way():
++    vms = [Vm(UUID, "new", False, CARD, SOUND), Vm(UUID2, "old", True, CARD, SOUND), Vm(UUID3, "off", False, CARD), Vm("4", "other", True, SMALL)]
++    host = core.Host.__new__(core.Host)
++    host.open = lambda: types.SimpleNamespace(listAllDomains=lambda *_: vms)
++    host.xml = lambda uuid: ET.fromstring(next(v.xml for v in vms if v.uuid == uuid))
++    assert {u: (n, sorted(a)) for u, (n, a) in host.in_the_way(UUID).items()} == {UUID2: ("old", [CARD, SOUND])}
++    assert host.hardware_users(UUID)[CARD] == {UUID2: ("old", True), UUID3: ("off", False)}
++
++
++def test_an_ordinary_setup_keeps_the_last_card_for_ubuntu(pc):
++    """The rule's check only goes away when the person took the last card on purpose, also when that takes the setups of two VMs together."""
++    gpu.apply(given(UUID, "win11", "boot", CARD), Conn())
++    assert " spare " in gpu.current_text(gpu.UDEV_RULE)
++    store(pc, given(UUID2, "both", "boot", "0000:14:00.0", SMALL))
++    gpu.apply(given(UUID, "win11", "boot", CARD), Conn())
++    assert " spare " not in gpu.current_text(gpu.UDEV_RULE)
+diff --git a/virtmenu/advice.py b/virtmenu/advice.py
+index a826338..5cdc718 100644
+--- a/virtmenu/advice.py
++++ b/virtmenu/advice.py
+@@ -115,7 +115,7 @@ def about_vm(h, uuid, local, free_memory, threads):
+     plan = gpu.load_plans().get(uuid)
+     if plan:
+         _all, wrong, warnings = gpu.review(plan, devs)
+-        out += [tip("bad", t, f"gpu|{at}") for t in wrong] + [tip("caution", t, f"gpu|{at}") for t in warnings]
++        out += [tip("bad", t, f"gpu|{at}") for t in wrong] + [tip("bad" if isinstance(t, gpu.Risk) else "caution", t, f"gpu|{at}") for t in warnings]
+     host = gpu.pick_host_gpu(devs)
+     for d in [] if plan else intent.unreserved(devs, root.findtext("name", ""), now["cards"]):
+         if d is host or gpu.snap_kernel():      # Ubuntu and the VM take turns
+diff --git a/virtmenu/bootlog_pages.py b/virtmenu/bootlog_pages.py
+index 76b2904..59c7f19 100644
+--- a/virtmenu/bootlog_pages.py
++++ b/virtmenu/bootlog_pages.py
+@@ -530,7 +530,7 @@ class BootPages:
+         if on and self.cfg["confirm"] and not self.ask(f"Reset {name} and open its BIOS setup?", "The VM restarts at once, as if you pressed the reset button. Unsaved work in it is lost.",
+                                                        "Reset", danger=True):
+             return
+-        if not on and not self.confirm_hand_over(uri, v):
++        if not on and not self.confirm_hand_over(uri, v, lambda: self.start_into_bios(uri, uuid)):
+             return
+         at = bootlog.end(uuid) if on and h.local else 0         # what it wrote before does not count
+ 
+diff --git a/virtmenu/build_pages.py b/virtmenu/build_pages.py
+index dc994e7..47764d8 100644
+--- a/virtmenu/build_pages.py
++++ b/virtmenu/build_pages.py
+@@ -150,7 +150,8 @@ class BuildPages:
+                 dict(vcpus=vcpus, memory=ram, size=size, network=network)[k].fill(rows)
+             bus.fill(possible.disk_types(s["system"], drivers=bool(drivers.disc())))
+             disc_tick.suggest(bus.value == "virtio" or win)
+-            when.fill(possible.handover([c for c in cards if c.addr in s["cards"]], [c for c in gpu.gpus(devs) if c.addr not in s["cards"]]))
++            when.fill(possible.handover([c for c in cards if c.addr in s["cards"]], [c for c in gpu.gpus(devs) if c.addr not in s["cards"]],
++                                        gpu.shared_mode(None, s["cards"], self.gpu_plans(), devs)))
+ 
+         def look_at_disc(path):
+             state.update(iso=path, wrong="", editions=[], hole=False)
+@@ -302,7 +303,7 @@ class BuildPages:
+                 plan = builder.card_plan(dict(uuid=state["uuid"], settings=dict(name=a["name"]), card=a["card"], cards=a["cards"], usb=a["usb"],
+                                               picture=a["picture"] and not only, size=a["picture_size"], handover=a["handover"]), devs)
+                 _all, errors, warnings = gpu.review(plan, devs)
+-                tips += [tip("bad", t, "part|ai|card", "Graphics card") for t in errors if t not in blocked] + [tip("caution", t) for t in warnings]
++                tips += [tip("bad", t, "part|ai|card", "Graphics card") for t in errors if t not in blocked] + [tip("bad" if isinstance(t, gpu.Risk) else "caution", t) for t in warnings]
+                 if plan["mode"] == "boot":
+                     tips.append(tip("note", "The card is reserved for VMs, which changes how Ubuntu starts. You approve each of those files on its own."))
+                 tips += about_options(True) + from_records(a["cards"], a["system"] if a["system"] in ai.SYSTEMS else "macos")
+@@ -438,6 +439,8 @@ class BuildPages:
+     def approve_build(self, spec, changes, notes):
+         """Show everything that will change, one after the other, and start only after the approval. The uuid must stay, because it is how the
+         build is found again after a restart."""
++        if not self.take_risks(notes):
++            return
+         s = spec["settings"]
+         todo = "\n".join(f"{i}. {t}" for i, (_k, t) in enumerate(builder.steps(spec), 1))
+         end = " If the card is not free yet, this computer has to restart once on the way. You are asked first." if spec.get("restart") else ""
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index d362277..ac89815 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -932,6 +932,39 @@ class Host:
+         else:
+             d.updateDeviceFlags(text, flags | libvirt.VIR_DOMAIN_DEVICE_MODIFY_FORCE)
+ 
++    def hardware_users(self, but=""):
++        """The VMs that have PCI devices of this computer: {address: {uuid: (name, whether it runs)}}. but: the uuid of a VM to leave out.
++        It goes by the definitions, so it also finds what was set up in another program. A VM that runs is asked for what it has now as well,
++        because that can differ from what it gets at its next start."""
++        out = {}
++        for d in self.open().listAllDomains():
++            try:
++                uuid, on = d.UUIDString(), bool(d.isActive())
++                if uuid == but:
++                    continue
++                roots = [ET.fromstring(d.XMLDesc(f)) for f in ([0, libvirt.VIR_DOMAIN_XML_INACTIVE] if on else [libvirt.VIR_DOMAIN_XML_INACTIVE])]
++                for a in {_hostdev_addr(h) for root in roots for h in root.findall("devices/hostdev")} - {None}:
++                    out.setdefault(a, {})[uuid] = (d.name(), on)
++            except libvirt.libvirtError:        # it was deleted or stopped this moment
++                continue
++        return out
++
++    def in_the_way(self, uuid):
++        """The running VMs that have hardware which this VM needs to start: {uuid: (name, its addresses)}."""
++        mine = {_hostdev_addr(h) for h in self.xml(uuid).findall("devices/hostdev")} - {None}
++        out = {}
++        for a, vms in (self.hardware_users(uuid) if mine else {}).items():
++            for other, (name, on) in vms.items():
++                if on and a in mine:
++                    out.setdefault(other, (name, []))[1].append(a)
++        return out
++
++    def wake(self, uuid):
++        """Let a suspended VM go on, because it can't shut down while it is frozen."""
++        d = self.dom(uuid)
++        if d.isActive() and d.state()[0] == libvirt.VIR_DOMAIN_PAUSED:
++            d.resume()
++
+     def in_use(self):
+         """What the running VMs take from this computer now, and how much memory is left for one more, in GiB."""
+         out = dict(memory=0, threads=0, vms=[], cards={}, usb={})
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index d9d944d..207d55f 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -68,6 +68,17 @@ class GpuError(Exception):
+     pass
+ 
+ 
++class Risk(str):
++    """A warning about something that probably goes wrong. The window asks "Do it anyway?" and then does it, because the person decides and not the program.
++    What Linux itself cannot do, such as giving away the disk that it runs from, is an error instead."""
++
++
++# How to get back when Ubuntu has no picture. udev_rules() writes the rule that looks for virtmenu_off.
++GET_BACK = ("If the screen stays dark: restart, open the GRUB menu (press Esc while the computer starts, if it does not show by itself), press e, add virtmenu_off to the line "
++            "that starts with linux, and press Ctrl+X. Ubuntu then keeps all hardware for that start. Or connect from another computer with SSH, if that is set up "
++            "here, run sudo virtmenu-gpu undo all, and restart.")
++
++
+ def P(path):
+     return ROOT + path
+ 
+@@ -525,12 +536,43 @@ def split_state(devs, card):
+             f"{', '.join(d.kind.lower() for d in parts if d not in held)} is with Ubuntu. The setup moves all of its parts together.")
+ 
+ 
+-def review(plan, devs=None, plans=None):
+-    """Check a plan. Returns (complete address list, errors, warnings)."""
++def sharing(uuid, addrs, plans, devs):
++    """The setups of other VMs that have some of this hardware, as uuids. Also those that are only tied to it through another VM: when A has card 1,
++    B has cards 1 and 2, and C has card 2, then all three belong together."""
++    found, reach = [], set(addrs)
++    more = True
++    while more:                                 # each VM that is found can bring hardware that leads to the next one
++        more = False
++        for uid, other in plans.items():
++            theirs = set(in_place(other, devs))
++            if uid != uuid and uid not in found and theirs & reach:
++                found.append(uid)
++                reach |= theirs
++                more = True
++    return found
++
++
++def one_mode(plan, addrs, plans, devs):
++    """Several VMs may have the same card, but a card is either reserved from the start of the computer or handed over by Ubuntu, never both.
++    So the newest choice counts for every VM that has it. Returns (all setups with that choice, the names of the VMs that it changes)."""
++    turned = [uid for uid in sharing(plan.get("uuid"), addrs, plans, devs) if plans[uid]["mode"] != plan["mode"]]
++    return {uid: {**p, "mode": plan["mode"]} if uid in turned else p for uid, p in plans.items()}, [plans[uid]["vm"] for uid in turned]
++
++
++def shared_mode(uuid, addrs, plans, devs):
++    """How this hardware reaches the other VMs that have it already: "boot", "switch", or "" when no setup has it."""
++    return next((plans[uid]["mode"] for uid in sharing(uuid, addrs, plans, devs)), "")
++
++
++def review(plan, devs=None, plans=None, users=None):
++    """Check a plan. Returns (complete address list, errors, warnings).
++    users: {address: {uuid: name}} of the VMs that have hardware by their definition, which also finds those that were set up outside Virt Menu."""
+     devs = scan() if devs is None else devs
+     plans = load_plans() if plans is None else plans
+     addrs, errors = expand(devs, plan["devices"])
+     warn = []
++    # From here on all setups are looked at as they will be, because the choice for this VM counts for the others with the same card as well.
++    plans, turned = one_mode(plan, addrs, plans, devs)
+     chosen = [devs[a] for a in addrs if a in devs]
+     chosen_gpus = [d for d in chosen if d.is_gpu]
+     taken = {a for uid, o in plans.items() if uid != plan.get("uuid") and o["mode"] == "boot"
+@@ -538,28 +580,31 @@ def review(plan, devs=None, plans=None):
+     left = [d for d in gpus(devs) if d.addr not in addrs and d.addr not in taken]
+     ok, why, fix = iommu_state()
+     if not ok and addrs:
+-        (warn if fix else errors).append(why)
++        warn.append(why if fix else Risk(why + " Until then, a VM with this hardware does not start."))
+     for a in fixed_memory(addrs):
+         name = devs[a].name if a in devs else a
+-        errors.append(f"This computer's BIOS ties {name} to fixed memory, and Linux refuses to give such a device to a VM. A newer or older BIOS "
+-                      "version can change that. See Your motherboard.")
++        warn.append(Risk(f"This computer's BIOS ties {name} to fixed memory, and Linux refuses to give such a device to a VM, so the VM will probably not start with it. "
++                         "A newer or older BIOS version can change that. See Your motherboard."))
+     if plan["mode"] == "boot":
+         if chosen_gpus and not left:
+-            errors.append("Reserving every GPU at boot would leave Ubuntu without a screen. "
+-                          "Use hand-over when the VM starts instead.")
++            warn.append(Risk("This reserves every graphics card, so Ubuntu has no picture after the restart. You then reach this computer only from another one. With "
++                             f"“Hand over when the VM starts”, Ubuntu keeps its picture until then. {GET_BACK}"))
+         if snap_kernel():
+-            errors.append("This TPM-encrypted install cannot reserve devices at boot. "
+-                          "Use hand-over when the VM starts instead.")
+-    for uid, other in plans.items():
+-        if uid == plan.get("uuid"):
+-            continue
+-        both = set(in_place(other, devs)) & set(addrs)
+-        if both and other["mode"] != plan["mode"]:
+-            errors.append(f"{', '.join(sorted(both))} is already set up differently for the VM "
+-                          f"{other['vm']}. Undo that first.")
+-        elif both:
+-            warn.append(f"{other['vm']} uses the same hardware, so only one of the two VMs can "
+-                        "run at a time.")
++            warn.append(Risk("This Ubuntu is encrypted with the TPM, and the start of such an install is sealed, so the reservation probably has no effect and the VM does not "
++                             "start. “Hand over when the VM starts” works."))
++    # Another VM with the same hardware is no reason to refuse. The person only has to know what it means.
++    same = {uid: other["vm"] for uid, other in plans.items() if set(in_place(other, devs)) & set(addrs)}
++    for a in addrs:
++        same.update((users or {}).get(a, {}))
++    same.pop(plan.get("uuid"), None)
++    if same:
++        names = " and ".join(sorted(same.values()))
++        warn.append(f"{names} {'has' if len(same) == 1 else 'have'} the same hardware and {'keeps' if len(same) == 1 else 'keep'} it. Only one of these VMs can run at a "
++                    "time. When you start one while another is running, Virt Menu offers to shut that one down first.")
++    if turned:
++        warn.append(f"This also changes {' and '.join(turned)}, because the same hardware can only reach all of its VMs in one way: " + (
++            "it is reserved for VMs from the next restart, and Ubuntu no longer gets it." if plan["mode"] == "boot" else
++            "Ubuntu gets it back at the next restart, and hands it over each time one of these VMs starts."))
+     extra = [devs[a] for a in addrs if a not in plan["devices"] and a in devs]
+     if extra:
+         slots = {a.rpartition(".")[0] for a in plan["devices"]}
+@@ -573,8 +618,9 @@ def review(plan, devs=None, plans=None):
+         from . import intent
+         for path, what in intent.hooks_for(plan.get("vm") or "\0", devs, addrs).items():
+             if what == "mention":
+-                errors.append(f"Your own hook {path} hands over the same hardware, and it is one script for all VMs, so Virt Menu does not touch it. Two hand-overs at "
+-                              "once would get in each other's way. Reserve the card from the start, or take this VM out of that script first.")
++                warn.append(Risk(f"Your own hook {path} hands over the same hardware, and it is one script for all VMs, so Virt Menu does not touch it. Two hand-overs at "
++                                 "once can get in each other's way, and the VM may not start or the desktop may not come back. To avoid that, reserve the card from the "
++                                 "start, or take this VM out of that script."))
+     if chosen_gpus and plan["mode"] == "switch":
+         if not left:
+             warn.append("Starting the VM closes your desktop and every open program. Save your work first. The desktop comes back when the VM stops.")
+@@ -592,17 +638,17 @@ def review(plan, devs=None, plans=None):
+             warn.append(f"{' and '.join(lost)} has a monitor now. If this desktop runs on it, that monitor goes dark after the restart, and only the virtual screen "
+                         "(SPICE or VNC) shows the desktop. To keep it, untick that card.")
+         if plan["mode"] == "boot" and any(d.displays for d in chosen_gpus) and not any(d.displays for d in left):
+-            errors.append(f"Ubuntu's monitors are all connected to the hardware for this VM, so Ubuntu would have no picture after the restart. "
+-                          f"Connect a monitor to {host.name} first, then try again.")
++            warn.append(Risk(f"Ubuntu's monitors are all connected to the hardware for this VM, so Ubuntu has no picture after the restart until you connect a monitor "
++                             f"to {host.name}. {GET_BACK}"))
+         elif not any(d.displays for d in left):
+             warn.append(f"Plug a monitor into {host.name} before you continue. Nothing is "
+                         "connected to it, and it is the GPU that Ubuntu will use.")
+     if plan.get("window"):
+         if not chosen_gpus:
+-            errors.append("Showing the GPU's picture in the window needs a graphics card for the VM.")
++            warn.append(Risk("No graphics card is ticked for the VM, so there will be no card's picture to show in this window."))
+         elif not left:
+-            errors.append("Showing the picture in the window needs a second GPU, such as built-in graphics, because "
+-                          "Ubuntu must keep one to draw the window with.")
++            warn.append(Risk("The picture will not show in this window, because no graphics card is left for Ubuntu to draw the window with. It shows on the monitor on the "
++                             "VM's card. A second GPU, such as built-in graphics, changes that."))
+         else:
+             warn.append("The VM's card needs a monitor or an HDMI/DisplayPort dummy plug, or it draws nothing.")
+     for d in chosen_gpus:
+@@ -1060,9 +1106,10 @@ def vm_advice(xml):
+ 
+ # ---------------------------------------------------- system files (root)
+ 
+-def udev_rules(addrs, devs):
++def udev_rules(addrs, devs, every_card=False):
+     """The rules that reserve devices early at the start, before a driver takes them. They check the device's maker and number as well, because an
+-    address can belong to something else after a card was moved."""
++    address can belong to something else after a card was moved.
++    every_card: the person decided to leave no card for Ubuntu. Otherwise the rule leaves the last one alone, for when another card was taken out."""
+     cards = [a for a in addrs if devs[a].is_gpu]
+     lines = [
+         "# Written by virtmenu. Reserves devices for virtual machines.",
+@@ -1074,7 +1121,7 @@ def udev_rules(addrs, devs):
+     ]
+     for a in addrs:
+         d = devs[a]
+-        check = f'PROGRAM=="{BIND_HELPER} spare {" ".join(cards)}", ' if a in cards else ""
++        check = f'PROGRAM=="{BIND_HELPER} spare {" ".join(cards)}", ' if a in cards and not every_card else ""
+         lines.append(f'KERNEL=="{a}", ATTR{{vendor}}=="0x{d.vendor}", ATTR{{device}}=="0x{d.device}", {check}'
+                      'ATTR{driver_override}="vfio-pci", ENV{VIRTMENU_VFIO}="1"')
+     lines += [
+@@ -1188,7 +1235,7 @@ def system_files(plans, devs, reserved=None):
+         log(f"No longer there or replaced, so not reserved: {', '.join(sorted(wanted - set(boot)))}")
+     dracut = os.path.exists(P("/usr/bin/dracut"))
+     files = {
+-        UDEV_RULE: (udev_rules(boot, devs) if boot else None, 0o644),
++        UDEV_RULE: (udev_rules(boot, devs, any(p.get("every_card") for p in plans.values() if p["mode"] == "boot")) if boot else None, 0o644),
+         DRACUT_CONF: (DRACUT_TEXT if boot and dracut else None, 0o644),
+         INITRAMFS_HOOK: (INITRAMFS_TEXT if boot and not dracut else None, 0o755),
+     }
+@@ -1377,6 +1424,7 @@ def prepare(plan, conn):
+         raise GpuError("\n".join(errors))
+     if not plan["devices"] and not plan.get("usb"):
+         raise GpuError("Nothing is selected.")
++    plans = one_mode(plan, plan["devices"], plans, devs)[0]     # review() has told the person about it
+     plan["known"] = {a: identity(devs[a]) for a in plan["devices"]}
+     if plan.get("window"):
+         if plan["window"].pop("private"):       # the person agreed to the private network
+@@ -1391,6 +1439,7 @@ def prepare(plan, conn):
+     base = strip_domain(original, previous) if previous else original
+     xml, plan["saved"] = change_domain(base, plan)
+     plans = {**plans, plan["uuid"]: plan}
++    note_every_card(plan, plans, devs)
+     files = system_files(plans, devs)
+     plan["hooks"] = (previous or {}).get("hooks", {})       # own hooks that were set aside, to put them back later
+     if plan["devices"]:
+@@ -1401,6 +1450,13 @@ def prepare(plan, conn):
+     return plan, plans, original, xml, files, devs
+ 
+ 
++def note_every_card(plan, plans, devs):
++    """Write into a new setup when it reserves the last card that Ubuntu had. The person was warned and wants it, so udev_rules() must not prevent it."""
++    kept = {a for p in plans.values() if p["mode"] == "boot" for a in in_place(p, devs)}
++    if plan["mode"] == "boot" and any(devs[a].is_gpu for a in plan["devices"]) and all(d.addr in kept for d in gpus(devs)):
++        plan["every_card"] = True
++
++
+ def take_edits(edits, original, xml, files):
+     """The person looked at the changes, and may have edited or skipped them. edits: {"xml" or path: {"was": fingerprint, "text": … or "skip": True}}.
+     Nothing may have changed since, and only the files that belong to this setup can be named."""
+diff --git a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+index 555b9eb..f74394b 100644
+--- a/virtmenu/gpu_pages.py
++++ b/virtmenu/gpu_pages.py
+@@ -47,8 +47,53 @@ class GpuPages:
+         except gpu.GpuError:
+             return {}
+ 
+-    def confirm_hand_over(self, uri, v):
+-        """Before a VM starts: stop if its hardware changed, warn if the desktop is about to close."""
++    def take_risks(self, warnings):
++        """Whether to go on although something probably goes wrong. The program says what, and the person decides. True at once when there is no such risk."""
++        risks = [t for t in warnings if isinstance(t, gpu.Risk)]
++        return not risks or self.ask("Do it anyway?", "\n\n".join(risks), "Do it anyway", danger=True)
++
++    def free_hardware(self, uri, v, again):
++        """Before a VM starts: whether no running VM has its hardware. If one does, offer to shut it down, and call again() when it is off.
++
++        libvirt would refuse the start with nothing but an address. Two VMs may have the same card, so this is an everyday case and no fault."""
++        host = self.hosts[uri]
++        try:
++            busy = host.in_the_way(v["uuid"])
++        except core.libvirt.libvirtError as e:  # the start itself says what is wrong, better than a question that knows nothing
++            debug.log.info("Could not look for VMs with the same hardware: %s", e)
++            return True
++        if not busy:
++            return True
++        devs = gpu.scan() if host.local else {}         # the cards of another computer are not in this one
++        # The names are those that the person sees in the lists. One line for each VM, with the graphics card if it is one, else every device.
++        shown = {u: (self.vm(uri, u) or {}).get("name", name) for u, (name, _a) in busy.items()}
++        lines = []
++        for u, (_name, addrs) in busy.items():
++            cards = [devs[a].name for a in addrs if a in devs and devs[a].is_gpu]
++            lines.append(f"{shown[u]} is running and has {' and '.join(cards or [devs[a].name if a in devs else a for a in sorted(addrs)])}.")
++        names, one = " and ".join(shown.values()), len(shown) == 1
++        if not self.ask(f"Shut down {names} and start {v['name']}?", "\n".join(lines) + f"\n\n{v['name']} needs the same hardware, and only one VM can use it at a time. "
++                        f"Save your work in {names} first. {v['name']} starts as soon as {'it is' if one else 'they are'} off.",
++                        "Shut down and start"):
++            return False
++        left = list(shown.items())
++
++        def free_next(_result=None):
++            """One after the other. Then the start begins again, with all of its questions, because much can change until a VM is off."""
++            if not left:
++                again()
++                return
++            u, name = left.pop(0)
++            self.bg(lambda: host.wake(u), lambda _r: self.when_off(uri, u, free_next, f"{v['name']} was not started. Shut {name} down from inside, or use Force off, then "
++                                                                   f"start {v['name']} again."))
++        free_next()
++        return False
++
++    def confirm_hand_over(self, uri, v, again):
++        """Before a VM starts: stop if its hardware changed, offer to shut down another VM that has it, warn if the desktop is about to close.
++        again: starts the VM once more from the beginning, for when another one had to shut down first. That takes time, so False comes back then."""
++        if not self.free_hardware(uri, v, again):
++            return False
+         plan = self.gpu_plans().get(v["uuid"]) if uri == URI else None
+         if not plan:
+             return True
+@@ -157,14 +202,22 @@ class GpuPages:
+         f = p.add_row(Form())
+         vm = f.combo("vm", "Virtual machine", [(v["uuid"], v["name"]) for v in vms], uuid)
+         f.rows["vm"][1].set_sensitive(uuid is None)
++        try:
++            users = self.hosts[URI].hardware_users(uuid or "")
++        except core.libvirt.libvirtError:       # only the lines about other VMs are missing then
++            users = {}
+         ticks = {}
+         group = None
+ 
+         def add_tick(d, box):
+             nonlocal group
+-            text = f"{d.name}\n{d.addr}, group {d.group or 'none'}, used by {d.driver or 'nothing'}"
++            # "used by vfio-pci" looked as if the card was taken, while it means the opposite: it waits for a VM
++            driver = "reserved for VMs (vfio-pci)" if d.driver == "vfio-pci" else f"used by {d.driver or 'nothing'}"
++            text = f"{d.name}\n{d.addr}, group {d.group or 'none'}, {driver}"
+             text += ", built into the processor" if d.integrated else ""
+             text += f", monitor on {', '.join(d.displays)}" if d.displays else ""
++            if has := users.get(d.addr):
++                text += "\nBelongs to " + " and ".join(sorted(sharers()[d.addr][u] + (" (running)" if on else "") for u, (_name, on) in has.items()))
+             text += f"\nCannot be used: {d.critical}" if d.critical else ""
+             if style == "single" and d.is_gpu:
+                 c = Gtk.RadioButton.new_with_label_from_widget(group, text)
+@@ -172,11 +225,14 @@ class GpuPages:
+             else:
+                 c = Gtk.CheckButton(label=text)
+             c.set_active(d.addr in picked)
+-            c.set_sensitive(not d.critical)
+             ticks[d.addr] = c
+             box.pack_start(c, False, False, 0)
+             c.connect("toggled", lambda *_: refresh())
+ 
++        def sharers():
++            """The VMs that have hardware now, for review(): {address: {uuid: name as in the lists}}."""
++            return {a: {u: (self.vm(URI, u) or {}).get("name", name) for u, (name, _on) in vms.items()} for a, vms in users.items()}
++
+         p.heading("Graphics cards")
+         cards = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8))
+         for d in gpu.gpus(devs):
+@@ -205,7 +261,6 @@ class GpuPages:
+         o = p.add_row(Form())
+         when = o.combo("mode", "When", [("boot", "Reserve for the VM from the next restart"),
+                                         ("switch", "Hand over when the VM starts, take back when it stops")], mode)
+-        o.rows["mode"][1].set_sensitive(style != "single")
+         second = len(gpu.gpus(devs)) > 1
+         show_in = o.check("window", "Show the GPU's picture in this window", bool((plan or {}).get("window")) or (
+             style == "auto" and second), "For Ubuntu and Windows VMs. Needs a second GPU for Ubuntu, and a monitor or dummy plug "
+@@ -260,33 +315,69 @@ class GpuPages:
+                 along.pack_start(row(button(name, lambda node=node: self.go(node), tip=tip), label(text), spacing=14), False, False, 0)
+             along.show_all()
+ 
++        # Until the person chooses it here, "When" follows the card: the way in which it already reaches another VM, or else what is recommended.
++        way = dict(chosen=bool(plan), quiet=False)
++
++        def chose_when(*_):
++            if not way["quiet"]:
++                way["chosen"] = True
++                refresh()
++
++        def follow_card():
++            if way["chosen"]:
++                return
++            picked_now = gpu.expand(devs, [a for a, c in ticks.items() if c.get_active()])[0]
++            try:
++                now = gpu.shared_mode(f["vm"], picked_now, gpu.load_plans(), devs)
++            except gpu.GpuError:                # review() says what is wrong with the file
++                now = ""
++            way["quiet"] = True                 # this is not the person's choice
++            when.set_active_id(now or mode)
++            way["quiet"] = False
++
+         def refresh(*_):
++            follow_card()
+             d = draft()
+             tell_along(d)
+             clear(verdict)
+             problems, warnings = [], []
+             if not d["devices"]:
+-                problems = ["Tick at least one device."]
++                problems = ["Tick at least one device." + (" You can also tick what another VM has." if users else "")]
+             else:
+-                _all, problems, warnings = gpu.review(d, devs)
++                _all, problems, warnings = gpu.review(d, devs, users=sharers())
+                 try:
+                     warnings = warnings + gpu.vm_advice(self.hosts[URI].dom(d["uuid"]).XMLDesc(0))
+                 except core.libvirt.libvirtError as e:
+                     problems.append(str(e))
+-                state = self.vm(URI, d["uuid"])
+-                if state and state["state"] != "shut off":
+-                    problems.append(f"Shut down {d['vm']} first.")
++                if running(d["uuid"]):
++                    warnings = [*warnings, f"{d['vm']} is running. It has to be off while its hardware changes, so Virt Menu offers to shut it down first."]
++            blocked[:] = problems
+             for t in problems:
+                 verdict.pack_start(label("✗  " + t, "bad"), False, False, 0)
+             for t in warnings:
+-                verdict.pack_start(label("!  " + t, "caution"), False, False, 0)
++                verdict.pack_start(label("!  " + t, "bad" if isinstance(t, gpu.Risk) else "caution"), False, False, 0)
+             if not problems and not warnings:
+                 verdict.pack_start(label("✓  Everything looks right.", "good"), False, False, 0)
+             verdict.show_all()
+-            go.set_sensitive(not problems)
++
++        blocked = []                            # what makes the setup impossible now. The button tells it, it is never grey
++
++        def running(which):
++            """Whether the VM is on, asked at libvirt, because the last look at it can be some seconds old."""
++            try:
++                return bool(self.hosts[URI].dom(which).isActive())
++            except core.libvirt.libvirtError:
++                return False
+ 
+         def start():
+             d = draft()
++            if blocked:
++                self.message("This cannot be set up yet.", "\n".join(blocked))
++                return
++            if running(d["uuid"]):
++                if self.ask(f"Shut down {d['vm']} and go on?", "Its hardware can only be changed while it is off. Save your work in it first.", "Shut down and go on"):
++                    self.when_off(URI, d["uuid"], start, "Shut it down from inside, then press Set up passthrough again.")
++                return
+             if o["window"] and not d["window"]["private"] and not (kept()[0].get("window")):
+                 # Some VMs can send the picture only through the private network, which is never made without asking.
+                 try:
+@@ -299,7 +390,9 @@ class GpuPages:
+                     if not answer:
+                         return
+                     d["window"]["private"] = answer is True
+-            _all, _e, warnings = gpu.review(d, devs)
++            _all, _e, warnings = gpu.review(d, devs, users=sharers())
++            if not self.take_risks(warnings):
++                return
+             path = o["rom"]
+             card = next((a for a in d["devices"] if devs[a].is_gpu), None)
+             restart = d["mode"] == "boot"
+@@ -339,7 +432,7 @@ class GpuPages:
+             bar.pack_start(button("Undo passthrough", lambda: self.undo_plan(uuid, plan["vm"])), False, False, 0)
+         p.add_row(bar)
+         vm.connect("changed", refresh)
+-        when.connect("changed", refresh)
++        when.connect("changed", chose_when)
+         show_in.connect("toggled", refresh)
+         p.after_show = [refresh]
+         return p
+@@ -905,8 +998,8 @@ class GpuPages:
+             p.add_row(label("Nothing needs fixing here." + (" The card is reserved from the next restart." if card.driver != "vfio-pci" else "")))
+             return p
+         if card is gpu.pick_host_gpu(devs):
+-            p.add_row(label("Ubuntu's desktop needs this card, so it cannot be reserved. A VM can take turns with Ubuntu: see Single GPU."))
+-            return p
++            p.add_row(label("!  Ubuntu's desktop uses this card. If you reserve it, the desktop has no picture on it after the restart. A VM can also take turns with Ubuntu: "
++                            "see Single GPU.", "caution"))
+         why = found[2] if found else ["Nothing on this computer reserves it for VMs, so Ubuntu's driver takes it at every start."]
+         if why:
+             p.heading("Why")
+@@ -929,6 +1022,8 @@ class GpuPages:
+ 
+         def show(got):
+             changes, warnings = got
++            if not self.take_risks(warnings):
++                return
+             if compare.review_each(self, f"Reserve {name} for VMs?", "Nothing has been changed yet. This is what you decided. You need to restart this computer "
+                                    "afterwards. You can reverse it all under Undo passthrough.", changes, warnings):
+                 self.root_steps("Reserving the card", [(["reserve", json.dumps(addrs), "edits"], json.dumps(compare.edits(changes)).encode())], done)
+diff --git a/virtmenu/intent.py b/virtmenu/intent.py
+index f22646a..c4afc73 100644
+--- a/virtmenu/intent.py
++++ b/virtmenu/intent.py
+@@ -274,6 +274,8 @@ def prepare(addrs):
+     if errors:
+         raise gpu.GpuError("\n".join(errors))
+     new = dict(mode="boot", devices=every, known={a: gpu.identity(devs[a]) for a in every}, tidied=old.get("tidied", {}))
++    plans = gpu.one_mode(new, every, plans, devs)[0]            # VMs that took turns with Ubuntu get it reserved from now on, too
++    gpu.note_every_card(new, {**plans, "reserved": new}, devs)
+     return new, {**gpu.system_files(plans, devs, new), **tidy(every)}, warnings
+ 
+ 
+@@ -285,7 +287,8 @@ def reserve(addrs, edits=None):
+     for p, text in before.items():
+         new["tidied"].setdefault(p, dict(was=text, now=files_[p][0]))
+     files_[gpu.RESERVED] = (json.dumps(new, indent=1) + "\n", 0o644)
+-    reboot = gpu._commit(gpu.load_plans(), gpu.scan(), files_)
++    devs = gpu.scan()
++    reboot = gpu._commit(gpu.one_mode(new, new["devices"], gpu.load_plans(), devs)[0], devs, files_)
+     gpu.log("Reserved for VMs: " + ", ".join(new["devices"]) + (". Restart this computer to finish." if reboot else "."))
+     return reboot
+ 
+diff --git a/virtmenu/possible.py b/virtmenu/possible.py
+index f004372..a1dd9f1 100644
+--- a/virtmenu/possible.py
++++ b/virtmenu/possible.py
+@@ -9,16 +9,18 @@ def _sizes(values, low, high, now):
+     return sorted({v for v in (*values, now) if low <= v <= high} | {low})
+ 
+ 
+-def handover(chosen, left):
+-    """When a VM can get these cards, for the build screen. left: the cards that stay with Ubuntu."""
++def handover(chosen, left, now=""):
++    """When a VM can get these cards, for the build screen. left: the cards that stay with Ubuntu.
++    now: "boot" or "switch" when another VM has one of them already. That way is recommended then, because the choice counts for every VM with the card."""
+     closes = ("switch", "Only while it runs", "Virt Menu takes the card from Ubuntu when the VM starts, and gives it back afterwards. " +
+               ("The desktop closes if it is using the card, and opens again on the other one." if left else "Ubuntu's desktop closes for that time and comes back."))
+     if not chosen or not left or gpu.snap_kernel():
+         return [(*closes, True)]
+     # without a monitor on another card, Ubuntu would have no picture after the restart
+     screen = any(d.displays for d in chosen) and not any(d.displays for d in left)
++    later = screen or now == "switch"
+     return [("boot", "From the start", "Ubuntu never uses the card, so the desktop never has to close. Needs one restart." if not screen else
+-             "Ubuntu's monitors are on this card. Move one to another card first.", not screen), (*closes, screen)]
++             "Ubuntu's monitors are on this card. Move one to another card first.", not later), (*closes, later)]
+ 
+ 
+ def _old(dos, networks):
+diff --git a/virtmenu/virtual_screen.py b/virtmenu/virtual_screen.py
+index c68ff36..423b627 100644
+--- a/virtmenu/virtual_screen.py
++++ b/virtmenu/virtual_screen.py
+@@ -567,7 +567,7 @@ class VirtualScreenPages:
+         """Off and on again, because a restart from inside keeps the old hardware."""
+         def start():
+             v = self.vm(uri, uuid)
+-            if v and self.confirm_hand_over(uri, v):
++            if v and self.confirm_hand_over(uri, v, start):
+                 self.desks[f"{uri}|{uuid}"].forget() if f"{uri}|{uuid}" in self.desks else None
+                 self.launch(uri, uuid, lambda: self.go(f"screen|{uri}|{uuid}"))
+         self.when_off(uri, uuid, start, "Shut it down from inside, then start it again.")
+diff --git a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+index 7ad1f92..1b3ec0f 100644
+--- a/virtmenu/vm_pages.py
++++ b/virtmenu/vm_pages.py
+@@ -73,7 +73,7 @@ class VmPages:
+         if action == "forget" and not self.ask("Discard the saved state?", "The VM will start fresh. Work that was open "
+                                                "in it is lost.", "Discard", danger=True):
+             return
+-        if action == "start" and v["state"] != "paused" and not self.confirm_hand_over(uri, v):
++        if action == "start" and v["state"] != "paused" and not self.confirm_hand_over(uri, v, lambda: self.power(uri, self.vm(uri, v["uuid"]) or v, "start")):
+             return
+         if action == "start" and v["state"] != "paused":
+             self.launch(uri, v["uuid"])

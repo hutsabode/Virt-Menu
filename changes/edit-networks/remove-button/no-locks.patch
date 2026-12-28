@@ -1,0 +1,471 @@
+diff --git a/README.md b/README.md
+index eb2625d..8598bff 100644
+--- a/README.md
++++ b/README.md
+@@ -221,14 +221,15 @@ The networks are listed as in virt-manager's Connection Details: details on the
+ list is on a VM's **Network card** page. Below the networks for VMs come this computer's own: bridges, wired cards and **Wi-Fi**, which lists the networks in reach and connects or disconnects them. A bridge doesn't work over Wi-Fi,
+ so VMs use a virtual network then.
+ 
+-Every network has **Edit…**, **Restart** and **Remove** in the same place. Remove asks first, names the VMs that use the network, and says when this computer's own connection runs through it. For Wi-Fi it forgets the network. A network card is hardware and can't be removed. The changes are shown side by side before they are saved. Before a restart, Virt Menu names the VMs that run on the network, and it
++Every network has **Edit…**, **Restart** and **Remove** in the same place. Remove asks first, names the VMs that use the network, and says when this computer's own connection runs through it. For Wi-Fi it forgets the network. The changes are shown side by side before they are saved. Before a restart, Virt Menu names the VMs that run on the network, and it
+ plugs them in again afterwards, which libvirt itself does not do. For `br0`, other bridges and Wi-Fi it says when this computer's own connection runs through them. If the network does not come back
+ within 45 seconds after a change, the old settings return by themselves.
+ 
+ - **Wired cards:** a card that is part of a bridge shares the bridge's settings, so its buttons lead there. A card without a cable can be edited, too. The settings count once it has one.
+ - **Wi-Fi:** every remembered network has **Edit…**, also when it is out of reach. A new password and **Forget this network** are there as well.
+ - **Bridges made by hand or by a script:** NetworkManager looks after them once you have saved a change here.
+-- Only networks that Docker, LXD, Podman or Ubuntu's server network service (systemd-networkd) keep themselves can't be edited. Virt Menu names the program there.
++- **Networks of Docker, LXD, Podman and Ubuntu's server network service:** nothing is locked. A change is made on the running network, and the page says how long it counts and how to make it last.
++- **Remove on a network card** takes away the settings saved for it. The card then connects by itself.
+ 
+ ## The network bridge br0
+ 
+diff --git a/tests/test_net_change.py b/tests/test_net_change.py
+index 8fde3a4..ddf89af 100644
+--- a/tests/test_net_change.py
++++ b/tests/test_net_change.py
+@@ -128,3 +128,24 @@ def test_which_bridge_belongs_to_a_network():
+     net = lambda xml: type("Net", (), dict(XMLDesc=lambda self, _f: xml))()
+     assert core.own_bridge(net("<network><name>allshot</name><bridge name='allshot0'/></network>")) == "allshot0"
+     assert core.own_bridge(net("<network><name>home</name><forward mode='bridge'/><bridge name='br0'/></network>")) == ""
++
++
++def test_every_network_can_be_changed(manager, monkeypatch):
++    """Nothing is locked: what belongs to another program is changed as it runs, and the text says how long that counts."""
++    ran, manager.state = [], f"100 (connected (externally))\nyes\n{OWN}\n"
++    monkeypatch.setattr(net_change, "direct", lambda *a: ran.append(a))
++    net_change.net_restart("docker0")
++    net_change.net_save("lxdbr0", "{}")
++    assert ran == [("docker0", "Docker", ""), ("lxdbr0", "LXD", "{}")]
++    for who in ("Docker", "LXD", "Podman", "systemd-networkd", "another program"):
++        assert "counts until" in net_change.lasting("x0", who)
++
++
++def test_a_card_loses_its_settings_and_not_itself(manager):
++    manager.saved[OWN] = {"connection.type": "802-3-ethernet", "connection.interface-name": CARD}
++    net_change.card_reset(CARD)                 # br0 is there, so the card goes into it again
++    assert ("connection", "delete", OWN) in manager.ran
++    del manager.saved[PORT]
++    manager.ran.clear()
++    net_change.card_reset(CARD)                 # NetworkManager would not make a new connection, so the old one stays, without settings
++    assert not any("delete" in a for a in manager.ran) and any("ipv4.method" in a and "auto" in a for a in manager.ran)
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index 062f964..32448bc 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -2085,6 +2085,8 @@ USAGE = """usage: virtmenu-gpu COMMAND
+                   restart a network of libvirt, or a bridge or network card, with the VMs on it
+   net-remove BRIDGE
+                   remove a bridge other than br0. Its network card keeps this computer connected
++  net-forget DEVICE
++                  remove the settings saved for a network card, which then connects by itself
+   net-save DEVICE|UUID
+                   save settings for a network card or a remembered Wi-Fi network that is not connected now
+   restore         return handed-over hardware to Ubuntu right now
+@@ -2136,6 +2138,10 @@ def main(argv):
+             from . import net_change
+             net_change.net_restart(args[0], sys.stdin.read())
+             print("READY")
++        elif cmd == "net-forget" and len(args) == 1:
++            from . import net_change
++            net_change.card_reset(args[0])
++            print("READY")
+         elif cmd == "net-remove" and len(args) == 1:
+             from . import net_change
+             net_change.net_remove(args[0])
+diff --git a/virtmenu/net_change.py b/virtmenu/net_change.py
+index 2af09b1..f9938a8 100644
+--- a/virtmenu/net_change.py
++++ b/virtmenu/net_change.py
+@@ -194,7 +194,8 @@ def program(dev):
+ def look_up(dev):
+     """Who looks after a network device, and with which connection.
+ 
+-    uuid: its connection in NetworkManager, "" when it has none yet. who: the program that is in the way of editing it, or "".
++    uuid: its connection in NetworkManager, "" when it has none yet. who: the program other than NetworkManager that has its settings, or "".
++    Nothing is locked for that reason. A change is then made on the running device, see direct(), and the page says how to make it last.
+     on: it is connected now. foreign: it was made by hand or by a script, and NetworkManager only watches it. NetworkManager takes such a
+     device over as soon as its connection is changed and started."""
+     code, out = gpu.run("env", "LC_ALL=C", "nmcli", "-g", "GENERAL.STATE,GENERAL.NM-MANAGED,GENERAL.CON-UUID", "device", "show", dev)
+@@ -207,7 +208,7 @@ def look_up(dev):
+     number = gpu.read(f"/sys/class/net/{dev}/ifindex")
+     link = gpu.read(f"/run/systemd/netif/links/{number}") if number else ""
+     if link and "ADMIN_STATE=unmanaged" not in link.split():        # it keeps such a note about every device, also about those it leaves alone
+-        found["who"] = "systemd-networkd, with the files in /etc/netplan or /etc/systemd/network"
++        found["who"] = "systemd-networkd"
+     elif program(dev):
+         found["who"] = program(dev)
+     elif managed != "yes":
+@@ -250,6 +251,145 @@ def settings(uuid):
+     return out
+ 
+ 
++LASTING = {
++    "Docker": "Docker makes its networks anew when it starts, so a change here counts until then. To make it last, set “bip” in /etc/docker/daemon.json for docker0, or make a new network with: docker network create",
++    "LXD": "LXD puts its own settings back when it starts, so a change here counts until then. To make it last, use: lxc network edit {}",
++    "Podman": "Podman puts its own settings back when it starts the network, so a change here counts until then. To make it last, make a new network with: podman network create",
++    "systemd-networkd": "Ubuntu's network service has its settings in files, so a change here counts until the next start. To make it last, change the file in /etc/netplan, then run: sudo netplan apply",
++}
++
++
++def lasting(dev, who):
++    """How long a change counts for a device whose settings another program has, and how to make it last."""
++    return LASTING.get(who, "Another program looks after this and may put its own settings back, so a change here counts until then or until the next start of this computer.").format(dev)
++
++
++def settings_now(dev):
++    """The same as settings(), for a device whose settings another program has: what counts right now."""
++    code, out = gpu.run("ip", "-j", "-4", "addr", "show", "dev", dev, "scope", "global")
++    # some versions of ip put empty objects between the real ones
++    found = [a for link in (json.loads(out or "[]") if not code else []) for a in link.get("addr_info", []) if a.get("local")]
++    route, gateway = bridge.default_route()
++    s = dict(method="auto" if any(a.get("dynamic") for a in found) else "manual" if found else "disabled", address=", ".join(f"{a['local']}/{a['prefixlen']}" for a in found),
++             gateway=gateway if route == dev else "", dns="", ipv6="disabled" if gpu.read(f"/proc/sys/net/ipv6/conf/{dev}/disable_ipv6") == "1" else "auto")
++    if s["method"] == "auto":
++        s.update(address="", gateway="")
++    stp = gpu.read(f"/sys/class/net/{dev}/bridge/stp_state")
++    return dict(s, stp="no" if stp == "0" else "yes") if stp else s
++
++
++def current(dev, found):
++    """What the form shows for a device. found: from look_up()."""
++    return settings_now(dev) if found["who"] else settings(found["uuid"])
++
++
++def do(*cmd):
++    code, out = gpu.run(*cmd)
++    if code:
++        raise GpuError(out or f"{cmd[0]} did not work.")
++
++
++def set_now(dev, who, s):
++    """Give a running device these settings, without touching what the other program has saved."""
++    if s["method"] == "auto":
++        if who != "systemd-networkd":
++            raise GpuError(f"{dev} can't get an address from a router by itself, because NetworkManager doesn't look after it. Choose “Set by hand”.")
++        do("networkctl", "reconfigure", dev)
++    else:
++        do("ip", "-4", "addr", "flush", "dev", dev, "scope", "global")
++        for a in filter(None, (x.strip() for x in s["address"].split(","))):
++            do("ip", "addr", "add", a, "dev", dev)
++        do("ip", "link", "set", dev, "up")
++        if s["gateway"]:
++            do("ip", "route", "replace", "default", "via", s["gateway"], "dev", dev)
++    if s["dns"]:
++        do("resolvectl", "dns", dev, *re.split(r"[,\s]+", s["dns"]))
++    if os.path.exists(gpu.P(f"/proc/sys/net/ipv6/conf/{dev}")):     # not there when the whole computer runs without IPv6
++        do("sysctl", "-qw", f"net/ipv6/conf/{dev}/disable_ipv6={int(s['ipv6'] == 'disabled')}")
++    if "stp" in s:
++        do("ip", "link", "set", dev, "type", "bridge", "stp_state", str(int(s["stp"] == "yes")))
++
++
++def direct(dev, who, text=""):
++    """Root: restart a device whose settings another program has, or change them while it runs. As with every other network, the old state comes
++    back when this computer's own connection does not survive it."""
++    old, routes = settings_now(dev), gpu.run("ip", "-4", "route", "show", "dev", dev)[1].splitlines()
++    route, gateway = bridge.default_route()
++    if route != dev or gpu.run("ping", "-c", "1", "-W", "2", gateway)[0]:
++        gateway = ""                            # nothing to compare with afterwards
++
++    def back(all_of_them):
++        """The routes that went away with the device or its address. After a change, set_now() has already dealt with the way to the router."""
++        for r in sorted(routes, key=lambda r: "via" in r):          # the way to the router first, then what goes through it
++            if "proto kernel" not in r and (all_of_them or not r.startswith("default")):
++                gpu.run("ip", "route", "replace", *[w for w in r.split() if w != "linkdown"], "dev", dev)
++
++    def works():
++        end = time.monotonic() + WAIT
++        while gateway and gpu.run("ping", "-c", "1", "-W", "2", "-I", dev, bridge.default_route()[1] or gateway)[0]:
++            if time.monotonic() > end:
++                return False
++            time.sleep(1)
++        return True
++    if not text:
++        log(f"Restarting {dev}.")
++        if who == "systemd-networkd":
++            do("networkctl", "reconfigure", dev)
++        else:
++            do("ip", "link", "set", dev, "down")
++            do("ip", "link", "set", dev, "up")
++            back(True)
++        if not works():
++            raise GpuError(f"{dev} was restarted, but the network did not come back within {WAIT} seconds. Check the cable and the router.")
++        log(f"{dev} is on.")
++        return
++    new = merged(old, text)
++    try:
++        set_now(dev, who, new)
++        if new["address"] == old["address"]:
++            back(False)
++        if not works():
++            raise GpuError("the network did not come back with them")
++    except GpuError as e:
++        try:
++            set_now(dev, who, dict(old, dns=""))
++            back(False)
++        except GpuError as other:
++            log(str(other))
++        raise GpuError(f"The new settings did not work, so the old ones are back: {e}") from e
++    log(f"{dev} has the new settings. " + lasting(dev, who))
++
++
++def take_away(dev, who):
++    """Root: remove a bridge that another program made. The program is asked first, or it would go on counting on the bridge."""
++    ask = {"Docker": ["docker", "network", "rm", dev[3:]] if dev.startswith("br-") else None, "LXD": ["lxc", "network", "delete", dev] if dev.startswith("lxd") else None}.get(who)
++    code, out = gpu.run(*ask) if ask else (127, "")
++    if code and code != 127:                    # 127: the program itself is gone, and only its bridge is left
++        raise GpuError(f"{who} did not remove it: {out}")
++    if os.path.exists(gpu.P(f"/sys/class/net/{dev}")):
++        do("ip", "link", "delete", dev, "type", "bridge")
++    log(f"{dev} is gone.")
++
++
++def card_reset(dev):
++    """Root: take away the settings that were saved for a network card. The card itself is hardware. It then connects by itself, as a new one
++    would. A connected card goes through net_restart(), which puts the settings back when the network does not return."""
++    found, plain = look_up(checked(dev)), settings("")
++    if found["who"]:
++        raise GpuError(f"The settings of {dev} are not saved in NetworkManager, so there is nothing here to remove. " + lasting(dev, found["who"]))
++    if not found["uuid"]:
++        log(f"Nothing is saved for {dev}. It connects by itself.")
++    elif found["on"]:
++        net_restart(dev, json.dumps(plain))
++        log(f"The settings of {dev} are gone. It connects by itself now.")
++    elif joins():                               # without a connection of its own, it goes into br0 again
++        bridge.nmcli("connection", "delete", found["uuid"])
++        log(f"The settings of {dev} are gone.")
++    else:                                       # NetworkManager would not make a new one for this card, so it stays, without settings
++        put(found["uuid"], plain)
++        log(f"The settings of {dev} are gone. It connects by itself when it has a cable.")
++
++
+ def problem(s):
+     """Why these settings can't work, or ""."""
+     try:
+@@ -359,7 +499,8 @@ def net_save(target, text):
+         dev = checked(target)
+         found = look_up(dev)
+         if found["who"]:
+-            raise GpuError(f"{dev} is looked after by {found['who']}, so Virt Menu leaves it alone.")
++            direct(dev, found["who"], text)
++            return
+         if found["on"] and found["uuid"]:
+             net_restart(dev, text)
+             return
+@@ -397,15 +538,11 @@ def net_remove(dev):
+         raise GpuError(f"{dev} is not a bridge, so there is nothing to remove.")
+     found = look_up(dev)
+     uuid, cards = found["uuid"], [p for p in ports(dev) if os.path.exists(gpu.P(f"/sys/class/net/{p}/device"))]
+-    if found["who"]:
+-        raise GpuError(f"{dev} belongs to {found['who']}, so Virt Menu leaves it alone.")
+-    if found["foreign"] or not uuid:
+-        if cards:                               # its settings are in some script, so there would be no way back
+-            raise GpuError(f"{dev} was made outside of NetworkManager and has the network card {', '.join(cards)} in it. Press Edit and save it once. After that it can be removed safely.")
+-        code, out = gpu.run("ip", "link", "delete", dev, "type", "bridge")
+-        if code:
+-            raise GpuError(out)
+-        log(f"{dev} is gone.")
++    if found["who"] or found["foreign"] or not uuid:
++        if cards:                               # its settings are in some file or script, so there would be no way back
++            raise GpuError(f"{dev} has the network card {', '.join(cards)} in it, and this computer would lose its network without a way back. " +
++                           (lasting(dev, found["who"]) if found["who"] else "Press Edit and save it once. After that it can be removed safely."))
++        take_away(dev, found["who"])
+         return
+     plugged, made, moved = plugs(dev, uuid), [], []
+     route, gateway = bridge.default_route()
+@@ -454,7 +591,8 @@ def net_restart(dev, text=""):
+     found = look_up(checked(dev))
+     uuid = found["uuid"]
+     if found["who"]:
+-        raise GpuError(f"{dev} is looked after by {found['who']}, so Virt Menu leaves it alone.")
++        direct(dev, found["who"], text)
++        return
+     if not uuid:                                # a card that nobody has set up yet
+         if text:
+             net_save(dev, text)
+diff --git a/virtmenu/networks.py b/virtmenu/networks.py
+index de2642d..a3fe7d9 100644
+--- a/virtmenu/networks.py
++++ b/virtmenu/networks.py
+@@ -190,17 +190,16 @@ class NetworkPanel(Gtk.Box):
+ 
+     # -- the same three buttons for every network --------------------------
+ 
+-    def acts(self, p, edit, restart, remove, *more, why=""):
+-        """Edit, Restart and Remove, in the same place for every network. remove: None where there is nothing that could be removed, which is
+-        said on the page. why: what is in the way of all three, if something is."""
+-        three = [button("Edit…", edit), button("Restart", restart), button("Remove", remove, "destructive-action")]
+-        for b in three:
+-            b.set_sensitive(not why)
+-        if not remove:
+-            three[2].set_sensitive(False)
+-        p.add_row(row(*three, *more))
+-        if why:
+-            p.add_row(label(why, "caution"))
++    def acts(self, p, edit, restart, remove, *more, note=""):
++        """Edit, Restart and Remove, in the same place for every network. They always work: where something can't be done, the click says why.
++        note: what to know before using them."""
++        p.add_row(row(button("Edit…", edit), button("Restart", restart), button("Remove", remove, "destructive-action"), *more))
++        if note:
++            p.add_row(label(note, "caution"))
++
++    def explain(self, title, text):
++        """A button's work where there is nothing to work on yet: it says what is missing."""
++        return [lambda: self.app.message(title, text)] * 3
+ 
+     def running_on(self, **source):
+         """VMs that are on and plugged into this network or bridge."""
+@@ -314,13 +313,13 @@ class NetworkPanel(Gtk.Box):
+         return p
+ 
+     def device_acts(self, p, dev, key):
+-        """Edit, Restart and Remove for a bridge or a card of this computer. A card is a piece of hardware, so there is nothing to remove."""
++        """Edit, Restart and Remove for a bridge or a card of this computer."""
+         slot = p.add_row(Rows())
+ 
+         def found(x):
+             if self.alive and self.now == key and slot.get_parent():
+-                self.acts(slot, lambda: self.edit_dev(dev, key), lambda: self.restart_dev(dev, key), None if key.startswith("card:") else lambda: self.remove_dev(dev, key),
+-                          why=f"{dev} belongs to {x['who']}, which keeps its settings itself and would undo a change made here." if x["who"] else "")
++                self.acts(slot, lambda: self.edit_dev(dev, key), lambda: self.restart_dev(dev, key), lambda: self.forget_card(dev, key) if key.startswith("card:") else self.remove_dev(dev, key),
++                          note=net_change.lasting(dev, x["who"]) if x["who"] else "")
+                 slot.show_all()
+         self.app.bg(lambda: net_change.look_up(dev), found)
+ 
+@@ -351,7 +350,7 @@ class NetworkPanel(Gtk.Box):
+ 
+         def look():
+             x = dict(uuid=known["known"].get_uuid(), on=False, foreign=False) if away else net_change.look_up(dev)
+-            return x, net_change.settings(x["uuid"]), self.about_drop(dev) if x["on"] else "", not away and not x["on"] and key.startswith("card:") and net_change.joins()
++            return x, net_change.settings(x["uuid"]) if away else net_change.current(dev, x), self.about_drop(dev) if x["on"] or x["who"] else "", not away and not x["on"] and key.startswith("card:") and net_change.joins()
+ 
+         def got(result):
+             x, old, drop, joins = result
+@@ -359,7 +358,9 @@ class NetworkPanel(Gtk.Box):
+                 return
+             p = self.fresh(f"edit:{key}")
+             p.heading(f"Edit {name}")
+-            if x["foreign"]:
++            if x["who"]:                        # nothing is saved here, so the change is made on the device as it runs
++                p.add_row(label(net_change.lasting(dev, x["who"]), "caution"))
++            elif x["foreign"]:
+                 p.add_row(label(f"{name} was made by hand or by a script. When you save, Ubuntu's NetworkManager looks after it from then on. If a script makes it at every start, change the "
+                                 "script as well.", "caution"))
+             if joins:
+@@ -371,14 +372,15 @@ class NetworkPanel(Gtk.Box):
+             f.entry("dns", "DNS servers", old["dns"], "Leave empty for what the router says. Put commas between several.")
+             f.combo("ipv6", "IPv6", [("auto", "Automatic"), ("disabled", "Off")], old["ipv6"])
+             # NetworkManager doesn't start what it only watched, so without this a bridge made by hand would be gone after the next start
+-            f.check("auto", "Connect to it by itself when it is in reach" if wireless else "Start it with the computer", x["foreign"] or old["auto"] != "no")
++            if "auto" in old:
++                f.check("auto", "Connect to it by itself when it is in reach" if wireless else "Start it with the computer", x["foreign"] or old["auto"] != "no")
+             if "stp" in old:
+                 f.check("stp", "Spanning tree (STP)", old["stp"] == "yes", "Only needed when bridges form a ring. It makes VMs wait half a minute for their network.")
+ 
+             def changed(*_):
+                 f.show_rows(f["method"] == "manual", "address", "gateway")
+             f.rows["method"][1].connect("changed", changed)
+-            p.add_row(label("If the network does not come back within 45 seconds, the old settings are put back by themselves." if x["on"] else
++            p.add_row(label("If the network does not come back within 45 seconds, the old settings are put back by themselves." if x["on"] or x["who"] else
+                             f"{name} is not connected now. The settings count from the next time that it is.", "dim-label"))
+ 
+             def save():
+@@ -399,8 +401,8 @@ class NetworkPanel(Gtk.Box):
+                     self.pick(key)
+                     self.wifi.set_auto(known, new["auto"] == "yes", self.told("Saved"))
+                     return
+-                shown = compare.Change(f"Connection {name}", net_change.as_text(old), net_change.as_text(new), about="The connection in NetworkManager.", fixed=True)
+-                if x["on"]:
++                shown = compare.Change(f"Connection {name}", net_change.as_text(old), net_change.as_text(new), about="The device as it runs now." if x["who"] else "The connection in NetworkManager.", fixed=True)
++                if x["on"] or x["who"]:
+                     if compare.review(self.app, "Save these changes and restart it?", drop, [shown], "Approve and restart"):
+                         self.app.root_steps(f"Changing {name}", [(["dev-restart", dev], json.dumps(new).encode())], lambda _o: self.again(key))
+                 elif compare.review(self.app, "Save these changes?", f"{name} is not connected now, so nothing breaks off.", [shown], "Approve and save"):
+@@ -469,17 +471,19 @@ class NetworkPanel(Gtk.Box):
+         p.heading(name)
+         inside = master(name)
+         if inside:
+-            key = next((k for k, *_ in self.items() if k in ("br0" if inside == bridge.NAME else f"dev:{inside}", f"card:{inside}")), "")
++            # a bridge that is not in the list, such as one of libvirt's, is changed from here
++            key = next((k for k, *_ in self.items() if k in ("br0" if inside == bridge.NAME else f"dev:{inside}", f"card:{inside}")), self.now)
+ 
+             def edit():
+-                self.pick(key)
++                if key != self.now:
++                    self.pick(key)
+                 self.edit_dev(inside, key)
+-            self.acts(p, edit, lambda: self.restart_dev(inside, key), None, why="" if key else f"{name} is part of {inside}, which is not in this list.")
+-            p.add_row(label(f"This card is plugged into {inside}. The two share one address, so the buttons here change and restart {inside}. A card can't be removed, because it is hardware.", "dim-label"))
++            self.acts(p, edit, lambda: self.restart_dev(inside, key), lambda: self.forget_card(inside, key) if key == f"card:{inside}" else self.remove_dev(inside, key))
++            p.add_row(label(f"This card is plugged into {inside}. The two share one address, so the buttons here change, restart and remove {inside}.", "dim-label"))
+         else:
+             self.device_acts(p, name, f"card:{name}")
+             p.add_row(label("A wired network card of this computer. It connects the computer itself. VMs reach your home network through a bridge on it. "
+-                            "It can't be removed, because it is hardware.", "dim-label"))
++                            "The card itself is hardware, so Remove takes away the settings that are saved for it.", "dim-label"))
+ 
+     def br0(self, p):
+         """Is there a bridge? If not, it can be made here, with a way back if the network does not return."""
+@@ -487,7 +491,7 @@ class NetworkPanel(Gtk.Box):
+         if bridge.exists():
+             self.device_acts(p, bridge.NAME, "br0")
+         else:                                   # the same buttons as everywhere, with the reason why they wait
+-            self.acts(p, None, None, None, why=f"{bridge.NAME} is not made yet. Once it is, you can edit, restart and remove it here.")
++            self.acts(p, *self.explain(f"There is no {bridge.NAME} yet.", f"Press Create {bridge.NAME} below. If that button is missing, the page says what is in the way. Once {bridge.NAME} is there, you can edit, restart and remove it here."))
+         p.add_row(label("VMs on it join your home network like any other computer: they get an address from your router, and the other computers can reach them.", "dim-label"))
+         slot = p.add_row(Rows())
+         slot.add_row(label("Looking at this computer's network…"))
+@@ -567,19 +571,27 @@ class NetworkPanel(Gtk.Box):
+     def remove_dev(self, dev, key):
+         """Remove a bridge of this computer. The question says who uses it, and whether this computer's own connection runs through it."""
+         def ask(found):
+-            users, own = found
++            users, own, who = found
+             if not self.alive:
+                 return
+             ours = key == "br0" and os.path.exists(gpu.P(bridge.STATE))
+             text = " ".join(x for x in (f"It is used by {', '.join(users)}. {'They' if len(users) > 1 else 'It'} won't start without it, until you choose another network." if users else "Nothing that Virt Menu knows of uses it.",
+                                         "This computer's own connection runs through it. The network stops for a few seconds. " +
+                                         ("Then the wired connection from before the bridge is back." if ours else
+-                                         "Then the network card connects by itself, with an address from the router. Servers here may no longer be found at a new address.") if own else "") if x)
++                                         "Then the network card connects by itself, with an address from the router. Servers here may no longer be found at a new address.") if own else "",
++                                        f"It belongs to {who}. What runs there loses its network, and {who} may make it again." if who else "") if x)
+             if self.app.ask(f"Remove {dev}?", text, "Remove", danger=True):
+                 # br0 is undone with what was written down when it was made, which brings the earlier settings back
+                 how = ["bridge", "remove"] if ours else ["net-remove", dev]
+                 self.app.root_steps(f"Removing {dev}", [(how, None)], lambda _o: self.again("br0" if key == "br0" else "net:default"))
+-        self.app.bg(lambda: (self.users(bridge=dev), bridge.default_route()[0] == dev), ask)
++        self.app.bg(lambda: (self.users(bridge=dev), bridge.default_route()[0] == dev, net_change.look_up(dev)["who"]), ask)
++
++    def forget_card(self, dev, key):
++        """Remove for a card: what is saved for it goes, and the card connects by itself again."""
++        def ask(drop):
++            if self.alive and self.app.ask(f"Remove the settings of {dev}?", f"The card itself is hardware and stays. Its address, gateway and DNS servers go back to automatic. {drop}", "Remove", danger=True):
++                self.app.root_steps(f"Removing the settings of {dev}", [(["net-forget", dev], None)], lambda _o: self.again(key))
++        self.app.bg(lambda: self.about_drop(dev), ask)
+ 
+     def users(self, **source):
+         """VMs that have a card on this network or bridge, in their saved settings or as they run now, and libvirt's networks that lead to it."""
+@@ -606,6 +618,8 @@ class NetworkPanel(Gtk.Box):
+         if self.wifi is None:
+             self.wifi = wifi.Wifi(lambda: self.alive and self.now == "wifi" and self.fill_air())
+         w, self.air_slot, self.air_said, self.air_buttons = self.wifi, Rows(), label(""), Rows()
++        if not w.client or not w.cards():       # the same buttons here, too
++            self.acts(p, *self.explain("There is no Wi-Fi to change.", "The page says what is missing."))
+         if not w.client:
+             p.add_row(label("NetworkManager does not run here, or the package gir1.2-nm-1.0 is missing, so Wi-Fi can't be set up here.", "caution"))
+             return
+@@ -648,8 +662,11 @@ class NetworkPanel(Gtk.Box):
+             c.destroy()
+         now, dev = next((n for n in nets if n["now"]), None), self.air_card.get_iface()
+         # NetworkManager has the password, so connecting again needs nothing from the person
+-        self.acts(self.air_buttons, lambda: self.edit_dev(dev, "wifi", now), lambda: self.app.bg(lambda: self.about_drop(dev), lambda what: self.alive and
+-                  self.app.ask(f"Restart Wi-Fi on {dev}?", what, "Restart it") and w.join(self.air_card, now, self.told(f"Connecting to {now['name']}"))), lambda: self.forget(now), why="" if now else "No Wi-Fi network is connected. Remembered ones have Edit… in the list below.")
++        if now:
++            self.acts(self.air_buttons, lambda: self.edit_dev(dev, "wifi", now), lambda: self.app.bg(lambda: self.about_drop(dev), lambda what: self.alive and
++                      self.app.ask(f"Restart Wi-Fi on {dev}?", what, "Restart it") and w.join(self.air_card, now, self.told(f"Connecting to {now['name']}"))), lambda: self.forget(now))
++        else:
++            self.acts(self.air_buttons, *self.explain("No Wi-Fi network is connected.", "Connect to one in the list below. A remembered one can also be changed there with its own Edit… button."))
+         self.air_buttons.show_all()
+         box = Lines(name="Wi-Fi networks")
+         for n in nets:

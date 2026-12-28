@@ -1,0 +1,452 @@
+diff --git a/README.md b/README.md
+index bcc53a2..1dad2de 100644
+--- a/README.md
++++ b/README.md
+@@ -152,6 +152,9 @@ cannot install by itself starts its own installer.
+ - **You decide:** nothing is grey. Before something grave, Virt Menu asks *Do it anyway?*, and then does it.
+ - A disk that Ubuntu uses for other files is unmounted when the VM starts, and mounted again afterwards. While files on it are open, the VM does not start, and the message names the folder. With the disk
+   that Ubuntu itself runs from, the computer freezes when the VM starts.
++- **A VM that exists already:** *Add hardware*, *Host PCI device* has the same list, with the same groups, warnings and question. It also lists parts that few people give away, such as those of the chipset, and
++  marks what the VM has. The change is shown before it is made, and a VM that runs gets the hardware at its next start. Only a single device that Ubuntu does not need is plugged in at once.
++- **A VM on another computer:** *Add hardware* takes the whole group there too, but Virt Menu cannot see what that computer needs itself, so it always asks first.
+ 
+ ### Old and unusual systems
+ 
+diff --git a/tests/test_add_pci.py b/tests/test_add_pci.py
+new file mode 100644
+index 0000000..cfc9594
+--- /dev/null
++++ b/tests/test_add_pci.py
+@@ -0,0 +1,79 @@
++"""Add hardware, Host PCI device: a VM that exists already gets the whole IOMMU group, too."""
++import xml.etree.ElementTree as ET
++
++import pytest
++
++pytest.importorskip("gi")
++import gi  # noqa: E402
++
++gi.require_version("Gtk", "3.0")
++gi.require_version("GtkSource", "4")
++from gi.repository import Gtk  # noqa: E402
++
++if not Gtk.init_check()[0]:
++    pytest.skip("needs a display", allow_module_level=True)
++pytest.importorskip("libvirt")
++from test_pick_hardware import CARD, NIC, NVME, WIFI, devs  # noqa: E402,F401
++from virtmenu import add_pci, core, gpu  # noqa: E402
++from virtmenu.pick_hardware import HardwarePicker  # noqa: E402
++
++VM = ET.fromstring("<domain><devices><video><model type='virtio'/></video></devices></domain>")
++
++
++def test_a_pick_takes_the_group_and_keeps_the_old_setup(devs):  # noqa: F811
++    old = dict(uuid="u", vm="games", mode="switch", devices=[WIFI], hide_kvm=True, window=dict(mib=64, size="1920x1080", link="x"), rom={WIFI: "/r", CARD: "/gone"})
++    d = add_pci.with_more(old, VM, [NIC], devs, "u", "games")
++    assert d["devices"] == [NVME, NIC, WIFI]                    # the group of the network card, and what the VM had
++    assert d["hide_kvm"] and d["window"] == dict(mib=64, size="1920x1080", private=True) and d["rom"] == {WIFI: "/r"}
++    assert not gpu.review(d, devs, plans={})[1]
++
++
++def test_a_setup_that_only_shows_the_picture_gives_no_devices(devs):  # noqa: F811
++    old = dict(uuid="u", vm="games", mode="keep", devices=[CARD], window=dict(mib=64, size="1920x1080"))
++    assert add_pci.with_more(old, VM, [WIFI], devs, "u", "games")["devices"] == [WIFI]
++
++
++def test_only_a_single_harmless_device_goes_in_at_once(devs):  # noqa: F811
++    assert add_pci.can_go_in_now(devs, [WIFI])
++    assert not add_pci.can_go_in_now(devs, [NVME, NIC]) and not add_pci.can_go_in_now(devs, [CARD])
++
++
++def test_what_the_vm_has_is_marked_and_not_ticked(devs):  # noqa: F811
++    p = HardwarePicker(devs, every=True, has={NVME})
++    assert NVME not in p.ticks and p.chosen() == []
++    p.ticks[NIC].clicked()                                      # half of its group is in the VM already
++    assert p.chosen() == [NIC]
++
++
++class Conn:
++    """libvirt's list of a computer with a bridge in the same group."""
++    CLASSES = {"pci_0000_00_01_0": "0x060400", "pci_0000_01_00_0": "0x030000", "pci_0000_01_00_1": "0x040300"}
++
++    def nodeDeviceLookupByName(self, name):
++        self.name = name
++        return self
++
++    def XMLDesc(self, _flags):
++        group = "".join(f"<address domain='0x0000' bus='0x{n[9:11]}' slot='0x{n[12:14]}' function='0x{n[15]}'/>" for n in self.CLASSES)
++        return f"<device><name>{self.name}</name><capability type='pci'><class>{self.CLASSES[self.name]}</class><iommuGroup number='1'>{group}</iommuGroup></capability></device>"
++
++
++def test_the_group_on_another_computer(monkeypatch):
++    h = core.Host.__new__(core.Host)
++    monkeypatch.setattr(core.Host, "open", lambda self: Conn())
++    assert h.node_group("pci_0000_01_00_0") == ["pci_0000_01_00_0", "pci_0000_01_00_1"]
++    assert core.pci_of_node("pci_0000_01_00_1") == "0000:01:00.1"
++
++
++def test_half_a_group_is_taken_back(monkeypatch):
++    h, kept = core.Host.__new__(core.Host), []
++
++    def add(self, uuid, flag, value, live):
++        if value == "b":
++            raise core.HostError("no")
++    monkeypatch.setattr(core.Host, "xml", lambda self, uuid: VM)
++    monkeypatch.setattr(core.Host, "define", lambda self, x: kept.append(x))
++    monkeypatch.setattr(core.Host, "add_device", add)
++    with pytest.raises(core.HostError):
++        h.add_devices("u", "hostdev", ["a", "b"])
++    assert kept == [VM]
+diff --git a/virtmenu/add_pci.py b/virtmenu/add_pci.py
+new file mode 100644
+index 0000000..5314a93
+--- /dev/null
++++ b/virtmenu/add_pci.py
+@@ -0,0 +1,155 @@
++"""Add hardware, Host PCI device: real hardware of the computer for a VM that exists already.
++
++It works like the page of a new VM: one tick takes the whole IOMMU group, and the same warnings and questions come first. The change itself is a
++passthrough setup, the same as on the page Hardware passthrough, because only that unmounts a disk before the VM takes it and gives everything back."""
++from gi.repository import Gtk
++
++from . import core, details, gpu, patient, vital
++from .gpu_pages import takes_turns, usb_along, without_screen
++from .pick_hardware import HardwarePicker
++from .ui import Form, clear, label
++
++URI = gpu.URI
++
++
++def with_more(old, root, picks, devs, uuid, name):
++    """The passthrough setup that the VM has, with more devices. old: its setup now, or {}. root: its definition. picks: the addresses that come on
++    top. Everything else that was set up stays as it is, such as the picture in the window and the card's BIOS file."""
++    # A setup of the mode "keep" only shows a picture. Its cards were given to the VM by something else, and that stays in charge of them
++    if old.get("mode") == "keep":
++        mine = []
++    else:                                       # a card that is in another slot since then is found again
++        mine = [a for a in gpu.follow(old, devs)[0]["devices"] if a in devs] if old else []
++    whole = gpu.expand(devs, [*mine, *picks])[0]
++    d = dict(uuid=uuid, vm=name, mode="switch", devices=whole, hide_kvm=bool(old.get("hide_kvm")), vital=gpu.vital_now(devs, whole))
++    if window := old.get("window"):
++        d["window"] = dict(mib=window["mib"], size=window["size"], private=bool(window.get("link")))
++    if rom := {a: r for a, r in old.get("rom", {}).items() if a in whole}:
++        d["rom"] = rom
++    cards = any(devs[a].is_gpu for a in whole)
++    turns = cards and takes_turns(d, devs)
++    return dict(d, no_video=cards and without_screen(old, root, turns, "auto"), usb=usb_along(old, root, turns, "auto", whole, devs))
++
++
++def can_go_in_now(devs, whole):
++    """Whether it is worth trying to put this into a VM that runs. Only one device by itself: the rest of a group would still be with Ubuntu, and Linux
++    then refuses all of it. A graphics card or a disk that is in use needs the preparations that are made at a start."""
++    return len(whole) == 1 and not devs[whole[0]].is_gpu and not devs[whole[0]].critical
++
++
++class AddPciPages:
++    """This part of the page Add hardware."""
++
++    def add_pci_part(self, uri, uuid, slot):
++        """Fill the page's slot for real hardware. Returns the function of the button Add."""
++        if uri != URI:                          # the setups for passthrough are only made for the VMs of this computer's system
++            return self.add_pci_there(uri, uuid, slot)
++        devs, root = gpu.scan(), self.hosts[uri].xml(uuid)
++        has = {details.pci_address(h) for h in root.findall("devices/hostdev") if h.get("type") == "pci"}
++        name, users = self.hosts[uri].dom(uuid).name(), self.sharers_of(uuid)      # asked once, or every click would wait for libvirt
++        subject, said = ("vm", uri, uuid), Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
++
++        def plan():
++            return with_more(self.gpu_plans().get(uuid) or {}, root, picker.chosen(), devs, uuid, name)
++
++        def warnings_for(d):
++            return gpu.review(d, devs, users=users)[2]
++
++        def changed():
++            """The warnings for what is ticked now, on the page and in the AI's words."""
++            clear(said)
++            picks = picker.chosen()
++            found = vital.losses(devs, gpu.expand(devs, picks)[0])
++            for t in warnings_for(plan()) if picks else ():
++                said.pack_start(label("!  " + t, "bad" if isinstance(t, gpu.Risk) else "caution"), False, False, 0)
++            said.show_all()
++            if tuple(self.advised or ()) == subject:            # the cursor may be on another VM by now
++                self.advice.say(vital.words(found))
++            self.ai_noticed(subject, vital.words(found))
++
++        picker = HardwarePicker(devs, held=self.using(uri)["cards"], changed=changed, every=True, has=has)
++        slot.pack_start(picker, False, False, 0)
++        slot.pack_start(said, False, False, 0)
++
++        def add():
++            picks = picker.chosen()
++            if not picks:
++                self.message("Tick a device first.", "What the VM has already is marked in the list.")
++                return
++            d = plan()
++            warnings = warnings_for(d)
++            if not self.take_risks(warnings):
++                return
++            whole = gpu.expand(devs, picks)[0]
++            on = self.vm(uri, uuid)["state"] != "shut off"
++            if not on or not can_go_in_now(devs, whole):
++                self.approve_setup(d, warnings)
++                return
++
++            def now():
++                try:
++                    self.hosts[uri].add_device(uuid, "hostdev", "pci_" + whole[0].replace(":", "_").replace(".", "_"), True)
++                    return True
++                except core.HostError:          # not every device can be plugged into a running VM
++                    return False
++            self.do("Adding hardware", now, lambda went: self.go(f"group|{uri}|{uuid}|cards") if went else self.approve_setup(d, warnings))
++        return add
++
++    def add_pci_there(self, uri, uuid, slot):
++        """The same for a VM on another computer. libvirt there tells the groups, but not what that computer needs itself."""
++        h, f = self.hosts[uri], Form()
++        box = f.combo("dev", "Device", [("", "Loading…")])
++        slot.pack_start(f, False, False, 0)
++
++        def loaded(found):
++            box.remove_all()
++            for val, text in found or [("", "None found")]:
++                box.append(val, text)
++            box.set_active(0)
++        self.bg(lambda: h.node_devices("pci"), loaded)
++
++        def add():
++            dev = f["dev"]
++            if not dev:
++                self.message("Choose a device first.", "")
++                return
++            # Asking the other computer can take a while, so the window must not wait for it
++            self.do("Looking up its group", lambda: (h.node_group(dev), dict(h.node_devices("pci"))), lambda found: ask(*found))
++
++        def ask(whole, names):
++            text = "This goes to the VM: " + ", ".join(names.get(n, n) for n in whole) + "."
++            if len(whole) > 1:
++                text += " The motherboard wires it together, so it can only go as a whole."
++            if not self.take_risks([gpu.Risk(text + " Virt Menu cannot see what the other computer needs itself. If its own disk, its only network connection or its only graphics card "
++                                             "is among this, that computer can freeze or be out of reach when the VM starts.")]):
++                return
++
++            def work():
++                on = self.vm(uri, uuid)["state"] != "shut off"
++                given = {details.pci_address(x) for x in h.xml(uuid).findall("devices/hostdev") if x.get("type") == "pci"}
++                new = [n for n in whole if core.pci_of_node(n) not in given]
++                if not new:
++                    raise core.HostError("The VM has all of this already.")
++                if on and len(whole) == 1:
++                    try:
++                        h.add_device(uuid, "hostdev", new[0], True)
++                        return "now"
++                    except core.HostError:
++                        pass                    # then it gets it at the next start
++                h.add_devices(uuid, "hostdev", new)
++                return "later" if on else "now"
++
++            def done(when):
++                if when == "later":
++                    self.message("Added for the next start.", "Shut the VM down fully and start it again.", Gtk.MessageType.INFO)
++                self.go(f"group|{uri}|{uuid}|cards")
++            self.do("Adding hardware", work, done)
++        return add
++
++    def sharers_of(self, uuid):
++        """The other VMs with hardware in their settings, for gpu.review(): {address: {uuid: name as in the lists}}."""
++        try:
++            users = self.hosts[URI].hardware_users(uuid)
++        except (core.libvirt.libvirtError, patient.Busy):       # only the lines about other VMs are missing then
++            return {}
++        return {a: {u: (self.vm(URI, u) or {}).get("name", name) for u, (name, _on) in vms.items()} for a, vms in users.items()}
+diff --git a/virtmenu/advice.py b/virtmenu/advice.py
+index 54ad3a1..ff23916 100644
+--- a/virtmenu/advice.py
++++ b/virtmenu/advice.py
+@@ -15,7 +15,7 @@ from .ui import button, clear, label, row
+ LEVELS = {"bad": ("✗", "bad", "problem"), "todo": ("▸", "caution", "thing to do"), "caution": ("!", "caution", "warning"),
+           "tip": ("★", "", "suggestion"), "known": ("•", "", "known issue"), "good": ("✓", "good", "check passed"), "note": ("•", "dim-label", "")}
+ QUIET = ("known", "good", "note")               # nothing to do about them
+-NOTICED = "What this new VM would take away from Ubuntu"        # stands in the place of the question above a warning by itself
++NOTICED = "What this VM would take away from Ubuntu"        # stands in the place of the question above a warning by itself
+ KEPT = 100                      # how many questions about one VM stay on the AI's page
+ # While a VM is chosen, "I need Windows drivers" is about that VM. Only words such as these ask for another one.
+ NEW_VM = re.compile(r"\b(create|make|build|install|set ?up|want|need)\b.*\b(a|an|another|new)\b.*\b(vm|virtual machine)\b", re.I)
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 97df23d..4338163 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -14,6 +14,7 @@ gi.require_version("Gdk", "3.0")
+ from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+ 
+ from . import __version__, copying, core, debug, full_screen, gpu, in_vm, in_vm_pages, patient, qemu_screen, room, share, typist, usb, watch  # noqa: E402
++from .add_pci import AddPciPages  # noqa: E402
+ from .advice import AdvicePages, AdvicePanel  # noqa: E402
+ from .ai_room import AiRoom  # noqa: E402
+ from .ai_pages import AiPages  # noqa: E402
+@@ -105,7 +106,7 @@ def f11_counts(now, did, seen, left, full):
+     return full or now - left > 1
+ 
+ 
+-class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, BackupPages, SpreadPages, WallPages, MoreScreens, Screens):
++class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages, VmPages, AddPciPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, BackupPages, SpreadPages, WallPages, MoreScreens, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+     def __init__(self):
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index bffb8ea..b1fc717 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -1075,6 +1075,16 @@ class Host:
+             args.append("--update")
+         return self.virt("virt-xml", *args)
+ 
++    def add_devices(self, uuid, flag, values):
++        """Add several devices to the VM's settings, or none of them when one can't be added: half an IOMMU group would keep the VM from starting."""
++        before = self.xml(uuid)
++        try:
++            for v in values:
++                self.add_device(uuid, flag, v, False)
++        except HostError:
++            self.define(before)
++            raise
++
+     def update_device(self, uuid, index, new):
+         """Replace the index-th device element in the saved definition."""
+         root = self.xml(uuid)
+@@ -1295,6 +1305,16 @@ class Host:
+                 out.append((nd.name(), f"{addr} {text}"))
+         return sorted(set(out), key=lambda x: x[1].lower())
+ 
++    def node_group(self, name):
++        """The names of all devices that go to a VM together with this one, itself included, as libvirt's IOMMU group. Bridges stay where they are."""
++        cap = lambda n: ET.fromstring(self.open().nodeDeviceLookupByName(n).XMLDesc(0)).find("capability")
++        out = [name]
++        for a in cap(name).findall("iommuGroup/address"):
++            n = "pci_%04x_%02x_%02x_%x" % tuple(int(a.get(k, "0"), 0) for k in ("domain", "bus", "slot", "function"))
++            if n not in out and (cap(n).findtext("class") or "")[:6] not in ("0x0600", "0x0604", "0x0609"):
++                out.append(n)
++        return sorted(out)
++
+     # -- networks and storage -------------------------------------------
+ 
+     def create_network(self, a):
+@@ -1380,6 +1400,12 @@ def own_bridge(net):
+     return made.get("name", "") if made is not None and (way is None or way.get("mode") != "bridge") else ""
+ 
+ 
++def pci_of_node(name):
++    """The PCI address in libvirt's name of a device: pci_0000_05_00_0 is 0000:05:00.0."""
++    dom, bus, slot, fn = name.split("_")[1:]
++    return f"{dom}:{bus}:{slot}.{fn}"
++
++
+ def _try(fn, default=None):
+     try:
+         return fn()
+diff --git a/virtmenu/devices.py b/virtmenu/devices.py
+index 09aafed..c40ceb3 100644
+--- a/virtmenu/devices.py
++++ b/virtmenu/devices.py
+@@ -50,8 +50,8 @@ ELSEWHERE = {
+ ADD = {
+     "Disk": ("disk", None, ""),
+     "Network card": ("network", None, ""),
+-    "Host PCI device": ("hostdev", "pci", "For graphics cards use Hardware passthrough in the menu instead. It also "
+-                        "checks IOMMU groups and prepares this computer."),
++    "Host PCI device": ("hostdev", "pci", "One tick takes everything that the motherboard wires together. The VM gets it when it starts, and "
++                        "this computer gets it back when the VM stops. More choices for graphics cards are under Hardware passthrough."),
+     "Screen (SPICE or VNC)": ("graphics", [("type", "Type", ["spice", "vnc"]),
+                                             ("listen", "Listen on", [("127.0.0.1", "This computer only"), ("0.0.0.0", "All networks")]),
+                                             ("password", "Password", "")], ""),
+diff --git a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+index 5f71d00..2aa0343 100644
+--- a/virtmenu/gpu_pages.py
++++ b/virtmenu/gpu_pages.py
+@@ -412,14 +412,7 @@ class GpuPages:
+                         return
+                     d["rom"] = {card: f"{gpu.ROM_DIR}/virtmenu-{card.replace(':', '-')}.rom"}
+ 
+-            def show(changes):
+-                end = "If Ubuntu's desktop uses the card now, you are offered a restart afterwards. You can reverse it all under Undo passthrough."
+-                if compare.review_each(self, f"Set up passthrough for {d['vm']}?", "Nothing has been changed yet. This is what you decided. " + end, changes, warnings):
+-                    edits = json.dumps(compare.edits(changes)).encode()
+-                    self.root_steps("Setting up passthrough", [*steps, (["apply", json.dumps(d), "edits"], edits)],
+-                                    lambda out: self.after_setup(d, out))
+-            self.bg(lambda: compare.setup_changes(d, self.hosts[URI].open()), show, "Working out the changes",
+-                    lambda e: self.message("This cannot be set up.", str(e)))
++            self.approve_setup(d, warnings, steps)
+ 
+         go = button("Set up passthrough", start, "suggested-action")
+         dump = button("Read the BIOS from the card", lambda: self.root_steps(
+@@ -627,6 +620,16 @@ class GpuPages:
+                 self.start_afresh(uri, uuid)
+         self.when_off(uri, uuid, is_off, f"Shut it down from inside, then click {ADD_HELPER} again.")
+ 
++    def approve_setup(self, d, warnings, steps=()):
++        """Show everything that a passthrough setup changes, and make it after the approval. d: the setup. warnings: from gpu.review(), shown with it.
++        steps: what root does first, see root_steps()."""
++        def show(changes):
++            end = "If Ubuntu's desktop uses the card now, you are offered a restart afterwards. You can reverse it all under Undo passthrough."
++            if compare.review_each(self, f"Set up passthrough for {d['vm']}?", "Nothing has been changed yet. This is what you decided. " + end, changes, warnings):
++                edits = json.dumps(compare.edits(changes)).encode()
++                self.root_steps("Setting up passthrough", [*steps, (["apply", json.dumps(d), "edits"], edits)], lambda out: self.after_setup(d, out))
++        self.bg(lambda: compare.setup_changes(d, self.hosts[URI].open()), show, "Working out the changes", lambda e: self.message("This cannot be set up.", str(e)))
++
+     def after_setup(self, plan, out):
+         """After the setup: offer the restart if it is needed, then show the next useful page. out: what the root tool printed."""
+         if "REBOOT" in out.split():
+diff --git a/virtmenu/pick_hardware.py b/virtmenu/pick_hardware.py
+index 476db36..ef5bd75 100644
+--- a/virtmenu/pick_hardware.py
++++ b/virtmenu/pick_hardware.py
+@@ -12,12 +12,13 @@ class HardwarePicker(Gtk.Box):
+ 
+     Nothing is grey. What Ubuntu needs itself can be ticked, too, and the page then warns about it, see Draft.warn_vital()."""
+ 
+-    def __init__(self, devs, chosen=(), held=None, changed=lambda: None):
++    def __init__(self, devs, chosen=(), held=None, changed=lambda: None, every=False, has=()):
+         """devs: from gpu.scan(). chosen: the addresses that are ticked at first. held: {address: VM} for what a running VM has. changed: called
+-        once after each click, however many ticks it moved."""
++        once after each click, however many ticks it moved. every: also list what few people give away, such as parts of the chipset and pieces of a
++        network card (SR-IOV). has: what the VM has already. That is only marked, and does not count as ticked."""
+         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+-        self.devs, self.held, self.changed, self.quiet, self.ticks = devs, held or {}, changed, False, {}
+-        cards, rest = gpu.gpus(devs), gpu.others(devs)
++        self.devs, self.held, self.has, self.changed, self.quiet, self.ticks = devs, held or {}, set(has), changed, False, {}
++        cards, rest = gpu.gpus(devs), [d for d in devs.values() if not d.is_gpu and not d.is_bridge] if every else gpu.others(devs)
+         for d in cards:
+             self._add(d, self, " (Ubuntu's screen uses it now)" if d.displays or d.boot_vga else "")
+         if not cards:
+@@ -43,6 +44,9 @@ class HardwarePicker(Gtk.Box):
+         self._say()
+ 
+     def _add(self, d, box, more):
++        if d.addr in self.has:
++            box.pack_start(label(f"✓  {d.name} ({d.addr}): this VM has it already", "dim-label"), False, False, 0)
++            return
+         text = d.name + (f" ({self.held[d.addr]} has it now)" if d.addr in self.held else more)
+         w = self.ticks[d.addr] = Gtk.CheckButton(label=text)
+         w.get_child().set_line_wrap(True)       # a long name must not make the whole window wider
+diff --git a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+index 5bc3019..cccfbbc 100644
+--- a/virtmenu/vm_pages.py
++++ b/virtmenu/vm_pages.py
+@@ -1134,6 +1134,8 @@ class VmPages:
+                 f.combo("net", "Connected to", [c for c in self.network_choices(uri) if c[0] != "none"])
+                 f.combo("model", "Card model", devices.NIC_MODELS)
+                 f.entry("mac", "MAC address", "", "Leave empty for a random one.")
++            elif spec == "pci":
++                state["pci"] = self.add_pci_part(uri, uuid, slot)
+             elif isinstance(spec, str):
+                 box = f.combo("dev", "Device", [("", "Loading…")])
+ 
+@@ -1156,6 +1158,9 @@ class VmPages:
+ 
+         def add():
+             flag, spec, _ = devices.ADD[top["kind"]]
++            if spec == "pci":                   # it has questions of its own, see add_pci.py
++                state["pci"]()
++                return
+             a = state["form"].answers()         # read here, because GTK belongs to this thread
+ 
+             def work():

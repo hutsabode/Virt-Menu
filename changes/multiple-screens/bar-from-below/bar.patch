@@ -1,0 +1,145 @@
+diff --git a/tests/test_identify.py b/tests/test_identify.py
+index 390108f..d4b946f 100644
+--- a/tests/test_identify.py
++++ b/tests/test_identify.py
+@@ -147,3 +147,26 @@ def test_f11_always_leads_out_and_not_back_in_by_mistake():
+     assert f11_counts(11.0, 10, 10.7, -10, True)                                # pressed every 0.3 seconds, and letting go was not told
+     assert not f11_counts(10.5, -10, -10, 10, False)                            # pressed twice to get out
+     assert f11_counts(11.5, -10, -10, 10, False)
++
++
++def test_the_bar_comes_when_the_mouse_is_thrown_up_to_the_monitor_above():
++    from types import SimpleNamespace
++
++    from virtmenu.screens import Drop, FullScreenTab as Tab
++    drop = Drop(0, 0)
++    play(drop, 1, ("away", 1, True))
++    drop.call(2)
++    assert play(drop, 2, ("away", 2.4, True), ("away", 0.3, True)) == ([True, False], 1)     # it waits for the mouse, and goes when that stays away
++    t = SimpleNamespace(reach=400, LEFT=Tab.LEFT, gone=False, rise=0)
++
++    def went(before, now, here):
++        return Tab.went_up(t, before, now, here)
++    assert went((0, 90), (5, -200), True) and not went((5, -200), (5, -300), True)          # over an X program there, and only once
++    assert not went((5, -300), (0, 90), True) and went((0, 40), (0, 40), False)             # over the desktop, where the X server hears nothing
++    assert not went((0, 40), (0, 40), False)
++    t.gone = False
++    assert not went((-800, 40), (-800, -20), True)                                          # up at the corner
++    t.gone = False
++    assert not went((0, 900), (0, 500), True) and went((0, 500), (0, 500), False)           # very fast
++    t.gone, t.rise = False, 0
++    assert not went((0, 500), (0, 500), False)                                              # another program's window came in front
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 43bb9f5..56a97a5 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -568,6 +568,7 @@ class Drop:
+     """
+     CROSS = 0.25                                # seconds at an edge that leads to another monitor: longer than it takes to pass
+     GONE = 0.35                                 # seconds away from the bar until it goes
++    WAIT = 2.5                                  # seconds that it stays after the pointer went up through the edge
+     REST = 0.8                                  # seconds beside the buttons until it goes. That is enough to cross from the middle to the screens
+ 
+     def __init__(self, now, greet):
+@@ -579,6 +580,11 @@ class Drop:
+         """Come out without being called, to show something."""
+         self.out, self.hold = True, now + seconds
+ 
++    def call(self, now):
++        """The pointer went up through the edge, on to the monitor above. Someone who throws the mouse at the top does that without wanting to, and
++        never stays at the edge long enough. So the bar comes out, and waits for the pointer to come back."""
++        self.out, self.hold = True, max(self.hold, now + self.WAIT)
++
+     def look(self, now, place, crossing=False):
+         """place: "edge" where the bar is called from, "bar" at its buttons, "beside" them, or "away". crossing: another monitor begins behind the edge."""
+         if place != self.place:
+@@ -612,6 +618,7 @@ class FullScreenTab(Gtk.Window):
+     """
+     NEAR, STEP = 6, 40                          # pixels from the edge, milliseconds per check
+     WIDER = 16                                  # the same where another monitor begins behind the edge, because nothing stops the pointer there
++    LEFT = 60                                   # pixels from the edge where a fast pointer was last seen before it went up through it
+     OVER = 30                                   # pixels around the bar that still belong to it
+     SLIDE = 180                                 # milliseconds
+     GAP = 8                                     # pixels around and between the parts
+@@ -800,12 +807,14 @@ class FullScreenTab(Gtk.Window):
+             self.arrange(gdk.get_width())
+         mid = left + self.screen_width // 2
+         # A pointer that moves is there for sure. So the bar can always be called, also should the X server's answer be wrong.
+-        moved, self.last = self.last not in (None, (x, y)), (x, y)
+-        here = moved or self.pointer_here()
++        before, self.last = self.last, (x, y)
++        here = before not in (None, (x, y)) or self.pointer_here()
+         # Another program's window can be in front, and then the bar would be in its way. But the desktop is not always right about which window
+         # is the active one, so the pointer over our own window counts, too.
+         if self.app.is_active() or self.get_mapped() or here and self.get_display().get_default_seat().get_pointer().get_window_at_position()[0]:
+             crossing = self.monitor_above(mid, top)
++            if crossing and self.went_up(before and (before[0] - mid, before[1] - top), (x - mid, y - top), here):
++                self.drop.call(time.monotonic())
+             self.drop.look(time.monotonic(), self.place_of(x - mid, y - top, crossing) if here else "away", crossing)
+         if self.drop.out and not self.get_mapped():
+             self.move(mid - self.width // 2, top)
+@@ -828,6 +837,21 @@ class FullScreenTab(Gtk.Window):
+         buttons = [(-self.reach, self.reach)] + ([(half - self.SLANT - self.GAP - choices - self.OVER, half + self.OVER)] if choices else [])
+         return "bar" if near(x, buttons) else "beside"
+ 
++    def went_up(self, before, now, here):
++        """Whether the pointer has just left through the middle of the upper edge. before, now: from the middle of that edge, at the last look and
++        at this one. Over a Wayland program or the empty desktop above, the X server hears nothing more, so the place stays the same and it says
++        that the pointer is not here. It has gone up then if it was last seen near the edge, or on its way up so fast that the next step would have
++        led there. It counts only once."""
++        if before and now[1] != before[1]:
++            self.rise = before[1] - now[1]      # how far up it went between two looks, the last time that it moved
++        gone, self.gone = self.gone, not here or now[1] < 0
++        if before is None or gone or not self.gone or abs(before[0]) > self.reach:
++            return False
++        return now[1] < 0 <= before[1] or not here and 0 <= now[1] <= max(self.LEFT, self.rise * 2)
++
++    rise = 0
++    gone = False                                # whether the pointer was somewhere else at the last look
++
+     def monitor_above(self, x, top):
+         """Whether another monitor of this computer begins right above this place, so that the pointer can go on there."""
+         d = self.get_display()
+@@ -936,9 +960,30 @@ class Screens:
+         elif isinstance(view, ScreenView):
+             debug.log.info("Full screen starts, asked for by %s, on the page %s", why, self.current)
+             self.fullscreen()
+-            self.full = FullScreenTab(self, view)
+-            GLib.timeout_add(400, lambda: self.full and self.tell_way_out(self.full.view))      # the desktop needs a moment to enlarge the window
+-            self.dress_full(view)
++            self.fill(view)
++
++    def fill(self, view):
++        """What belongs to full screen besides the size of the window: the bar at the top, and nothing else around the display."""
++        self.full = FullScreenTab(self, view)
++        GLib.timeout_add(400, lambda: self.full and self.tell_way_out(self.full.view))      # the desktop needs a moment to enlarge the window
++        self.dress_full(view)
++
++    def adopt(self):
++        """The desktop put the window in full screen, and not Virt Menu, for example with a key of its own or an extension that remembers windows.
++        The title bar is gone then, and without the bar at the top there would be no way out for the mouse. A VM's display gets that bar, as if
++        its button had been pressed. A page belongs in the normal window, with the menu around it."""
++        gdk = self.get_window()
++        if self.full or self.parting or not gdk or not gdk.get_state() & Gdk.WindowState.FULLSCREEN:
++            return False
++        if time.monotonic() - self.left_at < 1.5:       # just left, and is_out() may still bring it back to normal. Look again in a moment
++            return True
++        view = self.visible_view()
++        if isinstance(view, ScreenView):
++            debug.log.info("Full screen was turned on by the desktop. It gets the bar at the top. Page: %s", self.current)
++            self.fill(view)
++        else:
++            self.leave_full("a page without a display, after the desktop turned it on")
++        return False
+ 
+     def leave_full(self, why):
+         """Back to the normal window, whatever shows and whatever goes wrong on the way. Someone who can't get out has no menu, no title bar and
+@@ -1082,6 +1127,8 @@ class Screens:
+             debug.log.info("The desktop says: the window is %s. Virt Menu's own full screen is %s. Page: %s",
+                            " and ".join([n for n, bit in (("in full screen", S.FULLSCREEN), ("maximized", S.MAXIMIZED)) if e.new_window_state & bit]) or "normal",
+                            "on" if self.full else "off", self.current)
++        if e.changed_mask & e.new_window_state & S.FULLSCREEN and not self.full and self.settled:       # at the start, see unasked() in look.py
++            GLib.timeout_add(300, self.adopt)
+         if e.changed_mask & S.FULLSCREEN and self.full and not e.new_window_state & S.FULLSCREEN:
+             if time.monotonic() - self.refilled > 60:       # long enough for a person to find those keys and press them again
+                 self.refilled = time.monotonic()

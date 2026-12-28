@@ -1,0 +1,1781 @@
+diff --git a/README.md b/README.md
+index e81cfc9..c1d5cec 100644
+--- a/README.md
++++ b/README.md
+@@ -456,10 +456,12 @@ It has no paid signature, so Windows may warn about it.
+   The helper in the VM has to be 2.5.0 or newer: press **Add Deskflow** below its screen once.
+   **More > Identify** (in full screen: **Identify** in the bar at the top) puts a label on each screen for five seconds: the VM's name, the number
+   of the screen, its monitor, graphics card and resolution. The monitor's name needs helper 2.6.1.
+-  **Next VM** in the same bar goes to the next running VM, in the order of your list and round again. So do the Pause key, a click with the wheel, and
++  **Next VM** in the same bar goes to the next running VM, in the order of your list and round again. It begins with the VM that is highlighted in the list, if another one shows, and the highlight goes along. So do the Pause key, a click with the wheel, and
+   Ctrl+F11, in full screen and in the window. Another key, and a tick box that gives the wheel's click back to the VMs: **Computer > Virt Menu itself > Next VM**. After the last VM comes this computer itself: Virt Menu gets out of the way, and the same key on the
+   desktop leads back to the first VM. For that, the key and Ctrl+F11 are shortcuts of GNOME while Virt Menu runs and isn't in front. A tick box on the same page
+   leaves this computer out.
++  While VMs fill monitors in windows of their own, such as on a second monitor, the same keys, the wheel and **Next** in the bar there go through the running VMs on a monitor that no VM has under **Arrange**. A VM that
++  has a monitor of its own there is left out. If every monitor has a VM, the others show where the key was pressed, one after the other, and then that monitor's own VM comes back.
+   A second tick box there takes the click with the wheel on this computer's desktop, too, while Virt Menu runs but isn't in front. Other programs then don't get
+   that click, but moving, scrolling and the other buttons never pass through Virt Menu. A small service (`virtmenu-wheel`) does it, so the first time asks for your
+   password. `sudo virtmenu-gpu wheel off` removes the service.
+@@ -704,8 +706,9 @@ that list: those that are on are green, a click chooses one, and **Launch**, or
+   beside **Full screen**, or the numbers in the bar of full screen, choose another one or all.
+ - A computer that is off can be woken, and its screen opens by itself when it comes on. **More** has restart, sleep and shut down, and copies text in both directions. **Type the copied text** also works at a
+   sign-in screen.
+-- Pause, a click with the wheel and Ctrl+F11 stop at those that are on, after your VMs and this computer.
+-- **Settings of** the server: picture quality, speed, whether letters go as keys (some games need it), and which computers the key for the next VM stops at.
++- Pause, a click with the wheel, Ctrl+F11 and **Next** go round among the computers of **one group** that are on: the group whose computer shows, or whose list is open. They never lead to another group or to a VM.
++  **Next in** the group, in the column beside the list, has a tick for each computer that they stop at. The VMs have their own round, without MeshCentral.
++- **Settings of** the server: picture quality, speed, whether letters go as keys (some games need it), and, for all of its groups at once, which computers the key stops at.
+ - **MeshCentral > Set up a server on this computer** installs one behind the nginx that runs here already, under a web address of its own. It adds one site and leaves the others alone. It goes into `/var/www/meshcentral`, which only its own user can look into; an install in `/opt/meshcentral` moves there. A certificate that certbot has for the address is used as it is. If nginx has a site for the address already, a tick lets MeshCentral's take its place, and taking the server off brings yours back. Two-step sign-in is required unless you choose otherwise, also later (in a terminal: `--two-step off`). nginx has to approve the
+   new site before it is used, or the old state comes back. The same page takes it off again. In a terminal: `sudo virtmenu-gpu mesh-setup install mesh.example.com`.
+ - **A server that is here already**: fill in the page again with the same address. What says **As it is now** stays, so only what you choose changes.
+diff --git a/tests/test_flip.py b/tests/test_flip.py
+index c25f3fd..e37d10a 100644
+--- a/tests/test_flip.py
++++ b/tests/test_flip.py
+@@ -47,7 +47,7 @@ def test_the_tick_box_and_a_game_give_the_wheel_to_the_vm():
+ def test_a_held_key_counts_once(monkeypatch):
+     went, clock = [], [100.0]
+     monkeypatch.setattr(flip.time, "monotonic", lambda: clock[0])
+-    w = types.SimpleNamespace(cfg={}, next_seen=-10.0, get_focus=lambda: None, next_vm=went.append)
++    w = types.SimpleNamespace(cfg={}, next_seen=-10.0, get_focus=lambda: None, next_vm=lambda *asked: went.append(asked))
+     ev = types.SimpleNamespace(hardware_keycode=127, state=0)
+     for _ in range(30):
+         assert flip.Flip.next_key(w, ev)
+diff --git a/tests/test_here.py b/tests/test_here.py
+index 8bc8686..7cb2931 100644
+--- a/tests/test_here.py
++++ b/tests/test_here.py
+@@ -12,15 +12,18 @@ here = pytest.importorskip("virtmenu.here")
+ def window(on=True, extra=()):
+     """Just enough of the main window: two VMs of one connection, of which the second is off, and one connection that does not answer."""
+     vms = [{"uuid": "a", "name": "A", "state": "running"}, {"uuid": "b", "name": "B", "state": "shut off"}]
+-    w = types.SimpleNamespace(hosts={"x": 1, "y": 1}, data={"x": {"vms": vms}, "y": "no answer"}, cfg={"next_here": on}, extra_stops=lambda: list(extra))
++    w = types.SimpleNamespace(hosts={"x": 1, "y": 1}, data={"x": {"vms": vms}, "y": "no answer"}, cfg={"next_here": on}, mesh_servers={}, group_stops=lambda place: list(extra))
+     w.vm = lambda uri, uuid: uri == "x" and next((v for v in vms if v["uuid"] == uuid), None)
+     return w
+ 
+ 
+-def test_this_computer_comes_after_the_vms_and_before_the_others():
++def test_this_computer_comes_after_the_vms_and_meshcentral_is_apart():
+     other = ("mesh|0|n", "Office", True)
+-    pages = [page for page, _name, _on in here.Here.stops(window(extra=[other]))]
+-    assert pages == ["screen|x|a", "screen|x|b", "here", "mesh|0|n"]
++    w = window(extra=[other])
++    w.stops = lambda: here.Here.stops(w)
++    w.mesh_servers = {"0": types.SimpleNamespace(computer=lambda _n: types.SimpleNamespace(group="G"))}
++    assert [page for page, _name, _on in w.stops()] == ["screen|x|a", "screen|x|b", "here"]
++    assert here.Here.stops_from(w, "mesh|0|n") == [other] and here.Here.stops_from(w, "screen|x|a") == w.stops() == here.Here.stops_from(w, "here")
+     assert "here" not in [page for page, _name, _on in here.Here.stops(window(on=False))]
+ 
+ 
+diff --git a/tests/test_identify.py b/tests/test_identify.py
+index 4f59afc..6f766ee 100644
+--- a/tests/test_identify.py
++++ b/tests/test_identify.py
+@@ -80,11 +80,14 @@ def test_the_note_of_full_screen_always_names_a_way_out():
+ def test_next_vm_goes_round_in_list_order():
+     from virtmenu.screens import after
+     stops = [("a", "A", True), ("b", "B", False), ("c", "C", True), ("d", "D", True), ("e", "E", False)]
+-    order = lambda now, of=stops: [page for page, _name in after(of, now)]          # noqa: E731
++    order = lambda now, of=stops, marked=None: [page for page, _name in after(of, now, marked)]          # noqa: E731
+     assert order("c") == ["d", "a"]                             # to the end, then from the beginning, without itself
+     assert order("a") == ["c", "d"] and order("b") == ["c", "d", "a"]
+     assert order("My desktop") == ["a", "c", "d"]               # a remote desktop is not one of them
+     assert order("a", stops[:2]) == []
++    assert order("a", marked="d") == ["d", "c"]                 # the person has highlighted another one, so the way begins there
++    assert order("a", marked="b") == ["c", "d"] and order("a", marked="a") == ["c", "d"]      # that one is off, or shows already
++    assert order("", marked="c") == ["c", "d", "a"]             # nothing shows yet
+ 
+ 
+ def test_the_helpers_log_is_repeated_only_once():
+diff --git a/tests/test_lend.py b/tests/test_lend.py
+index b4cf2f2..0a4f14a 100644
+--- a/tests/test_lend.py
++++ b/tests/test_lend.py
+@@ -383,3 +383,18 @@ def test_f11_at_the_monitor_ends_full_screen():
+     loan.f11 = None
+     loan.input(lend.KEY, 0x57, 1, 0)
+     assert len(sent) == 2
++
++
++def test_the_keys_for_the_next_vm_at_a_card():
++    """Pause and Ctrl+F11 don't reach the shown VM. All else does, Num Lock too, which has the same number in Windows as Pause."""
++    from types import SimpleNamespace as NS
++
++    from virtmenu import flip
++    ours = lambda code, held: flip.is_code({}, code, held) or code == flip.F11 and bool(held & {29, 97})        # noqa: E731
++    loan = NS(held=set(), taken=set(), flips=ours)
++    press = lambda scan, down, more=0: lend.Loan.flipped(loan, scan, down, more, 0)                           # noqa: E731
++    assert press(0x45, 1) and press(0x45, 1) and press(0x45, 0)             # Pause, also while it stays down
++    assert not press(0x45, 1, 1) and not press(0x45, 0, 1)                  # Num Lock
++    assert not press(0x57, 1) and not press(0x57, 0)                        # F11 alone ends it elsewhere
++    assert not press(0x1d, 1) and press(0x57, 1) and press(0x57, 0) and not press(0x1d, 0)
++    assert not loan.held and not loan.taken
+diff --git a/tests/test_mesh.py b/tests/test_mesh.py
+index a8d80a8..d4555d9 100644
+--- a/tests/test_mesh.py
++++ b/tests/test_mesh.py
+@@ -204,10 +204,32 @@ def test_what_is_gone_leads_back_to_what_is_there():
+     assert [r.kind for r in mesh_list.look(settings, {}, ("s",))[2]] == ["up", "note"]                  # says why there is nothing
+ 
+ 
+-def test_the_way_through_the_screens_stops_at_what_is_on_and_ticked():
+-    s = server([{"_id": x, "name": x, "conn": x != "c", "agent": {"id": 4, "caps": 31}} for x in "abc"])
+-    assert mesh_pages.MeshPages.extra_stops(window([("s", s, ["b"])])) == [("mesh|s|a", "a", True), ("mesh|s|b", "b", False), ("mesh|s|c", "c", False)]
+-    assert mesh_pages.MeshPages.extra_stops(window([])) == []
++def test_the_key_goes_round_within_one_group():
++    s = server([{"_id": x, "name": x, "conn": x != "c", "agent": {"id": 4, "caps": 31}, "meshid": "h" if x == "d" else "g"} for x in "abcd"], {"g": "G|1", "h": "H"})
++    w = window([("s", s, ["b"])])
++    w.mesh_settings = lambda sid: next((x for x in w.cfg["mesh"] if x["id"] == sid), None)
++    assert mesh_pages.MeshPages.group_stops(w, ("s", "G|1")) == [("mesh|s|a", "a", True), ("mesh|s|b", "b", False), ("mesh|s|c", "c", False)]
++    assert mesh_pages.MeshPages.group_stops(w, ("gone", "H")) == []
++
++
++def test_which_group_the_person_is_looking_at():
++    s = server([{"_id": x, "name": x, "conn": 1, "agent": {"id": 4, "caps": 31}, "meshid": x} for x in "gh"], {"g": "G|1", "h": "H"})
++    w = window([("s", s, [])])
++    w.full, w.listing, w.pointed = None, "vms", None
++    now = lambda: mesh_pages.MeshPages.mesh_place_now(w)
++    assert now() is None                                    # among the VMs
++    w.listing = "mesh"
++    assert now() == ()                                      # only the servers are in the list
++    w.mesh_at = ("s", "H")
++    assert now() == ("s", "H")
++    w.pointed = "meshin|s|G|1"
++    assert now() == ("s", "G|1")
++    w.pointed = "mesh|s|h"
++    assert now() == ("s", "H")
++    w.current = "mesh|s|g"                                  # its screen is open, wherever the cursor is
++    assert now() == ("s", "G|1")
++    w.full = types.SimpleNamespace(view=types.SimpleNamespace(node="screen|x|y"))
++    assert now() is None                                    # a VM fills the monitor
+ 
+ 
+ def test_the_label_does_not_call_a_real_screen_simulated():
+diff --git a/tests/test_placement.py b/tests/test_placement.py
+new file mode 100644
+index 0000000..a358630
+--- /dev/null
++++ b/tests/test_placement.py
+@@ -0,0 +1,127 @@
++"""Where a VM's screen goes: one test for each row of the table in virtmenu/placement.py. A change of a rule has to change its row here, so none changes by accident."""
++from types import SimpleNamespace as NS
++
++import pytest
++
++from virtmenu import placement as P
++
++PHILIPS, LG, THIRD = (0, 1080, 1920, 1080), (0, 0, 1920, 1080), (1920, 0, 1920, 1080)
++HP = NS(key="hp", name="HP", mine="", owner="b", number=0)          # a monitor at another VM's card
++OWN = NS(key="amd", name="AMD", mine="", owner="a", number=0)       # one at this VM's own card
++place = lambda name: NS(key=name, name=name, mine=name, owner=None, number=None)
++
++
++def now(**more):
++    """Two monitors, and Virt Menu on the main one."""
++    return P.Now(**{"monitors": {"Philips": PHILIPS, "LG": LG}, "main": "Philips", "here": "Philips", **more})
++
++
++def one(**more):
++    """This computer has its main monitor only."""
++    return now(monitors={"Philips": PHILIPS}, **more)
++
++
++def steps(pressed, how, **wants):
++    return [(s.does, getattr(s.to, "name", s.to)) for s in P.decide(pressed, how, P.Wants(**wants))]
++
++
++def first(pressed, how, **wants):
++    return steps(pressed, how, **wants)[0]
++
++
++@pytest.mark.parametrize("how, wants, does", [
++    # the second press ends what the first one began
++    (now(beside=True), {}, (P.END_BESIDE, None)),
++    (now(on_cards=True), {}, (P.END_BESIDE, None)),
++    # only monitors at VMs' cards were chosen
++    (now(), {"only_cards": True}, (P.CARDS, None)),
++    (now(on_cards=True), {"only_cards": True}, (P.END_CARDS, None)),
++    (now(rdp=True), {"only_cards": True}, (P.REFUSE, None)),
++    # it has a place
++    (now(), {"place": place("LG")}, (P.BESIDE, {"LG": None})),
++    (now(), {"place": place("Philips")}, (P.MAIN, None)),
++    (now(here="LG"), {"place": place("Philips")}, (P.BESIDE, {"Philips": None})),
++    (now(), {"place": HP}, (P.PLACE_CARD, "HP")),
++    (now(sends=False), {"place": HP}, (P.BESIDE, {"LG": None})),        # RDP
++    (now(placed_on=("LG",)), {"place": place("LG")}, (P.OFF, "LG")),
++    (now(waits_on=("LG",)), {"place": place("LG")}, (P.BACK, "LG")),
++    # a choice in the arrow beside Full screen
++    (now(), {"full_on": P.STAYS, "place": place("LG")}, (P.MAIN, None)),
++    (now(), {"full_on": P.FREE, "place": place("Philips")}, (P.BESIDE, {"LG": None})),
++    (now(), {"full_on": "LG"}, (P.BESIDE, {"LG": None})),
++    (now(), {"full_on": "unplugged"}, (P.BESIDE, {"LG": None})),
++    (now(), {"way": True}, (P.MAIN, None)),
++    # several monitors
++    (now(), {"several": {"Philips": 0, "LG": 1}}, (P.MAIN, None)),
++    (now(here="THIRD"), {"several": {"Philips": 0, "LG": 1}}, (P.BESIDE, {"Philips": 0, "LG": 1})),
++    (now(here="THIRD", windows=1), {"several": {"Philips": 0, "LG": 1}}, (P.MAIN, "Philips")),
++    # nothing was chosen
++    (now(), {}, (P.BESIDE, {"LG": None})),
++    (now(windows=0, sends=False), {}, (P.MAIN, "LG")),                  # a terminal
++    (now(here="LG"), {}, (P.MAIN, None)),
++    (now(used=("LG",)), {}, (P.BESIDE, {"LG": None})),                  # it goes before a VM that has its place there
++    (now(used=("LG",), monitors={"Philips": PHILIPS, "LG": LG, "Third": THIRD}), {}, (P.BESIDE, {"Third": None})),
++    (one(), {}, (P.MAIN, None)),
++    (one(helpers_new=True), {}, (P.WAIT, None)),
++    (one(other_cards=(HP,)), {"place": place("Philips")}, (P.MAIN, None)),
++    (one(other_cards=(HP,)), {"full_on": P.FREE, "place": place("Philips")}, (P.OTHER_CARD, "HP")),
++    (one(other_cards=(HP,), sends=False), {}, (P.MAIN, None)),
++    (one(other_cards=(HP,), local=False), {}, (P.MAIN, None)),
++    (one(other_cards=(HP,), in_vm=True), {}, (P.MAIN, None))])
++def test_full_screen(how, wants, does):
++    assert first(P.FULL, how, **wants) == does
++
++
++def test_the_nearest_thing_comes_next():
++    """What can't be done shows only when it is tried. Then the next step is there, and the last one is always possible."""
++    assert steps(P.FULL, one(other_cards=(HP,), own_cards=(OWN,))) == [(P.OTHER_CARD, "HP"), (P.OWN_CARD, (OWN,)), (P.MAIN, None)]
++    assert steps(P.FULL, now(), place=HP) == [(P.PLACE_CARD, "HP"), (P.BESIDE, {"LG": None}), (P.MAIN, "LG")]
++
++
++def test_every_step_says_why():
++    for pressed in (P.FULL, P.SET, P.APART, P.ARRANGE):
++        for how in (now(), one(other_cards=(HP,), own_cards=(OWN,)), now(beside=True), now(arranged=True), now(piece=place("Philips"))):
++            for wants in ({}, {"place": place("LG")}, {"only_cards": True}):
++                answer = P.decide(pressed, how, P.Wants(**wants))
++                assert answer and all(s.why for s in answer)
++
++
++@pytest.mark.parametrize("how, wants, does", [
++    (now(waits_on=("LG",), arranged=True), {"place": place("LG")}, (P.BACK, "LG")),
++    (now(), {"place": place("LG")}, (P.SHOW_ALL, None)),
++    (now(arranged=True), {"place": place("LG")}, (P.END_ALL, None)),
++    (now(), {}, (P.SHOW_WITH, None)),
++    (now(arranged=True), {}, (P.SHOW_WITH, None)),
++    (now(beside=True, arranged=True), {}, (P.END_ALL, None)),
++    (now(on_cards=True), {}, (P.END_ALL, None)),
++    (P.Now(windows=0), {}, (P.SHOW_ALL, None)),                         # no VM is open
++    (P.Now(windows=0, arranged=True), {}, (P.END_ALL, None))])
++def test_set_screens(how, wants, does):
++    assert first(P.SET, how, **wants) == does
++
++
++def test_set_screens_leaves_the_main_window_alone():
++    assert first(P.APART, one()) == (P.BESIDE, {"Philips": None})
++    assert first(P.APART, now()) == (P.BESIDE, {"LG": None})
++    assert first(P.APART, now(here="LG")) == (P.BESIDE, {"LG": None})
++
++
++@pytest.mark.parametrize("how, does", [
++    (dict(at="lg", runs=False), (P.SELECT, "lg")), (dict(away=True), (P.NOTHING, None)), (dict(piece=None), (P.NOTHING, None)),
++    (dict(runs=False), (P.TELL_OFF, None)), ({}, (P.SUGGEST, "Philips"))])
++def test_arrange(how, does):
++    assert first(P.ARRANGE, now(**{"piece": place("Philips"), **how})) == does
++
++
++def test_the_key_for_the_next_vm_leaves_assigned_monitors_alone():
++    two = {"HDMI-1": (0, 1080, 1920, 1080), "DP-1": (0, 0, 1920, 1080)}
++    at = lambda pressed, owners=(), going=(), monitors=two: P.next_monitor(pressed, monitors, "HDMI-1", owners, going)
++    assert at("DP-1") == "DP-1" and at("HDMI-1") == "HDMI-1"                # nobody has it: there
++    assert at("DP-1", {"DP-1": "a"}) == "HDMI-1" and at("HDMI-1", {"HDMI-1": "a"}) == "DP-1"
++    assert at("DP-1", {"DP-1": "a"}, ["HDMI-1"]) == "HDMI-1"                # where they go round already
++    assert at("DP-1", {"DP-1": "a", "HDMI-1": "b"}) == "DP-1"               # every monitor has one: on top, where it was pressed
++    assert at("card", {"DP-1": "a"}) == "HDMI-1" and at("card") == "DP-1" and at("card", {"DP-1": "a", "HDMI-1": "b"}) is None
++
++
++def test_who_takes_part_in_the_round():
++    assert P.takes_part([], "DP-1") and P.takes_part(["DP-1"], "DP-1") and not P.takes_part(["HDMI-1"], "DP-1")
+diff --git a/tests/test_spread.py b/tests/test_spread.py
+index bf6f008..a5e8660 100644
+--- a/tests/test_spread.py
++++ b/tests/test_spread.py
+@@ -66,7 +66,7 @@ def test_this_computers_monitors_are_left_alone(own, over, only, monkeypatch):
+ 
+ def test_full_screen_leaves_the_main_monitor_free():
+     """One monitor for a VM: beside the main one where that is possible, and what the person chose goes first."""
+-    from virtmenu.spread import STAYS, best_monitor
++    from virtmenu.placement import STAYS, best_monitor
+     areas = {"main": (0, 1080, 1920, 1080), "left": (-1280, 0, 1280, 1024), "up": (0, 0, 1920, 1080), "right": (1920, 0, 1920, 1080)}
+     assert best_monitor(areas, "main", "main") == "up"                      # the largest, and then the leftmost
+     assert best_monitor(areas, "main", "left") == "left"                    # Virt Menu is beside the main one already
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 5d9a2fe..87555ec 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -55,6 +55,7 @@ from .sound_pages import SoundPages  # noqa: E402
+ from .all_off import AllOff  # noqa: E402
+ from .more_screens import MoreScreens  # noqa: E402
+ from .spread import Spread, SpreadPages  # noqa: E402
++from .rounds import Rounds  # noqa: E402
+ from .wall_pages import WallPages  # noqa: E402
+ from .wall_windows import Wall  # noqa: E402
+ from .terminal import TerminalPages  # noqa: E402
+@@ -108,7 +109,7 @@ def f11_counts(now, did, seen, left, full):
+     return full or now - left > 1
+ 
+ 
+-class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages, VmPages, AddPciPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, BackupPages, DiskPages, SpreadPages, WallPages, MoreScreens, AllOff, Screens):
++class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages, VmPages, AddPciPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, BackupPages, DiskPages, SpreadPages, WallPages, Rounds, MoreScreens, AllOff, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+     def __init__(self):
+@@ -272,10 +273,7 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
+         if ev.keyval == Gdk.KEY_F11 and ev.state & Gdk.ModifierType.CONTROL_MASK:
+             # Not Ctrl+. for this, because Ubuntu's own programs open their emoji picker with that, and the VM would never get it. As with F11
+             # alone, a key that stays down counts once, or the VMs would race past.
+-            now, before = time.monotonic(), self.f11_at
+-            self.f11_at = now
+-            if now - before > 0.8:
+-                self.next_vm(FIXED)
++            self.next_fixed()
+             return True
+         if ev.state & Gdk.ModifierType.CONTROL_MASK and not (self.showing_screen() and self.typing_in_vm()):
+             step = {"plus": 1, "equal": 1, "KP_Add": 1, "minus": -1, "KP_Subtract": -1, "0": 0, "KP_0": 0}.get(Gdk.keyval_name(ev.keyval))
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index e397c7d..14bab9e 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -112,7 +112,7 @@ DEFAULTS = dict(advice=True, advice_screens=False, connections=["qemu:///system"
+                 next_key=None, next_wheel=True,     # the ways to the next VM, see flip.py. None: the Pause key
+                 next_here=True,                  # whether this computer is a stop on that way, see here.py
+                 next_wheel_here=False,           # whether the wheel's click counts on this computer's desktop, too, see WheelHere there
+-                full_on={},                      # {VM: spread.STAYS, spread.FREE, or the name of a monitor for a saved remote desktop}. Without an entry, its place under Arrange counts, see spread.py
++                full_on={},                      # {VM: placement.STAYS, placement.FREE, or the name of a monitor for a saved remote desktop}. Without an entry, its place under Arrange counts, see spread.py
+                 at_edge={},                      # {VM: what the mouse does at the edge of full screen when the VM has another screen there}, see beyond.py
+                 spread={},                       # {VM: "here"}, see like_here.py. Older versions kept the monitors of a VM's full screen here, which wall.adopted() brings over
+                 no_line=[],                     # the VMs that shall not get QEMU's own line for their screen, see qemu_screen.py
+diff --git a/virtmenu/flip.py b/virtmenu/flip.py
+index 7ddd022..0d39a76 100644
+--- a/virtmenu/flip.py
++++ b/virtmenu/flip.py
+@@ -22,6 +22,7 @@ PAUSE = {"code": 119, "mods": 0, "what": 0, "name": "Pause"}     # code: the ker
+ X_KEYCODES = 8                                  # what X adds to that number
+ WHEEL = 2                                       # the number of the button under the wheel, in GTK and in X
+ FIXED = "Ctrl+F11"
++F11 = 87                                        # the kernel's number of that key
+ GENERIC = 35                                    # the type of all events of X's newer extensions, which say in evtype what they are
+ HELD = .8                                       # seconds. A key that stays down repeats itself faster than this
+ 
+@@ -44,6 +45,12 @@ def is_key(cfg, code, mods):
+     return code == key["code"] + X_KEYCODES and {role for role, bit in GTK_MODIFIERS.items() if mods & bit} == want
+ 
+ 
++def is_code(cfg, code, held):
++    """The same for a key at a monitor of a VM's card. code: the kernel's number of the key. held: the numbers of all keys that are down there."""
++    key, sides = key_of(cfg), {"ctrl": {29, 97}, "alt": {56, 100}, "shift": {42, 54}, "super": {125, 126}}
++    return code == key["code"] and all(bool(sides[role] & held) == bool(key["mods"] & bit) for role, bit, _c, _w in share_options.MODIFIERS)
++
++
+ class Flip:
+     """The part of the main window that notices the key and the click. What then happens is next_vm() in screens.py."""
+     next_seen = -10.0                           # when the key last came, also as a repeated one
+@@ -87,22 +94,29 @@ class Flip:
+         if ours:
+             GLib.idle_add(lambda: self.next_vm("the wheel") and False)     # after GTK is done with the event, whose widget may go away now
+ 
+-    def next_key(self, ev):
+-        """A key went down: whether it was ours. One that stays down counts once, or the VMs would race past."""
++    def next_key(self, ev, monitor=None):
++        """A key went down: whether it was ours. One that stays down counts once, or the VMs would race past. monitor: the one with the window that got it, when that isn't the main window."""
+         if not is_key(self.cfg, ev.hardware_keycode, ev.state):
+             if ev.hardware_keycode == key_of(self.cfg)["code"] + X_KEYCODES or ev.keyval in (Gdk.KEY_Pause, Gdk.KEY_Break):
+                 # Keyboards differ in what they send for Pause. Without this line, nobody could tell a key that never came from one that came differently.
+                 log.info("Not taken as the key for the next VM: %s, key %d, modifiers %#x", Gdk.keyval_name(ev.keyval), ev.hardware_keycode - X_KEYCODES, ev.state)
+             return False
+-        w = self.get_focus()
++        w = self.get_focus() if monitor is None else None
+         if w is not None and not self.typing_in_vm() and (isinstance(w, (Gtk.Editable, Gtk.TextView)) or w.get_ancestor(KeyField)):
+             return False                        # the person types, or is choosing this very key
+         now, before = time.monotonic(), self.next_seen
+         self.next_seen = now
+         if now - before > HELD:
+-            self.next_vm("the key")
++            self.next_vm("the key", None, monitor)
+         return True
+ 
++    def next_fixed(self, monitor=None):
++        """Ctrl+F11 went down, with or without the Windows key. As with F11 alone, a key that stays down counts once."""
++        now, before = time.monotonic(), self.f11_at
++        self.f11_at = now
++        if now - before > HELD:
++            self.next_vm(FIXED, None, monitor)
++
+     def next_key_up(self, ev):
+         """It was let go, so the next press is a new one. The VM never saw it go down, and need not see it come up."""
+         if ev.hardware_keycode != key_of(self.cfg)["code"] + X_KEYCODES or self.next_seen < 0:
+@@ -114,7 +128,8 @@ class Flip:
+         """The settings for all this."""
+         from . import here                      # here.py needs this file first
+         p = Page("Next VM", "One key or one click goes to the screen of the next running VM, in the window and in full screen, and from the last one to the first "
+-                 f"again. {FIXED} always does that, too.")
++                 f"again. {FIXED} always does that, too. While VMs fill monitors, it leaves out those that have a monitor of their own under Arrange. Under MeshCentral it goes round "
++                 "among the computers of the group that you are looking at, and never to a VM.")
+         f, c = p.add_row(Form()), self.cfg
+         field = KeyField(key_of(c))
+         f.fields["next_key"] = lambda: field.get() or PAUSE
+@@ -188,7 +203,9 @@ class RdpWatch:
+ 
+     def look(self):
+         """Whether the key or the click came since the last look."""
+-        pane, app = self.pane, self.pane.get_toplevel()
++        pane, top = self.pane, self.pane.get_toplevel()
++        monitor = getattr(top, "monitor", None)         # the display fills a monitor in a window of its own, see WallWindow
++        app = top.app if monitor else top
+         win = pane.area.get_window()
+         if not pane.x or not win or not pane.area.get_mapped() or not isinstance(app, Flip):
+             self.pressed = self.fixed = True
+@@ -208,13 +225,13 @@ class RdpWatch:
+         self.pressed = bool(pane.x.query_keymap()[code // 8] >> code % 8 & 1)
+         # FreeRDP can take the keyboard while the X server still says that it belongs to our own window. GTK then hears nothing of the key. So this
+         # looks whenever Virt Menu is in front. When GTK did see the same press, next_vm() counts it only once.
+-        front = app.is_active() or pane.has_keyboard()
++        front = top.is_active() or pane.has_keyboard()
+         new = self.pressed and not before and front and is_key(app.cfg, code, pane.x.screen().root.query_pointer().mask)
+         # In full screen, the bar at the top looks for Ctrl+F11 itself, because it has to tell it from F11 alone, see FullScreenTab.check().
+         was, self.fixed = self.fixed, pane.key_down("F11") and (pane.key_down("Control_L") or pane.key_down("Control_R"))
+-        fixed = self.fixed and not was and not app.full and front
++        fixed = self.fixed and not was and (monitor or not app.full) and front
+         if went or new or fixed:
+-            app.next_vm("the wheel" if went else "the key" if new else FIXED)
++            app.next_vm("the wheel" if went else "the key" if new else FIXED, None, monitor)
+ 
+     def take(self, xid, on):
+         """Ask for the wheel in this window, or give it back, when the setting or the window changed.
+diff --git a/virtmenu/here.py b/virtmenu/here.py
+index d66dcff..43aea4f 100644
+--- a/virtmenu/here.py
++++ b/virtmenu/here.py
+@@ -18,7 +18,7 @@ import gi
+ gi.require_version("Gtk", "3.0")
+ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+ 
+-from . import flip, identify, in_vm, share, share_options, wheel_root  # noqa: E402
++from . import flip, identify, in_vm, mesh_list, share, share_options, wheel_root  # noqa: E402
+ from .debug import log  # noqa: E402
+ 
+ HERE = "here"                                   # stands for this computer among the pages of the other stops
+@@ -231,16 +231,39 @@ class Here:
+ 
+     def stops(self):
+         """Every stop on the way of Next VM, in its order: [(page that shows its screen, name, whether it is on)]. The VMs come first, as in the lists, then
+-        this computer, then the MeshCentral computers, see extra_stops() in mesh_pages.py. One that is off is passed by, but it keeps its place, so that the way can begin at its page."""
++        this computer. One that is off is passed by, but it keeps its place, so that the way can begin at its page. MeshCentral computers have a round of their own, see stops_from()."""
+         vms = [(f"screen|{uri}|{v['uuid']}", v["name"], v["state"] == "running") for uri in self.hosts if isinstance(self.data.get(uri), dict) for v in self.data[uri]["vms"]
+                if v["uuid"] != in_vm.SHOWN_IN or self.own_shown]          # not the VM that shows this very window
+-        return [*vms, *([(HERE, computer(), True)] if self.cfg["next_here"] else []), *self.extra_stops()]
++        return [*vms, *([(HERE, computer(), True)] if self.cfg["next_here"] else [])]
++
++    def stops_from(self, page):
++        """The stops of the round that this page is in: those of its group for a MeshCentral computer, and otherwise the VMs with this computer."""
++        if page and page.startswith("mesh|"):
++            place = mesh_list.place_of(self.mesh_servers, *page.split("|")[1:3])
++            return self.group_stops(place) if place else []
++        return self.stops()
+ 
+     def stop_of(self, node):
+         """The stop that a page or a display belongs to. Everything of a VM counts as its screen, whatever kind of page or display it is."""
+         vm = node.split("|")[1:3]
+         return "|".join(["screen", *vm]) if len(vm) == 2 and self.vm(*vm) else node
+ 
++    def marked_stop(self):
++        """The stop that is highlighted in the list on the right, or None."""
++        node = self.chosen()                    # without a click in the list, it is the computer that the open page is about
++        return node.replace("vm|", "screen|", 1) if node and node.split("|")[0] in ("vm", "mesh", HERE) else None
++
++    def mark_stop(self, page):
++        """The highlight goes along with the key, so that the list always says where the next press goes on from. The page beside the list stays as it is, because what the key
++        shows can be on another monitor, or be the desktop."""
++        node = page.replace("screen|", "vm|", 1)
++        if node in self.nodes:                  # not when the list has other computers now, such as those of MeshCentral
++            self.pointed = node
++            if node.startswith("vm|"):
++                self.vm_now = self.vm_of(node)
++            self.rebuild_parts()
++            self._mark_quietly()
++
+     def to_desktop(self):
+         """This computer's turn. The window goes out of the way with everything that belongs to it, and stays in full screen if it was."""
+         if in_vm.SHOWN_IN:
+diff --git a/virtmenu/lend.py b/virtmenu/lend.py
+index 0f16801..df63f48 100644
+--- a/virtmenu/lend.py
++++ b/virtmenu/lend.py
+@@ -470,6 +470,7 @@ class Loan:
+         self.guest, self.monitor, self.ended = guest, monitor, ended
+         self.on, self.why, self.source, self.flying = True, "", None, 0
+         self.pictures, self.times = 0, Times(title or f"Monitor {monitor + 1} of the VM at {guest.address}")
++        self.held, self.taken = set(), set()    # the keys that are down there now, and those of them that the shown VM doesn't know of
+         self.sent_at, self.over = collections.deque(), threading.Event()
+         threading.Thread(target=self._run, args=(source, before), daemon=True, name="lend").start()
+ 
+@@ -503,7 +504,29 @@ class Loan:
+         self.times.add("draw", drawing / 1e6)
+         self.flying = len(self.sent_at)
+ 
++    flips = None                                # asked for each key that goes down there: whether it is one for the next VM. See Rounds.card_key()
++
++    def flipped(self, a, down, c, code):
++        """Whether this key goes to the next VM instead of into the shown one. Windows gives Pause the number that PC keyboards give Num Lock, and tells Num Lock from it by the mark for
++        an extended key, which is c."""
++        code = code or (119 if a == 0x45 and not c & 1 else LINUX.get(a | (c & 1) << 7, 0))
++        if not down:
++            self.held.discard(code)
++            if code in self.taken:              # the shown VM never saw it go down
++                self.taken.discard(code)
++                return True
++            return False
++        if code in self.held:                   # it stays down, and repeats itself
++            return code in self.taken
++        self.held.add(code)
++        if self.flips(code, self.held - {code}):
++            self.taken.add(code)
++            return True
++        return False
++
+     def input(self, kind, a, b, c):
++        if self.flips and self.on and not self.only_picture and kind & 0xffff == KEY and self.flipped(a, b, c, kind >> 16):
++            return
+         if self.f11 and self.on and kind & 0xffff == KEY and (kind >> 16 or LINUX.get(a | (c & 1) << 7, 0)) == F11:
+             if b:                               # its release is nobody's business either
+                 self.f11()
+diff --git a/virtmenu/lend_pages.py b/virtmenu/lend_pages.py
+index 85ea293..90aa634 100644
+--- a/virtmenu/lend_pages.py
++++ b/virtmenu/lend_pages.py
+@@ -173,6 +173,8 @@ class LendPages:
+         # The VM has only one mouse pointer. If a move here went on to the screen that is shown, the pointer would jump there, away from the hand
+         loan.only_picture = what == uuid
+         loan.into = self.in_vm_address(what) if v and v is not True else ""
++        if v or far:                            # a Virt Menu that is shown there has these keys itself
++            loan.flips = self.card_key(uuid, n)
+         self.lent[key] = what, loan
+         self.lent_over.pop(key, None)
+         log.info("Lending: monitor %d of %s shows %s", n + 1, name, shown)
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index ba79000..43b4990 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -19,7 +19,7 @@ AREAS = [("run", "All VMs", "The list of your VMs. The left side shows the scree
+          ("net", "Networking", "Networks, bridges and Wi-Fi for VMs"),
+          ("pc", "Computer", "This computer: passthrough, storage, checks and preferences"),
+          ("mesh", "MeshCentral", "The computers of your MeshCentral servers, in a list of their own")]
+-MESH_PAGES = ("mesh", "meshnotes", "meshes", "meshserver", "newmesh", "meshsetup")       # pages that belong to that list
++MESH_PAGES = ("mesh", "meshnotes", "meshes", "meshserver", "meshgroup", "newmesh", "meshsetup")       # pages that belong to that list
+ # Buttons below the list: (key, text, what it does in full). They stand there and not among the VMs, so that the list of All VMs has nothing but
+ # computers, and they stay in sight however long it gets. The texts are short because two of them share the width of one list.
+ TOOLS = [("create", "Create", "Create a virtual machine"),
+diff --git a/virtmenu/mesh_pages.py b/virtmenu/mesh_pages.py
+index ce81b0b..bbd2bd9 100644
+--- a/virtmenu/mesh_pages.py
++++ b/virtmenu/mesh_pages.py
+@@ -12,7 +12,7 @@ import urllib.parse
+ 
+ from gi.repository import Gdk, GLib, Gtk
+ 
+-from . import distro, keep_secret, mesh_list, mesh_setup, notebook
++from . import distro, flip, keep_secret, mesh_list, mesh_setup, notebook
+ from .cards import ask_card
+ from .debug import log
+ from .share_options_pages import note, only_when
+@@ -195,6 +195,9 @@ class MeshPages:
+         """What there is about MeshCentral as a whole, for the column beside the list: [(id, label, icon)]. It is not in the list, so that the list has nothing
+         but computers."""
+         yield "meshes", "MeshCentral", "network-workgroup-symbolic"
++        place = self.mesh_place_now()
++        if place and len(place) == 2:           # what the key for the next VM does here. Without an open group it has nowhere to go
++            yield mesh_row(place).replace("meshin", "meshgroup", 1), f"Next in {place[1] or mesh_list.NO_GROUP}", ""
+         yield "newmesh", "Connect to another server" if self.cfg["mesh"] else "Connect to a server", ""
+         for s in self.cfg["mesh"]:
+             yield f"meshserver|{s['id']}", f"Settings of {s['name']}", ""
+@@ -269,21 +272,58 @@ class MeshPages:
+             if not self.seeking:
+                 self.rebuild_tree()
+ 
+-    def extra_stops(self):
+-        """The computers that the way through the screens stops at, after the running VMs: [(page, name, whether it can show a screen now)]. All of
+-        them, also those that are off, because the way can start at any page."""
+-        out = []
+-        for s in self.cfg.get("mesh", ()):
+-            server = self.mesh_servers.get(s["id"])
+-            out += [(f"mesh|{s['id']}|{c.id}", c.name, c.shows and c.id not in s.get("skip", ())) for c in (server.computers if server else ())]
+-        return out
++    def mesh_place_now(self):
++        """The group of MeshCentral computers that the person is looking at: (server, group), (server,) or () while no group is open, or None when they aren't in MeshCentral at all.
++        What fills the monitor counts before the list, because in full screen the list isn't there to be seen."""
++        kind, *at = (self.full.view.node if self.full and hasattr(self.full.view, "node") else self.current or "").split("|")
++        if kind == "mesh":
++            return mesh_list.place_of(self.mesh_servers, *at[:2])
++        if self.full or self.listing != "mesh":
++            return None
++        kind, *at = (self.pointed or "").split("|")
++        if kind == "mesh":                      # also one that the search has found, whose group is not the open one
++            return mesh_list.place_of(self.mesh_servers, *at[:2])
++        return mesh_place(self.pointed) if kind == "meshin" and len(mesh_place(self.pointed)) == 2 else self.mesh_at
++
++    def group_stops(self, place):
++        """The key for the next VM while a MeshCentral computer shows: it goes round among the computers of that group and never leaves it. [(page, name, whether it can show a screen now)].
++        All of the group, also those that are off, because the way can start at any page."""
++        s, server = self.mesh_settings(place[0]), self.mesh_servers.get(place[0])
++        return [(f"mesh|{place[0]}|{c.id}", c.name, c.shows and c.id not in s.get("skip", ())) for c in (server.computers if s and server else ()) if c.group == place[1]]
++
++    def turn_table(self, s, server, group=None):
++        """A table with a tick for each computer that the key stops at, and the buttons for all and none. group: only this one."""
++        mine = lambda: [c for c in (server.computers if server else ()) if group is None or c.group == group]
++
++        def rows():
++            return [(("0" if c.id in s.get("skip", ()) else "1", c.name, c.group, c.system, "on" if c.on else "off"), c.id) for c in mine()]
++
++        def set_to(on, nodes):
++            s["skip"] = [x for x in s.get("skip", ()) if x not in nodes] + ([] if on else list(nodes))
++            self.save()
++            table.fill(rows())
++        table = Table(["Stop here", "Name", "Group", "System", "State"], rows(), ticks={0: lambda node, on: set_to(on, [node])}, on_open=lambda node: self.go(f"mesh|{s['id']}|{node}"))
++        return table, row(button("All", lambda: set_to(True, [c.id for c in mine()])), button("None", lambda: set_to(False, [c.id for c in mine()])))
++
++    def page_meshgroup(self, sid, *group):
++        """Which computers of a group the key stops at. The name of a group can have the sign in it that stands between the parts of a page's name."""
++        s, server, group = self.mesh_settings(sid), self.mesh_servers.get(sid), "|".join(group)
++        if not s:
++            return self.page_meshes()
++        name = group or mesh_list.NO_GROUP
++        p = Page(f"Next computer in {name}", f"{flip.ways(self.cfg)} goes to the next computer of this group that is on, in the window and in full screen, and from the last one to the first again. It stays in the "
++                 f"group whose computer shows, or whose list is open. The VMs have a round of their own. When a screen opens, MeshCentral may tell the person who sits there.")
++        for part in self.turn_table(s, server, group):
++            p.add_row(part)
++        p.add_row(row(button("The key and the wheel", lambda: self.go("next"))))
++        return p
+ 
+     # -- pages ---------------------------------------------------------------
+ 
+     def page_meshes(self):
+         """All servers, and the two ways to get one."""
+         p = Page("MeshCentral", "MeshCentral reaches computers wherever they are, through a small program on each of them. Their screens open here like those of your VMs, and "
+-                 "the key for the next VM goes through them, too. You can have as many servers as you like. Virt Menu is connected to all of them at the same time, and "
++                 "the key for the next VM goes round among those of one group while you look at it. You can have as many servers as you like. Virt Menu is connected to all of them at the same time, and "
+                  "connects again by itself at every start.")
+         if not mesh:
+             p.add_row(label(MISSING, "caution"))
+@@ -419,22 +459,10 @@ class MeshPages:
+             self.say(f"Saved the settings of {s['name']}")
+         p.add_row(row(button("Save", save, "suggested-action")))
+         p.heading("Which computers the key for the next VM stops at")
+-        p.add_row(label("It stops only at those that are on. When it does, their screen opens, and MeshCentral may tell the person who sits there.", "dim-label"))
+-
+-        def rows():
+-            return [(("0" if c.id in s.get("skip", ()) else "1", c.name, c.group, c.system, "on" if c.on else "off"), c.id) for c in (server.computers if server else ())]
++        p.add_row(label("It goes round within one group, and stops only at those that are on. When it does, their screen opens, and MeshCentral may tell the person who sits there.", "dim-label"))
+ 
+-        def ticked(node, on):
+-            s["skip"] = [x for x in s.get("skip", ()) if x != node] + [node] * (not on)
+-            self.save()
+-            table.fill(rows())
+-
+-        def every(on):
+-            s["skip"] = [] if on else [c.id for c in server.computers]
+-            self.save()
+-            table.fill(rows())
+-        table = p.add_row(Table(["Stop here", "Name", "Group", "System", "State"], rows(), ticks={0: ticked}, on_open=lambda node: self.go(f"mesh|{sid}|{node}")))
+-        p.add_row(row(button("All", lambda: every(True)), button("None", lambda: every(False))))
++        for part in self.turn_table(s, server):
++            p.add_row(part)
+         p.heading("This server")
+         page = lambda: Gtk.show_uri_on_window(self, s["url"], Gdk.CURRENT_TIME)
+         p.add_row(row(button("Open its web page", page, tip="To add computers, among other things"), button("Disconnect", lambda: self.mesh_switch(s, False), tip="Until the next start, or until you press Connect here"), button("Remove this server", lambda: self.remove_mesh(s), "destructive-action")))
+diff --git a/virtmenu/placement.py b/virtmenu/placement.py
+new file mode 100644
+index 0000000..0786128
+--- /dev/null
++++ b/virtmenu/placement.py
+@@ -0,0 +1,234 @@
++"""Where a VM's screen goes. This is the only place in the program that decides it.
++
++Every button that puts a screen on a monitor asks decide(): what was pressed, how things are now, and what the person chose. The answer is a list of steps, the wanted one first. Something can
++turn out to be impossible only when it is tried, such as a monitor at the card of a VM whose helper doesn't answer. Then the next step is the nearest thing that can be done. Each step says
++why it is there, for the log, so that a Debug report tells which rule sent a screen to a monitor.
++
++The rules came one by one, and each lived beside the button that it was made for. So Full screen and Set Screens could disagree, and nobody could see all cases at once. As a table:
++
++    Pressed       When                                                          What happens
++    Full screen   only monitors at VMs' cards were chosen                       the VM shows there, or that ends. With RDP it is refused
++                  the VM shows on other monitors by this button                 that ends
++    and otherwise, also for Set Screens and a VM without a place:
++                  its place is at a card, and nothing else was chosen           there. If that VM doesn't answer, or with RDP, the rows below count
++                  one monitor here, no place and no choice                      another VM's card. Without one, it shows at its own card already, so a question
++                                                                                offers this monitor. Without either, this monitor
++                  several monitors were chosen                                  those. With Virt Menu's window among them, that window is one of them
++                  one was chosen, or is its place                               that one, also where Virt Menu's window is
++                  Virt Menu's window was dragged beside the main monitor        there
++                  anything else                                                 the best monitor beside the main one, see best_monitor()
++    Set Screens   another VM is on top of the open VM's place                   the open VM is back there
++                  the open VM has no place, and shows                           all of it ends
++                  the open VM has no place                                      the arrangement shows, and the VM goes by the order above
++                  anything else                                                 the arrangement shows, or ends. A place at a card gets the card's picture or stays
++                                                                                as it is, and no other monitor takes its part
++    Next VM       it is pressed in the normal window                            all running VMs in turn, in that window
++    in full       there is a monitor that no VM has as its place                the VMs without a place in turn, there: where the key was pressed, or where they go round
++    screen                                                                      already, or else on the best one
++                  every monitor has a VM                                        the VMs without a place in turn, on top where it was pressed, and then that monitor's own
++    Arrange       the open VM has a place                                       its monitor is selected
++                  its place is unplugged, or there is no main monitor           nothing
++                  it is off                                                     the page says so
++                  anything else                                                 it goes on the main monitor, as a suggestion. Once shown, that is its place
++
++What is beneath: a VM that the arrangement shows comes back when the one on top leaves. A VM without a place that another one replaced doesn't.
++
++No two rows clash: the first one that fits counts. Two buttons can answer differently for the same VM, and that is meant, because the person likes how each of them works. While Virt Menu's
++window itself is full screen, the button ends that, before anything here is asked, so that the way out depends on nothing.
++
++"Place" is the monitor that the VM has under Arrange. A row that changes here has to change in tests/test_placement.py, which has one test for each. Nothing here needs GTK, a VM or a monitor,
++so every case can be tried in a test."""
++from collections import namedtuple
++from dataclasses import dataclass, field
++
++# What was pressed
++FULL, SET, ARRANGE = "Full screen", "Set Screens", "Arrange"
++APART = "Full screen beside Virt Menu"          # Set Screens uses it for the open VM, because that button leaves Virt Menu's window alone
++
++# What the settings have under "full_on" for a VM
++FREE = "free"                                   # it has a place under Arrange, and shall go by the usual order all the same
++STAYS = "stays"                                 # its full screen comes where Virt Menu's window is
++
++# What a step does
++END_BESIDE = "end beside"                       # off the other monitors
++CARDS = "chosen cards"                          # on all the monitors at VMs' cards that were chosen
++END_CARDS = "end chosen cards"
++REFUSE = "refuse"                               # it can't be done, and nothing comes close
++WAIT = "wait for helpers"                       # it can't be known yet. Ask again in a moment
++PLACE_CARD = "its place at a card"              # to: the wall.Piece
++OTHER_CARD = "another VM's card"                # to: the wall.Piece
++OWN_CARD = "its own card"                       # to: all its wall.Pieces there
++BACK = "back on top"                            # to: the monitor where it waits beneath another VM
++OFF = "off its place"                           # to: the monitor where the arrangement shows it already
++BESIDE = "beside"                               # to: {monitor: its screen, None for the one that shows now}, in windows of their own
++MAIN = "main window"                            # Virt Menu's window becomes the full screen, where it is
++END_ALL = "end all"
++SHOW_ALL = "show the arrangement"
++SHOW_WITH = "show it with the VM"               # the arrangement, and then the VM that is open. For that one decide() is asked again, because what shows has changed
++SELECT = "select"                               # to: the key of its monitor
++NOTHING = "nothing"
++TELL_OFF = "say that it is off"
++SUGGEST = "suggest"                             # to: the main monitor's wall.Piece
++
++Step = namedtuple("Step", "does to why", defaults=(None, ""))
++
++
++@dataclass
++class Now:
++    """How things are. The defaults are a computer with nothing special, so that a test only names what it is about."""
++    monitors: dict = field(default_factory=dict)        # {name: (x, y, width, height)} of this computer
++    main: str = None                            # its main monitor. Some desktops name none
++    here: str = None                            # the one with Virt Menu's window
++    beside: bool = False                        # this VM shows on other monitors by Full screen or Set Screens, and not as a part of the arrangement
++    on_cards: bool = False                      # the same on monitors at VMs' cards
++    arranged: bool = False                      # the arrangement shows
++    placed_on: tuple = ()                       # monitors where the arrangement shows this VM now
++    waits_on: tuple = ()                        # monitors where it would show, but another VM is on top
++    used: tuple = ()                            # monitors that have a purpose: something is arranged there, or shows there
++    windows: int = 99                           # how many windows of their own the display can have. 0: a terminal. 1: RDP, SPICE and saved remote desktops, whose connection serves one
++    sends: bool = True                          # whether its picture can go to a VM's card. During an RDP session the VM itself has only its locked desktop
++    local: bool = True                          # it runs on this computer or comes through MeshCentral. A VM on another computer can't send its picture to a card here
++    rdp: bool = False
++    in_vm: bool = False                         # Virt Menu itself runs in a VM, where it can't lend monitors
++    helpers_new: bool = False                   # it only began to listen for the helpers just now, and VMs with cards are there
++    other_cards: tuple = ()                     # wall.Pieces that can be had, see free_monitors()
++    own_cards: tuple = ()
++    runs: bool = True
++    piece: object = None                        # for Arrange: this computer's main monitor on the page
++    at: str = None                              # for Arrange: the key of the monitor that has the VM now
++    away: bool = False                          # for Arrange: the VM has a place that is not there now
++
++
++@dataclass
++class Wants:
++    """What the person chose for this VM."""
++    full_on: str = None                         # the settings' entry: None, FREE, STAYS, or a monitor for a saved remote desktop
++    way: bool = False                           # full screen as if the VM ran on this computer
++    several: dict = field(default_factory=dict)         # {monitor: its screen}, as far as they are there now
++    only_cards: bool = False                    # only monitors at VMs' cards were chosen, and one of them can be reached
++    cards: bool = False                         # such a monitor can be reached, whatever else was chosen
++    place: object = None                        # the wall.Piece of its monitor under Arrange, if it is there now
++
++    @property
++    def chosen(self):
++        """Whether a choice leads to any monitor now. When it leads nowhere, Virt Menu looks for one by itself."""
++        return self.full_on not in (None, FREE) or self.way or bool(self.several) or self.cards
++
++    @property
++    def free(self):
++        return self.full_on == FREE
++
++
++def best_monitor(areas, main, here, chosen=None, taken=()):
++    """The monitor for a full screen that takes only one of them. areas: {monitor: (x, y, width, height)}, main: this computer's main one, here: the one with Virt Menu's window, chosen: what
++    the person picked for this VM, which always counts while that monitor is there.
++
++    Otherwise it is not the main monitor, if there is another one, so that this computer's own panel and windows stay in sight beside the VM. A window that is on another one already stays
++    there, because the person put it there. Of several, it is one without a purpose, then the largest, and then the leftmost. taken: those that have one, because something is arranged there."""
++    if chosen == STAYS:
++        return here
++    if chosen in areas:
++        return chosen
++    if here in areas and here != main:
++        return here
++    others = [m for m in areas if m != main]
++    return min(others, key=lambda m: (m in taken, -areas[m][2] * areas[m][3], areas[m][:2])) if others else here
++
++
++def free_monitors(found, uuid, busy, arranged):
++    """Where a full screen goes by itself when this computer has only its main monitor: (monitors at other running VMs' cards, the best first, those at this VM's own card). found: wall.Piece
++    list, busy: keys of those that show something else now, arranged: keys of those that got something under Arrange, which come last, since they have a purpose. A monitor without a number
++    belongs to a VM that is off or has no helper, so it can't be reached."""
++    there = [p for p in found if p.owner and p.number is not None and p.key not in busy]
++    others = sorted((p for p in there if p.owner != uuid), key=lambda p: (p.key in arranged, -p.size[0] * p.size[1], p.where is None, p.where or (0, 0), p.key))
++    return others, [p for p in there if p.owner == uuid]
++
++
++def one_monitor(now, wants):
++    """The monitor of this computer for a full screen that takes one. A choice in the arrow beside Full screen goes first, then the place under Arrange, whichever monitor it is. A VM without
++    a place goes before those that have one, so it takes the best monitor even when something is arranged there."""
++    chosen = wants.full_on
++    if chosen is None and wants.place:
++        chosen = wants.place.mine
++    return best_monitor(now.monitors, now.main, now.here, chosen, now.used)
++
++
++def next_monitor(pressed, monitors, main, owners, going=()):
++    """Where the key for the next VM shows it, while VMs fill monitors. pressed: the monitor where the key was pressed. owners: the monitors that a VM has as its place, which stay as they
++    are. going: those where a VM without a place shows now. None: the key was pressed at a VM's card, and every monitor here has a VM."""
++    free = {m: area for m, area in monitors.items() if m not in owners}
++    if pressed in free:
++        return pressed
++    if there := [m for m in going if m in free]:
++        return there[0]
++    return (best_monitor(free, main, None) or next(iter(free))) if free else pressed if pressed in monitors else None
++
++
++def takes_part(places, monitor):
++    """Whether a VM is one of the stops there. places: the monitors that it has. One that shows on another monitor is left out, and there is no setting for that, as the person wants it."""
++    return not places or monitor in places
++
++
++def decide(pressed, now, wants):
++    """The steps, the wanted one first. Each further one is for when those before it turn out to be impossible. The list is never empty."""
++    if pressed == ARRANGE:
++        return [_arrange(now)]
++    if pressed == SET:
++        return [_set_screens(now, wants)]
++    if pressed == FULL and (step := _ends_or_cards(now, wants)):
++        return [step]
++    return _goes_to(pressed, now, wants)
++
++
++def _ends_or_cards(now, wants):
++    """What Full screen does besides showing the VM: the second press ends what the first one began."""
++    if wants.only_cards:                        # this computer's monitors stay as they are, because the person wants to go on working there
++        if now.on_cards:
++            return Step(END_CARDS, why="it shows on the chosen monitors at VMs' cards")
++        return Step(REFUSE, why="RDP can't show at VMs' cards") if now.rdp else Step(CARDS, why="only monitors at VMs' cards were chosen")
++    return Step(END_BESIDE, why="it shows on another monitor") if now.beside or now.on_cards else None
++
++
++def _goes_to(pressed, now, wants):
++    """Where the VM goes, for Full screen, and for Set Screens when it has no place."""
++    steps = []
++    if not now.in_vm:
++        place = wants.place if not wants.chosen and not wants.free else None
++        if place and not place.mine and place.number is not None and now.sends:
++            steps.append(Step(PLACE_CARD, place, "its place under Arrange is at a VM's card"))
++        if len(now.monitors) == 1 and not wants.chosen and (wants.free or not wants.place) and now.sends and now.local:
++            if now.helpers_new:                 # they call within a second. Without waiting for them it would go to the wrong monitor the first time
++                return [*steps, Step(WAIT, why="the helpers had no time to call yet")]
++            steps += [Step(OTHER_CARD, p, "no choice, and one monitor here: another VM's card comes first") for p in now.other_cards]
++            if now.own_cards:
++                steps.append(Step(OWN_CARD, now.own_cards, "no choice, and one monitor here: its own card comes next"))
++    at = wants.several
++    # What was chosen for several monitors goes first. "As if it ran here" may not know its places yet, and is about all monitors, the main one too
++    to = now.here if now.here in at or not at and wants.way else next(iter(at)) if at else one_monitor(now, wants)
++    places = at or {to: None}
++    if (to != now.here or pressed == APART) and len(places) <= now.windows:
++        if len(places) == 1 and to in now.waits_on:
++            steps.append(Step(BACK, to, "it has its place there, beneath another VM"))
++        elif len(places) == 1 and to in now.placed_on:         # the button has to do something that can be seen
++            steps.append(Step(OFF, to, "the arrangement shows it there now"))
++        else:
++            steps.append(Step(BESIDE, places, "the chosen monitors" if at else "its place or its choice" if to == wants.full_on or wants.place and to == wants.place.mine else "the best monitor by the usual order"))
++    # Always possible, so it ends the list. to: where it should have gone, if that is another monitor
++    steps.append(Step(MAIN, to if to != now.here else None, "it belongs where Virt Menu's window is" if to == now.here else "this display can't open on another monitor"))
++    return steps
++
++
++def _set_screens(now, wants):
++    if now.waits_on and wants.place and wants.place.mine in now.waits_on:
++        return Step(BACK, wants.place.mine, "another VM is on top of its place")
++    if now.windows and not wants.place:
++        return Step(END_ALL, why="the VM without a place shows") if now.beside or now.on_cards else Step(SHOW_WITH, why="the VM has no place")
++    return Step(END_ALL, why="the arrangement shows") if now.arranged else Step(SHOW_ALL, why="the arrangement doesn't show")
++
++
++def _arrange(now):
++    if now.at:
++        return Step(SELECT, now.at, "it has a monitor")
++    if not now.piece or now.away:               # its monitor is away at the moment, and gets it back when it returns
++        return Step(NOTHING, why="its place is not there now" if now.away else "this computer has no monitor on the page")
++    return Step(SUGGEST, now.piece, "its screen was open") if now.runs else Step(TELL_OFF, why="it is off")
+diff --git a/virtmenu/rounds.py b/virtmenu/rounds.py
+new file mode 100644
+index 0000000..2ac045e
+--- /dev/null
++++ b/virtmenu/rounds.py
+@@ -0,0 +1,161 @@
++"""The key for the next VM while VMs fill monitors: Pause, Ctrl+F11, Ctrl+Windows+F11 and the wheel, wherever they are pressed.
++
++Under Arrange, a VM can have a monitor of its own. The key leaves those alone and goes through the others on a monitor that nobody has. Which monitor, and which VMs take part, is decided in
++placement.py, as for the buttons. This file only looks at how things are, and shows the next one there. In the normal window the key goes through all VMs, as before, see screens.py.
++
++MeshCentral computers are never in the round of the VMs. They have one in each group, which begins when one of the group shows or its list is open, see MeshPages.group_stops().
++
++A place at the card of a VM that is off can't show anything. Such a VM would never be seen if the key left it out, too, so it takes part until its monitor is back."""
++from gi.repository import GLib
++
++from . import flip, gpu, identify, placement, spread, wall
++from .debug import log
++from .here import HERE, computer
++
++LABEL = 2500                                    # milliseconds that the name of the VM stays
++
++
++def page_of(source):
++    """The stop that a source belongs to, see Here.stops(). All screens of a VM are one stop."""
++    kind, *rest = wall.parsed(source) or ("",)
++    return "|".join(["screen" if kind == "vm" else kind, *rest[:2]]) if kind in ("vm", "mesh") else None
++
++
++class Rounds:
++    """A part of the main window."""
++    round = None                                # (monitor, page of the main window) after the way came to this computer: that monitor is empty, and the next press goes on there
++
++    def owners(self):
++        """{monitor, or key of one at a VM's card: who has its place there}, for those that can show something now. What Arrange only suggested doesn't count, see Spread.assigned()."""
++        kept, found = self.cfg["wall"], self.wall_pieces()
++        arranged = wall.shown(kept, found)
++        return {p.mine or p.key: wall.parsed(arranged[p.key])[1:3] for p in found if p.key in arranged and kept.get("auto") != [p.key, arranged[p.key]] and (p.mine or p.number is not None)}
++
++    def round_at(self, pressed, at):
++        """Where the key that was pressed now goes on: (monitor or key of one at a card, who has a place where), or None when the normal window goes on by itself.
++        pressed: the monitor with the window that got the key, or None for the main window and the desktop."""
++        if pressed is None:
++            if self.round and self.round[1] == self.current:
++                pressed = self.round[0]
++            elif self.full:
++                pressed = self.spread.main_monitor()
++            else:
++                return None
++        owners, monitors = self.owners(), spread.monitors_of(self.get_display())
++        going = [m for m, _source in self.wall.extra]
++        # A monitor at a card counts only while a VM without a place shows there. The key doesn't take one away from the VM that has the card
++        single = pressed not in monitors and pressed not in owners and self.given_at(pressed)
++        return (pressed if single else placement.next_monitor(pressed, {m: area for m, (_n, area) in monitors.items()}, self.spread.main_of_all(monitors), owners, going)), owners
++
++    def given_at(self, key):
++        """The VM whose full screen Virt Menu put on this monitor at a card by itself, or None."""
++        return next((uuid for uuid, one in self.spread.elsewhere.items() if one.given and key in one.given), None)
++
++    def round_stops(self, spot, owners, at=None, busy=()):
++        """(the stops that take part, names of those that were left out because they have another monitor). at: a page of the round. busy: the pages that show on other monitors now."""
++        out, left = [], []
++        for page, name, on in self.stops_from(at):
++            who = tuple(page.split("|")[1:3])
++            part = page == HERE and spot not in owners or page != HERE and page not in busy and placement.takes_part([m for m, w in owners.items() if w == who], spot)
++            if on and not part and page != HERE:
++                left.append(name)
++            out.append((page, name, on and part))
++        return out, left
++
++    def round_on(self, asked, spot, owners, pressed, at):
++        """The next one, on a monitor that is not the main window's own full screen. at: where the way goes on from, or None for what shows there now."""
++        if spot is None:
++            log.info("Next VM, asked for by %s: every monitor belongs to a VM", asked)
++            self.say("Every monitor has a VM of its own under Arrange, so there is none for the next VM")
++            return
++        shows = {m: page_of(s) for m, s in self.wall.wanted}
++        now = shows.get(spot) or (f"screen|{gpu.URI}|{self.given_at(spot)}" if self.given_at(spot) else None)
++        stopped = self.round and self.round[0] == spot
++        # The round is that of what the person looks at: the VMs, or one group of MeshCentral. It goes on from what shows there already, if that is a part of it
++        looked = shows.get(pressed) or now or (HERE if stopped or at == HERE else self.stop_of(self.current))
++        # A VM without a place that covers an assigned monitor goes along to the free one, so that the assigned one is left alone again
++        moves = pressed != spot and pressed in owners and any(m == pressed for m, _source in self.wall.extra)
++        stops, left = self.round_stops(spot, owners, looked, {page for m, page in shows.items() if m != spot and not (moves and m == pressed)})
++        at = now if now in [page for page, _name, _on in stops] else looked
++        self.round = None
++        log.info("Next VM, asked for by %s, on %s, from %s. Left out, because they have a monitor of their own: %s", asked, spot, at, ", ".join(left) or "none")
++        from .screens import after, nobody_words        # screens.py needs flip.py first
++        self.unlabel()
++        passed, way = [], after(stops, at, self.marked_stop())
++        if moves and any(page != HERE for page, _name in way):
++            self.wall.take_off(pressed, "the key for the next VM")
++        else:
++            moves = False
++        for page, name in way:
++            if page == HERE:
++                if now and spot in spread.monitors_of(self.get_display()) and not passed:       # an empty monitor shows this computer already
++                    self.round = spot, self.current
++                    self.wall.take_off(spot, "the key for the next VM")
++                    self.mark_stop(HERE)
++                    self.round_label(spot, computer(), ["This computer", f"{flip.ways(self.cfg)}: next VM"])
++                    return
++            elif self.round_show(spot, page):
++                self.mark_stop(page)
++                on = [p for p, _name, on in stops if on]
++                self.round_label(spot, name, [f"{on.index(page) + 1} of {len(on)}", f"{flip.ways(self.cfg)}: next {'computer' if page.startswith('mesh|') else 'VM'}", "F11: ends it",
++                                              *([f"No screen to show: {', '.join(passed)}"] if passed else [])])
++                if pressed == spot and spot in self.wall.windows:       # the window that had the keyboard is gone
++                    GLib.idle_add(lambda: spot in self.wall.windows and self.wall.windows[spot].active() and False)
++                return
++            else:
++                passed.append(name)
++        now = now or moves and looked
++        if passed and now and now not in [page_of(s) for m, s in self.wall.wanted if m == spot] and not self.given_at(spot):
++            self.round_show(spot, now)          # what was there comes back
++        nobody, who = nobody_words(stops)
++        why = f"No screen to show: {', '.join(passed)}" if passed else f"{', '.join(left)}: on a monitor of {'their' if len(left) > 1 else 'its'} own" if left else who
++        self.say(f"{nobody}. {why}")
++        self.round_label(spot, nobody, [why])
++
++    def round_show(self, spot, page):
++        """Show this stop there. Returns whether it can."""
++        kind, *who = page.split("|")
++        who, mesh = tuple(who), kind == "mesh"
++        source = wall.mesh_source(*who) if mesh else wall.vm_source(*who)
++        if spot in self.wall.under and page_of(self.wall.under[spot]) == page:      # the VM that has this monitor waits beneath the one that shows
++            return bool(self.wall.take_off(spot, "the key for the next VM") or True)
++        # A display that serves one window goes there itself, such as RDP. If it is on another monitor already, it stays there
++        view = next((v for v in self.panes.values() if getattr(v, "pane", None) and hasattr(v, "lend") and not v.node.startswith(("terminalview|", "mesh|")) and self.spread.who(v) == who
++                     and self.spread.single(v)), None)
++        if view and view in self.wall.guests.values() or not mesh and not view and not self.sends_main(*who) and not self.servers_of(*who)[1]:
++            return False
++        if spot in spread.monitors_of(self.get_display()):
++            self.wall.put([(spot, source)], False, view)
++            return True
++        if not mesh and who[0] != gpu.URI or hasattr(getattr(view, "pane", None), "spread_over"):
++            return False                        # a VM on another computer, and RDP, have nothing to send to a card
++        old = self.given_at(spot)
++        if old:
++            self.spread.elsewhere.pop(old).end()
++        one = self.spread.elsewhere[who[1]] = spread.Elsewhere(self.spread, *who, {spot: source})
++        if not one.loans:
++            self.spread.elsewhere.pop(who[1]).end()
++        return bool(one.loans)
++
++    def round_label(self, spot, name, lines):
++        """The name of what shows now, in the corner of that monitor. A monitor at a card belongs to its VM, where no window of ours can be."""
++        area = spread.monitors_of(self.get_display()).get(spot, (0, None))[1]
++        self.say(f"{name}: {lines[0]}")
++        if area:
++            self.unlabel()
++            self.labels = [identify.Label(self, name, lines, lambda: area, 0)]
++            self.labels_clock = GLib.timeout_add(LABEL, self.desktop_label_over)
++
++    def card_key(self, owner, number):
++        """What a lend.Loan asks for each key at a monitor of this VM: whether it is one for the next VM. It comes from the loan's own thread, so only the settings are read there."""
++        def ours(code, held):
++            by = "the key" if flip.is_code(self.cfg, code, held) else flip.FIXED if code == flip.F11 and held & {29, 97} else None
++            if by:
++                GLib.idle_add(self.next_at_card, by, owner, number)
++            return bool(by)
++        return ours
++
++    def next_at_card(self, by, owner, number):
++        key = next((p.key for p in self.wall_pieces() if (p.owner, p.number) == (owner, number)), "a card")
++        self.next_vm(by, None, key)
++        return False
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 99cdc70..c6cf9a6 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -734,14 +734,22 @@ class VmDesk(Gtk.Box):
+             old.destroy()
+ 
+ 
+-def after(stops, now):
++def after(stops, now, marked=None):
+     """The other stops that are on, in the order to go through them: from the one after this one to the end of the list, and then from its beginning.
+-    stops: see Here.stops(). now: the page of the stop that shows, or of something that is no stop, such as a remote desktop. Gives [(page, name)]."""
++    stops: see Here.stops(). now: the page of the stop that shows, or of something that is no stop, such as a remote desktop. Gives [(page, name)].
++    marked: the stop that is highlighted in the list. When another one shows, the person has chosen this one since, so the way begins with it."""
+     pages = [page for page, _name, _on in stops]
+-    i = pages.index(now) + 1 if now in pages else 0
++    i = pages.index(marked) if marked in pages and marked != now else pages.index(now) + 1 if now in pages else 0
+     return [(page, name) for page, name, on in stops[i:] + stops[:i] if on and page != now]
+ 
+ 
++def nobody_words(stops):
++    """What to say when there is no other stop, in two parts: that it is so, and who takes part. stops: those of the round, which has either VMs or the MeshCentral computers of a group."""
++    if any(page.startswith("mesh|") for page, _name, _on in stops):
++        return "No other computer to show", "Only computers of this group that are on, and that have the tick under Next in the group, take part"
++    return "No other VM to show", "Only VMs that are running take part"
++
++
+ def way_out(locked, old_helper, beyond=False):
+     """The lines that say how to leave full screen. locked: the mouse belongs to the VM alone. old_helper: the VM has one before the current one.
+     Those have to find out where the VM's screens are by moving the pointer, so the mouse can be beside its place for a while.
+@@ -833,9 +841,10 @@ class FullScreenTab(Gtk.Window, full_screen.Upward):
+         self.get_style_context().add_class("full-tab")
+         self.name = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=1, hexpand=True)     # 1: a long name asks for no room
+         self.keys = button("Ctrl+Alt+Delete", lambda: self.view.pane and self.view.pane.send(displays.KEYS["Ctrl+Alt+Delete"]))
++        self.next = button(f"Next VM ({flip.ways(app.cfg)})", app.next_vm)
+         self.middle = Gtk.Box(spacing=10)
+         for b in (button("Back to normal window (F11)", app.normal_window, "suggested-action"),
+-                  button(f"Next VM ({flip.ways(app.cfg)})", app.next_vm),
++                  self.next,
+                   self.keys,
+                   button("Identify", lambda: self.app.identify(self.view)),         # "More" is not to be seen in full screen
+                   button("Screenshot", lambda: self.view.screenshot())):            # for every display. What can't be read from the VM is copied from the window
+@@ -874,6 +883,7 @@ class FullScreenTab(Gtk.Window, full_screen.Upward):
+         self.was_locked = None                  # whether the mouse belonged to the VM at the last look
+         self.name.set_text(view.title)
+         self.name.set_tooltip_text(view.title)
++        self.next.set_tooltip_text("The next computer of its group in MeshCentral" if view.node.startswith("mesh|") else "The next VM that runs")
+         self.drop.greet(time.monotonic(), greet)
+         self.offer()
+         if self.get_mapped():
+@@ -1144,16 +1154,11 @@ class Screens:
+         """Full screen shows the VM's display and nothing else: the screen that was picked, or all of them. The normal window then goes on with the same.
+         why: who asked for it, for the log."""
+         view = self.visible_view()
+-        if self.covers_all():
++        if self.covers_all():                   # first and by itself, so that the way out never depends on anything else
+             self.leave_full(why)
+-        elif isinstance(view, ScreenView) and self.spread.only_elsewhere(spread.uuid_of(view)):
+-            debug.log.info("Full screen on or off, only on monitors at VMs' cards, asked for by %s, on the page %s", why, self.current)
+-            self.spread.toggle_elsewhere(view)
+-        elif isinstance(view, ScreenView) and self.spread.end_beside(view):
+-            debug.log.info("Full screen on another monitor ends, asked for by %s", why)
+         elif isinstance(view, ScreenView):
+-            debug.log.info("Full screen starts, asked for by %s, on the page %s", why, self.current)
+-            if self.spread.enter(view):
++            debug.log.info("Full screen on or off, asked for by %s, on the page %s", why, self.current)
++            if self.spread.enter(view):         # placement.py decides what it does and where
+                 self.fill(view)
+ 
+     def fill(self, view):
+@@ -1243,8 +1248,8 @@ class Screens:
+ 
+     flipped = -10.0                             # when next_vm() was last done
+ 
+-    def next_vm(self, asked="the button", at=None):
+-        """Go to the next stop, once for each press, see next_stop().
++    def next_vm(self, asked="the button", at=None, monitor=None):
++        """Go to the next stop, once for each press, see next_stop(). monitor: the one whose window got the key, when that isn't the main window.
+ 
+         With RDP, the window, the bar and flip.RdpWatch can each see the same press of the key, one after the other. What one of them saw can wait
+         until the VM shows, and that can take longer than the press. So the time counts from when this is done. It once counted from the beginning,
+@@ -1252,32 +1257,44 @@ class Screens:
+         if time.monotonic() - self.flipped < 0.3:
+             return
+         try:
+-            self.next_stop(asked, at)
++            spot, owners = self.round_at(monitor, at) or (None, None)
++            if owners is None or self.full and spot == self.spread.main_monitor():
++                self.next_stop(asked, at, owners and self.round_stops(spot, owners, HERE if at == HERE else self.stop_of(self.full.view.node))[0])
++            else:
++                self.round_on(asked, spot, owners, monitor, at)
+         finally:
+             self.flipped = time.monotonic()
+ 
+-    def next_stop(self, asked, at):
++    def next_stop(self, asked, at, stops=None):
+         """Put the next running VM on the screen, in the order of the lists and from the last one to the first again. Full screen stays full screen, and
+         the window stays a window. asked: what the person used, for the log.
++        stops: those that take part, when some are left out, see rounds.py.
+         at: where the way goes on from, when that is not the screen that shows. This computer is one of the stops, too, see here.py.
+ 
+         Not every running VM has a display that can open by itself: SPICE and VNC may be off, or Remote Desktop waits for a password. Such a VM
+         has only a page to show. In full screen there is no room for a page, and in the window a click with the wheel leads on only from a screen. So
+         it is passed over and named."""
+         old, here = self.full.view if self.full else self.visible_view(), self.current
+-        old = old if isinstance(old, ScreenView) else None      # in the window, a page can be open. The way then starts from the VM that it is about
+-        at, back = at or self.stop_of(old.node if old else here), at == HERE
+-        debug.log.info("Next VM, asked for by %s, from %s", asked, at)
+-        stops = self.stops()
++        old = old if isinstance(old, ScreenView) else None      # in the window, a page can be open. The way then starts with the VM that has the highlight in the list
++        at, back = at or (self.stop_of(old.node) if old else ""), at == HERE
++        debug.log.info("Next VM, asked for by %s, from %s. Highlighted: %s", asked, at or "a page", self.marked_stop())
++        place = None if stops or back else self.mesh_place_now()
++        if place is not None:                   # the person is in MeshCentral, whose computers have a round of their own in each group
++            if len(place) < 2:
++                self.say("Open a group of computers first. The key for the next one goes round within a group")
++                return
++            stops = self.group_stops(place)
++        stops = stops or self.stops()
+         if old and getattr(old.pane, "locked", False):
+             old.pane.lock(False)                # or the mouse would stay with the VM that is no longer shown
+         self.unlabel()
+         passed = []
+-        for page, name in after(stops, at):
++        for page, name in after(stops, at, self.marked_stop()):
+             if page == HERE:
+                 if passed:
+                     self.go(here)               # so that the window shows this again when the person brings it back by hand
+                 self.to_desktop()
++                self.mark_stop(HERE)
+                 return
+             self.go(page)
+             view = self.visible_view()
+@@ -1296,21 +1313,22 @@ class Screens:
+         """The second half of next_vm(). view: what shows now, None when nothing was tried. passed: the names of the VMs that were passed over.
+         back: whether the way began on the desktop, so that the same VM as before is a new one, too."""
+         skipped = [f"No screen to show: {', '.join(passed)}"] if passed else []
++        nobody, who = nobody_words(stops)
+         if not self.full:                       # the window shows which VM it is, so one line below is enough
+             none = view is None or view is old and not back
+-            self.say(". ".join((["No other VM to show"] if none else [f"Now on the screen: {view.title}"]) + skipped))
++            self.say(". ".join(([nobody] if none else [f"Now on the screen: {view.title}"]) + (skipped or [who] * none)))
+             if not none and view.pane:
+                 view.pane.grab()                # the keys go to the VM that shows, as after a click on it
+             return
+         if view is None or view is old and not back:
+             if view:
+                 self.dress_full(view)
+-            self.show_note(old, ["No other VM to show"] + (skipped or ["Only VMs that are running take part"]), self.full.height)
++            self.show_note(old, [nobody] + (skipped or [who]), self.full.height)
+             return
+         self.full.follow(view)                  # the same bar, so that Next VM stays under the pointer
+         self.dress_full(view)
+         on = [page for page, _name, on in stops if on]
+-        lines = [f"{on.index(self.stop_of(view.node)) + 1} of {len(on)}", f"{flip.ways(self.cfg)}: next VM", "F11: back to the window", *skipped]
++        lines = [f"{on.index(self.stop_of(view.node)) + 1} of {len(on)}", f"{flip.ways(self.cfg)}: next {'computer' if view.node.startswith('mesh|') else 'VM'}", "F11: back to the window", *skipped]
+         # In the upper left corner, where it covers the least of the VM. The bar comes out at the top at the same time, so the note stands below it.
+         # Its display may only now be opening, and needs a moment before a label can lie on it.
+         GLib.timeout_add(400, lambda: self.full and self.full.view is view and self.show_note(view, lines, self.full.height) and False)
+diff --git a/virtmenu/spread.py b/virtmenu/spread.py
+index 9f313d6..e7bcfeb 100644
+--- a/virtmenu/spread.py
++++ b/virtmenu/spread.py
+@@ -20,20 +20,19 @@ import time
+ 
+ from gi.repository import Gdk, GLib, Gtk
+ 
+-from . import beyond, full_screen, gpu, in_vm, lend, like_here, wall
++from . import beyond, full_screen, gpu, in_vm, lend, like_here, placement, wall
+ from .debug import log
+ from .displays import SpicePane
+ from .flip import WHEEL
+ from .glass import Glass
+ from .identify import Label
+ from .number_card import FromNumber
++from .placement import FREE, STAYS, Now, Wants, free_monitors
+ 
+ LOOK = 200                                      # milliseconds between two looks at whether all is still as it should be
+ NUMBERS = 8                                     # seconds that each monitor shows its number
+ ASK_AGAIN = 2                                   # seconds between two tries to get a monitor of a VM that didn't answer
+-FREE = "free"                                   # the same for a VM that has a place under Arrange, and shall go by the usual order all the same
+ ARRANGED = "arranged"                           # what the arrow beside Full screen passes on for the monitors under Arrange. The settings have no entry then
+-STAYS = "stays"                                 # what the settings have under "full_on" for a VM whose full screen comes where Virt Menu's window is
+ WHOLE = 3                                       # seconds to wait at the start for screens of the VM that have no picture yet
+ 
+ 
+@@ -62,31 +61,6 @@ def monitors_of(display):
+     return out
+ 
+ 
+-def best_monitor(areas, main, here, chosen=None, taken=()):
+-    """The monitor for a full screen that takes only one of them. areas: {monitor: (x, y, width, height)}, main: this computer's main one, here: the one with Virt Menu's window, chosen: what
+-    the person picked for this VM, which always counts while that monitor is there.
+-
+-    Otherwise it is not the main monitor, if there is another one, so that this computer's own panel and windows stay in sight beside the VM. A window that is on another one already stays
+-    there, because the person put it there. Of several, it is one without a purpose, then the largest, and then the leftmost. taken: those that have one, because something is arranged there."""
+-    if chosen == STAYS:
+-        return here
+-    if chosen in areas:
+-        return chosen
+-    if here in areas and here != main:
+-        return here
+-    others = [m for m in areas if m != main]
+-    return min(others, key=lambda m: (m in taken, -areas[m][2] * areas[m][3], areas[m][:2])) if others else here
+-
+-
+-def free_monitors(found, uuid, busy, arranged):
+-    """Where a full screen goes by itself when this computer has only its main monitor: (monitors at other running VMs' cards, the best first, those at this VM's own card). found: wall.Piece
+-    list, busy: keys of those that show something else now, arranged: keys of those that got something under Arrange, which come last, since they have a purpose. A monitor without a number
+-    belongs to a VM that is off or has no helper, so it can't be reached."""
+-    there = [p for p in found if p.owner and p.number is not None and p.key not in busy]
+-    others = sorted((p for p in there if p.owner != uuid), key=lambda p: (p.key in arranged, -p.size[0] * p.size[1], p.where is None, p.where or (0, 0), p.key))
+-    return others, [p for p in there if p.owner == uuid]
+-
+-
+ def usable(chosen, monitors, screens):
+     """{monitor: screen of the VM} without what is not there now: a monitor that is off, or a screen that the VM does not have. chosen comes from the
+     settings file, so nothing about its form is taken for granted."""
+@@ -355,7 +329,7 @@ class Spread:
+ 
+     def only_elsewhere(self, uuid):
+         """Whether this VM's full screen was told to use none of this computer's monitors, only those at VMs' cards. Then the main window has to stay as it is, because the person
+-        wants to go on working on this computer's own monitors. A choice that was cleared, or whose monitors are all gone, is none: it goes by the usual order then, see to_a_card()."""
++        wants to go on working on this computer's own monitors. A choice that was cleared, or whose monitors are all gone, is none: it goes by the usual order then, see placement.py."""
+         own = self.choice(uuid)
+         return isinstance(own, dict) and self.reachable(uuid) and not any(m in own for m in monitors_of(self.app.get_display()))
+ 
+@@ -383,26 +357,22 @@ class Spread:
+         over = self.over(uuid)
+         return bool(over) and any(p.key in over and (v := self.app.vm(gpu.URI, p.owner)) and v["state"] == "running" for p in self.app.wall_pieces() if p.owner)
+ 
+-    def has_choice(self, view):
+-        """Whether the person's choice for this VM leads to any monitor now. When it leads nowhere, Virt Menu looks for one by itself."""
+-        uuid = uuid_of(view)
+-        return self.app.cfg["full_on"].get(uuid) not in (None, FREE) or self.way(view) or bool(self.chosen(view)) or isinstance(self.choice(uuid), dict) and self.reachable(uuid)
+-
+-    def toggle_elsewhere(self, view):
+-        """The button and F11 for such a VM: show it there, or end it. Nothing changes on this computer's monitors."""
++    def show_on_cards(self, view):
++        """Full screen on the chosen monitors at VMs' cards alone. Nothing changes on this computer's monitors."""
+         _kind, uri, uuid = view.node.split("|")[:3]
+-        if uuid in self.elsewhere:
+-            self.elsewhere.pop(uuid).end()
+-            self.app.say("The monitors at the other cards are given back")
+-            return
+-        if hasattr(view.pane, "spread_over"):   # what the card sends during an RDP session is only the locked desktop
+-            self.app.message("RDP can't show on these monitors.", "Only monitors at VMs' cards are chosen for this VM, and they need Direct Access, VNC or SPICE. Choose one of those "
+-                             "displays, or one of this computer's monitors.", Gtk.MessageType.INFO)
+-            return
+         if not in_vm.SHOWN_IN:
+             self.app.start_lending()            # the helpers of the VMs that have the cards are reached through it
+         self.elsewhere[uuid] = Elsewhere(self, uri, uuid)
+ 
++    def off_cards(self, view):
++        self.elsewhere.pop(uuid_of(view)).end()
++        self.app.say("The monitors at the other cards are given back")
++
++    def refused(self):
++        """What the card sends during an RDP session is only the locked desktop."""
++        self.app.message("RDP can't show on these monitors.", "Only monitors at VMs' cards are chosen for this VM, and they need Direct Access, VNC or SPICE. Choose one of those "
++                         "displays, or one of this computer's monitors.", Gtk.MessageType.INFO)
++
+     def give_back(self):
+         """Those monitors belong to their VMs again."""
+         loans, self.loans, self.lent_to, self.missing = self.loans, [], None, {}
+@@ -503,80 +473,116 @@ class Spread:
+             self.borrow(view)
+         self.look()
+ 
++    def now(self, view, fresh=False):
++        """How things are for this display, as placement.py wants to know it. fresh: Virt Menu began to listen for the helpers just now."""
++        app, monitors, uuid, who = self.app, monitors_of(self.app.get_display()), uuid_of(view), self.who(view)
++        found, kind, pane = app.wall_pieces(), view.node.split("|")[0], view.pane
++        arranged, mesh = wall.shown(app.cfg["wall"], found), kind == "mesh"
++        me = ("mesh" if mesh else "vm", *who)
++        mine = lambda source: wall.parsed(source)[:3] == me
++        single, spice = self.single(view), isinstance(pane, SpicePane)
++        windows = 0 if not pane or kind == "terminalview" else 1 if single and not mesh else 99
++        out = Now({m: area for m, (_n, area) in monitors.items()}, self.main_of_all(monitors), self.main_monitor(), bool(self.beside(*who)), uuid in self.elsewhere,
++                  app.wall.arranged, tuple(m for m, s in app.wall.wanted if (m, s) not in app.wall.extra and mine(s)), tuple(m for m, s in app.wall.under.items() if mine(s)),
++                  {p.mine for p in found if p.mine and p.key in arranged} | {m for m, _s in app.wall.wanted}, windows, kind != "terminalview" and (not single or spice),
++                  mesh or view.node.split("|")[1] == gpu.URI, hasattr(pane, "spread_over"), bool(in_vm.SHOWN_IN), fresh and bool(app.cards_of_vms()))
++        if len(monitors) == 1:                  # only then do the cards matter
++            guests = app.wall_guests()
++            # What is arranged there gives way, and comes back afterwards. Anything else that somebody opened there stays
++            busy = {p.key for p in found if p.owner and p.number is not None and (p.owner, p.number) in app.lent and (self.holds(p.owner, p.number) or (p.owner, p.number) not in app.wall.lent)}
++            # What QEMU simulates is no monitor that anybody sits at
++            busy |= {p.key for p in found if p.number is not None and p.number < len(guests.get(p.owner, ())) and wall.simulated(guests[p.owner][p.number])}
++            out.other_cards, out.own_cards = free_monitors(found, uuid, busy, {k for k, s in arranged.items() if wall.parsed(s)[1:3] != who})
++        return out
++
++    def wants(self, view):
++        """What the person chose for this VM, as placement.py wants to know it."""
++        uuid = uuid_of(view)
++        return Wants(self.app.cfg["full_on"].get(uuid), self.way(view), self.chosen(view), self.only_elsewhere(uuid), isinstance(self.choice(uuid), dict) and self.reachable(uuid),
++                     self.assigned(view))
++
++    def ask(self, pressed, view, fresh=False):
++        """The one question of every button: where does this go, or why can't it? See placement.py for the rules."""
++        steps = placement.decide(pressed, self.now(view, fresh), self.wants(view))
++        log.info("%s for %s: %s", pressed, view.title, "; or else ".join(f"{s.does}{f' {self.named(s.to)}' if s.to else ''}, because {s.why}" for s in steps))
++        return steps
++
++    @staticmethod
++    def named(to):
++        """What a step is about, for the log."""
++        return to.name if hasattr(to, "name") else ", ".join(map(str, (getattr(x, "name", x) for x in to))) if isinstance(to, (dict, list, tuple)) else str(to)
++
+     def enter(self, view, apart=False):
+-        """Start full screen. On the monitor with the main window, this window itself becomes the full screen, and True is the answer. On another one only the picture opens, in a window of
+-        its own, and the main window stays where it is and can be used, because nobody but the person moves it. apart: a window of its own in any case, for Set Screens, which leaves the
+-        main window alone."""
+-        if not in_vm.SHOWN_IN:
+-            fresh = not self.app.lender
++        """Full screen, pressed: do the first step of the answer that turns out to be possible. On the monitor with the main window, this window itself becomes the full screen, and True is the
++        answer. Everywhere else only the picture opens, in a window of its own, and the main window stays where it is and can be used, because nobody but the person moves it. apart: a window
++        of its own in any case, for Set Screens, which leaves the main window alone."""
++        fresh = not self.app.lender and not in_vm.SHOWN_IN
++        if fresh:
+             self.app.start_lending()            # the helpers tell which monitors are at their cards, see desk_of()
+-            if self.to_its_card(view) or self.no_choice(view) and self.to_a_card(view, fresh, apart):
++        for step in self.ask(placement.APART if apart else placement.FULL, view, fresh):
++            if step.does == placement.MAIN:
++                return self.fill_main(view, step.to)
++            if self.do(step, view, apart):
++                break
++        return False
++
++    def do(self, step, view, apart):
++        """Carry out one step. Returns whether that settled it. If not, the next one is tried."""
++        what, to = step.does, step.to
++        if what == placement.END_BESIDE:
++            self.end_beside(view)
++        elif what == placement.CARDS:
++            self.show_on_cards(view)
++        elif what == placement.END_CARDS:
++            self.off_cards(view)
++        elif what == placement.REFUSE:
++            self.refused()
++        elif what == placement.WAIT:
++            self.app.say("Looking for a monitor at a VM's card…")
++            GLib.timeout_add(1500, lambda: not self.app.covers_all() and self.app.visible_view() is view and
++                             (self.enter(view, True) if apart else self.app.toggle_fullscreen("the button, after the helpers had time to call")) and False)
++        elif what in (placement.PLACE_CARD, placement.OTHER_CARD, placement.OWN_CARD):
++            source = next((s for _m, s in self.places_beside(view, {"": None})), None)
++            if not source:                      # its display has ended just now
+                 return False
+-        at, monitors, here = self.chosen(view), monitors_of(self.app.get_display()), self.main_monitor()
+-        # What was chosen for several monitors goes first. "As if it ran here" may not know its places yet, and is about all monitors, the main one too
+-        to = here if here in at or not at and self.way(view) else next(iter(at)) if at else self.one_monitor(view, monitors, here)
+-        log.info("Full screen comes on %s. The main monitor is %s, and Virt Menu's window is on %s", to, self.main_of_all(monitors), here)
+-        if (to != here or apart) and (places := self.places_beside(view, at or {to: None})):
+-            trouble = self.app.wall.put(places, not at and self.is_whole(view), view if self.single(view) else None)
+-            uuid = uuid_of(view)
+-            if self.over(uuid) and self.choice(uuid) is not None:        # monitors at other VMs' cards go along, and don't need the main window either
+-                self.elsewhere[uuid] = Elsewhere(self, view.node.split("|")[1], uuid)
+-            self.app.say(" ".join(trouble) or f"{view.title} fills {', '.join(m for m, _s in places)}. F11 ends it, and so does the bar at the top there")
++            if what == placement.OWN_CARD:
++                return self.at_its_own(view, to, source)
++            if not self.lend_beside(view, to, source):
++                return False
++            self.app.say(f"{view.title} fills {to.name}{', its monitor under Arrange' if what == placement.PLACE_CARD else ''}. F11 ends it, here and there")
++        else:
++            return self.put_beside(view, step)
++        return True
++
++    def put_beside(self, view, step):
++        """The VM in windows of its own on this computer's monitors, or back on the one where it waits, or off the one where the arrangement shows it."""
++        at, uuid = self.chosen(view), uuid_of(view)
++        places = self.places_beside(view, step.to if step.does == placement.BESIDE else {step.to: at.get(step.to)})
++        if not places:                          # its display has ended just now
+             return False
++        name = self.app.wall.title_of(places[0][1])
++        if step.does == placement.BACK:
++            self.app.wall.take_off(step.to, "the VM that has its place there")
++            trouble = [f"{name} is back on {step.to}, its place under Arrange"]
++        elif step.does == placement.OFF:
++            self.app.wall.take_off(step.to, "Full screen of the main window")
++            trouble = [f"{name} is off that monitor. Set Screens brings it back"]
++        else:
++            trouble = self.app.wall.put(places, not at and self.is_whole(view), view if self.single(view) else None)
++        if self.over(uuid) and self.choice(uuid) is not None:        # monitors at other VMs' cards go along, and don't need the main window either
++            self.elsewhere[uuid] = Elsewhere(self, view.node.split("|")[1], uuid)
++        self.app.say(" ".join(trouble) or f"{view.title} fills {', '.join(m for m, _s in places)}. F11 ends it, and so does the bar at the top there")
++        return True
++
++    def fill_main(self, view, meant):
++        """Virt Menu's window becomes the full screen, where it is. meant: the monitor where it should have gone, if that is another one."""
+         self.borrow(view)                       # first, because a question would be hidden behind the full screen
+-        if to != here:
++        if meant:
+             log.info("Full screen: this display has no window for another monitor, so it fills the one with Virt Menu's window, which is never moved")
+             self.app.say("This display can't open on another monitor, so it fills this one. Virt Menu's window isn't moved")
+         self.app.fullscreen()
+         return True
+ 
+-    def no_choice(self, view):
+-        """Whether nothing says where this full screen goes, and this computer has no second monitor for it. The order is then: a monitor at another VM's card, the one at this VM's own card,
+-        and this computer's main one. A choice in the arrow beside Full screen comes before all of that, also when it is this very monitor."""
+-        return len(monitors_of(self.app.get_display())) == 1 and not self.has_choice(view) and (self.goes_free(view) or not self.assigned(view))
+-
+-    def goes_free(self, view):
+-        """Whether this VM's full screen shall look for a free monitor, although the VM has a place under Arrange."""
+-        return self.app.cfg["full_on"].get(uuid_of(view)) == FREE
+-
+-    def to_its_card(self, view):
+-        """The VM has its place under Arrange on a monitor at a VM's card, and nothing else was chosen for full screen. Returns whether it shows there. If not, the usual order is next."""
+-        piece = None if self.has_choice(view) or self.goes_free(view) else self.assigned(view)
+-        if not piece or piece.mine or piece.number is None or self.single(view) and not isinstance(view.pane, SpicePane) or view.node.startswith("terminalview|"):
+-            return False
+-        source = next((s for _m, s in self.places_beside(view, {"": None})), None)
+-        if not source or not self.lend_beside(view, piece, source):
+-            return False
+-        self.app.say(f"{view.title} fills {piece.name}, its monitor under Arrange. F11 ends it, here and there")
+-        return True
+-
+-    def to_a_card(self, view, fresh, apart=False):
+-        """Try the monitors at VMs' cards for such a full screen. fresh: Virt Menu began to listen for the helpers just now. Returns whether this settled it. If not, this computer's monitor is next."""
+-        kind, uri, *_ = *view.node.split("|"), ""
+-        # RDP locks the VM's own desktop, so its card has nothing to send. A VM on another computer can't send its picture to one here either
+-        if self.single(view) and not isinstance(view.pane, SpicePane) or kind == "terminalview" or kind != "mesh" and uri != gpu.URI:
+-            return False
+-        if fresh and self.app.cards_of_vms():   # the helpers call within a second, and without waiting for them it would go to the wrong monitor the first time
+-            self.app.say("Looking for a monitor at a VM's card…")
+-            GLib.timeout_add(1500, lambda: not self.app.covers_all() and self.app.visible_view() is view and
+-                             (self.enter(view, True) if apart else self.app.toggle_fullscreen("the button, after the helpers had time to call")) and False)
+-            return True
+-        source = next((s for _m, s in self.places_beside(view, {"": None})), None)
+-        if not source:
+-            return False
+-        uuid, found, guests = uuid_of(view), self.app.wall_pieces(), self.app.wall_guests()
+-        # What is arranged there gives way, and comes back afterwards. Anything else that somebody opened there stays
+-        busy = {p.key for p in found if p.owner and p.number is not None and (p.owner, p.number) in self.app.lent and (self.holds(p.owner, p.number) or (p.owner, p.number) not in self.app.wall.lent)}
+-        # What QEMU simulates is no monitor that anybody sits at
+-        busy |= {p.key for p in found if p.number is not None and p.number < len(guests.get(p.owner, ())) and wall.simulated(guests[p.owner][p.number])}
+-        others, own = free_monitors(found, uuid, busy, {k for k, s in wall.shown(self.app.cfg["wall"], found).items() if wall.parsed(s)[1:3] != self.who(view)})
+-        log.info("Full screen without a choice and with one monitor here. At other VMs' cards: %s. At its own: %s", ", ".join(p.name for p in others) or "none", ", ".join(p.name for p in own) or "none")
+-        for p in others:
+-            if self.lend_beside(view, p, source):
+-                self.app.say(f"{view.title} fills {p.name}. F11 ends it, here and there")
+-                return True
+-        return bool(own) and self.at_its_own(view, own, source, found, guests)
+-
+     def lend_beside(self, view, piece, source):
+         """Full screen on this one monitor at a VM's card. Returns whether it got it."""
+         _kind, uri, uuid = view.node.split("|")[:3]
+@@ -586,10 +592,10 @@ class Spread:
+         self.elsewhere.pop(uuid).end()
+         return False
+ 
+-    def at_its_own(self, view, own, source, found, guests):
++    def at_its_own(self, view, own, source):
+         """The VM has a monitor at its own card and shows itself there already. When it is known to show another screen of the VM there, it gets this one. Otherwise nothing would be seen to
+         happen, so this says where the picture is, and offers this computer's monitor. Returns whether that settled it."""
+-        uuid, pane = uuid_of(view), view.pane
++        uuid, pane, found, guests = uuid_of(view), view.pane, self.app.wall_pieces(), self.app.wall_guests()
+         there = wall.itself(found, uuid, guests.get(uuid, ()), pane.stands()) if hasattr(pane, "stands") else {}
+         now = pane.alone if hasattr(pane, "share_out") and pane.alone is not None else pane.order()[0] if hasattr(pane, "share_out") and pane.order() else None
+         if there and now is not None and now not in there.values() and self.lend_beside(view, own[0], source):
+@@ -651,17 +657,6 @@ class Spread:
+             self.app.say(f"{view.title} is off that monitor again")
+         return bool(found or along)
+ 
+-    def one_monitor(self, view, monitors, here):
+-        """Where this VM's full screen comes when it takes one monitor. Without a choice in the arrow beside Full screen, the place under Arrange counts, whichever monitor it is. A VM without
+-        one goes before those that have one, so it takes the best monitor even when something is arranged there."""
+-        main, chosen = self.main_of_all(monitors), self.app.cfg["full_on"].get(uuid_of(view))
+-        if chosen is None and (piece := self.assigned(view)):
+-            chosen = piece.mine
+-        found = self.app.wall_pieces()
+-        now = wall.shown(self.app.cfg["wall"], found)
+-        taken = {p.mine for p in found if p.mine and p.key in now} | {m for m, _s in self.app.wall.wanted}
+-        return best_monitor({m: area for m, (_n, area) in monitors.items()}, main, here, chosen, taken)
+-
+     def places(self, uuid, pick):
+         """The entries of the arrow beside Full screen for one monitor, for every VM and display the same. pick(what goes into the settings)."""
+         monitors, now, choice = monitors_of(self.app.get_display()), self.app.cfg["full_on"].get(uuid), self.choice(uuid)
+@@ -696,7 +691,7 @@ class Spread:
+     def go_there(self, view):
+         """The person chose the monitor while full screen is on, so it goes there now. It begins anew, because the main window and a window of its own take turns with it."""
+         if self.app.full:
+-            if self.one_monitor(view, monitors_of(self.app.get_display()), self.main_monitor()) == self.main_monitor():
++            if placement.one_monitor(self.now(view), self.wants(view)) == self.main_monitor():
+                 return
+             self.app.leave_full("the choice of another monitor")
+         elif not self.end_beside(view):
+@@ -830,7 +825,7 @@ class Elsewhere:
+     pages or programs, and several VMs can do it at once."""
+ 
+     def __init__(self, spread, uri, uuid, given=None):
+-        """given: {key of a monitor: source} when Virt Menu picked the monitor by itself, see Spread.to_a_card(). Otherwise it goes by what the person chose."""
++        """given: {key of a monitor: source} when Virt Menu picked the monitor by itself, see placement.py. Otherwise it goes by what the person chose."""
+         self.spread, self.app, self.uri, self.uuid, self.given = spread, spread.app, uri, uuid, given
+         self.loans, self.over, self.missing = [], {}, {}
+         self.timer = GLib.timeout_add_seconds(ASK_AGAIN, self.again)
+@@ -849,7 +844,7 @@ class Elsewhere:
+         loans, trouble = self.lend_missing()
+         log.info("Full screen only on monitors at VMs' cards: %d show the VM. %s", len(self.loans), " ".join(trouble))
+         # What is in the way comes first. It is tried again, since a helper can take a few seconds to call
+-        if self.given:                          # to_a_card() says where it went, or tries the next monitor
++        if self.given:                          # Spread.do() says where it went, or tries the next monitor
+             return
+         self.app.say(" ".join(trouble) if trouble else "It shows on the chosen monitors. F11 on this page ends it")
+ 
+diff --git a/virtmenu/trail.py b/virtmenu/trail.py
+index 7bc77ba..537990a 100644
+--- a/virtmenu/trail.py
++++ b/virtmenu/trail.py
+@@ -84,7 +84,7 @@ class Trail:
+             return any(s["uuid"] == args[0] for s in self.drafts_kept())
+         if kind == "remote":
+             return int(args[0]) < len(self.cfg["remotes"])
+-        if kind in ("mesh", "meshnotes", "meshserver"):
++        if kind in ("mesh", "meshnotes", "meshserver", "meshgroup"):
+             return any(s["id"] == args[0] for s in self.cfg.get("mesh", ()))
+         return kind not in ("hosterr", "build") and (kind not in ("vms", "nets", "pools", "create") or args[0] in self.hosts)
+ 
+diff --git a/virtmenu/wall.py b/virtmenu/wall.py
+index 0bfcf1b..82f13be 100644
+--- a/virtmenu/wall.py
++++ b/virtmenu/wall.py
+@@ -406,7 +406,7 @@ def of_vm(kept, found, uuid):
+     """Where the full screen of one VM goes by what was arranged for it: ({monitor of this computer: screen}, {key of a monitor at a VM's card: screen}). Screens count from 0, and None is the
+     main one, whichever that is. Monitors at cards are in it also while they are not there, because their VM can start later.
+ 
+-    One monitor with the VM's main screen gives nothing here. It is only the place for the VM, and full screen then shows there whatever the person looks at, see Spread.one_monitor()."""
++    One monitor with the VM's main screen gives nothing here. It is only the place for the VM, and full screen then shows there whatever the person looks at, see placement.one_monitor()."""
+     names, there, auto = {p.key: p.mine for p in found if p.mine}, {p.key for p in found}, kept.get("auto")
+     mine = {k: what[3] for k, s in _dict(kept, "now").items() if (what := parsed(s)) and what[0] == "vm" and what[2] == uuid and auto != [k, s] and (k in there or "@" in k)}
+     if len(mine) == 1 and None in mine.values():
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index 6cd35d6..b38fd58 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
+ 
+ from gi.repository import Gdk, Gio, GLib, Gtk
+ 
+-from . import __version__, gpu, in_vm, like_here, mesh, mesh_list, miniatures, own_monitors, patient, share, share_desk, spread, wall
++from . import __version__, gpu, in_vm, like_here, mesh, mesh_list, miniatures, own_monitors, patient, placement, share, share_desk, spread, wall
+ from .debug import log
+ from .distro import HOST
+ from .guest import answers
+@@ -400,24 +400,24 @@ class WallPages:
+         when that VM is taken off. One with a place gets its monitor back from such a VM."""
+         from .screens import ScreenView         # screens.py needs this module itself
+         view = self.visible_view()
+-        if isinstance(view, ScreenView) and view.pane and not view.node.startswith("terminalview|"):
+-            piece, shows = self.spread.assigned(view), spread.uuid_of(view) in self.spread.elsewhere or bool(self.spread.beside(*self.spread.who(view)))
+-            if piece and piece.mine in self.wall.under:
+-                self.wall.take_off(piece.mine, "Set Screens for the VM that belongs there")
+-                return
+-            if not piece:
+-                if shows:                       # once more ends all of it
+-                    self.spread.end_beside(view)
+-                    self.wall.end(why="the button Set Screens")
+-                else:
+-                    self.set_unassigned(view)
+-                self.show_tab()
+-                return
+-        if self.wall.arranged:
++        view = view if isinstance(view, ScreenView) and view.pane and not view.node.startswith("terminalview|") else None
++        # Without a VM on the screen, only the arrangement itself matters
++        step = self.spread.ask(placement.SET, view)[0] if view else placement.decide(placement.SET, placement.Now(arranged=self.wall.arranged, windows=0), placement.Wants())[0]
++        if step.does == placement.BACK:
++            self.wall.take_off(step.to, "Set Screens for the VM that belongs there")
++        elif step.does == placement.SHOW_WITH:
++            self.set_unassigned(view)
++            self.show_tab()
++        elif step.does == placement.END_ALL and view and not self.spread.assigned(view):
++            self.spread.end_beside(view)
+             self.wall.end(why="the button Set Screens")
++            self.show_tab()
+         else:
+-            self.show_first = True
+-        self.go("wall")
++            if step.does == placement.END_ALL:
++                self.wall.end(why="the button Set Screens")
++            else:
++                self.show_first = True
++            self.go("wall")
+ 
+     def set_unassigned(self, view):
+         """Set Screens for a VM without a place: the arrangement as it is saved, and this VM on a monitor until it is taken off or everything ends."""
+@@ -868,13 +868,15 @@ class WallPages:
+             v, m = self.vm(uri, uuid), self.main_monitor(state["found"])
+             source, now = wall.vm_source(uri, uuid), all_kept()
+             at = wall.placed_at(current(), uri, uuid)
+-            if at:
++            about = placement.Now(piece=m, at=at, away=not at and bool(wall.placed_at(now, uri, uuid)), runs=bool(v) and v["state"] in ("running", "paused"))
++            does = placement.decide(placement.ARRANGE, about, placement.Wants())[0].does if v or at else placement.NOTHING
++            if does == placement.SELECT:
+                 desk.chosen = at
+                 draw()
+                 tell(special(at))
+-            elif not v or not m or wall.placed_at(now, uri, uuid):         # its monitor is away at the moment, and gets it back when it returns
++            elif does == placement.NOTHING:
+                 return
+-            elif v["state"] not in ("running", "paused"):
++            elif does == placement.TELL_OFF:
+                 tell(f"{v['name']} is off, so it wasn't put on a monitor. Drag it there if you want it to show as soon as it runs.")
+             else:
+                 old = now.get(m.key)
+diff --git a/virtmenu/wall_windows.py b/virtmenu/wall_windows.py
+index 8eb9429..be8a665 100644
+--- a/virtmenu/wall_windows.py
++++ b/virtmenu/wall_windows.py
+@@ -15,7 +15,7 @@ import gi
+ gi.require_version("Gtk", "3.0")
+ from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+ 
+-from . import displays, full_screen, gpu, lend, wall  # noqa: E402
++from . import displays, flip, full_screen, gpu, lend, wall  # noqa: E402
+ from .arrange import MAIN_SCREEN  # noqa: E402
+ from .debug import log  # noqa: E402
+ from .glass import Glass  # noqa: E402
+@@ -44,6 +44,11 @@ class WallWindow(Gtk.Window):
+         self.get_style_context().add_class("wall-window")           # and black while there is only a text, because a white monitor would glare beside the others
+         self.set_default_size(area[2], area[3])
+         self.connect("key-press-event", self._key)
++        self.connect("key-release-event", lambda _w, e: self.app.next_key_up(e))
++        self.wheel = Gtk.GestureMultiPress(widget=self, button=flip.WHEEL)      # as in flip.py, where the reasons are
++        self.wheel.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
++        self.wheel.connect("begin", self._wheel, False)
++        self.wheel.connect("end", self._wheel, True)
+         self.connect("delete-event", lambda *_: owner.end(why="its window was closed") or True)
+         full_screen.watch(self, True)           # the shared mouse goes only to monitors on the desk. F11 is a way out there too, see share_agent.py
+ 
+@@ -54,12 +59,30 @@ class WallWindow(Gtk.Window):
+         self.fullscreen_on_monitor(self.get_screen(), self.number)
+ 
+     def _key(self, _w, e):
+-        """F11 is the way out from everywhere. Escape is one only while there is no display, since a VM needs that key itself."""
++        """F11 is the way out from everywhere. Escape is one only while there is no display, since a VM needs that key itself. The keys for the next VM work as in the main window."""
++        if self.app.next_key(e, self.monitor):
++            return True
++        if e.keyval == Gdk.KEY_F11 and e.state & Gdk.ModifierType.CONTROL_MASK:
++            self.app.next_fixed(self.monitor)
++            return True
+         if e.keyval == Gdk.KEY_F11 or e.keyval == Gdk.KEY_Escape and not self.pane():
+             GLib.idle_add(lambda: self.owner.end(why="F11" if e.keyval == Gdk.KEY_F11 else "Escape") and False)       # after GTK is done with the event, because this window goes away
+             return True
+         return False
+ 
++    wheel_ours = False
++
++    def _wheel(self, g, seq, up):
++        """A click with the wheel goes to the next VM, unless a game holds the mouse."""
++        if not up:
++            pane = self.pane()
++            self.wheel_ours = bool(self.app.cfg["next_wheel"] and pane and (not getattr(pane, "locked", False) or getattr(pane, "beyond", False)))
++            if self.wheel_ours:
++                g.set_state(Gtk.EventSequenceState.CLAIMED)
++        elif self.wheel_ours:
++            self.wheel_ours = False
++            GLib.idle_add(lambda: self.app.next_vm("the wheel", None, self.monitor) and False)       # after GTK is done with the event. This window goes away then
++
+     def pane(self):
+         """The display that this window shows a part of, or None."""
+         if self.guest:
+@@ -182,6 +205,8 @@ class Bar(Gtk.Window, full_screen.Upward):
+         monitor, buttons = w.monitor, Gtk.Box(spacing=8)
+         for b in (button("Take it off this monitor", lambda: GLib.idle_add(owner.take_off, monitor), "suggested-action",
+                          tip="This monitor shows its own desktop again. The others go on, and the arrangement stays as it is"),
++                  button("Next", lambda: GLib.idle_add(lambda: owner.app.next_vm("the button", None, monitor) and False),
++                         tip=f"The next VM, or the next computer of the group in MeshCentral. Also with {flip.ways(owner.app.cfg)}"),
+                   button("End all (F11)", lambda: owner.end(why="End in the bar")), button("Back to the arrangement", owner.back), button("Layout", owner.move)):
+             buttons.pack_start(b, False, False, 0)
+         box = Gtk.Box(spacing=12, margin=8)
+@@ -248,12 +273,6 @@ class Wall:
+     def put(self, places, whole=False, view=None):
+         """Full screen of one VM or computer on monitors where the main window is not, so that this one stays as it is. places: [(monitor, source)]. whole: all its screens in one picture.
+         view: whose display itself goes there, because it can't be shown twice. What shows on other monitors goes on. What the arrangement shows on these comes back afterwards."""
+-        if len(places) == 1 and places[0][0] in self.under and wall.parsed(self.under[places[0][0]])[:3] == wall.parsed(places[0][1])[:3]:
+-            self.take_off(places[0][0], "the VM that has its place there")      # it waits there already
+-            return [f"{self.title_of(places[0][1])} is back on {places[0][0]}, its place under Arrange"]
+-        if len(places) == 1 and any(m == places[0][0] and (m, s) not in self.extra and wall.parsed(s)[:3] == wall.parsed(places[0][1])[:3] for m, s in self.wanted):
+-            self.take_off(places[0][0], "Full screen of the main window")       # the arrangement shows it there now, and the button has to do something that can be seen
+-            return [f"{self.title_of(places[0][1])} is off that monitor. Set Screens brings it back"]
+         self.under.update({m: s for m, s in self.wanted if (m, s) not in self.extra and any(m == at for at, _s in places)})
+         for m, s in places:                     # the VM that belongs there takes the monitor itself, so nothing waits beneath it
+             if m in self.under and wall.parsed(self.under[m])[:3] == wall.parsed(s)[:3]:
+@@ -566,7 +585,7 @@ class Wall:
+             for w in self.windows.values():
+                 if w.guest and w.is_active() and w.brought in there and not w.brought.has_keyboard():
+                     w.brought.grab()
+-        before, self.f11 = self.f11, bool(there) and there[0].key_down("F11")
++        before, self.f11 = self.f11, bool(there) and there[0].key_down("F11") and not (there[0].key_down("Control_L") or there[0].key_down("Control_R"))      # with Ctrl it means the next VM, see flip.RdpWatch
+         return self.f11 and not before
+ 
+     def covered(self):

@@ -1,0 +1,154 @@
+diff --git a/tests/test_own_screen.py b/tests/test_own_screen.py
+index ccef7a2..a2cfbaa 100644
+--- a/tests/test_own_screen.py
++++ b/tests/test_own_screen.py
+@@ -57,7 +57,7 @@ def test_nothing_is_shown_while_the_place_is_unknown(own):
+ 
+ 
+ def test_a_second_picture_stays_on_the_monitor(monkeypatch):
+-    """The loan before it says GIVE as its last word. When that came after the new one's TAKE, the VM took the window away again and showed its own desktop."""
++    """The loan before it said GIVE as its last word. When that came after the new one's TAKE, the VM took the window away again and showed its own desktop."""
+     import struct
+     import threading
+     said, slow = [], threading.Event()
+@@ -87,7 +87,7 @@ def test_a_second_picture_stays_on_the_monitor(monkeypatch):
+     second = g.lend(0, Still, over.append)
+     until(lambda: said.count(lend.NOW) == 2)
+     assert first.over.is_set() and second.on and g.loans[0] is second
+-    assert [k for k in said if k in (lend.TAKE, lend.GIVE)] == [lend.TAKE, lend.GIVE, lend.TAKE]
++    assert [k for k in said if k in (lend.TAKE, lend.GIVE)] == [lend.TAKE, lend.TAKE]        # and the VM's desktop doesn't flash up in between
+     second.stop()
+     assert second.over.wait(3) and said[-1] == lend.GIVE and not g.loans
+ 
+@@ -98,3 +98,23 @@ def until(what):
+     while not what():
+         assert time.monotonic() < end
+         time.sleep(0.005)
++
++
++def test_a_change_on_one_monitor_leaves_the_others_alone():
++    from virtmenu import wall_windows
++
++    class Loan:
++        on = True
++
++        def stop(self):
++            self.on = False
++    w = wall_windows.Wall(None)
++    w.lend = lambda owner, number, source: (Loan(), "")
++    w.show([], [("win", 0, "a"), ("win", 3, "b")])
++    first, other = w.loans
++    w.show([], [("win", 0, "c"), ("win", 3, "b")])
++    assert w.loans[1] is other and other.on and not first.on and w.loans[0].on
++    w.show([], [("win", 0, "c")])
++    assert not other.on and len(w.loans) == 1
++    w.end(quiet=True)
++    assert not w.on and not w.lent
+diff --git a/virtmenu/lend.py b/virtmenu/lend.py
+index 83539be..2f3788c 100644
+--- a/virtmenu/lend.py
++++ b/virtmenu/lend.py
+@@ -368,11 +368,13 @@ class FromVnc:
+ 
+ # ---- the way to the VM that lends ----
+ 
++EMPTY = 2                                       # seconds without a first picture until the last one of the loan before goes away
+ TURN = 8                                        # seconds that a loan waits for the one before it on the same monitor
+ 
+ 
+ class Loan:
+     """One monitor that shows something else."""
++    followed = False                            # whether another loan takes over the monitor. Then it isn't given back in between, or the VM's own desktop would flash up
+     only_picture = False                        # whether the mouse and keys on this monitor are left alone, see LendPages.lend_now()
+ 
+     def __init__(self, guest, monitor, source, ended, title="", before=None):
+@@ -422,6 +424,7 @@ class Loan:
+     def _run(self, source, before=None):
+         # The last word of the one before is GIVE, which takes the window off the monitor. If it came after this one's TAKE, the VM would show its own desktop from then on, while
+         # everything here looks as if the monitor were lent. So that one finishes first. Not for ever, because it can hang in a VM that takes nothing any more
++        self.follows = before
+         if before:
+             before.over.wait(TURN)
+         try:
+@@ -432,7 +435,8 @@ class Loan:
+             self.why = self.why or str(e)
+         self.on = False
+         log.info("Lending ended. %s", self.times.text())
+-        self.guest.say(GIVE, self.monitor)      # before the monitor counts as free, or a new loan could begin in between without knowing of this one
++        if not self.followed:
++            self.guest.say(GIVE, self.monitor)  # before the monitor counts as free, or a new loan could begin in between without knowing of this one
+         self.guest.loans.pop(self.monitor, None) if self.guest.loans.get(self.monitor) is self else None
+         if self.source:
+             self.source.close()
+@@ -442,6 +446,7 @@ class Loan:
+     def _send(self):
+         """Send what is new, for as long as the loan lasts. At most two pictures are under way: more would only wait in line and arrive late."""
+         size, seen, pointer, copy, picked = None, None, None, None, ()
++        since = time.monotonic()
+         self.packed = b""
+         while self.on:
+             now, idle = time.monotonic(), True
+@@ -453,6 +458,9 @@ class Loan:
+                 copy, seen = (ctypes.c_char * (w * h * 4))(), None
+                 self.guest.say(TAKE, self.monitor, w, h)
+                 pointer = None
++            if self.follows and not size and now - since > EMPTY:   # the last picture of the one before is still there, and nothing would tell that it stands still
++                self.follows = None
++                self.guest.say(GIVE, self.monitor)
+             if state and state[0] != seen and self.flying < 2:
+                 seen, idle = state[0], False
+                 rows = self._rows(state, copy, pointer is None)
+@@ -545,6 +553,7 @@ class Guest:
+         """Cover this monitor, from 0, with a picture. What it showed for another loan ends."""
+         old = self.loans.pop(monitor, None)
+         if old:
++            old.followed = True
+             old.stop()
+         loan = self.loans[monitor] = Loan(self, monitor, source, ended, title, old)
+         return loan
+diff --git a/virtmenu/wall_windows.py b/virtmenu/wall_windows.py
+index c9c55b9..5e630e0 100644
+--- a/virtmenu/wall_windows.py
++++ b/virtmenu/wall_windows.py
+@@ -204,6 +204,7 @@ class Wall:
+ 
+     def __init__(self, app):
+         self.app, self.windows, self.wanted, self.loans, self.bar = app, {}, [], [], None
++        self.lent = {}                          # {(VM that owns the monitor, its number there): (source, the lend.Loan)}, the same loans as in self.loans
+         self.timers, self.at, self.there = [], None, {}
+ 
+     @property
+@@ -212,12 +213,22 @@ class Wall:
+ 
+     def show(self, windows, loans):
+         """windows, loans: as wall.plan() returns them. Returns what could not be shown, as sentences."""
++        before, self.lent, self.loans = self.lent, {}, []       # what stays the same goes on, so that a change on one monitor is not seen on the others
+         self.end(quiet=True)
+         trouble = []
+         for owner, number, source in loans:     # first, because these may ask, and a question would be hidden behind the windows
+-            loan, why = self.lend(owner, number, source)
+-            self.loans += [loan] if loan else []
++            what, old = before.get((owner, number), (None, None))
++            if old and old.on and what == source:
++                loan, why = old, ""
++            else:
++                loan, why = self.lend(owner, number, source)        # it takes over from the old one, see lend.Guest.lend()
++            if loan:
++                self.lent[owner, number] = source, loan
++                self.loans.append(loan)
+             trouble += [why] if why else []
++        for key, (_source, old) in before.items():
++            if not any(old is loan for loan in self.loans):         # also one that was taken over from, where this changes nothing any more
++                old.stop()
+         if windows:
+             if self.app.covers_all():
+                 self.app.leave_full("the arranged screens")
+@@ -261,7 +272,7 @@ class Wall:
+             self.bar = None
+         for loan in self.loans:
+             loan.stop()
+-        self.loans = []
++        self.loans, self.lent = [], {}
+         if was and not quiet:
+             log.info("Arranged screens: over")
+             if not self.app.closed:

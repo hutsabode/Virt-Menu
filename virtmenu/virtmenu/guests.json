@@ -1,0 +1,680 @@
+{
+ "format": 1,
+ "updated": "2026-12-22",
+ "about": "What guest systems need, what suits them, and VM faults with their log texts. try: likeliest first. Rules: the first that fits counts; verdict yes, limited or no.",
+ "systems": {
+  "windows11": {
+   "name": "Windows 11",
+   "memory": 4,
+   "cpus": 2,
+   "disk": 64,
+   "source": "https://learn.microsoft.com/windows/whats-new/windows-11-requirements",
+   "cpu": [
+    {
+     "lacks": [
+      "sse4_2",
+      "popcnt"
+     ],
+     "verdict": "no",
+     "why": "Windows 11 does not start without the processor's SSE4.2 and POPCNT instructions.",
+     "source": "https://learn.microsoft.com/windows/whats-new/windows-11-requirements"
+    },
+    {
+     "cpu": "Core\\(TM\\) i[3579]-([89]\\d{3}|1[0-4]\\d{2,3})|Core\\(TM\\) Ultra|Core\\(TM\\) [357] ",
+     "verdict": "yes",
+     "why": "This generation is on Microsoft's list.",
+     "source": "https://learn.microsoft.com/windows-hardware/design/minimum/supported/windows-11-supported-intel-processors"
+    },
+    {
+     "cpu": "Ryzen [3579] (PRO )?2[2-4]00G",
+     "verdict": "limited",
+     "why": "Not on Microsoft's list. It usually installs, but Microsoft does not promise updates.",
+     "source": "https://learn.microsoft.com/windows-hardware/design/minimum/supported/windows-11-supported-amd-processors"
+    },
+    {
+     "cpu": "Ryzen (AI|Threadripper|[3579] (PRO )?[2-9]\\d{3})",
+     "verdict": "yes",
+     "why": "This generation is on Microsoft's list.",
+     "source": "https://learn.microsoft.com/windows-hardware/design/minimum/supported/windows-11-supported-amd-processors"
+    },
+    {
+     "cpu": "Core\\(TM\\) (i[3579]-[2-7]\\d{3}|2)|Ryzen [3579] (PRO )?1\\d{3}|AMD (FX|A\\d+)",
+     "verdict": "limited",
+     "why": "Not on Microsoft's list. It may install, but Microsoft does not promise updates.",
+     "source": "https://learn.microsoft.com/windows/whats-new/windows-11-requirements"
+    }
+   ],
+   "gpu": [
+    {
+     "vendor": "10de",
+     "ids": [
+      "1e00-2fff"
+     ],
+     "verdict": "yes",
+     "why": "NVIDIA makes current drivers for it and allows it in VMs.",
+     "source": "https://www.storagereview.com/news/nvidia-enables-beta-support-for-virtualization-on-geforce-gpus"
+    },
+    {
+     "vendor": "10de",
+     "ids": [
+      "1340-1dff"
+     ],
+     "verdict": "limited",
+     "why": "NVIDIA only makes security updates for its driver since October 2025.",
+     "source": "https://www.tomshardware.com/pc-components/gpus/nvidia-confirms-end-of-game-ready-driver-support-for-maxwell-and-pascal-gpus-affected-products-will-get-optimized-drivers-through-october-2025"
+    },
+    {
+     "vendor": "1002",
+     "ids": [
+      "7310-73ff",
+      "7440-75ff"
+     ],
+     "verdict": "yes",
+     "why": "AMD makes Windows 11 drivers for it.",
+     "source": "https://www.amd.com/en/support"
+    }
+   ],
+   "needs": [
+    "UEFI with Secure Boot",
+    "TPM 2.0"
+   ]
+  },
+  "ubuntu26.04": {
+   "name": "Ubuntu 26.04",
+   "memory": 6,
+   "cpus": 2,
+   "disk": 25,
+   "source": "https://documentation.ubuntu.com/release-notes/26.04/",
+   "cpu": [
+    {
+     "flags": [
+      "lm"
+     ],
+     "verdict": "yes",
+     "why": "Ubuntu runs on every 64-bit Intel and AMD processor.",
+     "source": "https://documentation.ubuntu.com/release-notes/26.04/"
+    }
+   ],
+   "gpu": [
+    {
+     "vendor": "10de",
+     "ids": [
+      "1e00-2fff"
+     ],
+     "verdict": "yes",
+     "why": "NVIDIA's current driver is in Ubuntu.",
+     "source": "https://documentation.ubuntu.com/release-notes/26.04/"
+    },
+    {
+     "vendor": "10de",
+     "ids": [
+      "1340-1dff"
+     ],
+     "verdict": "limited",
+     "why": "It needs NVIDIA's older 580 driver, which only gets security updates.",
+     "source": "https://www.tomshardware.com/pc-components/gpus/nvidia-confirms-end-of-game-ready-driver-support-for-maxwell-and-pascal-gpus-affected-products-will-get-optimized-drivers-through-october-2025"
+    },
+    {
+     "vendor": "1002",
+     "ids": [
+      "67c0-67ff",
+      "6860-687f",
+      "66a0-66af",
+      "6980-699f",
+      "7310-73ff",
+      "7440-75ff"
+     ],
+     "verdict": "yes",
+     "why": "Its driver, amdgpu, is part of Ubuntu.",
+     "source": "https://docs.kernel.org/gpu/amdgpu/driver-misc.html"
+    }
+   ]
+  },
+  "macos26": {
+   "name": "macOS Tahoe 26",
+   "memory": 4,
+   "cpus": 2,
+   "disk": 64,
+   "last": "This is the last macOS for Intel processors.",
+   "source": "https://support.apple.com/122867",
+   "cpu": [
+    {
+     "lacks": [
+      "avx2"
+     ],
+     "verdict": "no",
+     "why": "macOS 13 and later need a processor with AVX2.",
+     "source": "https://dortania.github.io/OpenCore-Install-Guide/"
+    },
+    {
+     "cpu": "Intel",
+     "verdict": "yes",
+     "why": "An Intel processor with AVX2.",
+     "source": "https://support.apple.com/122867"
+    },
+    {
+     "cpu": "AMD",
+     "verdict": "limited",
+     "why": "Apple never used AMD processors. The VM has to show macOS an Intel processor model.",
+     "source": "https://support.apple.com/122867"
+    }
+   ],
+   "gpu": "macos-current",
+   "needs": [
+    "OpenCore to start",
+    "a processor with AVX2"
+   ]
+  },
+  "macos15": {
+   "name": "macOS Sequoia 15",
+   "memory": 4,
+   "cpus": 2,
+   "disk": 64,
+   "source": "https://support.apple.com/120282",
+   "cpu": "macos26",
+   "gpu": "macos-current",
+   "needs": [
+    "OpenCore to start",
+    "a processor with AVX2"
+   ]
+  },
+  "macos14": {
+   "name": "macOS Sonoma 14",
+   "memory": 4,
+   "cpus": 2,
+   "disk": 64,
+   "source": "https://support.apple.com/105113",
+   "cpu": "macos26",
+   "gpu": "macos-current",
+   "needs": [
+    "OpenCore to start",
+    "a processor with AVX2"
+   ]
+  }
+ },
+ "gpu": {
+  "macos-current": [
+   {
+    "vendor": "10de",
+    "ids": [
+     "0000-ffff"
+    ],
+    "verdict": "no",
+    "why": "macOS has had no NVIDIA drivers since version 12, and none at all for the RTX and GTX 16 series.",
+    "source": "https://dortania.github.io/GPU-Buyers-Guide/"
+   },
+   {
+    "vendor": "1002",
+    "ids": [
+     "73bf",
+     "73a3"
+    ],
+    "verdict": "yes",
+    "why": "Radeon RX 6800, 6800 XT, 6900 XT and W6800 have drivers in macOS since 11.4.",
+    "source": "https://dortania.github.io/GPU-Buyers-Guide/modern-gpus/amd-gpu.html"
+   },
+   {
+    "vendor": "1002",
+    "ids": [
+     "73ff",
+     "73e3"
+    ],
+    "verdict": "yes",
+    "why": "Radeon RX 6600, 6600 XT and W6600 have drivers in macOS since 12.1.",
+    "source": "https://dortania.github.io/GPU-Buyers-Guide/modern-gpus/amd-gpu.html"
+   },
+   {
+    "vendor": "1002",
+    "ids": [
+     "731f",
+     "7312",
+     "7340",
+     "7341"
+    ],
+    "verdict": "yes",
+    "why": "The Radeon RX 5500, 5600 and 5700 series have drivers in macOS since 10.15.",
+    "source": "https://dortania.github.io/GPU-Buyers-Guide/modern-gpus/amd-gpu.html"
+   },
+   {
+    "vendor": "1002",
+    "ids": [
+     "66af",
+     "687f",
+     "6868",
+     "6861",
+     "6863",
+     "67ef",
+     "67df",
+     "67ff",
+     "67c4",
+     "67c7",
+     "67e3"
+    ],
+    "verdict": "yes",
+    "why": "Radeon VII, Vega and most RX 400 and 500 cards have drivers in macOS.",
+    "source": "https://dortania.github.io/GPU-Buyers-Guide/modern-gpus/amd-gpu.html"
+   },
+   {
+    "vendor": "1002",
+    "ids": [
+     "73af",
+     "73a5",
+     "73ef"
+    ],
+    "verdict": "limited",
+    "why": "macOS has a driver for this family but does not know this model by its own number.",
+    "source": "https://dortania.github.io/GPU-Buyers-Guide/modern-gpus/amd-gpu.html"
+   },
+   {
+    "vendor": "1002",
+    "ids": [
+     "73c0-73df",
+     "7420-743f",
+     "7440-75ff"
+    ],
+    "verdict": "no",
+    "why": "macOS has no driver for the RX 6700, 6500 and 6400 or for the RX 7000 and later.",
+    "source": "https://dortania.github.io/GPU-Buyers-Guide/modern-gpus/amd-gpu.html"
+   }
+  ]
+ },
+ "problems": [
+  {
+   "id": "group-not-viable",
+   "area": "Group",
+   "title": "Something else in the card's group is still used by Ubuntu",
+   "sure": "maker",
+   "what": "QEMU refuses the VM unless every device in the group is handed over or unused.",
+   "try": [
+    "Give the whole group to the VM, if Ubuntu can do without it.",
+    "Move the card to the slot closest to the processor.",
+    "Update the BIOS, and look for ACS Enable and AER in it."
+   ],
+   "sources": [
+    "qgroup"
+   ],
+   "log": [
+    "group \\d+ is not viable"
+   ]
+  },
+  {
+   "id": "one-to-one",
+   "area": "BIOS",
+   "title": "The BIOS blocks this device",
+   "sure": "maker",
+   "what": "The board's firmware ties the device to fixed memory, so Linux refuses to hand it to any VM.",
+   "try": [
+    "Look for a newer BIOS and report it to the board's maker. Only the maker can fix it.",
+    "If it worked with the BIOS before, and the board allows it, go back to that version."
+   ],
+   "sources": [
+    "kiommu"
+   ],
+   "log": [
+    "Firmware has requested this device have a 1:1 IOMMU mapping"
+   ]
+  },
+  {
+   "id": "rmrr",
+   "area": "BIOS",
+   "title": "The BIOS keeps memory for this device",
+   "sure": "confirmed",
+   "what": "The firmware reserved memory for the device, so Linux refuses to hand it over. It is mostly seen on servers.",
+   "try": [
+    "Look for a BIOS option or maker's tool that frees the slot.",
+    "Try another slot."
+   ],
+   "sources": [
+    "hpe"
+   ],
+   "log": [
+    "ineligible for IOMMU domain attach due to platform RMRR"
+   ]
+  },
+  {
+   "id": "no-remap",
+   "area": "BIOS",
+   "title": "Interrupts cannot be kept apart",
+   "sure": "maker",
+   "what": "The computer has no working interrupt remapping, so Linux refuses passthrough to protect itself.",
+   "try": [
+    "Turn on VT-d or IOMMU fully in the BIOS, not Auto.",
+    "Update the BIOS.",
+    "The option allow_unsafe_interrupts lets it run anyway. Use it only for VMs you trust."
+   ],
+   "sources": [
+    "kiommufd"
+   ],
+   "log": [
+    "No interrupt remapping support\\.\\s+Use the module param",
+    "MSI interrupts are not secure, they cannot be isolated"
+   ]
+  },
+  {
+   "id": "bar-reserve",
+   "area": "Black screen",
+   "title": "Ubuntu's start screen still holds the card",
+   "sure": "confirmed",
+   "what": "The card showed the computer's start screen, and the screen driver did not let go of its memory.",
+   "try": [
+    "Let the other graphics show the start screen, with the BIOS setting for the first graphics.",
+    "Add initcall_blacklist=sysfb_init to the kernel options. This worked for one person where video=efifb:off did not, and failed for another.",
+    "Reserve the card for VMs from power-on."
+   ],
+   "sources": [
+    "pvebar",
+    "pvewiki"
+   ],
+   "log": [
+    "vfio-pci .*BAR \\d+: can't reserve"
+   ]
+  },
+  {
+   "id": "bad-rom",
+   "area": "Black screen",
+   "title": "The card's video BIOS cannot be read",
+   "sure": "confirmed",
+   "what": "The copy the VM sees is damaged or missing, usually because the card was used at power-on. The card can still work without it.",
+   "try": [
+    "If the VM shows a picture, ignore it.",
+    "Let the other graphics show the start screen.",
+    "Give the VM a copy of the card's own video BIOS, or turn its ROM BAR off."
+   ],
+   "sources": [
+    "krom",
+    "qrom",
+    "pvewiki"
+   ],
+   "log": [
+    "Invalid PCI ROM (header|data) signature",
+    "vfio-pci: Device ROM size is zero",
+    "Device option ROM contents are probably invalid"
+   ]
+  },
+  {
+   "id": "stuck-d3",
+   "area": "Reset",
+   "title": "The card does not wake up",
+   "sure": "maker",
+   "what": "The card stopped answering. It usually did not reset after the last VM.",
+   "try": [
+    "Switch the computer fully off, wait a moment and start it again.",
+    "Shut the VM down from inside its own system next time.",
+    "Update the BIOS. Some versions from 2019 cause this on AMD boards.",
+    "Look at the card's own entry for a reset fix."
+   ],
+   "sources": [
+    "qpci",
+    "kpci"
+   ],
+   "log": [
+    "Unable to power on device, stuck in D3",
+    "Unable to change power state from \\S+ to D0, device inaccessible",
+    "not ready \\d+ms after .*giving up"
+   ]
+  },
+  {
+   "id": "no-reset",
+   "area": "Reset",
+   "title": "libvirt cannot reset the device",
+   "sure": "maker",
+   "what": "The device has no way to reset by itself, and it shares its bus with a device that is in use.",
+   "try": [
+    "Hand over all parts of the card together.",
+    "Restart the computer.",
+    "Move the card to another slot."
+   ],
+   "sources": [
+    "lvpci"
+   ],
+   "log": [
+    "Unable to reset PCI device .*(no FLR, PM reset or bus reset available|not doing bus reset)"
+   ]
+  },
+  {
+   "id": "tpm-died",
+   "area": "TPM",
+   "title": "The VM's security chip did not start",
+   "sure": "maker",
+   "what": "libvirt starts a program named swtpm for the VM's TPM, and it stopped.",
+   "try": [
+    "Read the rest of the message. It names the cause.",
+    "Check that the packages swtpm and swtpm-tools are installed.",
+    "Check that the disk with /var/lib/libvirt is not full."
+   ],
+   "sources": [
+    "lvtpm"
+   ],
+   "log": [
+    "swtpm died",
+    "swtpm didn't show up"
+   ]
+  },
+  {
+   "id": "iommu-on",
+   "area": "Kernel option",
+   "title": "iommu option has no effect on AMD",
+   "sure": "measured",
+   "what": "The log says Unknown option - 'on'. amd_iommu=on does not exist. The IOMMU is on by default when the BIOS allows it.",
+   "try": [
+    "Remove amd_iommu=on. It does no harm.",
+    "If there are no groups, turn IOMMU to Enabled in the BIOS."
+   ],
+   "sources": [
+    "dmesg"
+   ],
+   "log": [
+    "AMD-Vi: Unknown option - 'on'"
+   ]
+  },
+  {
+   "id": "code12",
+   "area": "Code 12",
+   "title": "Windows has no room for a card with much memory",
+   "sure": "confirmed",
+   "what": "Windows shows Code 12, or a Linux VM says BAR0 is 0M. The VM's firmware kept too little address space. It mostly concerns cards with 24 GB or more.",
+   "try": [
+    "Use the processor type host for the VM.",
+    "Enlarge the firmware's window with opt/ovmf/X-PciMmio64Mb."
+   ],
+   "sources": [
+    "pvewiki"
+   ],
+   "log": [
+    "NVRM: BAR\\d+ is 0M"
+   ]
+  },
+  {
+   "id": "code43",
+   "area": "Code 43",
+   "title": "Windows shows Code 43",
+   "sure": "confirmed",
+   "what": "It only means that the graphics driver gave up. There are several causes.",
+   "try": [
+    "Turn off Resizable BAR in the BIOS.",
+    "Install the newest driver from the card's maker in the VM.",
+    "Give the VM a copy of the card's own video BIOS.",
+    "Read Ubuntu's kernel log for reset messages, and restart the computer.",
+    "Try another slot."
+   ],
+   "sources": [
+    "pvewiki"
+   ],
+   "guests": [
+    "windows11",
+    "windows10"
+   ]
+  },
+  {
+   "id": "hdmi-crackle",
+   "area": "Sound",
+   "title": "Sound over HDMI crackles",
+   "sure": "confirmed",
+   "what": "The card's sound part still uses old-style interrupts in the VM.",
+   "try": [
+    "Turn on MSI interrupts for the HDMI sound device in the VM and restart it.",
+    "Use the VM's own virtual sound card."
+   ],
+   "sources": [
+    "pvewiki"
+   ],
+   "guests": [
+    "windows11",
+    "windows10"
+   ]
+  },
+  {
+   "id": "msr-crash",
+   "area": "Crash",
+   "title": "Some programs crash the VM",
+   "sure": "confirmed",
+   "what": "Hardware test programs read processor registers that a VM does not have.",
+   "try": [
+    "Set ignore_msrs=1 for the kvm module.",
+    "Do not run those programs in the VM."
+   ],
+   "sources": [
+    "pvewiki"
+   ],
+   "guests": [
+    "windows11",
+    "windows10"
+   ]
+  },
+  {
+   "id": "win-slow",
+   "area": "Speed",
+   "title": "Windows is slow with the processor type host",
+   "sure": "confirmed",
+   "what": "Several people got a faster Windows with a plainer processor type, on Intel and AMD. The cause is disputed.",
+   "try": [
+    "Try the processor type x86-64-v3 and compare. WSL2 and other VMs inside Windows then stop working.",
+    "Go back to host if it does not help."
+   ],
+   "sources": [
+    "pvehost"
+   ],
+   "guests": [
+    "windows11",
+    "windows10"
+   ]
+  },
+  {
+   "id": "win-tpm",
+   "area": "Setup",
+   "title": "Windows 11 needs a TPM and Secure Boot",
+   "sure": "maker",
+   "what": "Windows 11 asks for TPM 2.0, UEFI with Secure Boot, 4 GB of memory, 2 processors and a 64 GB disk.",
+   "try": [
+    "Open the VM's page Firmware and TPM, and choose UEFI with Secure Boot and TPM 2.0.",
+    "Check its memory, processors and disk."
+   ],
+   "sources": [
+    "ms11"
+   ],
+   "guests": [
+    "windows11"
+   ]
+  },
+  {
+   "id": "win-nodisk",
+   "area": "Setup",
+   "title": "Windows setup finds no disk",
+   "sure": "maker",
+   "what": "Windows has no driver for the fast VirtIO disk until you load one.",
+   "try": [
+    "In setup choose Load driver and pick it from the VirtIO driver disc.",
+    "Use a SATA disk for setup and change it later."
+   ],
+   "sources": [
+    "oravirtio"
+   ],
+   "guests": [
+    "windows11",
+    "windows10"
+   ]
+  }
+ ],
+ "sources": {
+  "pvewiki": {
+   "title": "Proxmox wiki: PCI passthrough",
+   "url": "https://pve.proxmox.com/wiki/PCI_Passthrough",
+   "kind": "guide"
+  },
+  "pvebar": {
+   "title": "Proxmox forum: BAR 1 can't reserve",
+   "url": "https://forum.proxmox.com/threads/dual-gpu-one-passes-through-other-fails-with-bar-1-cant-reserve.113404/",
+   "kind": "report"
+  },
+  "pvehost": {
+   "title": "Proxmox forum: Windows is slow with processor type host",
+   "url": "https://forum.proxmox.com/goto/post?id=779868",
+   "kind": "report"
+  },
+  "ms11": {
+   "title": "Microsoft: Windows 11 requirements",
+   "url": "https://learn.microsoft.com/windows/whats-new/windows-11-requirements",
+   "kind": "maker"
+  },
+  "oravirtio": {
+   "title": "Oracle: installing VirtIO drivers during Windows setup",
+   "url": "https://docs.oracle.com/en/operating-systems/oracle-linux/kvm-virtio/kvm-virtio-InstallingtheOracleVirtIODriversforMicrosoftWindowsDuringMicrosoftWindowsGuestInstallation.html",
+   "kind": "guide"
+  },
+  "kiommu": {
+   "title": "Linux source: iommu.c",
+   "url": "https://github.com/torvalds/linux/blob/master/drivers/iommu/iommu.c",
+   "kind": "kernel"
+  },
+  "kiommufd": {
+   "title": "Linux source: iommufd/device.c",
+   "url": "https://github.com/torvalds/linux/blob/master/drivers/iommu/iommufd/device.c",
+   "kind": "kernel"
+  },
+  "kpci": {
+   "title": "Linux source: pci.c",
+   "url": "https://github.com/torvalds/linux/blob/master/drivers/pci/pci.c",
+   "kind": "kernel"
+  },
+  "krom": {
+   "title": "Linux source: rom.c",
+   "url": "https://github.com/torvalds/linux/blob/master/drivers/pci/rom.c",
+   "kind": "kernel"
+  },
+  "qgroup": {
+   "title": "QEMU source: container-legacy.c",
+   "url": "https://github.com/qemu/qemu/blob/master/hw/vfio/container-legacy.c",
+   "kind": "source"
+  },
+  "qrom": {
+   "title": "QEMU source: pci-rom.c",
+   "url": "https://github.com/qemu/qemu/blob/master/hw/vfio/pci-rom.c",
+   "kind": "source"
+  },
+  "qpci": {
+   "title": "QEMU source: vfio/pci.c",
+   "url": "https://github.com/qemu/qemu/blob/master/hw/vfio/pci.c",
+   "kind": "source"
+  },
+  "lvpci": {
+   "title": "libvirt source: virpci.c",
+   "url": "https://github.com/libvirt/libvirt/blob/master/src/util/virpci.c",
+   "kind": "source"
+  },
+  "lvtpm": {
+   "title": "libvirt source: qemu_tpm.c",
+   "url": "https://github.com/libvirt/libvirt/blob/master/src/qemu/qemu_tpm.c",
+   "kind": "source"
+  },
+  "hpe": {
+   "title": "HPE forum: device is ineligible for IOMMU domain attach",
+   "url": "https://community.hpe.com/t5/proliant-servers-ml-dl-sl/device-is-ineligible-for-iommu-domain-attach-due-to-platform/td-p/6751904",
+   "kind": "report"
+  },
+  "dmesg": {
+   "title": "Linux Hardware Project: start-up logs of real computers",
+   "url": "https://github.com/linuxhw/Dmesg",
+   "kind": "data"
+  }
+ }
+}

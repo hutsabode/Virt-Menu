@@ -1,0 +1,475 @@
+diff --git a/README.md b/README.md
+index 60f90c7..a13a2ed 100644
+--- a/README.md
++++ b/README.md
+@@ -416,6 +416,7 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   whole name. The grid is under **All VMs**, **Mouse and keyboard for all**.
+ - A VM is shown with its title, also when it joins with Deskflow or Barrier, and the grid follows when you change the title. Copies of a VM, which have the same name and certificate, get a square each. A VM that joined with the helper and with Deskflow counts once.
+ - To remove a VM or computer, click it in the grid, then click **Remove** below the grid. The Delete key and a right click on it do the same. It asks first. A VM itself is not deleted.
++- A VM with Virt Menu's helper is in the grid by itself, unless you removed it there.
+ - To add a VM or computer, drag the empty computer below the grid into a free square. Its setup opens: choose a VM, or allow a computer with Deskflow or Barrier.
+   The square stays in the grid until that is done. Click it to go on with the setup or to remove it.
+ - Copied text goes along with Windows and KDE, not with GNOME inside the VM.
+diff --git a/tests/test_add_buttons.py b/tests/test_add_buttons.py
+index f85dabc..404722e 100644
+--- a/tests/test_add_buttons.py
++++ b/tests/test_add_buttons.py
+@@ -40,6 +40,9 @@ class Window(gpu_pages.GpuPages, driver_pages.DriverPages):
+     message = lambda self, text, detail="", kind=None: self.said.append(text)       # noqa: E731
+     finish_picture = lambda self, _uri, _uuid, later: self.finished.append(later)   # noqa: E731
+ 
++    def helper_added(self, uuid, _name):
++        self.placed = uuid
++
+     def ask(self, text, *_more, **_other):
+         self.asked.append(text)
+         return self.yes
+@@ -55,6 +58,7 @@ def test_writing_over_the_helper_needs_no_question(state):
+     w = Window(state, WINDOW)
+     w.add_helper(gpu.URI, "u")
+     assert not w.asked and w.ran == [["helper-put", "u", "now", "over"]] and not w.finished and w.discs == [names.HELPER_DISC]
++    assert w.placed == "u", "the helper is all that it takes to be in the grid"
+ 
+ 
+ @pytest.mark.parametrize("yes", [True, False])
+diff --git a/tests/test_share.py b/tests/test_share.py
+index 62afa31..667c987 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -21,7 +21,7 @@ def home(tmp_path, monkeypatch):
+ 
+ 
+ def test_nothing_is_chosen_at_first_and_a_damaged_file_does_no_harm(home):
+-    empty = {"text": True, "asked": 0, "others": False, "port": 24800, "unasked": False, "vms": {}, "empty": {}}
++    empty = {"text": True, "asked": 0, "others": False, "port": 24800, "unasked": False, "vms": {}, "empty": {}, "out": []}
+     assert share.load() == empty
+     for text in ("", "[]", '{"vms": 3}', '{"vms": {"a": {"side": "up", "address": "10.213.77.2"}, "b": {"side": "left", "address": "1.2.3.4"}}}'):
+         share.write(share.config_path(), text)
+@@ -485,3 +485,12 @@ def test_which_square_an_allowed_computer_gets():
+     free, chosen = {"for": ""}, {"for": "b"}
+     assert square_for({"e1": free, "e2": free}, "e2") == "e2" and square_for({"e1": free, "e2": free}) == ""
+     assert square_for({"e1": free, "e2": chosen}) == "e1" and square_for({"e2": chosen}) == "" and square_for({"e1": free}, "gone") == ""
++
++
++def test_a_number_behind_a_name_goes_when_it_is_not_needed():
++    vms = {"other:AB:win11": {"name": "win11"}, "other:CD:win11": {"name": "win11"}, "other:EF:nas": {"name": "Office (2)"}}
++    share.tell_apart(vms)
++    assert [v["name"] for v in vms.values()] == ["win11", "win11 (2)", "Office (2)"]
++    vms["other:AB:win11"]["name"] = "Gaming PC"
++    share.tell_apart(vms)
++    assert [v["name"] for v in vms.values()] == ["Gaming PC", "win11", "Office (2)"]
+diff --git a/tests/test_share_foreign.py b/tests/test_share_foreign.py
+index e42ca2d..62f6420 100644
+--- a/tests/test_share_foreign.py
++++ b/tests/test_share_foreign.py
+@@ -281,7 +281,7 @@ def test_two_copies_of_a_vm_do_not_push_each_other_out(others):
+     _a, one = copy_joins(others, "52:54:00:00:00:01", "192.168.4.97")
+     _b, two = copy_joins(others, "52:54:00:00:00:02", "192.168.4.107")
+     assert one.uuid == "other:AB:win11" and one.sock and two.uuid is None and two.key == "other:AB:win11@52:54:00:00:00:02"
+-    assert [w["key"] for w in others.status()["waiting"]] == [two.key] and share_foreign.own_name(two.key) == "win11"
++    assert [w["key"] for w in others.status()["waiting"]] == [two.key] and share.own_name(two.key) == "win11"
+     vms[two.key] = {"name": "win11 (2)", "spot": [2, 0], "address": ""}
+     others.look()
+     assert two.uuid == two.key and one.sock and set(others.status()["here"]) == {one.key, two.key}
+@@ -375,11 +375,27 @@ def test_a_vm_twice_and_another_one_without_a_square(monkeypatch, tmp_path):
+ 
+         def go(self, page):
+             self.went = page
++
++        def say(self, text):
++            self.said = text
+     w = Window()
+     w.recognise_screens()
+     config = share.load()
+     assert share.doubles(config["vms"], status["vms"]) == {flow} and config["vms"]["win11"]["name"] == "Win11 Nvidia Display"
+-    assert w.unplaced_vms(config, status) == [("amd", "windows11-AMDGPU", "10.213.77.8")] and "amd" not in config["vms"], "it is only offered"
++    assert w.unplaced_vms(config, status) == [("amd", "windows11-AMDGPU", "10.213.77.8")]
++    w.place_new()
++    assert share.load()["vms"]["amd"]["address"] == "10.213.77.8" and "windows11-AMDGPU" in w.said, "the helper is all that it needs"
++    config = share.load()
++    share.remove(config, "amd")
++    share.save(config)
++    w.place_new()
++    config = share.load()
++    assert "amd" not in config["vms"] and config["out"] == ["amd"], "taken out on purpose"
++    share.welcome("amd")
++    w.place_new()
++    config = share.load()
++    assert "amd" in config["vms"] and config["out"] == [], "but Add Deskflow brings it back"
++    del config["vms"]["amd"]
+     square = share.add_empty(config, (-2, 0))
+     share.save(config)
+     w.square_vm(square, "amd", "windows11-AMDGPU")
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 53c8dc6..3319c75 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -123,6 +123,7 @@ class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPa
+         self.watch_logs()
+         self.watch_boots()
+         self.copying, self.typist = copying.Doorkeeper(self), typist.Typist(self)
++        GLib.timeout_add_seconds(3, patient.keep_on(self.place_new))        # a VM that has the helper now gets its square
+         GLib.timeout_add(5000, self.is_out)     # the last resort, when unasked() in look.py did not get the window out of full screen
+ 
+     # -- window ----------------------------------------------------------
+diff --git a/virtmenu/gpu_pages.py b/virtmenu/gpu_pages.py
+index ca82497..8f1fb15 100644
+--- a/virtmenu/gpu_pages.py
++++ b/virtmenu/gpu_pages.py
+@@ -7,7 +7,7 @@ import time
+ 
+ from gi.repository import Gdk, GLib, Gtk
+ 
+-from . import boards, compare, compat, compendium, core, debug, explain, gpu, intent, patient, usb
++from . import boards, compare, compat, compendium, core, debug, explain, gpu, intent, patient, share, usb
+ from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
+ from .ui import Form, Page, Table, button, clear, label, row
+ 
+@@ -551,6 +551,7 @@ class GpuPages:
+         def done(out):
+             """A VM that must be off once is shut down now. Otherwise the helper is in, and the VM stays as it was."""
+             later = "LATER" in out.split()
++            self.helper_added(uuid, name)
+             if restart or later and self.ask_shutdown(name, "No guest agent answers in it, so the helper can only be written to its disk."):
+                 self.finish_picture(uri, uuid, later)
+             elif later:
+@@ -587,6 +588,7 @@ class GpuPages:
+         The person has to work in the VM once. Virt Menu may show only its boot screen then, because the desktop is on the card's monitor and the helper
+         that would bring it here is what is missing. So the text sends people to that monitor."""
+         name = self.vm(uri, uuid)["name"]
++        share.welcome(uuid)                     # it gets its square when the helper answers, see share_others_pages.place_new
+ 
+         def inserted(_r):
+             running = self.vm(uri, uuid)["state"] != "shut off"
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index dd8bf97..72b3bcf 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -84,7 +84,8 @@ def load():
+     Computers with Deskflow or Barrier are among the VMs, with "other:" in front of what they are known by, and no address. "other:plain:" is one that the person let in without encryption.
+     A spot is where it is in the grid, seen from this computer: [right, down]. Up to 1.10.0 there was a "side" instead.
+     The empty ones are squares that the person put into the grid and did not set up yet. "for" is the VM that was chosen for one, or "". They are kept
+-    apart from the VMs, so that the program in the background never takes one for a screen."""
++    apart from the VMs, so that the program in the background never takes one for a screen.
++    "out" are the VMs that the person took out of the grid. All others with our helper get a square by themselves."""
+     data = read(config_path())
+     vms, good = data.get("vms"), {}
+     for u, v in vms.items() if isinstance(vms, dict) else ():
+@@ -96,18 +97,28 @@ def load():
+             if u.startswith("other:"):
+                 good[u].update({k: v[k] for k in ("mac", "vm") if isinstance(v.get(k), str) and v[k]})
+     tell_apart(good)
+-    kept, empty = data.get("empty"), {}
++    out, kept, empty = data.get("out"), data.get("empty"), {}
+     for i, v in kept.items() if isinstance(kept, dict) else ():
+         if i.startswith(EMPTY) and isinstance(v, dict) and in_grid(v.get("spot")):
+             empty[i] = {"name": str(v.get("name") or NEW), "spot": free_spot(good | empty, v["spot"]), "for": str(v.get("for") or "")}
+     return {"text": data.get("text") is not False, "asked": int(data.get("asked") or 0), "others": data.get("others") is True, "unasked": data.get("unasked") is True,
+-            "port": port if type(port := data.get("port")) is int and 1024 <= port <= 65535 else OTHERS_PORT, "vms": good, "empty": empty}
++            "port": port if type(port := data.get("port")) is int and 1024 <= port <= 65535 else OTHERS_PORT, "vms": good, "empty": empty,
++            "out": sorted({u for u in out if isinstance(u, str) and u not in good}) if isinstance(out, list) else []}
++
++
++def own_name(key):
++    """The name that the computer behind this id gave itself, which may not be the one in the grid."""
++    return key.removeprefix(PLAIN).removeprefix("other:").partition(":")[2].partition("@")[0]
+ 
+ 
+ def tell_apart(vms):
+     """Give every screen a name of its own. Every Windows can call itself the same, so a second "win11" becomes "win11 (2)". Our own VMs come first
+-    and keep their names, because the person knows them by those."""
++    and keep their names, because the person knows them by those. A number that is not needed any more goes, but only from a name that the computer
++    gave itself: somebody may well call a computer "Office (2)"."""
+     used = set()
++    for u, v in vms.items():
++        if u.startswith("other:") and re.fullmatch(re.escape(own_name(u)) + r" \(\d+\)", v["name"]):
++            v["name"] = own_name(u)
+     for _u, v in sorted(vms.items(), key=lambda i: i[0].startswith("other:")):
+         name, n = v["name"], 2
+         while v["name"] in used:
+@@ -141,9 +152,24 @@ def place(config, uuid, name, address, spot=None):
+     # the new VM's own square would wait for ever.
+     for old in [u for u, v in config["vms"].items() if address and u != uuid and v["address"] == address]:
+         del config["vms"][old]
++    config["out"] = [u for u in config.get("out", ()) if u != uuid]
+     config["vms"][uuid] = {"name": name, "address": address, "spot": spot or (before["spot"] if before else free_spot(config["vms"] | empty))}
+ 
+ 
++def remove(config, uuid):
++    """Take a screen out of the grid. A VM is remembered, or it would come back by itself as soon as its helper answers."""
++    if config["vms"].pop(uuid, None) and not uuid.startswith("other:"):
++        config["out"] = [*config["out"], uuid]
++
++
++def welcome(uuid):
++    """The person puts the helper into this VM, so they want it in the grid, also when they took it out before."""
++    config = load()
++    if uuid in config["out"]:
++        config["out"].remove(uuid)
++        save(config)
++
++
+ def add_empty(config, spot):
+     """Put a square into the grid that waits for a VM or computer. Returns its id."""
+     i = EMPTY + secrets.token_hex(4)
+@@ -163,6 +189,7 @@ def titled(names, everything=False):
+         for v in config["vms"].values():
+             if v.get("vm") and v["vm"] not in names:
+                 del v["vm"]
++        config["out"] = [u for u in config["out"] if u in names]
+     call(config, names)
+     if config != before:
+         save(config)
+diff --git a/virtmenu/share_agent.py b/virtmenu/share_agent.py
+index b5326d9..56dbe73 100644
+--- a/virtmenu/share_agent.py
++++ b/virtmenu/share_agent.py
+@@ -11,7 +11,7 @@ gi.require_version("Gdk", "3.0")
+ gi.require_version("Gtk", "3.0")
+ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+ 
+-from . import __version__, copying, debug, share  # noqa: E402
++from . import __version__, copying, debug, gpu, share  # noqa: E402
+ from .debug import log  # noqa: E402
+ from .scancodes import SCANCODES  # noqa: E402
+ from .share import SILENT  # noqa: E402
+@@ -114,7 +114,7 @@ class Agent:
+         self.clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD) if Gdk.Display.get_default() else None
+         # Virt Menu's window leaves copy and paste to us while we run, since the helpers call only one port. See copying.py.
+         self.copies = copying.Copies(self.guest_at, self.clipboard, self.texts)
+-        self.shown, self.told_at = set(), 0.0   # addresses of VMs that the window showed, and when it said something last
++        self.told_at = 0.0                      # when the window said something last
+         self.ear = None                         # main() opens it, once it is sure that we are the only one
+         self.monitor = Gio.File.new_for_path(share.config_path()).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, None)
+         self.monitor.connect("changed", lambda *_: self.reload())
+@@ -126,11 +126,9 @@ class Agent:
+         uuid = next((u for u, v in self.config["vms"].items() if v["address"] == address), address)
+         return self.guests.get(uuid)
+ 
+-    def on_window(self, front, shown):
++    def on_window(self, front, _shown):
+         """Virt Menu's window says which VM has the keyboard there, and whose screen is open."""
+         self.told_at = time.monotonic()
+-        if shown:
+-            self.shown.add(shown)
+         self.copies.look(front)
+ 
+     def name(self, uuid):
+@@ -168,7 +166,7 @@ class Agent:
+         """Twice a second: open and close the doors for the VMs, tell everyone that we are alive, and take the mouse back from a VM that does not
+         answer any more. Without that, a VM that hangs would keep the person's mouse."""
+         hosts = {v["address"].rpartition(".")[0] + ".1" for v in self.config["vms"].values() if v["address"]}
+-        hosts |= {a.rpartition(".")[0] + ".1" for a in self.shown}
++        hosts |= {network + "1" for network in gpu.LINK_WAYS.values()}          # so that a new helper is noticed, and its VM gets a square
+         if time.monotonic() - self.told_at > share.SILENT:
+             self.copies.look("")                # the window is gone without a word
+         for host in set(self.doors) - hosts:
+@@ -198,16 +196,14 @@ class Agent:
+         return True
+ 
+     def _called(self, _fd, _condition, door):
+-        """Someone knocks at a door. Only addresses of VMs that the person chose are let in, and those whose screen is open, for copy and paste. A second call of the same VM replaces the first,
+-        because its helper has then started again and the old connection is dead."""
++        """Someone knocks at a door. The doors are on the private network, where only the VMs are that Virt Menu put there. One that is not in the grid is let in
++        as well: the window sees it in the status and gives it a square (share_others_pages.place_new), and copy and paste needs it. The mouse goes only
++        to those in the grid. A second call of the same VM replaces the first, because its helper has then started again and the old connection is dead."""
+         try:
+             sock, peer = door.accept()
+         except OSError:
+             return True
+-        uuid = next((u for u, v in self.config["vms"].items() if v["address"] == peer[0]), peer[0] if peer[0] in self.shown else None)
+-        if uuid is None:
+-            sock.close()
+-            return True
++        uuid = next((u for u, v in self.config["vms"].items() if v["address"] == peer[0]), peer[0])
+         if uuid in self.guests:
+             self.guests[uuid].close("it called again")
+         self.guests[uuid] = Guest(self, uuid, sock)
+diff --git a/virtmenu/share_foreign.py b/virtmenu/share_foreign.py
+index d056ef4..30005eb 100644
+--- a/virtmenu/share_foreign.py
++++ b/virtmenu/share_foreign.py
+@@ -104,11 +104,6 @@ def card_of(peer, table="/proc/net/arp"):
+     return ""
+ 
+ 
+-def own_name(key):
+-    """The name that the computer behind this id gave itself, which may not be the one in the grid."""
+-    return key.removeprefix(share.PLAIN).removeprefix("other:").partition(":")[2].partition("@")[0]
+-
+-
+ def inside(peer, there):
+     """Whether this address belongs to a VM here, or to this computer. there: networks()"""
+     return any(ends and ipaddress.ip_address(peer) in net for _n, _a, net, ends in there)
+diff --git a/virtmenu/share_others_pages.py b/virtmenu/share_others_pages.py
+index 38c0005..194f016 100644
+--- a/virtmenu/share_others_pages.py
++++ b/virtmenu/share_others_pages.py
+@@ -4,6 +4,7 @@ from gi.repository import GLib
+ 
+ from . import __version__, gpu, share, share_foreign
+ from .debug import log
++from .names import ADD_HELPER
+ from .share_grid import Grid
+ from .ui import Form, Page, button, label, row
+ 
+@@ -34,7 +35,7 @@ def replaced(vms, key, mac, address, here=()):
+     nothing, because two Windows VMs often have the same, and allowing one must not throw out the other. here: what is connected now."""
+     def same(u):
+         return vms[u]["mac"] == mac if vms[u].get("mac") else u.removeprefix(share.PLAIN).partition(":")[0] == address
+-    return [u for u in vms if u != key and u not in here and u.startswith(share.PLAIN) and share_foreign.own_name(u) == share_foreign.own_name(key) and same(u)]
++    return [u for u in vms if u != key and u not in here and u.startswith(share.PLAIN) and share.own_name(u) == share.own_name(key) and same(u)]
+ 
+ 
+ def cards_in(root):
+@@ -201,6 +202,40 @@ class ShareOthersPages:
+             share.save(config)
+         return False                            # a timer calls it once
+ 
++    def helpers(self):
++        """The status, or what this window sees itself while the program in the background does not run: then the helpers call here, for copy and
++        paste (copying.py)."""
++        return share.running() or {"vms": {address: g.size for address, g in self.copying.guests.items() if g.alive()}}
++
++    strangers = None                            # what place_new() saw the last time
++
++    def place_new(self):
++        """A VM whose helper answers gets a square in the grid, so that putting the helper in is all that there is to do. It does not matter how the helper
++        came into the VM. Those that the person took out stay out. A timer calls this every few seconds, and mostly there is nothing to do."""
++        config, status = share.load(), self.helpers()
++        strangers = unplaced(status, config), config["out"]
++        if self.strangers == strangers:         # asked for already. libvirt need not say it again every time
++            return True
++        self.strangers = strangers
++        found = [v for v in self.unplaced_vms(config, status) if v[0] not in config["out"]] if unplaced(status, config) else []
++        for uuid, name, address in found:
++            share.place(config, uuid, name, address)
++            log.info("Sharing the mouse: %s has the helper, so it is in the grid now", name)
++        if found:
++            share.save(config)
++            share.keep_running(__version__)
++            self.say(f"{' and '.join(name for _u, name, _a in found)} can use the mouse and keyboard now. See Mouse and keyboard for all")
++        return True
++
++    def helper_added(self, uuid, name):
++        """Add Deskflow went through. The VM is in the grid from now on, also while it still has to start for the helper to answer."""
++        address = self.link_address(uuid)
++        config = share.load()
++        if address and config["vms"].get(uuid, {}).get("address") != address:
++            share.place(config, uuid, name, address)
++            share.save(config)
++            share.keep_running(__version__)
++
+     def unplaced_vms(self, config, status):
+         """[(uuid, title, address)] of the VMs behind unplaced()."""
+         out, wanted = [], unplaced(status, config)
+@@ -210,17 +245,18 @@ class ShareOthersPages:
+         return out
+ 
+     def link_address(self, uuid):
+-        """The VM's address on the private network, or "" when it has none or was deleted a moment ago."""
++        """The VM's address on the private network, or "" when it has none or was deleted a moment ago. A new card counts from the VM's next start, and is
++        here already."""
+         try:
+-            return share.address_in(self.hosts[gpu.URI].dom(uuid).XMLDesc(0))
++            return share.address_in(self.hosts[gpu.URI].dom(uuid).XMLDesc(2))       # VIR_DOMAIN_XML_INACTIVE
+         except Exception as e:                  # libvirt's own kind of error
+             log.info("Sharing the mouse: no address of %s: %s", uuid, e)
+             return ""
+ 
+     def unplaced_rows(self, p, config, status):
+-        """Offer these VMs, and leave it to the person: one that was removed from the grid on purpose must not come back by itself."""
++        """Offer the VMs that the person took out of the grid. All others come in by themselves, see place_new()."""
+         for uuid, name, address in self.unplaced_vms(config, status):
+-            p.add_row(label(f"!  {name} is connected, but it is not in the grid, so the mouse cannot go there.", "caution"))
++            p.add_row(label(f"{name} is connected, but it is not in the grid" + (", because you removed it." if uuid in config["out"] else " yet."), "dim-label"))
+             p.add_row(row(button(f"Put {name} in the grid", lambda uuid=uuid, name=name, address=address: self.put_in_grid(uuid, name, address), "suggested-action")))
+ 
+     def put_in_grid(self, uuid, name, address, square=""):
+@@ -292,6 +328,10 @@ class ShareOthersPages:
+         if uuid in ready:                       # its helper is there and connected, so only the square was missing
+             self.put_in_grid(uuid, name, ready[uuid], square)
+             return
++        if address := self.link_address(uuid):  # it has the card for this already. Its own page then says whether the helper is there as well
++            self.put_in_grid(uuid, name, address, square)
++            self.go(f"share|{gpu.URI}|{uuid}")
++            return
+         for i, v in config["empty"].items():
+             if i == square:
+                 v.update({"name": name, "for": uuid})
+@@ -330,7 +370,7 @@ class ShareOthersPages:
+                 continue
+             w = dict(w, shown=f"{w['name']} (your VM {vm})" if vm and vm != w["name"] else w["name"])
+             if w.get("plain"):
+-                known = any(not u.startswith(share.PLAIN) and share_foreign.own_name(u) == w["name"] for u in share.load()["vms"] if u.startswith("other:"))
++                known = any(not u.startswith(share.PLAIN) and share.own_name(u) == w["name"] for u in share.load()["vms"] if u.startswith("other:"))
+                 p.add_row(label(f"{w['shown']} at {w['address']} would like to join, but TLS is turned off there, so it does not encrypt.\n"
+                                 "If you allow it, others in your network could read what you type and copy there, passwords too. "
+                                 "It is safer to turn on TLS in its Deskflow or Barrier." +
+@@ -367,11 +407,11 @@ class ShareOthersPages:
+         name = config["vms"][uuid]["name"]
+         text = (f"The mouse and keyboard no longer go to {name}. If its Deskflow or Barrier still runs, it asks to join again on this page. It gets nothing until you allow it."
+                 if uuid.startswith("other:") else
+-                f"The mouse and keyboard no longer go to {name}. The VM itself is not deleted. To share with it again, set it up on its page Mouse and keyboard.")
++                f"The mouse and keyboard no longer go to {name}. The VM itself is not deleted. It stays out until you put it in again or click {ADD_HELPER} for it.")
+         if not self.ask(f"Remove {name} from the grid?", text, "Remove"):
+             return
+         config = share.load()                   # it can have changed while the question was open
+-        config["vms"].pop(uuid, None)
++        share.remove(config, uuid)
+         share.save(config)
+         share.keep_running(__version__)         # the program in the background ends when nothing is left to share with
+         self.go("others")
+diff --git a/virtmenu/share_pages.py b/virtmenu/share_pages.py
+index 734e297..5935500 100644
+--- a/virtmenu/share_pages.py
++++ b/virtmenu/share_pages.py
+@@ -75,7 +75,7 @@ class SharePages:
+                 return True
+             look()
+             self.every(1, look)
+-        elif mine:
++        elif mine and not address:
+             p.add_row(label(f"!  {name} lost the network card that brings it the mouse. Click {ADD_HELPER}.", "caution"))
+         # One grid holds the screens of all VMs and computers, so it has one page. Its node names this VM, which is then marked in the grid.
+         p.add_row(row(button("Open the grid", lambda: self.go(f"others|{uuid}")), label(
+@@ -97,12 +97,29 @@ class SharePages:
+                 return
+             self.if_installed(uri, uuid, ADD_HELPER, put_in)
+ 
++        by_hand = self.by_hand_helper(uri, uuid)
++
++        def from_disc():
++            """The helper could not be put in from outside, but the VM has the card by now. It gets its square, so that everything works as soon as
++            the helper runs. Up to 1.40.0 it stayed out of the grid here, and nothing said so."""
++            if share.address_in(self.hosts[uri].dom(uuid).XMLDesc(3)):
++                save()
++            by_hand[1]()
++
+         def put_in():
+             # Writing over a helper needs no question. A new network card in the VM does.
+             if address or self.ask_share(name):
+                 self.root_steps("Setting up the mouse and keyboard", [(["share", uuid], None), (["helper-put", uuid, "now", "over"], None)],
+-                                lambda out: self.finish_share(uri, uuid, save, out.split()), disc=self.by_hand_helper(uri, uuid))
++                                lambda out: self.finish_share(uri, uuid, save, out.split()), disc=(by_hand[0], from_disc))
++
++        def give_square():
++            """The card is there, so only the grid does not know the VM. This needs no password and changes nothing in the VM."""
++            save()
++            self.go(f"share|{uri}|{uuid}")
+ 
++        if address and not done:
++            p.add_row(label(f"!  {name} is not in the grid yet, so the mouse cannot go there. It has the network card for this already.", "caution"))
++            p.add_row(row(button(f"Put {name} in the grid", give_square, "suggested-action")))
+         if done:
+             p.add_row(row(button(ADD_HELPER, set_up), button("Turn off", lambda: self.share_off(uri, uuid))))
+         else:
+@@ -152,7 +169,7 @@ class SharePages:
+     def share_off(self, uri, uuid):
+         """Stop sharing with this VM. Its network card and helper stay, since the picture may use them too."""
+         config = share.load()
+-        config["vms"].pop(uuid, None)
++        share.remove(config, uuid)
+         share.save(config)
+         share.keep_running(__version__)
+         self.go(f"share|{uri}|{uuid}")

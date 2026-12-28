@@ -1,0 +1,803 @@
+diff --git a/README.md b/README.md
+index 3977ab6..665f864 100644
+--- a/README.md
++++ b/README.md
+@@ -489,6 +489,10 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   First its virtual screen joins the desktop, at once. After that, each step adds a virtual video card, which is there after the VM was off once. This needs Direct Access. Take such a card out
+   again under *Display and sound*. Not tried with Windows yet.
+ - MeshCentral computers in the arrangement: the page shows the servers first. Double-click one for its groups, and a group for its computers. That connects to none of them.
++- **A MeshCentral computer with several monitors** shows its first one. After the first time that Virt Menu has shown it, each of its monitors is in the rows by itself, such as *office-pc: LG TV*, and
++  so is *all in one*. Two of them can be on two monitors at once.
++- **Match its size**, beside the drawing when a VM's screen is chosen, asks the VM for the size of the monitor, so that no black bars are left. It works for a VM without a card of its
++  own that has a VNC screen. For others, choose the size inside the VM.
+ - *Scroll Lock* keeps the mouse in the VM for games. *Super+Shift+Escape* always brings it back. A VM that hangs loses it after about three seconds.
+ - The grid shows this computer in the middle, the VMs, and computers with Deskflow or Barrier. The pointer goes from each screen straight to the next one in its
+   row or column. It passes over gaps and over whatever is off. There is always a free row and column around what is there, and more come while you hold a screen at
+diff --git a/tests/test_lend.py b/tests/test_lend.py
+index 7a20769..8b5c3d9 100644
+--- a/tests/test_lend.py
++++ b/tests/test_lend.py
+@@ -352,3 +352,17 @@ def test_a_click_does_not_come_back():
+     other.guest.lender.fed["b"] -= 1            # a second later somebody clicks at b's monitor
+     other.input(BUTTON, 1, 1, 0)
+     assert len(other.sent) == 1
++
++
++def test_a_vm_is_asked_for_the_monitors_size():
++    for does in (True, False):
++        vnc = Vnc(extended=False)
++        screens = lambda w, h, failed=0: vnc.rect(0, failed, w, h, -308, b"\1\0\0\0" + struct.pack(">I4HI", 0, 0, 0, w, h, 0))
++
++        def answer():
++            until(lambda: vnc.said)
++            vnc.update(screens(8, 40))
++            until(lambda: struct.pack(">BxHHB", 251, 16, 9, 1) in vnc.said)
++            vnc.update(screens(16, 9) if does else screens(8, 40, 1))
++        threading.Thread(target=answer, daemon=True).start()
++        assert lend.resized(vnc.connect, (16, 9), 1) == ((16, 9) if does else (8, 40))
+diff --git a/tests/test_lend_mesh.py b/tests/test_lend_mesh.py
+index cbc8d60..2cd1efb 100644
+--- a/tests/test_lend_mesh.py
++++ b/tests/test_lend_mesh.py
+@@ -13,7 +13,7 @@ class Link:
+     """What mesh.Screen would do."""
+     made = []
+ 
+-    def __init__(self, _server, _node, heard, quality, pause):
++    def __init__(self, _server, _node, heard, quality, pause, _display=None):
+         self.heard, self.did = heard, []
+         Link.made.append(self)
+ 
+diff --git a/tests/test_mesh.py b/tests/test_mesh.py
+index 5127fc2..a8d80a8 100644
+--- a/tests/test_mesh.py
++++ b/tests/test_mesh.py
+@@ -368,3 +368,93 @@ def test_two_servers_on_one_host_have_different_names():
+     for url in ("https://home/", "https://home:4440/"):
+         w.mesh_signed_in(None, url, "", "", "u", "p", True)
+     assert [s["name"] for s in w.cfg["mesh"]] == ["home", "home:4440"] and w.mesh_at == (w.cfg["mesh"][1]["id"],)
++
++
++# ---- one monitor out of several
++
++LG, PHL = (1, 0, 0, 1920, 1080), (2, 0, 1080, 1920, 1080)
++
++
++class Agent:
++    """A computer with two monitors, one above the other. Like the real agent it has one picture for all who look at it."""
++
++    def __init__(self):
++        self.server, self.now, self.screens = types.SimpleNamespace(viewers={}, layouts={}, computer=lambda _node: None), mesh.ALL, []
++
++    def look(self, display):
++        heard = []
++        s = mesh.Screen(self.server, "n", lambda what, got=None: heard.append((what, got)), display=display)
++        s.live, s.post, s.heard_ = True, self.told, heard
++        s._viewers().append(s)
++        self.screens.append(s)
++        self.tell(s)
++        return s
++
++    def tell(self, *screens):
++        size = (1920, 2160) if self.now == mesh.ALL else (1920, 1080)
++        for s in screens or list(self.screens):
++            s.message(mesh.SIZE, struct.pack(">HH", *size))
++            s.message(mesh.DISPLAY, struct.pack(">H", self.now))
++            s.message(mesh.PLACES, struct.pack(">10H", *LG, *PHL))
++            s.message(mesh.DISPLAYS, struct.pack(">5H", 3, mesh.ALL, 1, 2, self.now))
++
++    def told(self, data):
++        what, _size, *rest = struct.unpack(f">{len(data) // 2}H", data) if len(data) % 2 == 0 else (0, 0)
++        if what == mesh.DISPLAY and rest[0] != self.now:
++            self.now = rest[0]
++            self.tell()
++
++
++def tile(s, x, y):
++    """What a tile of 32 x 32 pixels at this place becomes for this display."""
++    del s.heard_[:]
++    s.message(mesh.PICTURE, struct.pack(">HH", x, y) + b"\xff\xd8\xff\xc0\0\x11\x08\0\x20\0\x20\3")
++    return next((got[:2] for what, got in s.heard_ if what == "tile"), None)
++
++
++def size_of(s):
++    return [got for what, got in s.heard_ if what == "size"][-1]
++
++
++def test_one_monitor_is_asked_for_when_nobody_wants_another():
++    a = Agent()
++    s = a.look(mesh.FIRST)
++    assert a.now == 1 and size_of(s) == (1920, 1080) and s.part is None and tile(s, 64, 32) == (64, 32)
++    assert a.server.layouts == {"n": [LG, PHL]}
++
++
++def test_two_displays_each_cut_out_their_own():
++    a = Agent()
++    one, two = a.look(1), a.look(2)
++    assert a.now == mesh.ALL and one.part == (0, 0, 1920, 1080) and two.part == (0, 1080, 1920, 1080)
++    assert size_of(one) == size_of(two) == (1920, 1080)
++    assert tile(one, 64, 32) == (64, 32) and tile(two, 64, 32) is None
++    assert tile(one, 64, 1112) is None and tile(two, 64, 1112) == (64, 32) and tile(two, 0, 1070) == (0, -10)      # one that lies across the edge
++    sent = []
++    two.post = sent.append
++    two.mouse(10, 20)
++    assert struct.unpack(">BBHH", sent[0][4:]) == (0, 0, 10, 1100)
++    two.post = a.told
++    one.close()                                 # now there is nothing to share, and the agent sends only the other one
++    assert a.now == 2 and two.part is None and tile(two, 64, 32) == (64, 32)
++
++
++def test_all_in_one_beside_a_single_one():
++    a = Agent()
++    every, two = a.look(mesh.ALL), a.look(2)
++    assert a.now == mesh.ALL and every.part is None and size_of(every) == (1920, 2160) and size_of(two) == (1920, 1080)
++    every.show(2)
++    assert a.now == 2 and size_of(every) == (1920, 1080)
++
++
++def test_another_program_that_wants_another_monitor_is_not_fought(monkeypatch):
++    clock = [100.0]
++    monkeypatch.setattr(mesh, "time", types.SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 0))
++    a = Agent()
++    s = a.look(1)
++    a.now = 2                                   # somebody in the server's web page picks the other one
++    a.tell(s)
++    assert a.now == 2
++    clock[0] += 6
++    a.tell(s)
++    assert a.now == 1
+diff --git a/tests/test_wall.py b/tests/test_wall.py
+index 2d45d4d..b99eac6 100644
+--- a/tests/test_wall.py
++++ b/tests/test_wall.py
+@@ -133,7 +133,7 @@ def test_fifteen_monitors():
+ 
+ 
+ @pytest.mark.parametrize("source,what", [(wall.vm_source("qemu:///system", "u", 2), ("vm", "qemu:///system", "u", 2)), (wall.vm_source("a", "u"), ("vm", "a", "u", None)),
+-                                         (wall.mesh_source("1", "node//x"), ("mesh", "1", "node//x")), ("here", ("here",)), ("vm|a|u|x", None), (None, None), ("", None)])
++                                         (wall.mesh_source("1", "node//x"), ("mesh", "1", "node//x", None)), ("here", ("here",)), ("vm|a|u|x", None), (None, None), ("", None)])
+ def test_sources_have_names(source, what):
+     assert wall.parsed(source) == what
+ 
+@@ -331,3 +331,24 @@ def test_windows_that_stay():
+     assert now() == ["A", "B", "C"]             # D failed, and Show tries it again
+     assert now("A") == ["C"]                    # B only draws from A's display, which goes
+     assert owner.staying([("C", "vm|q|a|"), ("E", "mesh|s|n")]) == {}
++
++
++def test_a_monitor_of_a_meshcentral_computer():
++    assert wall.parsed("mesh|s|n") == ("mesh", "s", "n", None) and wall.parsed(wall.mesh_source("s", "n", 2)) == ("mesh", "s", "n", 2)
++    assert wall.parsed(wall.mesh_source("s", "n", "all")) == ("mesh", "s", "n", "all") and wall.parsed("mesh|s|n|x") is None
++    ours = {"HDMI-1": (0, 1080, 1920, 1080), "DP-1": (0, 0, 1920, 1080)}
++    assert wall.paired([[1, 0, 0, 1920, 1080], [2, 0, 1080, 1920, 1080]], ours) == {1: "DP-1", 2: "HDMI-1"}
++    assert wall.paired([[1, 0, 0, 0, 0], [2, 0, 0, 0, 0]], ours) == {} == wall.paired([[1, 0, 0, 1920, 1080]], ours)      # no places, or another number of them
++
++
++def test_what_stood_for_a_cards_monitors_goes_when_the_real_ones_are_there():
++    card, real = "0000:04:00.0", wall.Piece("49@AMD", "100012590", (1920, 1080), (1920, 1080), "", "w", 0, "AMD Radeon RX 6800 XT")
++    kept = {"hand": {f"card:{card}:1": {"name": "AMD 1", "card": "Advanced Micro Devices, Inc. [AMD/ATI]", "addr": card, "owner": "w"}}, "places": {f"card:{card}:1": [1920, 0], "49@AMD": [1920, 1080]}}
++    now = wall.settled(kept, [real], {"w": [card]})
++    assert now["hand"] == {} and now["places"] == {"49@AMD": [1920, 1080]}
++    assert wall.settled(kept, [real._replace(number=None)], {}) is None                     # its VM is off, so nobody knows
++    assert wall.settled(kept, [real._replace(where=None)], {"w": [card]}) is None           # matched() gives it the place first
++    assert wall.settled({**kept, "now": {f"card:{card}:1": "vm|q|a|"}}, [real], {"w": [card]}) is None
++    added = wall.by_hand({"hand": {}}, card, "AMD Radeon", "w")
++    assert wall.settled(added, [real], {"w": [card]}) is None                               # the person wants it
++    assert wall.settled(wall.by_hand({"hand": {}}, card, "AMD Radeon", "w", auto=True), [real], {"w": [card]})["hand"] == {}
+diff --git a/virtmenu/lend.py b/virtmenu/lend.py
+index c961ceb..522a620 100644
+--- a/virtmenu/lend.py
++++ b/virtmenu/lend.py
+@@ -372,6 +372,17 @@ class FromVnc:
+             after()
+ 
+ 
++def resized(connect, size, wait=5):
++    """Ask a VM over VNC for a screen of this size, and wait whether it does. It goes on to have that size after this is over. Not from the window's thread. Returns the size that it has then."""
++    screen, end = FromVnc(connect, size), time.monotonic() + wait
++    try:
++        while screen.size != size and not screen.over and time.monotonic() < end:
++            time.sleep(0.05)
++        return screen.size
++    finally:
++        screen.close()
++
++
+ # ---- the way to the VM that lends ----
+ 
+ EMPTY = 2                                       # seconds without a first picture until the last one of the loan before goes away
+diff --git a/virtmenu/lend_mesh.py b/virtmenu/lend_mesh.py
+index c0fead3..7c30600 100644
+--- a/virtmenu/lend_mesh.py
++++ b/virtmenu/lend_mesh.py
+@@ -48,15 +48,16 @@ def arrow():
+ class FromMesh:
+     """The screen of a computer through MeshCentral."""
+ 
+-    def __init__(self, server, node, quality=60, pause=50, say=lambda text: None):
++    def __init__(self, server, node, quality=60, pause=50, say=lambda text: None, display=mesh.FIRST):
+         """server: the mesh.Server. node: the computer's number there. quality, pause: see mesh.Screen. say: called with what the other computer has to say, for example that somebody
+-        there has to agree first. It comes from another thread."""
++        there has to agree first. It comes from another thread. display: the monitor to show, see mesh.Screen. A monitor shows one, because several in
++        one picture are too small to read."""
+         self.say, self.lock = say, threading.Lock()
+         self.count, self.size, self.pixels, self.surface, self.why = 0, (0, 0), None, None, None
+         self.looked, self.shown = 0.0, 0        # when the loan was given a new picture last, and which one
+         self.at, self.keys, self.buttons, self.visible = (0, 0), set(), set(), True
+         self.shape = arrow()
+-        self.link = mesh.Screen(server, node, self._heard, quality, pause)
++        self.link = mesh.Screen(server, node, self._heard, quality, pause, display)
+         self.link.start()
+ 
+     # -- what comes, in the thread of the connection
+diff --git a/virtmenu/lend_pages.py b/virtmenu/lend_pages.py
+index 735b598..f90894e 100644
+--- a/virtmenu/lend_pages.py
++++ b/virtmenu/lend_pages.py
+@@ -205,31 +205,52 @@ class LendPages:
+ 
+     def vm_source(self, uuid, screen=None):
+         """A function that opens the picture of a running VM: its card's, straight from its helper, or else its simulated screen over VNC. screen: as in lend_now()."""
+-        host = self.hosts[gpu.URI]
+         helper = self.helper_source(uuid, screen)
+         if helper:
+             return helper
+-        index = next((g[1] for g in host.graphics(uuid) if g[0] == "vnc"), None)
+-        if index is None:
++        connect = self.vnc_connect(uuid)
++        if not connect:
+             raise RuntimeError("Only Direct Access and VNC can go to another VM's monitor, and this VM has neither now. Turn on its VNC screen under Turn on or off, set up, or set up Direct Access.")
++        return lambda: lend.FromVnc(connect)
++
++    def vnc_connect(self, uuid):
++        """A function that opens a connection to the VNC server of a VM's simulated screen, or None when it has none."""
++        host = self.hosts[gpu.URI]
++        index = next((g[1] for g in host.graphics(uuid) if g[0] == "vnc"), None)
+         dom = host.dom(uuid)
+ 
+         def connect():
+             import socket
+             return socket.socket(fileno=dom.openGraphicsFD(index, 1))
+-        return lambda: lend.FromVnc(connect)
++        return None if index is None else connect
++
++    def match_size(self, uuid, size, told):
++        """Give a VM's screen the size of the monitor that it shows on, so that no black bars are left. told: called with a sentence about how it went.
++        Only the simulated screen can be asked. One at a graphics card has the size of the monitor that is plugged in there, and other people may look at it."""
++        name, (w, h) = self.vm(gpu.URI, uuid)["name"], size
++        by_hand = f"Choose {w} x {h} in the display settings inside {name}."
++        connect = None if self.sends_main(gpu.URI, uuid) else self.vnc_connect(uuid)
++        if not connect:
++            told(f"Virt Menu can't change the size of this screen of {name} from here. {by_hand}")
++            return
++        log.info("The screen of %s is asked for %d x %d", name, w, h)
++
++        def done(now):
++            log.info("The screen of %s has %d x %d", name, *now)
++            told(f"The screen of {name} has {w} x {h} now." if now == size else f"{name} was asked for {w} x {h}, but it stays at {now[0]} x {now[1]}. {by_hand}")
++        self.bg(lambda: lend.resized(connect, size), done, failed=lambda e: told(f"{name} can't be asked for another size: {e}. {by_hand}"))
+ 
+     def far_source(self, what):
+         """A function that connects to a MeshCentral computer. Like any connection there, it can show a message to whoever sits at it, or have to be allowed by them."""
+         from .lend_mesh import FromMesh
+-        _mesh, sid, node = what.split("|", 2)
++        _mesh, sid, node, screen = wall.parsed(what)
+         c, s, server = self.mesh_computer(sid, node), self.mesh_settings(sid) or {}, self.mesh_servers.get(sid)
+         if not c or not c.shows:
+             raise RuntimeError("This MeshCentral computer is not on now, or its server doesn't answer.")
+ 
+         def say(text):
+             GLib.idle_add(lambda: self.say(f"{c.name}: {text}") and False)
+-        return lambda: FromMesh(server, c.id, s.get("quality", 60), s.get("pause", 50), say)
++        return lambda: FromMesh(server, c.id, s.get("quality", 60), s.get("pause", 50), say, self.mesh_display(screen))
+ 
+     def menu_source(self, uuid, n, m):
+         """A function that starts a Virt Menu of its own for this monitor, in the monitor's size. It ends when the monitor is given back."""
+diff --git a/virtmenu/mesh.py b/virtmenu/mesh.py
+index d92e5a3..17dd064 100644
+--- a/virtmenu/mesh.py
++++ b/virtmenu/mesh.py
+@@ -274,6 +274,7 @@ class Server:
+         self.asked, self.lock = {}, threading.Lock()        # who waits for which answer
+         self.account = ""                       # the server's own name for who is signed in. A token's name does not say it
+         self.stale = 0.0                        # when to ask for the whole list again, 0 for never
++        self.viewers, self.layouts = {}, {}     # {computer: [Screen]} of this program, see Screen.target(), and {computer: [(number, x, y, width, height)]} of its monitors, once told
+ 
+     def start(self):
+         threading.Thread(target=self.run, daemon=True, name="MeshCentral").start()
+@@ -469,6 +470,21 @@ JUMBO = 27                                      # wraps a message that is too lo
+ ALL = 65535                                     # the number that stands for all monitors in one picture
+ 
+ 
++FIRST = -1                                      # stands for the computer's first monitor, as long as nobody knows its number
++
++
++def jpeg_size(data):
++    """(width, height) out of a JPEG picture's own header, or None. Decoding it takes far longer, and a part of the picture that nobody sees is not worth that."""
++    at = 2
++    while at + 9 <= len(data) and data[at] == 0xff:
++        kind, long = data[at + 1], struct.unpack_from(">H", data, at + 2)[0]
++        if 0xc0 <= kind <= 0xcf and kind not in (0xc4, 0xc8, 0xcc):
++            high, wide = struct.unpack_from(">HH", data, at + 5)
++            return wide, high
++        at += 2 + long
++    return None
++
++
+ def command(what, body=b""):
+     """A message to the agent: what it is, its whole length, and its contents."""
+     return struct.pack(">HH", what, 4 + len(body)) + body
+@@ -513,8 +529,14 @@ class Screen:
+     one that shows)), ("places", {number: (x, y, width, height)}) of these monitors in the picture of all, ("cursor", number), ("say", text or ""), ("end", why), and ("lost", why) in place of that when the agent only fell silent."""
+ 
+     def __init__(self, server, node, heard, quality=60, pause=50, display=None):
+-        """quality: of the JPEG pictures, in percent. pause: milliseconds between two pictures. display: the monitor to show, None for the agent's
+-        own choice."""
++        """quality: of the JPEG pictures, in percent. pause: milliseconds between two pictures. display: the monitor to show, ALL, FIRST, or None for the agent's
++        own choice.
++
++        An agent has one picture for all who look at its computer, so choosing a monitor there chooses it for everybody. When two displays of this program want different ones, it is told
++        to send all of them in one picture, and each display cuts out its own, see _part()."""
++        self.every, self.now, self.places, self.full = [], None, {}, None       # the agent's monitors, the one that it sends, where they stand, and the size of its picture
++        self.part, self.told = None, None       # what is cut out of it: x, y, width, height, or None for the whole, and the size that was told last
++        self.asked = float("-inf")              # when the agent was asked for another monitor last
+         self.server, self.node, self.heard, self.quality, self.pause, self.display = server, node, heard, quality, pause, display
+         self.ws, self.over, self.live, self.said = None, False, False, ""
+         self.sized = 0                          # when the agent said how large the screen is. 0 before that, None once a picture has come
+@@ -533,6 +555,7 @@ class Screen:
+     def run(self):
+         """Have the server connect us with the agent, then receive until it ends."""
+         why, how = "", "end"
++        self._viewers().append(self)
+         try:
+             self.note("connecting")
+             self.join()
+@@ -547,6 +570,7 @@ class Screen:
+             log.exception("A screen through MeshCentral")
+             why = "Something unexpected came from this computer. The debug report has the details."
+         self.live = False
++        self._leave()
+         self.note("closed here" if self.over else f"ended: {why}")
+         if not self.over:
+             self.heard(how, why)
+@@ -660,11 +684,25 @@ class Screen:
+             if self.dark:
+                 self.dark = False
+                 self.heard("say", self.said)
+-            self.heard("tile", (*struct.unpack_from(">HH", b), b[4:]))
++            (x, y), part = struct.unpack_from(">HH", b), self.part
++            if part:                            # only what lies in it, counted from its corner. The surface that it is painted on cuts off the rest
++                size = jpeg_size(b[4:]) or part[2:]
++                if x >= part[0] + part[2] or y >= part[1] + part[3] or x + size[0] <= part[0] or y + size[1] <= part[1]:
++                    return
++                x, y = x - part[0], y - part[1]
++            self.heard("tile", (x, y, b[4:]))
+         elif what == COPY and len(b) >= 12:
+-            self.heard("copy", struct.unpack_from(">6H", b))
++            from_x, from_y, x, y, w, h = struct.unpack_from(">6H", b)
++            if part := self.part:
++                left, top = part[:2]
++                if min(from_x, x) < left or min(from_y, y) < top or max(from_x, x) + w > left + part[2] or max(from_y, y) + h > top + part[3]:
++                    self.refresh()              # it comes from outside of what is known here, so the picture has to come anew
++                    return
++                from_x, from_y, x, y = from_x - left, from_y - top, x - left, y - top
++            self.heard("copy", (from_x, from_y, x, y, w, h))
+         elif what == SIZE and len(b) >= 4:
+-            self.heard("size", struct.unpack_from(">HH", b))
++            self.full, self.told = struct.unpack_from(">HH", b), None
++            self._settle()
+             if self.sized == 0:
+                 self.sized = time.monotonic()
+             self.set_picture()
+@@ -673,12 +711,19 @@ class Screen:
+         elif what == DISPLAYS and len(b) >= 2:
+             n = struct.unpack_from(">H", b)[0]
+             if len(b) >= 2 + 2 * n + 2:
+-                all_, now = list(struct.unpack_from(f">{n}H", b, 2)), struct.unpack_from(">H", b, 2 + 2 * n)[0]
+-                self.heard("displays", (all_, now))
+-                if self.display is not None and self.display in all_ and self.display != now:
+-                    self.show(self.display)     # the one that the person had before
++                self.every, self.now = list(struct.unpack_from(f">{n}H", b, 2)), struct.unpack_from(">H", b, 2 + 2 * n)[0]
++                self._learned()
++                self._settle()
++                self.heard("displays", (self.every, self.wish() if self.part else self.now))
++                self.agree()                    # the one that the person had before
++        elif what == DISPLAY and len(b) >= 2:   # the agent changed to this one, for whoever asked for it
++            self.now = struct.unpack_from(">H", b)[0]
++            self._settle()
+         elif what == PLACES and len(b) % 10 == 0:
+-            self.heard("places", {n: at for n, *at in struct.iter_unpack(">5H", b)})
++            self.places = {n: at for n, *at in struct.iter_unpack(">5H", b)}
++            self._learned()
++            self._settle()
++            self.heard("places", self.places)
+         elif what == CURSOR and b:
+             self.heard("cursor", b[0])
+         elif what == ALERT and b[:1] not in (b".", b""):
+@@ -686,6 +731,70 @@ class Screen:
+             self.note(f"it says: {self.said}")
+             self.heard("say", self.said)
+ 
++    # -- which of its monitors --------------------------------------------
++
++    def _viewers(self):
++        """The displays of this program that look at the same computer, this one included while it is open."""
++        return self.server.viewers.setdefault(self.node, []) if self.server else [self]
++
++    def _leave(self):
++        """This display goes. Those that stay may have less to share now, for example one monitor only."""
++        others = self._viewers()
++        if self.server and self in others:
++            others.remove(self)
++            if others:
++                others[0].agree(True)
++
++    def wish(self):
++        """The number that this display wants from the agent, ALL, or None when it takes what comes."""
++        if self.display == FIRST:
++            real = [n for n in self.every if n != ALL]
++            return real[0] if len(real) > 1 else None
++        return self.display if self.display in self.every else None
++
++    def target(self):
++        """What the agent should send so that every display of this program gets its own."""
++        wishes = {w for s in list(self._viewers()) if (w := s.wish()) is not None}
++        return next(iter(wishes)) if len(wishes) == 1 else ALL if wishes and ALL in self.every else None
++
++    def agree(self, at_once=False):
++        """Ask the agent for it. at_once: something changed here. Otherwise not too often, because another program can want another monitor, and the two would take turns without an end."""
++        want, now = self.target(), time.monotonic()
++        if want is not None and want != self.now and (at_once or now - self.asked > 5):
++            self.asked = now
++            self.post(command(DISPLAY, struct.pack(">H", want)))
++
++    def _part(self):
++        """Where the monitor that this display wants is in a picture of all: x, y, width, height. None: the picture is taken as it comes."""
++        want = self.wish()
++        if self.now != ALL or want in (None, ALL) or want not in self.places or not self.full or len(self.places) < 2:
++            return None
++        signed = {n: [v - 65536 if v > 32767 else v for v in at[:2]] + at[2:] for n, at in self.places.items()}         # left of the main one, Windows counts below zero
++        left, top = min(p[0] for p in signed.values()), min(p[1] for p in signed.values())
++        wide, high = max(p[0] + p[2] for p in signed.values()) - left, max(p[1] + p[3] for p in signed.values()) - top
++        if not wide or not high or abs(self.full[0] * high - self.full[1] * wide) > 0.01 * self.full[0] * high:
++            return None                         # not a picture of all, although the agent said so a moment ago
++        x, y, w, h = signed[want]
++        by, down = self.full[0] / wide, self.full[1] / high
++        return round((x - left) * by), round((y - top) * down), round(w * by), round(h * down)
++
++    def _settle(self):
++        """Any of the agent's messages about its monitors can change what this display shows of its picture."""
++        if not self.full:
++            return
++        before, self.part = self.part, self._part()
++        size = self.part[2:] if self.part else self.full
++        if size != self.told:
++            self.told = size
++            self.heard("size", size)
++        if before != self.part:
++            self.refresh()                      # what came until now was cut out elsewhere
++
++    def _learned(self):
++        """Keep how the monitors stand, so that each can be offered by itself later without connecting, see WallPages.mesh_screens()."""
++        if self.server and self.every:
++            self.server.layouts[self.node] = [(n, *self.places.get(n, (0, 0, 0, 0))) for n in self.every if n != ALL]
++
+     # -- what we send ----------------------------------------------------
+ 
+     def post(self, data):
+@@ -708,7 +817,8 @@ class Screen:
+     def show(self, display):
+         """Another monitor of that computer, or ALL."""
+         self.display = display
+-        self.post(command(DISPLAY, struct.pack(">H", display)))
++        self.agree(True)
++        self._settle()
+ 
+     def key(self, code, down, extended=False):
+         """A key by its Windows number. Agents on Linux and Mac translate it."""
+@@ -726,6 +836,8 @@ class Screen:
+ 
+     def mouse(self, x, y, button=0, down=False, wheel=0, double=False):
+         """Move, press, release or scroll. button: 1 left, 2 middle, 3 right."""
++        if self.part:
++            x, y = x + self.part[0], y + self.part[1]
+         what = 0x88 if double else {0: 0, 1: 2, 2: 0x20, 3: 8}[button] * (1 if down else 2)
+         self.post(command(MOUSE, struct.pack(">BBHH", 0, what, x, y) + (struct.pack(">h", wheel) if wheel else b"")))
+ 
+@@ -733,6 +845,7 @@ class Screen:
+         """End it. In a thread, because saying goodbye can take a moment."""
+         self.post('{"ctrlChannel":"102938","type":"close"}')
+         self.over = True
++        self._leave()
+         ws = self.ws
+         if ws:
+             def bye():
+diff --git a/virtmenu/mesh_pane.py b/virtmenu/mesh_pane.py
+index 23f2925..1553381 100644
+--- a/virtmenu/mesh_pane.py
++++ b/virtmenu/mesh_pane.py
+@@ -135,8 +135,9 @@ class MeshPane(Pane):
+     lost = False                                # it ended because the other computer fell silent, see MeshPages.mesh_again()
+     modes = (FIT, ACTUAL)                       # the agent has no way to give the other computer another resolution
+ 
+-    def __init__(self, on_end, mode, server, node, mac=False, quality=60, pause=50, by_number=False, here=False):
+-        """server: the mesh.Server. node: the computer's number there. here: whether it is probably this very computer, see other_monitor(). quality, pause: see mesh.Screen. by_number: see Keys."""
++    def __init__(self, on_end, mode, server, node, mac=False, quality=60, pause=50, by_number=False, here=False, display=None):
++        """server: the mesh.Server. node: the computer's number there. here: whether it is probably this very computer, see other_monitor(). quality, pause: see mesh.Screen. by_number: see Keys. display: the monitor to show, see mesh.Screen."""
++        here = here and display is None          # nothing is chosen for somebody who has chosen
+         super().__init__(on_end, mode)
+         self.server, self.node, self.mac = server, node, mac
+         self.picture, self.size, self.lock = None, None, threading.Lock()       # the picture is painted in one thread and drawn in another
+@@ -155,7 +156,7 @@ class MeshPane(Pane):
+         self.im, self.typed = Gtk.IMContextSimple(), []             # puts dead keys together, such as ´ and e
+         self.im.connect("commit", lambda _im, s: self.typed.append(s))
+         self.keys = HoldKeys(a)
+-        self.link = mesh.Screen(server, node, self._heard, quality, pause)
++        self.link = mesh.Screen(server, node, self._heard, quality, pause, display)
+         self.typing = Keys(self.link.key, self.link.text, by_number)
+         self.link.start()
+         if here:
+diff --git a/virtmenu/wall.py b/virtmenu/wall.py
+index 6339c82..3a4f79c 100644
+--- a/virtmenu/wall.py
++++ b/virtmenu/wall.py
+@@ -179,15 +179,15 @@ def cards_told(kept, cards, found):
+         return kept if kept is not before else None
+     kept = {**kept, "cards": [*told, *new]}
+     for a in new:
+-        kept = by_hand(kept, a, *cards[a])
++        kept = by_hand(kept, a, *cards[a], auto=True)
+     return kept
+ 
+ 
+-def by_hand(kept, address, card, uuid):
+-    """The settings with one more monitor at this card."""
++def by_hand(kept, address, card, uuid, auto=False):
++    """The settings with one more monitor at this card. auto: nobody asked for it, see settled()."""
+     hand = _dict(kept, "hand")
+     n = next(n for n in range(1, 1000) if f"card:{address}:{n}" not in hand)
+-    return {**kept, "hand": {**hand, f"card:{address}:{n}": {"name": f"{brand(card) or 'Card'} {n}", "card": card, "addr": address, "owner": uuid, "size": [1920, 1080]}}}
++    return {**kept, "hand": {**hand, f"card:{address}:{n}": {"name": f"{brand(card) or 'Card'} {n}", "card": card, "addr": address, "owner": uuid, "size": [1920, 1080], "auto": auto}}}
+ 
+ 
+ def brand(card):
+@@ -235,6 +235,21 @@ def matched(kept, found, of_vms):
+             **({"left": [swapped.get(k, k) for k in left]} if isinstance(left, list) else {})}
+ 
+ 
++def settled(kept, found, of_vms):
++    """The settings without the monitors that Virt Menu itself put there for a card of which none was known, once the helper tells of the real ones and each has its place. Otherwise the one
++    that stood for them stays on the desk for ever, as a monitor that doesn't exist. None when nothing is to do. One that has a screen stays, so that no choice is lost without a word, and
++    so does one that the person added: it may be plugged in later. of_vms: as in matched()."""
++    hand, now = _dict(kept, "hand"), _dict(kept, "now")
++    gone = set()
++    for key, h in hand.items():
++        if not isinstance(h, dict) or not h.get("auto", key.endswith(":1")) or key in now:      # before 1.53 it wasn't noted, but the first one at a card nearly always came by itself
++            continue
++        real = [p for p in found if p.number is not None and h.get("addr") in of_vms.get(p.owner, ()) and brand(p.card) == brand(str(h.get("card") or ""))]
++        if real and all(p.where is not None for p in real):
++            gone.add(key)
++    return {**kept, "hand": {k: h for k, h in hand.items() if k not in gone}, "places": {k: v for k, v in _dict(kept, "places").items() if k not in gone}} if gone else None
++
++
+ def unknown(found, left):
+     """The monitors that the person has to put in place first: they wait beside the desk, and nobody has said yet that they may go on waiting. left: the keys of those that may."""
+     return [p for p in found if p.where is None and p.key not in (left if isinstance(left, list) else ())]
+@@ -338,17 +353,32 @@ def vm_source(uri, uuid, screen=None):
+     return f"vm|{uri}|{uuid}|{'' if screen is None else screen}"
+ 
+ 
+-def mesh_source(server, node):
+-    return f"mesh|{server}|{node}"
++def mesh_source(server, node, screen=None):
++    """screen: the agent's number of one monitor, "all" for all in one picture, or None for the first one."""
++    return f"mesh|{server}|{node}" + ("" if screen is None else f"|{screen}")
++
++
++def paired(theirs, ours):
++    """{number of a monitor as an agent has it: key of ours} for this very computer, or {} when it can't be told. theirs: [(number, x, y, width, height)], ours: {key: (x, y, width, height)}.
++    The two may count in different units, so the middle of each monitor is compared, as a part of the whole."""
++    def middles(places):
++        left, top = min(p[0] for p in places), min(p[1] for p in places)
++        wide, high = max(p[0] + p[2] for p in places) - left, max(p[1] + p[3] for p in places) - top
++        return [((x + w / 2 - left) / max(wide, 1), (y + h / 2 - top) / max(high, 1)) for x, y, w, h in places]
++    if not theirs or len(theirs) != len(ours):
++        return {}
++    keys, spots = list(ours), middles(list(ours.values()))
++    out = {n: keys[min(range(len(spots)), key=lambda i: (spots[i][0] - x) ** 2 + (spots[i][1] - y) ** 2)] for (n, *_), (x, y) in zip(theirs, middles([t[1:] for t in theirs]))}
++    return out if len(set(out.values())) == len(out) else {}
+ 
+ 
+ def parsed(source):
+-    """("vm", uri, uuid, screen or None), ("mesh", server, node), ("here",), or None for what makes no sense."""
++    """("vm", uri, uuid, screen or None), ("mesh", server, node, number of a monitor, "all" or None), ("here",), or None for what makes no sense."""
+     kind, *rest = source.split("|") if isinstance(source, str) else ("",)
+     if kind == "vm" and len(rest) == 3 and (not rest[2] or rest[2].isdecimal()):
+         return kind, rest[0], rest[1], int(rest[2]) if rest[2] else None
+-    if kind == "mesh" and len(rest) == 2:
+-        return kind, *rest
++    if kind == "mesh" and (len(rest) == 2 or len(rest) == 3 and (rest[2] == "all" or rest[2].isdecimal())):
++        return kind, *rest[:2], None if len(rest) == 2 else "all" if rest[2] == "all" else int(rest[2])
+     return (HERE,) if source == HERE else None
+ 
+ 
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index 7bf0c4e..6ba6b34 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
+ 
+ from gi.repository import Gdk, Gio, GLib, Gtk
+ 
+-from . import __version__, gpu, in_vm, like_here, mesh_list, miniatures, own_monitors, patient, share, share_desk, spread, wall
++from . import __version__, gpu, in_vm, like_here, mesh, mesh_list, miniatures, own_monitors, patient, share, share_desk, spread, wall
+ from .debug import log
+ from .guest import answers
+ from .lend_pages import HELPER
+@@ -75,7 +75,7 @@ class WallPages:
+             self.wall_marks = tuple(own), wall.own_marks(own), like_here.cards_of(own)
+             log.info("This computer's monitors: %s", "; ".join(f"{m} at {a}, {' '.join(self.wall_marks[1].get(m, ('no marks',)))}" for m, a in own.items()))
+         self.wall_shift(own)
+-        guests = self.wall_guests()
++        self.wall_own, guests = own, self.wall_guests()
+         found = wall.pieces(own, self.wall_marks[1], guests, self.cfg["wall"])
+         if any(p.number is not None and p.where is None and (self.cfg["wall"].get("hand") or "@" in p.key) for p in found):            # the helper told of a new one
+             cards = self.cards_of_vms()
+@@ -83,6 +83,13 @@ class WallPages:
+             if matched:
+                 self.wall_keep(matched)
+                 found = wall.pieces(own, self.wall_marks[1], guests, matched)
++        if self.cfg["wall"].get("hand") and guests:
++            cards = self.cards_of_vms()
++            settled = wall.settled(self.cfg["wall"], found, {u: [a for a, (_name, uuid) in cards.items() if uuid == u] for u in guests})
++            if settled:
++                log.info("Arranging: what stood for the monitors of a card is taken off the desk, because its real ones are there")
++                self.wall_keep(settled)
++                found = wall.pieces(own, self.wall_marks[1], guests, settled)
+         if any(p.number is None and p.owner and p.card for p in found):         # its VM is off or silent, and perhaps another one has the card now
+             followed = wall.follow(self.cfg["wall"], self.cards_of_vms(), {v["uuid"] for v in (self.data.get(gpu.URI) or {}).get("vms") or () if v["state"] == "running"}, guests)
+             if followed:
+@@ -279,13 +286,51 @@ class WallPages:
+         tiles = []
+         for r in found:
+             if r.kind == "computer":
+-                tiles.append((wall.mesh_source(r.sid, r.computer.id), r.name, "" if r.computer.shows else "is off"))
++                node, off = r.computer.id, "" if r.computer.shows else "is off"
++                screens = self.mesh_screens(r.sid, node)
++                # As with a VM, the first one goes by no number. Several get a tile each, and one more for all in one picture
++                tiles += [(wall.mesh_source(r.sid, node, n if k else None), f"{r.name}: {name}" if len(screens) > 1 else r.name, off) for k, (n, name) in enumerate(screens or [(None, "")])]
++                if len(screens) > 1:
++                    tiles.append((wall.mesh_source(r.sid, node, "all"), f"{r.name}: all in one", off))
+             elif r.kind == "up":
+                 tiles.append((Folder(r.place), "<  Back", f"to {r.name}"))
+             else:                               # a server or a group, or a note about the server
+                 tiles.append((Folder(r.place) if r.place is not None else None, r.name, r.note or f"{r.on} of {r.of} on"))
+         return "MeshCentral" + (f": {title}" if title else ""), self.mesh_colour(place[0] if place else ""), tiles
+ 
++    def mesh_screens(self, sid, node):
++        """[(number, name)] of a MeshCentral computer's monitors. They are known from the first time that it was shown on, because asking it means connecting, which its user can be told of."""
++        server, far = self.mesh_servers.get(sid), self.cfg["wall"].get("far")
++        far, at = far if isinstance(far, dict) else {}, f"{sid}|{node}"
++        now = [list(one) for one in server.layouts.get(node, ())] if server else []
++        if now and now != far.get(at):
++            far = {**{k: v for k, v in far.items() if k.split("|")[0] in self.mesh_servers}, at: now}
++            self.wall_keep({**self.cfg["wall"], "far": far})
++            log.info("MeshCentral: a computer has the monitors %s", now)
++        known = far.get(at)
++        good = isinstance(known, list) and all(isinstance(one, list) and len(one) == 5 and all(isinstance(v, int) for v in one) for one in known)
++        if not good or not known:
++            return []
++        c, own = self.mesh_computer(sid, node), self.wall_own
++        same = wall.paired(known, own) if c and c.here else {}          # this computer's own monitors have names here
++        return [(one[0], (self.wall_marks[1].get(same[one[0]], ("", ""))[1] or same[one[0]]) if one[0] in same else f"Screen {k}") for k, one in enumerate(known, 1)]
++
++    wall_own = {}                               # {name: (x, y, width, height)} of this computer's monitors at the last look
++
++    def mesh_screen_name(self, sid, node, screen):
++        """What one monitor of a MeshCentral computer is called, or "" when it has only one, as far as is known."""
++        screens = self.mesh_screens(sid, node)
++        if screen == "all":
++            return "all in one"
++        if screen is None:
++            return screens[0][1] if len(screens) > 1 else ""
++        return next((name for n, name in screens if n == screen), f"Screen {screen}")
++
++    @staticmethod
++    def mesh_display(screen):
++        """The same as mesh.Screen wants it."""
++        return mesh.FIRST if screen is None else mesh.ALL if screen == "all" else screen
++
+     def mesh_colour(self, sid):
+         """Each server has its own colour, after those of the VMs."""
+         n = next((n for n, s in enumerate(self.cfg["mesh"]) if s["id"] == sid), 0)
+@@ -348,6 +393,7 @@ class WallPages:
+         adding.set_no_show_all(True)
+         about, pick, tools, note = label(""), Gtk.ComboBoxText(), Gtk.Box(spacing=8), label("")
+         pick.set_property("popup-fixed-width", False)
++        about.set_line_wrap(False)          # with several buttons beside it, it was squeezed into one letter a line
+         line = p.add_row(row(about, pick, tools))
+         p.add_row(note)
+         note.set_no_show_all(True)
+@@ -440,12 +486,19 @@ class WallPages:
+             said = self.lent_said(m.owner, m.number) if m.owner else ""
+             return said or ("" if on else "It is not shown yet. Press " + ("Full screen." if one else "Show."))
+ 
++        def upright(m):
++            """What to do about a picture that is tipped sideways. Virt Menu turns no picture: it is the system with the monitor that turns everything there, when its display settings say that the monitor stands upright."""
++            if not m or not m.size or m.size[0] >= m.size[1]:
++                return ""
++            who = "This computer" if m.mine else owner(m)
++            return f"{who} has this monitor turned upright, {m.size[0]} x {m.size[1]}. If everything is tipped sideways on it, choose Landscape in the display settings {'here' if m.mine else 'inside ' + who}."
++
+         def special(key):
+             """The same with whether it shows, and why the mouse doesn't go there, when it doesn't."""
+             m = of(key)
+             if m and m.owner and m.number is None and (why := self.card_why(m.owner, key)):
+                 return why                      # "Press Show" and what the mouse needs would only lead away from the one thing that is missing
+-            return " ".join(t for t in (by_now(key), about_it(key), self.mouse_said(m.owner) if m and m.owner and m.where is not None else "") if t)
++            return " ".join(t for t in (by_now(key), upright(m), about_it(key), self.mouse_said(m.owner) if m and m.owner and m.where is not None else "") if t)
+ 
+         def paint():
+             """Only the small pictures: those of the rows, and on each monitor that of what it shows."""
+@@ -524,6 +577,10 @@ class WallPages:
+                     b.destroy()
+                 if m.key in self.wall_both.values():
+                     tools.pack_start(button("There are two of this kind", lambda: two(m.key)), False, False, 0)
++                shows = wall.parsed(now)
++                if not state["placing"] and shows and shows[0] == "vm" and shows[1] == gpu.URI and shows[2] != m.owner:
++                    tools.pack_start(button("Match its size", lambda uuid=shows[2]: self.match_size(uuid, tuple(m.size), tell),
++                                            tip="A screen of another shape has black bars at two sides. This asks the VM for the size of the monitor"), False, False, 0)
+                 if m.mine:
+                     tools.pack_start(button("Display settings", self.wall_settings, tip="This computer's own monitors stand as they do there"), False, False, 0)
+                 else:
+@@ -969,7 +1026,11 @@ class WallPages:
+         if not what or what[0] == wall.HERE:
+             return None                         # this computer's desktop lets no program look at it without asking the person each time
+         if what[0] == "mesh":
+-            return self.mesh_minis.get(what, (0, None))[1]
++            view, screens = self.panes.get("|".join(what[:3])), self.mesh_screens(*what[1:3])
++            wanted = None if what[3] == "all" else what[3] or (screens[0][0] if screens else None)
++            if len(screens) > 1 and view and view.pane and view.pane.alone != wanted:
++                return None                     # the open display shows another one of its monitors
++            return self.mesh_minis.get(what[:3], (0, None))[1]
+         if not self.minis:
+             return None
+         order = self.wall_order(what[2]) if self.sends_main(*what[1:3]) else [0]
+diff --git a/virtmenu/wall_windows.py b/virtmenu/wall_windows.py
+index 70505e8..871817b 100644
+--- a/virtmenu/wall_windows.py
++++ b/virtmenu/wall_windows.py
+@@ -453,8 +453,9 @@ class Wall:
+             v = self.app.vm(*what[1:3])
+             return (v["name"] if v else "A VM that is gone") + (f", screen {self.app.wall_number(what[2], what[3])}" if what[3] is not None else "")
+         if what and what[0] == "mesh":
+-            c = self.app.mesh_computer(*what[1:])
+-            return c.name if c else "A MeshCentral computer"
++            c = self.app.mesh_computer(*what[1:3])
++            screen = self.app.mesh_screen_name(*what[1:])
++            return (c.name if c else "A MeshCentral computer") + (f": {screen}" if screen else "")
+         return "This computer"
+ 
+     def available(self, source):
+@@ -463,7 +464,7 @@ class Wall:
+         if what[0] == "vm":
+             v = self.app.vm(*what[1:3])
+             return bool(v and v["state"] in ("running", "paused"))
+-        c = self.app.mesh_computer(*what[1:])
++        c = self.app.mesh_computer(*what[1:3])
+         return bool(c and c.shows)
+ 
+     def just_came(self, source):
+@@ -481,9 +482,10 @@ class Wall:
+             raise Off(f"{title} is not on. Its screen comes here by itself as soon as it is.")
+         if what[0] == "mesh":
+             from . import mesh_pane
+-            sid, c = what[1], app.mesh_computer(*what[1:])
++            sid, c = what[1], app.mesh_computer(*what[1:3])
+             s = app.mesh_settings(sid)
+-            return mesh_pane.MeshPane(on_end, displays.FIT, app.mesh_servers[sid], c.id, c.mac, s.get("quality", 60), s.get("pause", 50), s.get("by_number", False), c.here)
++            return mesh_pane.MeshPane(on_end, displays.FIT, app.mesh_servers[sid], c.id, c.mac, s.get("quality", 60), s.get("pause", 50), s.get("by_number", False), c.here,
++                                      None if c.here and what[3] is None else app.mesh_display(what[3]))        # of this computer, one that doesn't have this very window in it
+         uri, uuid = what[1:3]
+         app.desk_of(uri, uuid)                  # Direct Access asks it for the person's choices
+         if self.by_card(uri, uuid):

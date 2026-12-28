@@ -1,0 +1,141 @@
+diff --git a/README.md b/README.md
+index 7507baf..1af33d3 100644
+--- a/README.md
++++ b/README.md
+@@ -32,7 +32,7 @@ If the VM's system shows the same picture on several monitors, the arrow beside
+ 
+ - Five buttons stay at the bottom of the menu: **All VMs**, **This VM**, **Networking**, **Computer** and **MeshCentral**, which has a list of its own, see [MeshCentral](#meshcentral). Virt Menu starts with **All VMs** and the first VM chosen: the left window shows the screen of the VM that has the cursor in the list, without starting it, and the keyboard stays in the list until you click the picture. **This VM** is a switch. While it is pressed, the left window has the information about that VM in place of its screen. Another click on it, **All VMs** or **Launch** brings the screen back. The AI, Networking, Computer and a new VM stay open when the cursor moves. **Computer** has a menu of its own inside the left window. Opening a branch there closes the others.
+ - **Everything opens in the left window**, the one with the border: pages, screens of VMs, questions, warnings, forms and the choice of files. It has the same size and place whatever it shows, and longer pages scroll. The list of VMs and the column beside it stay as they are. Under the pages of Networking and Computer is the information about the VM that has the cursor.
+-- **Below the left window** is the advice, on every page except that of the AI. A click on **Advice** folds it away, which makes the left window higher everywhere.
++- **Below the left window** is the advice, on every page except that of the AI. A click on **Advice** folds it away, which makes the left window higher. Where a VM's screen shows, it starts folded to that one line, and a click opens it there. Virt Menu remembers both.
+ - **Ways out:** the arrow at the top left goes back one step and names where it leads, and **Close** beside it goes straight back to the chosen VM. Esc is the arrow, except while a VM's screen has the keyboard. In a field, the first Esc only leaves the field. On a question, Esc is **Cancel**. When something that you typed or edited would be lost, Virt Menu asks first.
+ - **Between the list and those** are four more buttons, on every screen. **Create** makes a virtual machine, and asks on which computer when you have several connections. **Input** is the mouse and keyboard for all VMs.
+   **RemoteDesktop** lists the connections you saved, and **RDP/VNC/SPICE** makes a new one.
+diff --git a/tests/test_advice_width.py b/tests/test_advice_width.py
+index 8441241..65df445 100644
+--- a/tests/test_advice_width.py
++++ b/tests/test_advice_width.py
+@@ -1,4 +1,4 @@
+-"""What is below the left window has the same height on every page, so that the window always has the same size."""
++"""What is below the left window has the same height on every page, and is folded where a screen shows."""
+ import pytest
+ 
+ gi = pytest.importorskip("gi")
+@@ -9,6 +9,7 @@ if not Gtk.init_check()[0]:
+     pytest.skip("needs a desktop", allow_module_level=True)
+ 
+ from virtmenu.advice import NEW_VM, AdvicePanel, tip  # noqa: E402
++from virtmenu.core import DEFAULTS  # noqa: E402
+ 
+ 
+ def panel():
+@@ -29,3 +30,20 @@ def test_no_text_changes_its_height():
+ def test_a_question_about_a_vm_is_no_wish_for_another_one():
+     assert NEW_VM.search("create a new VM with Windows 11") and NEW_VM.search("I want another virtual machine")
+     assert not NEW_VM.search("I need Windows drivers") and not NEW_VM.search("give this VM more memory")
++
++
++def test_it_is_folded_where_a_screen_shows():
++    """Until the person opens it there. That click counts for all screens and not for the pages, and the other way round."""
++    p, saved = panel(), []
++    p.app.cfg, p.app.save = dict(DEFAULTS), lambda: saved.append(dict(p.app.cfg))
++    p.place(True)
++    assert not p.scroll.get_visible()
++    p.place(False)
++    assert p.scroll.get_visible() and not saved, "going from page to page is no choice of the person"
++    p.place(True)
++    p.title.clicked()
++    assert p.scroll.get_visible() and saved[-1]["advice_screens"] and saved[-1]["advice"]
++    p.place(False)
++    p.title.clicked()
++    p.place(True)
++    assert p.scroll.get_visible() and not p.app.cfg["advice"]
+diff --git a/virtmenu/advice.py b/virtmenu/advice.py
+index e63235f..830689e 100644
+--- a/virtmenu/advice.py
++++ b/virtmenu/advice.py
+@@ -232,8 +232,12 @@ def explain(line, link, full):
+ class AdvicePanel(Gtk.Box):
+     """What is below the left window on every page, without a frame of its own: the advice. Only the page of the AI has all the room.
+ 
+-    It has the same height on every page, whatever it has to say, because the left window above it must always have the same size. Longer texts
+-    scroll. Only the person's own click on "Advice" changes the height, and that counts for all pages."""
++    It has the same height on every page, whatever it has to say, so that the left window above it keeps its size. Longer texts scroll. Where a VM's
++    screen shows it is folded to its title, because the room belongs to the picture. A click on "Advice" folds or unfolds it, and that is remembered
++    apart for screens and for all other pages."""
++    small = False                               # whether a VM's screen shows above it
++    placing = False                             # the title is turned by place() and not by the person
++
+     def __init__(self, app):
+         """Build the panel. Everything in it may get narrower than its text, because it has to stay as wide as the left window above it."""
+         super().__init__(orientation=Gtk.Orientation.VERTICAL)
+@@ -270,9 +274,16 @@ class AdvicePanel(Gtk.Box):
+         """The height of the texts. It depends on that of the program's window only, and on nothing about the page."""
+         self.scroll.set_size_request(-1, min(170, max(64, height * 13 // 100)))
+ 
++    def place(self, on_screen):
++        """Another page has opened. on_screen: it shows the screen of a VM or of another computer."""
++        self.small, self.placing = on_screen, True
++        self.title.set_active(self.app.cfg["advice_screens" if on_screen else "advice"])
++        self.placing = False
++
+     def _toggled(self, w):
+-        self.app.cfg["advice"] = w.get_active()
+-        self.app.save()
++        if not self.placing:
++            self.app.cfg["advice_screens" if self.small else "advice"] = w.get_active()
++            self.app.save()
+         self._show()
+ 
+     def _show(self):
+@@ -362,9 +373,15 @@ class AdvicePages:
+ 
+     def place_advice(self):
+         """It is there on every page, but not in full screen, and not beside the AI, which has the whole left side."""
++        self.advice.place(self.on_screen())
+         self.advice.set_visible(not self.full and not self.on_ask())
+         self.fit_around()
+ 
++    def on_screen(self):
++        """Whether the left window has a screen in it: a display, or what stands there while it connects or the VM is off. Everything else is a page, the AI
++        or a new VM, and has a name in the stack. So a new kind of screen counts by itself."""
++        return not (self.stack.get_visible_child_name() or "").startswith(("page", "ask", "draft "))
++
+     def fit_around(self):
+         """Fit the area of the picture to it, and the lines below that move along. Returns True, so that it can run as a timer, which goes on then."""
+         pane = getattr(self.visible_view(), "pane", None)
+@@ -520,6 +537,8 @@ class AdvicePages:
+         if self.advised != ("vm", *at):         # the page before had changes that the person wants to keep
+             return
+         self.advice.say(words)                  # the answer is on the AI's page, which is not open now, so it is said here, too
++        if not self.advice.title.get_active():
++            self.say(words.replace("\n", " "))  # the advice is folded, so the line at the bottom has it
+         if change:
+             def saved(_result):
+                 self.go(self.current)
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index 7d68427..5efbeda 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -211,7 +211,7 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
+         self.stack.add_named(self.ai_room, "ask")
+         self.notes = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)      # what is to be said about each VM's display, see VmDesk
+         self.main = PageBox(self.stack, (self.notes,), self.picture_height, self.words_below)
+-        self.frame = WindowFrame(self.make_layers(self.main), lambda: not self.cards and not (self.stack.get_visible_child_name() or "").startswith(("page", "ask", "draft ")))
++        self.frame = WindowFrame(self.make_layers(self.main), lambda: not self.cards and self.on_screen())
+         # The left window has the frame. The advice is below it, outside of the frame, at the same place on every page.
+         self.left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+         self.left.pack_start(self.frame, True, True, 0)
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index ce8de04..8bd9018 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -107,7 +107,7 @@ CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~
+                       "virtmenu", "config.json")
+ DELETED = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "virtmenu", "deleted")
+ OWN_HELPERS = "virtmenu-backup-"                # what backup.py needs for a moment: a paused helper that reads disks, and storage pools. They are no VMs or pools of the person
+-DEFAULTS = dict(advice=True, connections=["qemu:///system"], remotes=[], firmware="uefi", screens="both",
++DEFAULTS = dict(advice=True, advice_screens=False, connections=["qemu:///system"], remotes=[], firmware="uefi", screens="both",
+                 cpu="host-passthrough", disk_format="qcow2", interval=2, confirm=True,
+                 scaling="fit", lists_at="far", ai_model="normal", text_size=2, list_chars=40, window=None, display="console", bridge_offered=False,
+                 next_key=None, next_wheel=True,     # the ways to the next VM, see flip.py. None: the Pause key

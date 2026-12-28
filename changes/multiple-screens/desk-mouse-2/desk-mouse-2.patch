@@ -1,0 +1,171 @@
+diff --git a/tests/test_share.py b/tests/test_share.py
+index 43a2ff7..32af069 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -283,6 +283,39 @@ def test_the_pointer_goes_to_the_monitors_on_the_desk_and_back(agent, monkeypatc
+     assert not agent.capture.desk
+ 
+ 
++def test_the_desk_and_the_grid_together(agent, monkeypatch):
++    """VM a stands at the right, on the desk and in the grid. b is behind it, but only in the grid."""
++    from virtmenu import share_desk, share_options
++    share_desk.write(share_desk.described(True, [(0, 0, 1920, 1080)], [("a", (1920, 0, 1920, 1080), (0, 0), (1920, 1080))]))
++    agent.look_at_desk()
++    agent.changed()
++    sides = agent.capture.sides
++    agent.on_entered_desk("right", 1919, 400)
++    assert agent.inside.uuid == "a" and agent.capture.sides == sides            # other edges here would mean that none is watched for a moment
++    agent.on_moved(2500, 0)
++    assert agent.inside.uuid == "b"
++    agent.on_moved(-3000, 0)                    # back onto a's monitor, and not past it to this computer
++    assert agent.inside.uuid == "a" and agent.pointer.at[0] == 3839 and agent.capture.back is None
++    agent.on_moved(2500, 0)
++    agent.leave()                               # b hangs: the mouse comes back where it went out
++    assert agent.capture.back == (1916, 400)
++    agent.on_entered_desk("right", 1919, 400)
++    agent.on_moved(2500, 0)
++    agent.do({"do": "screen", "to": "a", "keys": None})
++    assert agent.inside.uuid == "a" and agent.pointer.at == (2880, 540)          # a hotkey: into the middle of the monitor
++    monkeypatch.setattr(share, "arranged", lambda: True)
++    agent.on_key(87, True)
++    assert agent.inside is None
++    agent.config["own"]["a"] = {**share_options.SCREEN, "corners": ["tl"], "corner": 100}
++    agent.on_entered_desk("right", 1919, 400)
++    agent.on_moved(0, -380)
++    agent.on_moved(-500, 0)                     # a corner that the person closed for this VM
++    assert agent.inside.uuid == "a"
++    agent.on_moved(0, 300)
++    agent.on_moved(-500, 0)
++    assert agent.inside is None
++
++
+ def test_the_pointer_goes_straight_from_one_vm_to_the_next(agent):
+     assert agent.capture.sides == {"right", "top"}
+     agent.on_entered("right", 0.5)
+diff --git a/virtmenu/share_agent.py b/virtmenu/share_agent.py
+index ce452f1..a9e8958 100644
+--- a/virtmenu/share_agent.py
++++ b/virtmenu/share_agent.py
+@@ -270,7 +270,7 @@ class Agent:
+         this computer, and between those nobody has to wait."""
+         there = self.on_desk()
+         to = None if self.home else self.desk.beside(side, x, y, there)
+-        self.way, self.back = (side, 0.5), self.desk.home(x, y)
++        self.way, self.back, self.by_desk = (side, 0.5), self.desk.home(x, y), True
+         if not to:
+             self.capture.release(at=self.back)
+             return
+@@ -282,11 +282,12 @@ class Agent:
+         now, there = self.pointer.spot, self.on_desk()
+         x, y = self.pointer.at[0] + dx, self.pointer.at[1] + dy
+         spot, x, y = self.desk.find(x, y, now, there)
+-        if self.held and spot.vm != now.vm:     # what is dragged stays in its VM
+-            pushed, spot = self.pointer.move(dx, dy), now
+-            x, y = self.pointer.at
+-        elif spot is now:
++        if spot is now or spot.vm != now.vm:
+             pushed = self.pointer.move(dx, dy)
++            # What is dragged stays in its VM, and so does a mouse in a corner that the person has closed for this VM
++            if spot is not now and (self.held or pushed and self.dead_corner(*pushed[0])):
++                pushed, spot = [], now
++                x, y = self.pointer.at
+         if spot.vm == share.HERE:
+             self.back = self.desk.home(x, y)
+             self.leave()
+@@ -303,6 +304,12 @@ class Agent:
+                 self.gate.away()
+             self.inside.move(self.pointer)
+ 
++    def dead_corner(self, side, along):
++        """Whether the pointer is in a corner of the VM's screen that the person closed, so that nothing there leads out by mistake."""
++        mine = share_options.of(self.config, self.inside.uuid)
++        return share_options.corner_at(side, along, getattr(self.pointer, "size", self.inside.size), mine["corner"]) in mine["corners"]
++
++    by_desk = False                             # whether the mouse left this computer over an edge of the desk, and not of the grid
+     back = None                                 # the place on this computer's screens where the pointer comes back from the desk
+ 
+     def lost(self, guest):
+@@ -316,6 +323,8 @@ class Agent:
+     def changed(self):
+         """Watch the edges where a VM is, and tell Virt Menu's window what is going on."""
+         spots = self.spots()
++        if self.inside and self.inside.uuid in self.on_desk():     # its square counts only for the way on from there. The edges here stay the same, or they would all be set up anew
++            spots = {s: g for s, g in spots.items() if g is not self.inside}
+         here = [side for side in share.SIDES if share.neighbour(spots, share.HERE, side)]
+         desk = {u for u, g in self.guests.items() if u in self.config["vms"] and u in self.desk.vms() and g.alive()}
+         if (here or desk) and not self.capture and self.state in ("waiting", "again") and time.monotonic() >= self.retry_at:
+@@ -376,7 +385,7 @@ class Agent:
+         if not self.may_cross(side):
+             self.wait(side, along)
+             return
+-        self.way = side, along
++        self.way, self.by_desk = (side, along), False
+         self.enter(guest, share.OPPOSITE[side], along)
+ 
+     def may_cross(self, side):
+@@ -416,7 +425,7 @@ class Agent:
+             side, along, _away = self.waiting
+             guest = share.neighbour(self.spots(), share.HERE, side)
+             if guest and self.gate.since is not None and self.may_cross(side):
+-                self.waiting, self.way = None, (side, along)
++                self.waiting, self.way, self.by_desk = None, (side, along), False
+                 self.enter(guest, share.OPPOSITE[side], along)
+             else:
+                 self.stop_waiting()
+@@ -440,6 +449,9 @@ class Agent:
+         """The pointer comes into a VM at one of its sides, or into the middle when a hotkey brings it there (side is None). pointer: a place on the desk instead."""
+         self.stop_timer()
+         self.gate.forget()
++        if not pointer and guest.uuid in self.on_desk():        # from the grid or by a hotkey into a VM whose monitors stand on the desk
++            pointer = self.desk.enter(guest.uuid, side, along)
++            self.back = self.desk.home(*pointer.at)
+         self.inside, self.pointer, self.locked = guest, pointer or share.Pointer(side or "left", guest.size, along), False
+         if side is None and not pointer:
+             self.pointer.x = guest.size[0] / 2
+@@ -461,7 +473,7 @@ class Agent:
+         self.stop_waiting()
+         self.gate.forget()
+         self.hot = {}
+-        desk = isinstance(self.pointer, share_desk.Pointer) and not side
++        desk = (self.by_desk or isinstance(self.pointer, share_desk.Pointer)) and not side
+         if self.let_go() and self.capture:
+             if desk and self.back:
+                 self.capture.release(at=self.back)
+@@ -514,11 +526,11 @@ class Agent:
+ 
+     def push(self, side, along):
+         """The pointer is pushed against a side of the VM's screen. Returns whether it went to what stands there."""
+-        there = share.neighbour(self.spots(), tuple(self.config["vms"][self.inside.uuid]["spot"]), side)
++        # From a computer of the grid, a VM on the desk is a neighbour like any other. From the desk it is not, because there it stands where its monitor stands
++        there = share.neighbour(self.spots(not isinstance(self.pointer, share_desk.Pointer)), tuple(self.config["vms"][self.inside.uuid]["spot"]), side)
+         if there == share.HERE and isinstance(self.pointer, share_desk.Pointer):
+             return False                        # this computer's monitors stand on the desk, and none is here
+-        mine = share_options.of(self.config, self.inside.uuid)
+-        if not there or share_options.corner_at(side, along, getattr(self.pointer, "size", self.inside.size), mine["corner"]) in mine["corners"]:
++        if not there or self.dead_corner(side, along):
+             return False
+         if not self.may_cross(side):
+             if self.gate.since is not None and not self.timer:
+diff --git a/virtmenu/share_desk.py b/virtmenu/share_desk.py
+index 5d53942..883ed04 100644
+--- a/virtmenu/share_desk.py
++++ b/virtmenu/share_desk.py
+@@ -115,6 +115,18 @@ class Desk:
+         x, y = x + right * (TOUCH + 2), y + down * (TOUCH + 2)
+         return next(((s, *held(s, x, y)) for s in self.others if s.vm in here and _within(s, x, y, TOUCH)), None)
+ 
++    def enter(self, vm, side, along):
++        """A Pointer on this VM's monitors for a mouse that comes from a computer of the grid at that side, or by a hotkey (side is None) into the middle of its first one.
++        None when none of its monitors stands on the desk."""
++        mine = [s for s in self.others if s.vm == vm]
++        if not mine:
++            return None
++        far = {"left": lambda s: s.at[0], "right": lambda s: -s.at[0] - s.at[2], "top": lambda s: s.at[1], "bottom": lambda s: -s.at[1] - s.at[3]}.get(side, lambda s: 0)
++        s = min(mine, key=far)                  # the outermost one at that side, because the mouse comes from beyond it
++        left, top, w, h = s.at
++        x, y = {"left": (left, top + along * h), "right": (left + w - 1, top + along * h), "top": (left + along * w, top), "bottom": (left + along * w, top + h - 1)}.get(side, (left + w / 2, top + h / 2))
++        return Pointer(s, *held(s, x, y))
++
+     def home(self, x, y):
+         """The place on this computer's monitors that is nearest to this one, a little inside."""
+         return min((inner(s, x, y) for s in self.own), key=lambda p: (p[0] - x) ** 2 + (p[1] - y) ** 2, default=(x, y))

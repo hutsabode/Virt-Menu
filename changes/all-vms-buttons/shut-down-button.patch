@@ -1,0 +1,130 @@
+diff --git a/README.md b/README.md
+index c1ce2ff..8e7f4c4 100644
+--- a/README.md
++++ b/README.md
+@@ -42,7 +42,7 @@ If the VM's system shows the same picture on several monitors, the arrow beside
+ - **Every list looks and works the same**: it lies in an opening of the panel, a click highlights the whole line, and the buttons for the chosen line are at its right.
+ - **The list of VMs** has columns for the name and the state. In a narrower list the text gets smaller, and in a very narrow one the state stands behind the name.
+ - **In the lists of VMs** the names are blue. A VM that runs is green on a green bar for as long as it runs. Where the highlighted line is on a running VM, it is red instead of your desktop's colour.
+-- **Click a VM** in the list to choose it. **Add hardware**, below the column beside the list, is for the VM that has the cursor. **Launch**, below the list or in the right-click menu, starts it if it is off and opens its screen. The column beside the list has everything about the VM that has the cursor: every way to see it, its hardware, passthrough, snapshots and tools. It follows the cursor, also with the arrow keys, which also only choose. It names the real hardware, with the cards and USB devices of this computer that the VM gets at the top. Both columns stay while you open pages from them. **Double-click** it to give it another title, which every list and page then shows instead of its name. Enter saves it, Esc leaves it as it was, and an empty title brings the name back. The name itself does not change, so this also works while the VM runs. Press Enter on a VM, or choose **This VM**, to see its screen without starting it. A VM that is off has a dark screen with **Start** in the same place and of the same size. The menu is the same for every VM.
++- **Click a VM** in the list to choose it. **Shut down**, beside Launch, asks the chosen VM's system to shut down. For this computer it asks first and names the VMs that would stop with it, and it asks for computers of MeshCentral, too. **Force off** is in the right-click menu. **Add hardware**, below the column beside the list, is for the VM that has the cursor. **Launch**, below the list or in the right-click menu, starts it if it is off and opens its screen. The column beside the list has everything about the VM that has the cursor: every way to see it, its hardware, passthrough, snapshots and tools. It follows the cursor, also with the arrow keys, which also only choose. It names the real hardware, with the cards and USB devices of this computer that the VM gets at the top. Both columns stay while you open pages from them. **Double-click** it to give it another title, which every list and page then shows instead of its name. Enter saves it, Esc leaves it as it was, and an empty title brings the name back. The name itself does not change, so this also works while the VM runs. Press Enter on a VM, or choose **This VM**, to see its screen without starting it. A VM that is off has a dark screen with **Start** in the same place and of the same size. The menu is the same for every VM.
+ - **The hardware** of a VM is grouped by kind: **Disks**, **Network**, **Cards and USB**, **Display and sound** and **Other devices**. Click a group for all its parts on one page, as
+   **Settings** or as **XML**. Under **Disks** you see what is in each CD drive, and change or eject it, also while the VM runs.
+ - **Details** first shows everything the VM has now. Click a part to see what is possible, with the present choice selected and the best one starred. Its own **XML** is one tab
+diff --git a/tests/test_menu.py b/tests/test_menu.py
+index 7d0ca29..afe5730 100644
+--- a/tests/test_menu.py
++++ b/tests/test_menu.py
+@@ -3,7 +3,7 @@ import xml.etree.ElementTree as ET
+ 
+ import pytest
+ 
+-from virtmenu import core, details, menu
++from virtmenu import core, details, menu, mesh
+ 
+ AT = "qemu:///system|u"
+ 
+@@ -233,3 +233,34 @@ def test_this_vm_is_a_switch():
+     assert m.live and m.lit_area() == "vm"
+     m.open_area("run")
+     assert not m.live and m.current == "vms|qemu:///system"
++
++
++def test_shut_down_stops_only_what_runs():
++    m, did, said = Parts(), [], []
++    m.power, m.here_power, m.say = lambda _uri, v, what: did.append(what), did.append, said.append
++    m.nodes, m.current = {f"vm|{AT}": 1, "here": 1, "mesh|s|n": 1, "later|d": 1}, "vms|qemu:///system"
++    m.stop_chosen()
++    assert not did and "first" in said[0], "nothing is chosen, so nothing may stop"
++    m.pointed = f"vm|{AT}"
++    for state, then in (("running", ["shutdown"]), ("shutting down", ["shutdown"]), ("shut off", []), ("crashed", []), ("paused", [])):
++        did.clear()
++        said.clear()
++        m.vm = lambda _uri, uuid, state=state: dict(name="v", uuid=uuid, state=state)
++        m.stop_chosen()
++        assert did == then and bool(said) != bool(then), state
++    m.pointed = "here"
++    did.clear()
++    m.stop_chosen()
++    assert did == ["poweroff"]
++    m.mesh_power = lambda sid, c, what: did.append((sid, what))
++    m.mesh_computer = lambda _sid, _node: SimpleNamespace(on=True)
++    m.pointed = "mesh|s|n"
++    did.clear()
++    m.stop_chosen()
++    assert did == [("s", mesh.OFF)]
++    m.mesh_computer = lambda _sid, _node: SimpleNamespace(on=False)
++    for m.pointed in ("mesh|s|n", "later|d"):
++        did.clear()
++        said.clear()
++        m.stop_chosen()
++        assert not did and said, m.pointed
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 13b7e50..1f18670 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -7,7 +7,7 @@ import time
+ 
+ from gi.repository import Gdk, GLib, Gtk, Pango
+ 
+-from . import core, gpu
++from . import core, gpu, mesh
+ from .details import COMPUTERS, KINDS, kind_of
+ from .look import AROUND, LEAST_CHARS, PAGE, lists_width
+ from .ui import ABOVE, SIDE, Facts, Page, Sunken, WindowFrame, by_mouse, button, label, roomy, vm_look, watch_cursor
+@@ -270,13 +270,19 @@ class Menu:
+         return self.button_box
+ 
+     def make_launch(self):
+-        """The button for the computer that has the cursor in the list. It has a row of its own and the colour of a main button, because it acts on
+-        what is chosen above it, while the buttons below lead to other pages."""
++        """The buttons for the computer that has the cursor in the list. They have a row of their own, and Launch the colour of a main button, because they
++        act on what is chosen above them, while the buttons below lead to other pages. In a very narrow list they stand one below the other, like those."""
+         self.launch_button = button("Launch", self.launch_chosen, "suggested-action", tip="Starts the chosen VM if it is off, and opens its screen")
+         self.launch_button.get_style_context().add_class("menu-tool")
+-        self.launch_button.set_property("margin", GAP)
+-        self.launch_button.set_margin_top(0)
+-        return self.launch_button
++        self.stop_button = button("Shut down", self.stop_chosen, tip="Asks the system of the chosen VM to shut down. Force off is in the VM's right-click menu")
++        self.stop_button.get_style_context().add_class("menu-tool")
++        both = Gtk.FlowBox(homogeneous=True, min_children_per_line=1, max_children_per_line=2, row_spacing=4, column_spacing=4,
++                           selection_mode=Gtk.SelectionMode.NONE, margin=GAP, margin_top=0)
++        for b in (self.launch_button, self.stop_button):
++            place = Gtk.FlowBoxChild(can_focus=False)   # see make_buttons()
++            place.add(b)
++            both.add(place)
++        return both
+ 
+     def make_add(self):
+         """The button below the column of the VM: it adds hardware to the VM that the column is about. It looks and lights up like the buttons beside it.
+@@ -306,6 +312,30 @@ class Menu:
+         else:                                           # this computer, one of MeshCentral, or a VM that is not built yet: its page has what fits it
+             self.go(node)
+ 
++    def stop_chosen(self):
++        """The button Shut down. It does the same as the entry in the right-click menu. It is never grey: where there is nothing to shut down, it says why."""
++        node = self.chosen() or ""
++        kind, *args = node.split("|")
++        v = self.vm(*args) if kind == "vm" else None
++        if kind == "here":
++            self.here_power("poweroff")                 # this asks first and names the VMs that would stop, too
++        elif not node:
++            self.say("Click a VM in the list first. Then Shut down asks its system to shut down.")
++        elif kind == "mesh":
++            c = self.mesh_computer(*args)
++            if c and c.on:
++                self.mesh_power(args[0], c, mesh.OFF)   # this asks first, because somebody else may be working there
++            else:
++                self.say("That computer is off, or its agent has no connection.")
++        elif not v:
++            self.say("It is not built yet, so there is nothing to shut down.")
++        elif v["state"] in ("shut off", "crashed", "no state"):
++            self.say(f"{v['name']} is off already.")
++        elif v["state"] == "paused":                    # its system can't hear the request
++            self.say(f"{v['name']} is suspended. Launch wakes it, and then it can shut down. Force off is in its right-click menu.")
++        else:
++            self.power(args[0], v, "shutdown")
++
+     def launch_vm(self, uri, uuid):
+         """Open a VM's screen, and start it when it is off. One that runs already is only shown."""
+         self.go(f"screen|{uri}|{uuid}")

@@ -1,0 +1,19 @@
+; A rule for SELinux, for Fedora and openSUSE only. libvirt's QEMU service may run the hooks for VMs, the small programs in /etc/libvirt/hooks that work at the start
+; and stop of a VM. Virt Menu's hook hands hardware over there, so it needs root's full rights, which the type virt_hook_unconfined_t stands for.
+;
+; Fedora 45 and openSUSE Tumbleweed and Leap 16 only watch that service so far ("permissive") and don't hold it back, so hooks work there without this rule, and it is
+; not loaded. Once a system does hold the service back, no VM with a hook would start. The package loads the rule there, see rpm/virtmenu.spec.
+; SELinux's own switch virt_hooks_unconfined is no help: it only counts for the service for networks.
+;
+; Only root can put files into the folder with the hooks, so this gives no rights to anybody who doesn't have them already.
+; "optional": on a system that doesn't know one of these names, the rule does nothing, instead of being an error.
+(optional virtmenu_qemu_hook
+    ; a hook that the service starts runs under the type for hooks, not under the service's own
+    (typetransition virtqemud_t virt_hook_t process virt_hook_unconfined_t)
+    (allow virtqemud_t virt_hook_t (file (getattr open read execute map ioctl)))
+    (allow virtqemud_t virt_hook_unconfined_t (process (transition)))
+    ; the service hands the VM's definition over through a pipe, and hears when the hook has ended
+    (allow virt_hook_unconfined_t virtqemud_t (fd (use)))
+    (allow virt_hook_unconfined_t virtqemud_t (fifo_file (getattr read write append ioctl lock)))
+    (allow virt_hook_unconfined_t virtqemud_t (process (sigchld)))
+)

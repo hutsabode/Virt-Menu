@@ -1,0 +1,364 @@
+diff --git a/README.md b/README.md
+index 175ce9f..4bf1558 100644
+--- a/README.md
++++ b/README.md
+@@ -426,7 +426,7 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+ - The edge of full screen: the arrow beside *Full screen* lets you choose what the mouse does at the left, right or lower edge when the VM has another screen there. It stays, it goes on
+   to a real monitor at the VM's card, or this monitor shows the VM's next screen. From the VM's own monitor the mouse comes back the same way, or with *Scroll Lock*. The upper edge is always the bar's.
+ - Full screen on several monitors: the same arrow has *Full screen on several monitors…*. There you choose which of the VM's screens fills which monitor of this computer. *Full screen*
+-  then uses all of them at once, and the mouse goes from one to the other. *F11* ends it everywhere. It works with Direct Access. RDP, SPICE and VNC use one monitor.
++  then uses all of them at once, and the mouse goes from one to the other. *F11* ends it everywhere. With RDP, Windows makes a screen for each chosen monitor. SPICE and VNC use one monitor.
+ - *Scroll Lock* keeps the mouse in the VM for games. *Super+Shift+Escape* always brings it back. A VM that hangs loses it after about three seconds.
+ - The grid shows this computer in the middle, the VMs, and computers with Deskflow or Barrier. The pointer goes from each screen straight to the next one in its
+   row or column. It passes over gaps and over whatever is off. There is always a free row and column around what is there, and more come while you hold a screen at
+diff --git a/tests/test_spread.py b/tests/test_spread.py
+index dbda22d..b3c5201 100644
+--- a/tests/test_spread.py
++++ b/tests/test_spread.py
+@@ -37,3 +37,12 @@ def test_a_screen_that_shows_nowhere_changes_only_the_main_window():
+ 
+ def test_all_screens_in_one_picture_leave_the_other_monitor_alone():
+     assert spread.swapped({"HDMI-1": 0, "DP-1": 1}, "HDMI-1", 0, None) == {"HDMI-1": 0, "DP-1": 1}
++
++
++def test_freerdp_numbers_the_monitors_in_its_own_way():
++    """What xfreerdp3 /list:monitor printed. The numbers come in the order of the areas that were asked for."""
++    displays = pytest.importorskip("virtmenu.displays")
++    said = "      * [0] 1920x1080\t+0+1080\n        [1] 1920x1080\t+0+0\n        [2] 1280x1024\t+1920+0\n"
++    assert displays.monitor_numbers(said, [(0, 0, 1920, 1080), (0, 1080, 1920, 1080)]) == [1, 0]
++    assert displays.monitor_numbers(said, [(0, 0, 1920, 1080), (5, 5, 1920, 1080)]) == []
++    assert displays.monitor_numbers("", [(0, 0, 1920, 1080)]) == []
+diff --git a/virtmenu/displays.py b/virtmenu/displays.py
+index a187102..7632168 100644
+--- a/virtmenu/displays.py
++++ b/virtmenu/displays.py
+@@ -576,15 +576,19 @@ class EmbedPane(Pane):
+         win = self.area.get_window()
+         if self.ended or win is None:
+             return False
+-        kids = self.x.create_resource_object("window", win.get_xid()).query_tree().children
+-        if not kids:
++        found = self._look_for_child(win)
++        if not found:
+             return True
+-        self.child = kids[0]
++        self.child = found
+         self._resize()
+         if self.asked:                          # not while the person walks through the list of VMs: then the keyboard stays there, see App.give_keys()
+             self.grab()
+         return False
+ 
++    def _look_for_child(self, win):
++        """The program's window, or None while it is not there. win: ours, in which it draws."""
++        return next(iter(self.x.create_resource_object("window", win.get_xid()).query_tree().children), None)
++
+     def _later(self):
+         if self.timer:
+             GLib.source_remove(self.timer)
+@@ -681,6 +685,82 @@ class RdpPane(EmbedPane):
+         GLib.timeout_add(300, self._follow)
+         self.args = dict(host=host, port=port, user=user, password=password, domain=domain, trust=trust)
+ 
++    # On several monitors, see spread.py. FreeRDP tells the VM about several screens only when it has a window of its own across those monitors, and not one
++    # inside ours. So it connects anew for that, and again when full screen is over. The programs in the VM go on running meanwhile.
++
++    apart = ()                                  # [(x, y, width, height)] of this computer's monitors that FreeRDP fills with its own window
++    wished = ()                                 # the same as it was asked for. FreeRDP can be too old for it, and must not be asked again and again
++
++    def spread_over(self, areas):
++        """Fill these monitors of this computer, one screen of the VM on each. Nothing: back into our window."""
++        areas = tuple(areas) if len(areas) > 1 else ()
++        if areas != self.wished and not self.ended:
++            self.wished = areas
++            log.info("RDP: %s", f"connecting anew for {len(areas)} monitors" if areas else "connecting anew for one window")
++            self.apart = areas
++            self.restart()
++
++    def put_aside(self, away):
++        """Take FreeRDP's own window out of the way while something else shows, or bring it back."""
++        if self.apart and self.child:
++            from Xlib import X
++            if away:
++                self._ask_desktop("WM_CHANGE_STATE", 3)         # 3: iconic
++            else:
++                self._ask_desktop("_NET_ACTIVE_WINDOW", 2, X.CurrentTime)       # 2: as a taskbar does it, which the desktop always follows
++
++    def _ask_desktop(self, what, *data):
++        """Ask the desktop to do something with FreeRDP's own window."""
++        from Xlib import X
++        from Xlib.protocol import event
++        e = event.ClientMessage(window=self.child, client_type=self.x.intern_atom(what), data=(32, [*data, 0, 0, 0, 0, 0][:5]))
++        try:
++            self.x.screen().root.send_event(e, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
++            self.x.sync()
++        except Exception:                       # the session is just closing
++            pass
++
++    def _look_for_child(self, win):
++        """FreeRDP's own window is one among all windows of the desktop. It is the one that says it belongs to the process that was started here."""
++        if not self.apart:
++            return super()._look_for_child(win)
++        from Xlib import X
++        root = self.x.screen().root
++        there = root.get_full_property(self.x.intern_atom("_NET_CLIENT_LIST"), X.AnyPropertyType)
++        for xid in there.value if there else ():
++            w = self.x.create_resource_object("window", xid)
++            try:
++                pid = w.get_full_property(self.x.intern_atom("_NET_WM_PID"), X.AnyPropertyType)
++            except Exception:                   # this window has just closed
++                continue
++            if pid and self.proc and pid.value[0] == self.proc.pid:
++                return w
++        return None
++
++    def _resize(self):
++        """In its own window, FreeRDP has the size of the monitors already."""
++        if self.apart:
++            self.timer = 0
++            return False
++        return super()._resize()
++
++    def grab(self):
++        """The keyboard goes to FreeRDP. Its own window gets it from the desktop, like the window of any program."""
++        if not self.apart:
++            super().grab()
++            return
++        self.asked = True                       # when the window is only coming, _find_child() does this again
++        self.put_aside(False)
++
++    def screenshot(self):
++        """What the VM shows, from whichever window has it."""
++        if not self.apart or not self.child:
++            return super().screenshot()
++        gi.require_version("GdkX11", "3.0")
++        from gi.repository import GdkX11
++        w = GdkX11.X11Window.foreign_new_for_display(self.get_display(), self.child.id)
++        return w and Gdk.pixbuf_get_from_window(w, 0, 0, w.get_width(), w.get_height())
++
+     def _follow(self):
+         """Ubuntu shares its main screen in the size that this has, whatever size was asked for. FreeRDP then makes its window as large as that,
+         and a part of the VM's screen lay outside ours. So when the window has another size than the one we gave it, that is the size of the
+@@ -688,7 +768,7 @@ class RdpPane(EmbedPane):
+         another main screen later on."""
+         if self.ended:
+             return False
+-        if self.child and self.placed and self.mode == FIT:
++        if self.child and self.placed and self.mode == FIT and not self.apart:
+             try:
+                 g = self.child.get_geometry()
+             except Exception:                   # the session is just closing
+@@ -716,10 +796,14 @@ class RdpPane(EmbedPane):
+         k = self.args
+         if self.wanted and self.mode == FIT:
+             width, height = self.wanted
+-        lines = [f"/v:{k['host']}:{k['port']}", f"/parent-window:{xid}",
+-                 f"/size:{width}x{height}", "/clipboard", "/sound",
+-                 "/cert:ignore" if k["trust"] else "/cert:tofu", "/log-level:ERROR",
+-                 "/dynamic-resolution" if self.mode == GUEST else "/smart-sizing"]
++        numbers = rdp_monitors(exe, self.apart) if self.apart else []
++        if self.apart and not numbers:          # an older FreeRDP, or the monitors have just changed
++            log.warning("RDP: FreeRDP doesn't name the monitors, so it uses one window")
++            self.apart = ()
++        where = ([f"/monitors:{','.join(map(str, numbers))}", "/multimon:force", "/f", "-toggle-fullscreen"] if self.apart else
++                 [f"/parent-window:{xid}", f"/size:{width}x{height}", "/dynamic-resolution" if self.mode == GUEST else "/smart-sizing"])
++        lines = [f"/v:{k['host']}:{k['port']}", *where, "/clipboard", "/sound",
++                 "/cert:ignore" if k["trust"] else "/cert:tofu", "/log-level:ERROR"]
+         lines += [f"/u:{k['user']}"] if k["user"] else []
+         lines += [f"/d:{k['domain']}"] if k["domain"] else []
+         lines += [f"/p:{k['password']}"]
+@@ -742,6 +826,21 @@ class RdpPane(EmbedPane):
+             self.restart()
+ 
+ 
++def rdp_monitors(exe, areas):
++    """FreeRDP's own numbers of these monitors, given as (x, y, width, height). Empty when it does not know every one of them."""
++    try:
++        said = subprocess.run([exe, "/list:monitor"], capture_output=True, text=True, timeout=5).stdout
++    except (OSError, subprocess.TimeoutExpired):
++        return []
++    return monitor_numbers(said, areas)
++
++
++def monitor_numbers(said, areas):
++    """The same from what FreeRDP printed. A line of it is "  * [0] 1920x1080  +0+0", with a star for the main monitor."""
++    known = {tuple(int(n) for n in (x, y, w, h)): int(i) for i, w, h, x, y in re.findall(r"\[(\d+)\]\s+(\d+)x(\d+)\s+\+(-?\d+)\+(-?\d+)", said)}
++    return [known[a] for a in areas] if all(a in known for a in areas) else []
++
++
+ def rdp_reason(code, output):
+     """Why a remote desktop ended, in plain words. code: how FreeRDP ended. output: what it printed."""
+     for pat, text in (
+diff --git a/virtmenu/flip.py b/virtmenu/flip.py
+index 0f767cf..7ddd022 100644
+--- a/virtmenu/flip.py
++++ b/virtmenu/flip.py
+@@ -170,7 +170,7 @@ class RdpWatch:
+ 
+     def __init__(self, pane):
+         """pane: the display, whose connection to the X server is there already."""
+-        self.pane, self.taken, self.pressed, self.down, self.failed = pane, False, True, False, False
++        self.pane, self.taken, self.pressed, self.down, self.failed = pane, (0, False), True, False, False
+         self.fixed = True                       # like pressed: the key may still be down from coming here
+         GLib.timeout_add(40, self.again)
+ 
+@@ -194,7 +194,8 @@ class RdpWatch:
+             self.pressed = self.fixed = True
+             self.down = False
+             return
+-        self.take(win, app.cfg["next_wheel"])
++        # On several monitors, FreeRDP has a window of its own, and the click has to be caught there.
++        self.take(pane.child.id if pane.apart and pane.child else win.get_xid(), app.cfg["next_wheel"])
+         from Xlib import X
+         went = False
+         while pane.x.pending_events():
+@@ -215,18 +216,18 @@ class RdpWatch:
+         if went or new or fixed:
+             app.next_vm("the wheel" if went else "the key" if new else FIXED)
+ 
+-    def take(self, win, on):
+-        """Ask for the wheel, or give it back, when the setting changed.
++    def take(self, xid, on):
++        """Ask for the wheel in this window, or give it back, when the setting or the window changed.
+ 
+         X has two layers here: the one pointer on the screen, and the mice that move it. FreeRDP listens to the mice themselves, so asking for the
+         pointer's button alone would not keep the click from it. So this asks each mouse, and the pointer as well for an older FreeRDP."""
+-        if on == self.taken:
++        if (xid, on) == self.taken:
+             return
+-        self.taken = on                         # before the rest: should that fail, the key still has to work
++        self.taken = xid, on                         # before the rest: should that fail, the key still has to work
+         from Xlib import X
+         from Xlib.ext import xinput
+         d = self.pane.x
+-        ours = d.create_resource_object("window", win.get_xid())
++        ours = d.create_resource_object("window", xid)
+         if on:
+             ours.grab_button(WHEEL, X.AnyModifier, False, X.ButtonPressMask | X.ButtonReleaseMask, X.GrabModeAsync, X.GrabModeAsync, X.NONE, X.NONE)
+         else:
+diff --git a/virtmenu/spread.py b/virtmenu/spread.py
+index b6120b1..33f6f44 100644
+--- a/virtmenu/spread.py
++++ b/virtmenu/spread.py
+@@ -7,6 +7,9 @@ them arranged, and each window tells the VM the place on the screen that it show
+ 
+ What was on those monitors stays there, behind the windows, and is back as soon as they close.
+ 
++With RDP, FreeRDP fills the chosen monitors with one window of its own, and Windows makes a screen for each of them, see RdpPane.spread_over(). SPICE and VNC
++bring the picture of one screen, so they stay on one monitor.
++
+ The person chooses for each VM which of its screens goes on which monitor. A monitor is remembered by the name of its connector, such as DP-1, because the
+ order in which the desktop lists them can change with every start."""
+ from gi.repository import Gdk, GLib, Gtk
+@@ -145,15 +148,18 @@ class Spread:
+         self.at, self.windows = {}, {}          # {monitor: screen}, {monitor: Further}
+         self.home, self.shown, self.before = None, None, None       # the main window's monitor, the screen that it showed last, and what it showed before full screen
+         self.timer, self.moved_from = 0, None
++        self.rdp = set()                        # the displays whose FreeRDP has a window of its own now
+         app.connect("window-state-event", lambda *_: GLib.idle_add(self.look) and False)
+ 
+     def chosen(self, view):
+         """What the person chose for this VM, as far as it is there now."""
+         pane, uuid = view.pane, view.node.split("|")[-1]
+-        if not hasattr(pane, "share_out"):      # RDP, SPICE and VNC bring one picture, for one window
++        chosen, monitors = self.app.cfg["spread"].get(uuid), monitors_of(self.app.get_display())
++        if hasattr(pane, "spread_over"):        # with RDP, the VM makes a screen for each monitor, so every choice is there
++            return usable(chosen, monitors, chosen.values()) if isinstance(chosen, dict) else {}
++        if not hasattr(pane, "share_out"):      # SPICE and VNC bring one picture, for one window
+             return {}
+-        screens = [h.index for h in pane.heads if h.shape()]
+-        return usable(self.app.cfg["spread"].get(uuid), monitors_of(self.app.get_display()), screens)
++        return usable(chosen, monitors, [h.index for h in pane.heads if h.shape()])
+ 
+     def enter(self, view):
+         """Put the main window in full screen: on the monitor where it is, or on the first chosen one when that one takes no part."""
+@@ -174,9 +180,13 @@ class Spread:
+         """Full screen shows this VM now. None: it is over."""
+         if view is not self.view:
+             self.drop()
+-            self.view = view
++            self.view, self.aside = view, None
+         if view and not self.timer:
+             self.timer = GLib.timeout_add(LOOK, self.again)
++        if not view:
++            for pane in self.rdp:
++                pane.spread_over(())
++            self.rdp = set()
+         if not view and self.moved_from:        # back to where the window came from
+             to, self.moved_from = self.moved_from, None
+             GLib.timeout_add(300, lambda: not self.app.full and self.app.move(*to) and False)
+@@ -190,6 +200,8 @@ class Spread:
+ 
+     def drop(self):
+         """Close the further windows, and let the main one show again what it showed before."""
++        if self.pane in self.rdp:               # another VM has its turn. The connection stays, for the next time
++            self.pane.put_aside(True)
+         for w in self.windows.values():
+             w.close_down()
+         if self.before and not self.pane.ended:
+@@ -205,9 +217,11 @@ class Spread:
+             self.drop()
+             self.pane = view.pane
+         pane, monitors = self.pane, monitors_of(self.app.get_display())
++        gdk = self.app.get_window()
++        if pane is not None and not pane.ended and hasattr(pane, "spread_over"):
++            self.look_rdp(pane, view, monitors, not gdk or bool(gdk.get_state() & Gdk.WindowState.ICONIFIED))
+         if pane is None or pane.ended or not hasattr(pane, "share_out"):
+             return False
+-        gdk = self.app.get_window()
+         if not gdk or gdk.get_state() & Gdk.WindowState.ICONIFIED:       # this computer's own desktop has its turn, see here.py
+             for w in self.windows.values():
+                 w.hide()
+@@ -234,6 +248,22 @@ class Spread:
+                 self.windows[m].come()
+         return False
+ 
++    aside = None                                # whether FreeRDP's own window is out of the way now. None: not known for this VM
++
++    def look_rdp(self, pane, view, monitors, away):
++        """The same for RDP. away: this computer's own desktop has its turn."""
++        chosen = self.chosen(view)
++        pane.spread_over([monitors[m][1] for m in monitors if m in chosen])
++        if not pane.apart:
++            self.rdp.discard(pane)
++            return
++        if pane not in self.rdp:
++            self.rdp.add(pane)
++            self.aside = False                  # a new window comes to the front by itself
++        if away != self.aside:
++            self.aside = away
++            pane.put_aside(away)
++
+     def begin(self, chosen):
+         """The VM's screens are known for the first time. A single one that shows where the main window is needs all of this, too, because it says which one."""
+         if not chosen:
+@@ -256,10 +286,10 @@ class SpreadPages:
+         saved = self.cfg["spread"].get(uuid)
+         saved = saved if isinstance(saved, dict) else {}
+         here = self.spread.main_monitor()
+-        now = saved or suggested(monitors, here, order)
+-        # Also the screens that the VM does not have right now, for example because it is off. They keep their place in the choice.
+-        known = [*order, *sorted({s for s in saved.values() if isinstance(s, int) and s not in order})]
++        # Also screens that the VM does not have right now: it can be off, or get them over RDP only. So there is at least one for each monitor.
++        known = [*order, *sorted({*range(len(monitors)), *(s for s in saved.values() if isinstance(s, int))} - set(order))]
+         names = dict((i, n) for i, n in view.screens() if i is not None) if order else {}
++        now = saved or suggested(monitors, here, known)
+         p = Page(f"Full screen of {v['name']} on several monitors", "Choose which screen of the VM fills which monitor of this computer. Full screen then uses all of them "
+                  "at once, and the mouse goes from one to the other as this computer has them arranged. F11 ends it everywhere, and what was on the monitors is there again.")
+         f = p.add_row(Form())
+@@ -269,11 +299,12 @@ class SpreadPages:
+                 hint = f"{w} x {h}, at {x}, {y}" + (". Virt Menu is on this one now" if m == here else "")
+             else:
+                 hint = "Not there now"
+-            f.combo(m, m, [("", "Leave it as it is"), *((str(i), names.get(i, f"Screen {i + 1} of the card, not there now")) for i in known)],
++            f.combo(m, m, [("", "Leave it as it is"), *((str(i), names.get(i, f"Screen {i + 1}" + (", not there now" if order else ""))) for i in known)],
+                     str(now[m]) if m in now else "", hint)
+-        if len(known) < 2:
+-            p.add_row(label("This VM has one screen now, or its screens aren't known yet. They are known while Direct Access shows its picture.", "dim-label"))
+-        p.add_row(label("This works with Direct Access. RDP, SPICE and VNC still use one monitor."))
++        p.add_row(label("Direct Access: a monitor whose screen the VM doesn't have stays as it is."))
++        p.add_row(label("RDP: Windows makes a screen for each monitor that you choose here, whatever its number. It connects anew when full screen begins and ends, which "
++                        "takes a few seconds. Your programs go on running."))
++        p.add_row(label("SPICE and VNC show one screen, so they use one monitor."))
+ 
+         def keep(answers):
+             self.cfg["spread"] = {**{u: c for u, c in self.cfg["spread"].items() if u != uuid}, **({uuid: answers} if answers else {})}

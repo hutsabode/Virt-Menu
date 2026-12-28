@@ -1,0 +1,585 @@
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x version.h a/virtmenu/README.md b/virtmenu/README.md
+--- a/virtmenu/README.md	2026-12-24 00:39:14.000000000 +0000
++++ b/virtmenu/README.md	2026-12-24 01:53:19.068227147 +0000
+@@ -294,11 +294,12 @@
+ What a VM writes from the moment it is switched on: its BIOS first, then its system. **Boot messages** is under **Display** of every VM. Virt Menu names known problems
+ there with what to do, and says so at the bottom of the window when a VM meets one. The last start stays readable, also when the VM is off.
+ 
+-- New VMs have it. For a VM that you had before, press **Keep them…** once and approve the change. It counts from the next start.
+-- While **Direct GPU Access** waits for the card's picture, it shows the VM's BIOS and what follows. With a virtual screen that is its picture, without one it is the text
+-  that the BIOS and the system send over the serial port. It fills the window until the card shows something, so when a start fails, its errors stay. You can type
+-  there, and **Send key** works, too. That works with UEFI. After Ctrl+Alt+F1 and the like, Linux often writes its text console to the virtual screen only. Direct GPU Access then shows
+-  that, until the desktop is back. The old BIOS shows itself only on a virtual screen.
++- Every VM that Virt Menu starts has it, Windows and Linux. Virt Menu adds what it needs to the VM's definition just before the start: a serial port that libvirt keeps.
++  For a VM that starts in another way, for example with the computer, press **Keep them…** once.
++- While **Direct GPU Access** waits for the card's picture, it shows this live, as a real terminal. You can type there, mark and copy, and scroll back. It fills the window until the
++  card shows something, so when a start fails, its errors stay. The old BIOS does not write text, so it shows only as a picture of the virtual screen.
++- A system that writes no text shows as a picture of the virtual screen, if there is one. For a Linux VM press **Show it as text…** above it once and start the VM again. Then its
++  whole start comes as text, with a sign-in at the end. Windows cannot do that: you see its BIOS, and then the card's picture.
+ - **Start into BIOS setup** is on that page and in the menu that a right-click on a VM opens. It starts the VM, or resets one that runs after asking, and presses F2 for you until
+   the setup is open. It shows in the window, also when the VM has a graphics card of its own, and the arrow keys, Enter and Esc work there. VMs with the old BIOS have no setup.
+ - **Type here** opens the same as a text console, for example for the BIOS setup or an emergency prompt.
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x version.h a/virtmenu/helper/linux.c b/virtmenu/helper/linux.c
+--- a/virtmenu/helper/linux.c	2026-12-24 00:38:45.000000000 +0000
++++ b/virtmenu/helper/linux.c	2026-12-24 01:38:55.935451451 +0000
+@@ -1590,14 +1590,14 @@
+         if (on) {
+             FILE *f = fopen(GRUB, "w");
+             if (!f) { perror(GRUB); return 1; }
+-            fprintf(f, "# Virt Menu: the kernel's errors also go to the VM's serial port, where Virt Menu shows them.\n"
+-                       "GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT console=ttyS0,115200 console=tty0\"\n");
++            fprintf(f, "# Virt Menu: the start also goes to the VM's serial port as text, where Virt Menu shows it.\n"
++                       "GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT console=ttyS0,115200 console=tty0 loglevel=6 systemd.show_status=true\"\n");
+             fclose(f);
+         } else if (unlink(GRUB) && errno != ENOENT) { perror(GRUB); return 1; }
+         if (system("update-grub")) return 1;
+     } else if (!system("command -v grubby >/dev/null")) {
+-        if (system(on ? "grubby --update-kernel=ALL --args='console=ttyS0,115200 console=tty0'"
+-                      : "grubby --update-kernel=ALL --remove-args='console=ttyS0,115200 console=tty0'")) return 1;
++        if (system(on ? "grubby --update-kernel=ALL --args='console=ttyS0,115200 console=tty0 loglevel=6 systemd.show_status=true'"
++                      : "grubby --update-kernel=ALL --remove-args='console=ttyS0,115200 console=tty0 loglevel=6 systemd.show_status=true'")) return 1;
+     } else {
+         printf("This system does not start with GRUB in a way that is known here. Add console=ttyS0,115200 console=tty0 to its kernel options.\n");
+         return 1;
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x version.h a/virtmenu/tests/test_bootlog.py b/virtmenu/tests/test_bootlog.py
+--- a/virtmenu/tests/test_bootlog.py	2026-12-24 00:19:50.000000000 +0000
++++ b/virtmenu/tests/test_bootlog.py	2026-12-24 01:48:52.003999523 +0000
+@@ -146,7 +146,7 @@
+     calls = []
+ 
+     def agent(kind):
+-        return types.SimpleNamespace(system=lambda: kind, run=lambda *a, **k: calls.append(a) or (0, "x"), helper_version=lambda _s: (2, 2, 0))
++        return types.SimpleNamespace(system=lambda: kind, run=lambda *a, **k: calls.append(a) or (0, "x"), helper_version=lambda _s: bootlog.NEEDS)
+     assert bootlog.ask_system(agent(("windows", "Windows 11"))) == "Windows 11\nx" and calls[-1][0] == bootlog.POWERSHELL
+     assert bootlog.ask_system(agent(("linux", "Ubuntu"))) == "Ubuntu\nx" and calls[-1][0] == "/bin/sh"
+     with pytest.raises(gpu.GpuError, match="does not answer"):
+@@ -173,3 +173,25 @@
+     menu = "┌───┐\r\n│ Please select boot device: │\r\n│ UEFI Misc Device │\r\n│ EFI Firmware Setup │\r\n│ EFI Internal Shell │\r\n│ ↑ and ↓ to move selection │\r\n".encode()
+     assert bootlog.setup_in_menu(FIRMWARE + menu) == 1 and bootlog.setup_in_menu(menu.replace(b"UEFI Misc Device", b" ")) == 0
+     assert bootlog.setup_in_menu(FIRMWARE) is None and bootlog.setup_in_menu(menu[:70]) is None
++
++
++def test_what_counts_as_a_console():
++    bios, linux = FIRMWARE, b"[    0.000000] Linux version 7.0.0-48-generic (x)\r\n"
++    assert not bootlog.speaks(bios) and bootlog.speaks(bios + linux) and bootlog.speaks(b"more text", True)
++    assert bootlog.speaks(b"[\x1b[0;32m  OK  \x1b[0m] Started foo") and bootlog.speaks(b"\r\nt1 login: ")
++    assert not bootlog.speaks(b"[Virt Menu helper] Watching the start of Ubuntu.\n[   20.1] foo: probe failed\n")      # only the helper
++    assert not bootlog.speaks(linux + b"BdsDxe: loading Boot0003", True)        # started again, perhaps another system
++
++
++def test_a_start_from_virt_menu_keeps_the_console():
++    from virtmenu import core
++    h, defined = core.Host("qemu:///system"), []
++    h.xml, h.define = lambda _u: vm(""), defined.append
++    dom = types.SimpleNamespace(isActive=lambda: False, hasManagedSaveImage=lambda _f: False, UUIDString=lambda: U, name=lambda: "v")
++    h.keep_boot(dom)
++    assert len(defined) == 1 and bootlog.is_kept(defined[0])
++    h.xml = lambda _u: defined[0]
++    h.keep_boot(dom)                            # there already
++    dom.isActive, h.xml = (lambda: True), lambda _u: vm("")
++    h.keep_boot(dom)                            # it runs
++    assert len(defined) == 1
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x version.h a/virtmenu/tests/test_room.py b/virtmenu/tests/test_room.py
+--- a/virtmenu/tests/test_room.py	2026-12-23 20:01:47.000000000 +0000
++++ b/virtmenu/tests/test_room.py	2026-12-24 01:48:52.003999523 +0000
+@@ -58,6 +58,7 @@
+ 
+ def test_the_saved_definition_is_not_touched():
+     h, made = core.Host("qemu:///system"), []
++    h.dom = h.keep_boot = lambda _x: None
+     h.xml = lambda _u: ET.fromstring("<domain><name>w</name><memory unit='GiB'>32</memory><currentMemory unit='KiB'>99</currentMemory></domain>")
+     h.open = lambda: type("C", (), {"createXML": staticmethod(lambda x, _f: made.append(ET.fromstring(x)))})
+     h.start_smaller("u", 4096)
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x version.h a/virtmenu/virtmenu/bootlog.py b/virtmenu/virtmenu/bootlog.py
+--- a/virtmenu/virtmenu/bootlog.py	2026-12-24 00:18:53.000000000 +0000
++++ b/virtmenu/virtmenu/bootlog.py	2026-12-24 01:52:54.635913585 +0000
+@@ -8,12 +8,13 @@
+ import grp
+ import os
+ import re
++import time
+ import xml.etree.ElementTree as ET
+ 
+ from .gpu import P, GpuError
+ 
+ FOLDER = "/var/log/libvirt"                     # libvirt's own: a VM must also start when Virt Menu is gone
+-NEEDS = (2, 2, 0)                               # the Linux helper that reports how the start went
++NEEDS = (2, 4, 0)                               # the Linux helper that makes the whole start a text
+ PART = 4 << 20
+ SAID = "[Virt Menu helper] "
+ 
+@@ -120,6 +121,24 @@
+     return any("Device Manager" in x for x in plain(data))
+ 
+ 
++CONSOLE = re.compile(rb"Linux version \d|\[(?:\x1b\[[\d;]*m)?\s*(?:OK|FAILED)\s*(?:\x1b\[[\d;]*m)?\]| login: ")
++
++
++def speaks(data, before=False):
++    """Does the VM's system use the serial port as a console? The helper alone does not count. A restart begins with the BIOS again."""
++    last = max((m.start() for m in CONSOLE.finditer(data)), default=-1)
++    bios = data.rfind(b"BdsDxe: loading")
++    return last > bios if max(last, bios) >= 0 else before
++
++
++def silent_for(uuid):
++    """Seconds since the VM wrote something."""
++    try:
++        return time.time() - os.stat(P(path_for(uuid))).st_mtime
++    except OSError:
++        return float("inf")
++
++
+ def setup_in_menu(data):
+     """Newer firmware, such as Ubuntu 26.04's, opens its list of boot devices first, and the setup is an entry in it. Which one, from 0, or None."""
+     lines = [x.strip(" │║") for x in plain(data)]
+@@ -260,4 +279,4 @@
+     code, out = agent.run(guest.LINUX_EXE, "bootlog", "on", wait=300)
+     if code:
+         raise GpuError("The VM's start could not be changed. " + out[-600:])
+-    return "Done. From its next start, the VM's kernel reports errors from its first moment, and the helper says how the start went. The VM shows lines of text instead of a logo while it starts."
++    return "Done. From its next start, the VM's start is a terminal here, with a sign-in at the end, and the helper says how the start went. The VM shows lines of text instead of a logo while it starts."
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x version.h a/virtmenu/virtmenu/bootlog_pages.py b/virtmenu/virtmenu/bootlog_pages.py
+--- a/virtmenu/virtmenu/bootlog_pages.py	2026-12-24 00:18:53.000000000 +0000
++++ b/virtmenu/virtmenu/bootlog_pages.py	2026-12-24 01:51:31.484378287 +0000
+@@ -1,8 +1,12 @@
+ """Shows a VM while it starts, from its BIOS on: beside the wait for the card's picture, and on a page of its own."""
++import os
++import pty
+ import queue
+ import re
++import subprocess
+ import threading
+ import time
++import tty
+ 
+ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Vte
+ 
+@@ -10,12 +14,15 @@
+ from .displays import terminal_keys
+ from .ui import Page, button, clear, label, row
+ 
++F_NAMES = {**{58 + n: f"F{n}" for n in range(1, 11)}, 87: "F11", 88: "F12"}      # by their Linux numbers
+ DARK = bytes(range(41))
+ MODIFIERS = {29, 97, 42, 54, 56, 100, 125, 126}         # Ctrl, Shift, Alt and Super, by their Linux numbers
+ DOWN, ENTER = 108, 28
+ F2 = 60                                         # opens the setup of the BIOS, by its Linux number
+ CLEARED = re.compile(rb"(?:\x1b(?:\[[0-9;=?]*[A-Za-z]?)?|\s)+\Z")
+-NOT_KEPT = "Virt Menu does not keep the messages of this VM yet. “Keep them” changes that from its next start."
++ANSWERS = re.compile(r"\x1b\[\??[\d;]*[Rcn]|\x1b\[\?[\d;]*\$y|\x1b[P\]].*?(?:\x1b\\|\x07)", re.S)
++SILENT = 4                                      # seconds without a word on the serial port, after which the screen is worth a look
++NOT_KEPT = "The messages of this VM are not kept yet. They are when Virt Menu starts it the next time. For a VM that starts in another way, press “Keep them”."
+ 
+ 
+ def colour(text):
+@@ -30,13 +37,13 @@
+ 
+     def __init__(self, uuid, on_new=None, as_list=False):
+         super().__init__(hexpand=True, vexpand=True, input_enabled=False)
+-        self.as_list, self.held = as_list, b""
++        self.as_list, self.held, self.speaks, self.tail = as_list, b"", False, b""
+         self.uuid, self.on_new, self.at, self.start, self.problem = uuid, on_new, 0, None, ""
+         self.set_scrollback_lines(20000)
+         self.set_colors(colour("#e6e6e6"), colour("#000000"), None)
+         terminal_keys(self)
+         self.look()
+-        self.timer = GLib.timeout_add(500, self.look)
++        self.timer = GLib.timeout_add(500 if as_list else 40, self.look)
+         self.connect("destroy", lambda *_: GLib.source_remove(self.timer))
+ 
+     def look(self):
+@@ -51,17 +58,22 @@
+         start = bootlog.which(self.uuid)
+         if end < self.at or start and self.start and start[0] != self.start[0]:     # the VM was started again
+             self.reset(True, True)
+-            self.held = b""
++            self.held, self.speaks, self.tail = b"", False, b""
+             data = b""
+             end = 0                             # all of it, at the next look
+         changed = bool(data) or problem != self.problem or end < self.at
+         self.at, self.start, self.problem = end, start, problem
+         if data:
++            self.speaks = bootlog.speaks(self.tail + data, self.speaks)
++            self.tail = (self.tail + data)[-4000:]
+             self.show_more(self.held + data)
+         if changed and self.on_new:
+             self.on_new()
+         return True
+ 
++    def is_console(self):
++        """Is this where the VM shows itself now? Not if it says nothing here and could be busy on its screen."""
++        return self.speaks or bootlog.in_setup(self.tail) or bool(self.tail) and bootlog.silent_for(self.uuid) < SILENT
+ 
+     def show_more(self, data):
+         if self.as_list:
+@@ -70,35 +82,136 @@
+                 known, other = bootlog.found([x])
+                 self.feed((f"\x1b[1;91m{x}\x1b[0m\r\n" if known or other else f"{x}\r\n").encode())
+             return
+-        end = CLEARED.search(data)              # what was on the screen stays until there is something new to show
++        end = None if self.speaks else CLEARED.search(data)              # what was on the screen stays until there is something new to show
+         self.held = data[end.start():] if end else b""
+         self.feed(data[:len(data) - len(self.held)])
+ 
+ 
+-class BootScreen(Gtk.Stack):
+-    """The VM's screen before its system can show the card's picture: what the BIOS draws on the virtual screen, or its text when
+-    there is no virtual screen."""
+-
+-    def __init__(self, host, uuid):
+-        super().__init__()
+-        self.host, self.uuid, self.asking, self.pixbuf = host, uuid, False, None
++class SerialKeys:
++    """What is typed goes to the VM's serial port. The way there opens with the first key, so that it does not close a text console
++    that is open elsewhere before somebody types here."""
++
++    def __init__(self, uri, uuid):
++        self.command = ["/usr/bin/virsh", "--connect", uri, "console", uuid, "--force"]
++        self.todo, self.child, self.port = queue.SimpleQueue(), None, None
++        threading.Thread(target=self._work, daemon=True).start()
++
++    def send(self, data):
++        self.todo.put(data)
++
++    def close(self):
++        self.todo.put(None)
++
++    def _open(self):
++        self._shut()
++        ours, its = pty.openpty()                       # virsh wants a terminal to read from
++        tty.setraw(its)
++        try:
++            self.child = subprocess.Popen(self.command, stdin=its, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
++        finally:
++            os.close(its)
++        self.port, ready, out = ours, threading.Event(), self.child.stdout
++
++        def drain():                                    # the log has it already, but a port that nobody reads stops the VM
++            seen = b""
++            while data := os.read(out.fileno(), 65536):
++                if not ready.is_set():
++                    seen += data
++                    if b"Escape character" in seen:
++                        ready.set()
++            ready.set()
++            out.close()
++        threading.Thread(target=drain, daemon=True).start()
++        ready.wait(10)
++
++    def _shut(self):
++        if self.child:
++            self.child.terminate()
++            self.child.wait()
++            os.close(self.port)
++            self.child = None
++
++    def _work(self):
++        while (data := self.todo.get()) is not None:
++            try:
++                if not self.child or self.child.poll() is not None:     # not yet, or the VM was off meanwhile
++                    self._open()
++                os.write(self.port, data)
++            except OSError as e:
++                debug.log.info("The VM's serial port did not take a key: %s", e)
++        self._shut()
++
++
++class BootScreen(Gtk.Box):
++    """The VM's console: a terminal with what the BIOS and the system write to the serial port, where one can type. A system that writes
++    only to its screen is shown as a picture of that, with the way to change it."""
++
++    def __init__(self, host, uuid, as_text=None, uri=gpu.URI):
++        super().__init__(orientation=Gtk.Orientation.VERTICAL)
++        self.host, self.uuid, self.asking, self.pixbuf, self.timer = host, uuid, False, None, 0
++        self.switch_console = lambda code: self.key(code, {29, 56})     # Ctrl+Alt+F1 and the like
++        self.on_picture = lambda: None
+         self.set_size_request(640, 360)
+-        self.image = Gtk.DrawingArea()
++        self.image = Gtk.DrawingArea(hexpand=True, vexpand=True)
+         self.image.connect("draw", self._draw)
++        self.note = label("")
++        self.line = row(self.note, *([button("Show it as text…", as_text, tip="Lets the system write to a terminal here")] if as_text and host.local else []))
++        self.line.set_halign(Gtk.Align.CENTER)
++        self.line.show_all()
++        self.line.set_no_show_all(True)
++        self.stack = Gtk.Stack()
++        self.serial = SerialKeys(uri, uuid) if host.local else None
+         self.text = Messages(uuid) if host.local else Gtk.Label()
+-        self.text.set_can_focus(False)          # keys go to the VM
++        if host.local:
++            self.text.set_input_enabled(True)
++            self.text.connect("key-press-event", self._console_key)
++            self.text.connect("commit", self._typed)
+         self.keys = queue.SimpleQueue()
+         threading.Thread(target=self._send_keys, daemon=True).start()
+-        self.add_named(self.text, "text")
+-        self.add_named(self.image, "image")
++        self.stack.add_named(self.text, "text")
++        self.stack.add_named(self.image, "image")
++        self.pack_start(self.line, False, False, 4)
++        self.pack_start(self.stack, True, True, 0)
+         self.show_all()
+-        self.set_visible_child_name("text")
+-        self.timer = GLib.timeout_add(1000, self.look)
+-        self.connect("destroy", lambda *_: (GLib.source_remove(self.timer), self.keys.put(None)))
++        self.line.hide()
++        self.connect("destroy", self._gone)
+         self.look()
+ 
++    def _gone(self, *_):
++        if self.timer:
++            GLib.source_remove(self.timer)
++            self.timer = 0
++        self.keys.put(None)
++        if self.serial:
++            self.serial.close()
++
++    @property
++    def is_text(self):
++        return self.stack.get_visible_child_name() == "text"
++
++    @property
++    def speaks(self):
++        """Does the VM's system use the serial port as a console?"""
++        return self.host.local and self.text.speaks
++
++    def _typed(self, _t, text, _size):
++        text = ANSWERS.sub("", text)            # the terminal answers questions in the text, and for old text nobody waits for that
++        if text:
++            self.serial.send(text.encode())
++
++    def _console_key(self, _t, e):
++        if e.state & Gdk.ModifierType.CONTROL_MASK and e.state & Gdk.ModifierType.MOD1_MASK and e.hardware_keycode - 8 in F_NAMES:
++            self.switch_console(e.hardware_keycode - 8)
++            return True
++        if self.speaks:
++            return False                        # the terminal makes text of it, for the serial port
++        # The BIOS knows other codes for F10 and the like than a terminal sends, but it also listens to the VM's keyboard.
++        mask = Gdk.ModifierType
++        self.key(e.hardware_keycode - 8, {code for bit, code in ((mask.CONTROL_MASK, 29), (mask.SHIFT_MASK, 42), (mask.MOD1_MASK, 56)) if e.state & bit})
++        return True
++
+     def take_keys(self):
+-        """On a page of its own, nothing else hands the keys over."""
++        """On a page of its own, nothing else hands the picture's keys over."""
+         self.held = set()
+ 
+         def pressed(_w, e):
+@@ -109,13 +222,14 @@
+             if down:
+                 self.key(code, self.held)
+             return True
++        w = self.image
++        w.set_can_focus(True)
++        w.add_events(Gdk.EventMask.KEY_PRESS_MASK | Gdk.EventMask.KEY_RELEASE_MASK | Gdk.EventMask.BUTTON_PRESS_MASK)
++        w.connect("key-press-event", pressed)
++        w.connect("key-release-event", pressed)
++        w.connect("focus-out-event", lambda *_: self.held.clear())
++        w.connect("button-press-event", lambda w, _e: w.grab_focus())
+         for w in (self.text, self.image):
+-            w.set_can_focus(True)
+-            w.add_events(Gdk.EventMask.KEY_PRESS_MASK | Gdk.EventMask.KEY_RELEASE_MASK | Gdk.EventMask.BUTTON_PRESS_MASK)
+-            w.connect("key-press-event", pressed)
+-            w.connect("key-release-event", pressed)
+-            w.connect("focus-out-event", lambda *_: self.held.clear())
+-            w.connect("button-press-event", lambda w, _e: w.grab_focus())
+             w.connect("map", lambda w: GLib.idle_add(lambda: w.get_mapped() and w.grab_focus() and False))
+         return self
+ 
+@@ -132,8 +246,12 @@
+                 debug.log.info("The VM did not take a key: %s", e)
+ 
+     def look(self):
+-        if self.asking or not self.get_mapped() and self.pixbuf is not None:
+-            return True
++        self.timer = 0
++        if self.asking:
++            return False
++        if self.host.local and self.text.is_console() or not self.get_mapped() and self.pixbuf is not None:
++            self._show("text" if self.host.local and self.text.is_console() else self.stack.get_visible_child_name())
++            return self._again(500)
+         self.asking = True
+ 
+         def work():
+@@ -157,11 +275,42 @@
+                 except GLib.Error as e:
+                     debug.log.info("The VM's screen could not be read: %s", e)
+             drawn = self.pixbuf is not None and len(self.pixbuf.get_pixels().translate(None, DARK)) > 1500       # more than a cursor
+-            self.set_visible_child_name("image" if drawn else "text")
++            self._show("image" if drawn else "text")
+             self.image.queue_draw()
++            self._again(100 if drawn else 1000)
+             return False
+         threading.Thread(target=work, daemon=True).start()
+-        return True
++        return False
++
++    def _again(self, ms):
++        if not self.timer:
++            self.timer = GLib.timeout_add(ms, self.look)
++        return False
++
++    def _show(self, name):
++        if name != self.stack.get_visible_child_name():
++            had = self.host.local and self.text.has_focus()
++            self.stack.set_visible_child_name(name)
++            if had:
++                self.on_picture()
++        text = self._missing(name)
++        if text != self.note.get_text():
++            self.note.set_text(text)
++        self.line.set_visible(bool(text))
++
++    def _missing(self, name):
++        """Why this is not a terminal, or not all of the start. A black window without a word looks like a fault."""
++        if name == "image":
++            return "The VM's system writes only to its screen, so this is a picture of it."
++        if not self.host.local:
++            return "The VM has no virtual screen, and its console can be read only on the computer that runs it."
++        if self.text.is_console():
++            return ""
++        if self.text.problem:
++            return "This VM runs without its console being kept. Shut it down and start it with Virt Menu. Then its start shows here, from the BIOS on."
++        if self.text.tail:
++            return "The BIOS has started the VM's system, which writes no text here. The monitor on the VM's own card may show more." if bootlog.silent_for(self.uuid) > 3 * SILENT else ""
++        return "The VM has not written anything yet."
+ 
+     def _draw(self, w, cr):
+         cr.set_source_rgb(0, 0, 0)
+@@ -209,7 +358,7 @@
+     boots = None                                # {uuid: (which start, titles that were told)}
+ 
+     def boot_screen(self, uri, uuid):
+-        return BootScreen(self.hosts[uri], uuid)
++        return BootScreen(self.hosts[uri], uuid, lambda: self.boot_as_text(uri, uuid), uri)
+ 
+     def page_bootlog(self, uri, uuid):
+         h, v = self.hosts[uri], self.vm(uri, uuid)
+@@ -283,10 +432,16 @@
+         else:
+             self.approve_settings(uri, uuid, "Boot messages", bootlog.keep)
+ 
++    def boot_as_text(self, uri, uuid):
++        """Both halves of it: libvirt keeps what comes over the serial port, and the system writes there."""
++        if not self.boot_kept(uri, uuid):
++            self.keep_boot(uri, uuid)
++        self.boot_inside(uri, uuid)
++
+     def boot_inside(self, uri, uuid):
+         name = self.vm(uri, uuid)["name"]
+-        if not self.ask(f"Let the system in {name} report its start?", "In a Linux VM, Virt Menu brings its helper up to date and adds one line to the VM's GRUB settings, so that the kernel's errors "
+-                        "also go to the serial port. The VM then shows text instead of a logo while it starts. Removing the helper undoes it.", "Set it up"):
++        if not self.ask(f"Let the system in {name} report its start?", "In a Linux VM, Virt Menu brings its helper up to date and adds one line to the VM's GRUB settings, so that its start "
++                        "and a sign-in also come as text over the serial port. The VM then shows text instead of a logo while it starts. It counts from the next start. Removing the helper undoes it.", "Set it up"):
+             return
+         dom = self.hosts[uri].dom(uuid)
+         self.bg(lambda: bootlog.set_up_inside(guest.Agent(dom)), lambda text: self.message(name, text, Gtk.MessageType.INFO), f"Setting up {name}")
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x version.h a/virtmenu/virtmenu/core.py b/virtmenu/virtmenu/core.py
+--- a/virtmenu/virtmenu/core.py	2026-12-23 23:56:23.000000000 +0000
++++ b/virtmenu/virtmenu/core.py	2026-12-24 01:48:52.001239978 +0000
+@@ -17,6 +17,7 @@
+ import libvirt
+ 
+ from . import bootlog, discs, drivers, patient, sound
++from .debug import log
+ from .gpu import _hostdev_addr  # importing gpu also registers the qemu XML namespace
+ 
+ libvirt.registerErrorHandler(lambda ctx, err: None, None)   # errors are raised; do not also print
+@@ -286,13 +287,28 @@
+     def power(self, uuid, action):
+         d = self.dom(uuid)
+         paused = d.state()[0] == libvirt.VIR_DOMAIN_PAUSED
++        if action == "start" and not paused:
++            self.keep_boot(d)
+         {"start": lambda: d.resume() if paused else d.create(),
+          "pause": d.suspend, "resume": d.resume, "shutdown": d.shutdown,
+          "reboot": d.reboot, "reset": d.reset, "off": d.destroy,
+          "save": lambda: d.managedSave(0), "forget": lambda: d.managedSaveRemove(0)}[action]()
+ 
++    def keep_boot(self, d):
++        """Before a VM starts: its console is kept, so that the start can be seen. That is no reason for it not to start."""
++        try:
++            if self.local and not d.isActive() and not d.hasManagedSaveImage(0):
++                root = self.xml(d.UUIDString())
++                if not bootlog.is_kept(root):
++                    bootlog.keep(root)
++                    self.define(root)
++                    log.info("The console of %s is kept from now on", d.name())
++        except libvirt.libvirtError as e:
++            log.info("The console of %s cannot be kept: %s", d.name(), e)
++
+     def start_smaller(self, uuid, mib):
+         """Start a VM with less memory. libvirt keeps the saved definition beside the one that runs, and goes back to it when the VM is off."""
++        self.keep_boot(self.dom(uuid))
+         root = self.xml(uuid)
+         for tag in ("memory", "currentMemory"):
+             e = root.find(tag)
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache -x version.h a/virtmenu/virtmenu/picture.py b/virtmenu/virtmenu/picture.py
+--- a/virtmenu/virtmenu/picture.py	2026-12-24 00:38:45.000000000 +0000
++++ b/virtmenu/virtmenu/picture.py	2026-12-24 01:50:13.462379523 +0000
+@@ -12,6 +12,7 @@
+ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+ 
+ from .arrange import arrange
++from .bootlog_pages import F_NAMES
+ from .debug import log
+ from .displays import FIT, Beside
+ from .glass import Glass, Head
+@@ -26,7 +27,7 @@
+ 
+ SCREEN_FAULTS = {1: "Screen {n} ({w} x {h}) does not fit into the shared memory any more. Press Set up again under Direct GPU Access, which makes it larger.",
+                  2: "Screen {n} shows nothing.", 3: "Screen {n} cannot be read. Create a debug report, which says why."}
+-F_KEYS = {*range(59, 69), 87, 88}               # F1 to F12, by their Linux numbers
++F_KEYS = set(F_NAMES)
+ CTRL, ALT = {29, 97}, {56, 100}
+ 
+ 
+@@ -90,6 +91,8 @@
+             box.set_property("margin", 0)
+             box.get_style_context().add_class("whole")
+             self.text.set_max_width_chars(120)
++            self.boot.on_picture = self.grab
++            self.boot.switch_console = lambda code: self.send(["Control_L", "Alt_L", F_NAMES[code]])
+         over.add_overlay(box)
+         line = self.missing = Gtk.Box(spacing=12, margin=12, halign=Gtk.Align.CENTER, valign=Gtk.Align.END, no_show_all=True)
+         line.get_style_context().add_class("picture-line")
+@@ -241,10 +244,14 @@
+     def _why(self, s, alive):
+         if self.area.error:
+             return self.area.error
++        if not s and self.boot:
++            return "The card's picture comes as soon as the Virt Menu helper runs in the VM. Until then this is the VM's own console. If the helper is not in the VM yet, set it up once."
+         if not s:
+             return "Waiting for the Virt Menu helper inside the VM. If the VM is running and you have not installed it there yet, set it up once."
+         if not alive:
+             return "The helper in the VM is not answering yet. The VM may be starting, busy or asleep." + (" This is its own console meanwhile." if self.boot else "")
++        if self.console and self.boot.speaks:
++            return "This is a text console of the VM, over its serial port. Ctrl+Alt+F1 or F2 usually goes back to the desktop."
+         if self.console:
+             return "The VM writes this text console to its virtual screen, not to the graphics card. Ctrl+Alt+F1 or F2 usually goes back to the desktop."
+         if s[6] in FAULTS:
+@@ -258,7 +265,10 @@
+         self.text.set_text(text)
+         self.text.show()
+         self.how.set_visible(helper and self.helper is not None)
++        typed = self.boot and self.waiting.get_visible() and not text and self.boot.text.has_focus()
+         self.waiting.set_visible(bool(text))
++        if typed:                               # the keyboard goes on to the desktop
++            self.grab()
+ 
+     def _say_missing(self, s, alive, now):
+         """A line at the lower edge when a monitor that was asked for does not come."""
+@@ -394,7 +404,12 @@
+         self.area.queue_render()
+ 
+     def grab(self):
+-        GLib.idle_add(lambda: self.area.get_mapped() and self.area.grab_focus() and False)
++        def now():
++            w = self.boot.text if self.boot and self.waiting.get_visible() and self.boot.is_text else self.area
++            if w.get_mapped():
++                w.grab_focus()
++            return False
++        GLib.idle_add(now)
+ 
+     def close(self):
+         super().close()

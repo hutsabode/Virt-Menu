@@ -1,0 +1,2567 @@
+diff -ruN -x __pycache__ a/README.md b/README.md
+--- a/README.md	2026-12-25 19:43:23.117289186 +0000
++++ b/README.md	2026-12-25 19:43:00.000000000 +0000
+@@ -474,6 +474,19 @@
+ It goes again when the mouse leaves it, or rests on it beside the buttons, so that you get to the VM's own menus. F11 also works while the mouse is locked for a game.
+ A note says this for a few seconds each time that full screen starts. The desktop's own keys work, too, when you use them twice.
+ 
++## MeshCentral
++
++The computers of a [MeshCentral](https://meshcentral.com) server stand in the list of VMs, green while they are on. A click opens the screen in the window, with mouse, keyboard and full screen like a VM's.
++
++- **MeshCentral > Connect to a server**: the address, your user name and your password. A code is asked for when your account has two steps. Your password is used once. The server then gives Virt Menu a sign-in
++  of its own, which is kept in your desktop's keyring and can be deleted on the server under **My Account**.
++- A computer that is off can be woken, and its screen opens by itself when it comes on. **More** has restart, sleep and shut down, and copies text in both directions. **Type the copied text** also works at a
++  sign-in screen.
++- **Settings of** the server: picture quality, speed, whether letters go as keys (some games need it), and which computers the key for the next VM stops at.
++- **MeshCentral > Set up a server on this computer** installs one behind the nginx that runs here already, under a web address of its own. It adds one site and leaves the others alone. nginx has to approve the
++  new site before it is used, or the old state comes back. The same page takes it off again. In a terminal: `sudo virtmenu-gpu mesh-setup install mesh.example.com`.
++- MeshCentral's agent for Linux can't show a Wayland desktop, which Ubuntu 26.04 has, in the version that server 1.3.3 hands out. Windows, Mac and Linux with X11 work.
++
+ ## Text and screens
+ 
+ Text is two sizes larger than Ubuntu's. All colours are those of your desktop, light or dark, and follow the accent colour that you choose in Ubuntu's settings. Text on a
+diff -ruN -x __pycache__ a/debian/control b/debian/control
+--- a/debian/control	2026-12-25 19:43:23.116840927 +0000
++++ b/debian/control	2026-12-25 19:38:20.000000000 +0000
+@@ -4,7 +4,7 @@
+ Maintainer: Virt Menu <noreply@localhost>
+ Section: admin
+ Priority: optional
+-Depends: python3 (>= 3.12), python3-gi, python3-gi-cairo, python3-xlib, python3-libvirt, gir1.2-gtk-3.0, gir1.2-gtk-vnc-2.0, gir1.2-spiceclientgtk-3.0, gir1.2-vte-2.91, gir1.2-gtksource-4, gir1.2-nm-1.0, gir1.2-secret-1, qemu-system-gui, freerdp3-x11, libvirt-daemon-system, libvirt-clients, virtinst, qemu-system-x86, qemu-system-modules-spice, qemu-utils, ovmf, swtpm-tools, virtiofsd, pkexec, polkitd, pciutils, openssh-client, libosinfo-bin, python3-opengl, libarchive-tools, openssl, acl, mtools, dosfstools, libguestfs0t64, python3-guestfs, ntfs-3g, 7zip, xorriso, gpgv, ubuntu-keyring, libei1, libxkbcommon0, python3-openssl, iproute2, xdg-desktop-portal, udisks2, pipewire-bin
++Depends: python3 (>= 3.12), python3-gi, python3-gi-cairo, python3-xlib, python3-libvirt, python3-websocket, gir1.2-gtk-3.0, gir1.2-gtk-vnc-2.0, gir1.2-spiceclientgtk-3.0, gir1.2-vte-2.91, gir1.2-gtksource-4, gir1.2-nm-1.0, gir1.2-secret-1, qemu-system-gui, freerdp3-x11, libvirt-daemon-system, libvirt-clients, virtinst, qemu-system-x86, qemu-system-modules-spice, qemu-utils, ovmf, swtpm-tools, virtiofsd, pkexec, polkitd, pciutils, openssh-client, libosinfo-bin, python3-opengl, libarchive-tools, openssl, acl, mtools, dosfstools, libguestfs0t64, python3-guestfs, ntfs-3g, 7zip, xorriso, gpgv, ubuntu-keyring, libei1, libxkbcommon0, python3-openssl, iproute2, xdg-desktop-portal, udisks2, pipewire-bin
+ Conflicts: virtmenu-looking-glass
+ Replaces: virtmenu-looking-glass
+ Recommends: virtmenu-drivers, llama.cpp-tools, network-manager, iputils-ping, gstreamer1.0-plugins-good, spice-client-glib-usb-acl-helper, dnsmasq-base
+diff -ruN -x __pycache__ a/tests/test_mesh.py b/tests/test_mesh.py
+--- a/tests/test_mesh.py	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/test_mesh.py	2026-12-25 19:41:50.000000000 +0000
+@@ -0,0 +1,186 @@
++"""MeshCentral: what goes to and comes from an agent, the keys, and the list of computers. The connection itself is tried by hand against a real
++server, see NOTES.md."""
++import struct
++import types
++
++import pytest
++
++pytest.importorskip("websocket")
++gi = pytest.importorskip("gi")
++gi.require_version("Gtk", "3.0")
++
++from virtmenu import identify, mesh, mesh_pages, mesh_pane  # noqa: E402
++
++
++@pytest.mark.parametrize("text, url, key", [("mesh.example.com", "https://mesh.example.com/", ""), ("https://mesh.example.com:4430/sub", "https://mesh.example.com:4430/sub/", ""),
++                                            ("mesh.example.com/?key=abc", "https://mesh.example.com/", "abc")])
++def test_an_address_can_be_typed_in_many_ways(text, url, key):
++    assert mesh.address(text) == (url, key)
++
++
++def test_an_empty_address_is_refused():
++    with pytest.raises(mesh.MeshError):
++        mesh.address("  ")
++
++
++def test_messages_are_put_together_from_packets():
++    whole = mesh.command(7, struct.pack(">HH", 800, 600)) + mesh.command(88, b"\3")
++    p, got = mesh.Parts(), []
++    for i in range(len(whole)):                 # one byte at a time is the worst that can happen
++        got += p.feed(whole[i:i + 1])
++    assert got == [(7, struct.pack(">HH", 800, 600)), (88, b"\3")]
++
++
++def test_what_fills_up_a_packet_is_no_message():
++    """The agent sends one message in a packet, and MeshCentral's own page reads no further either."""
++    p = mesh.Parts()
++    assert list(p.feed(mesh.command(88, b"\3") + b"\0" * 9)) == [(88, b"\3")]
++    assert list(p.feed(mesh.command(88, b"\4"))) == [(88, b"\4")]
++
++
++def test_a_message_longer_than_its_length_field():
++    tile = b"\0\1\0\2" + b"x" * 70000
++    big = struct.pack(">HHI", 27, 8, len(tile) + 4) + struct.pack(">HH", 3, 0) + tile
++    p = mesh.Parts()
++    assert list(p.feed(big[:5000])) == [] and list(p.feed(big[5000:])) == [(3, tile)]
++
++
++def server(nodes):
++    """A server object that never connects, with a list as the real one sends it."""
++    s = mesh.Server("https://x/", "", "", "u", "p", lambda: None)
++    s.sent = []
++    s.send = lambda m: s.sent.append(m) or True
++    s.heard({"action": "meshes", "meshes": [{"_id": "g", "name": "Office"}]})
++    s.heard({"action": "nodes", "nodes": {"g": nodes}})
++    return s
++
++
++def test_the_list_follows_what_the_server_says():
++    s = server([{"_id": "b", "name": "Two", "conn": 0, "agent": {"id": 4, "caps": 31}}, {"_id": "a", "name": "one", "conn": 1, "agent": {"id": 4, "caps": 31}}])
++    assert [(c.name, c.on, c.shows, c.group) for c in s.computers] == [("one", True, True, "Office"), ("Two", False, False, "Office")]
++    s.heard({"action": "event", "event": {"action": "nodeconnect", "nodeid": "b", "conn": 1}})
++    assert s.computer("b").shows
++    s.heard({"action": "event", "event": {"action": "nodeconnect", "nodeid": "a", "conn": 0}})
++    assert not s.computer("a").on
++
++
++def test_an_agent_without_a_desktop_shows_none():
++    assert not server([{"_id": "a", "name": "x", "conn": 1, "agent": {"id": 6, "caps": 14}}]).computers[0].shows
++
++
++def test_answers_of_agents_are_told_apart():
++    """All of them have the action "msg"."""
++    s = server([])
++    put, get = [], []
++    s.asked = {"msg:setclip": put, "msg:getclip": get}
++    s.heard({"action": "msg", "type": "getclip", "data": "text"})
++    assert get and not put
++
++
++def test_power():
++    s = server([])
++    s.power("a", mesh.RESTART)
++    s.power("a", "wake")
++    assert s.sent == [{"action": "poweraction", "nodeids": ["a"], "actiontype": 3}, {"action": "wakedevices", "nodeids": ["a"]}]
++
++
++class Typing:
++    """Keys, with a list of what it sent: +16 for Shift down, -16 for Shift up, letters as they are."""
++
++    def __init__(self, by_number=False):
++        self.out = []
++        self.k = mesh_pane.Keys(lambda n, down, _ext: self.out.append(n if down else -n), self.out.append, by_number)
++
++    def tap(self, name, code=0, letters="", shortcut=False):
++        self.k.press(name, code, letters, shortcut)
++        self.k.release(name, code)
++        return self
++
++
++def test_letters_go_as_characters_and_without_shift():
++    t = Typing()
++    t.k.press("Shift_L", 50, "", False)
++    t.tap("eacute", 11, "é")
++    t.k.release("Shift_L", 50)
++    assert t.out == ["é"]
++
++
++def test_a_shortcut_goes_as_keys():
++    t = Typing()
++    t.k.press("Control_L", 37, "", False)
++    t.tap("c", 54, "", True)
++    t.k.release("Control_L", 37)
++    assert t.out == [17, 67, -67, -17]
++
++
++def test_shift_is_let_go_before_a_letter_and_taken_again_for_an_arrow():
++    t = Typing()
++    t.k.press("Shift_L", 50, "", False)
++    t.tap("Left", 113).tap("A", 38, "A").tap("Left", 113)
++    t.k.release("Shift_L", 50)
++    assert t.out == [16, 37, -37, -16, "A", 16, 37, -37, -16]
++
++
++def test_super_alone_opens_the_start_menu_but_not_after_a_shortcut():
++    assert Typing().tap("Super_L", 133).out == [91, -91]
++    t = Typing()
++    t.k.press("Super_L", 133, "", False)
++    t.tap("r", 27, "", True)
++    t.k.release("Super_L", 133)
++    assert t.out == [91, 82, -82, -91]
++
++
++def test_nothing_stays_down_when_the_keyboard_goes_elsewhere():
++    t = Typing()
++    t.k.press("Control_L", 37, "", False)
++    t.k.press("Right", 114, "", True)
++    t.k.all_up()
++    assert t.out == [17, 39, -39, -17]
++    t.k.release("Right", 114)
++    t.k.release("Control_L", 37)
++    assert len(t.out) == 4
++
++
++def test_a_held_key_repeats_and_comes_up_once():
++    t = Typing()
++    for _ in range(3):
++        t.k.press("Down", 116, "", False)
++    t.k.release("Down", 116)
++    assert t.out == [40, 40, 40, -40]
++
++
++def test_letters_as_keys_for_games():
++    assert Typing(True).tap("w", 25, "w").out == [87, -87]
++    assert Typing(True).tap("Cyrillic_ef", 38, "ф").out == [65, -65]            # by its place
++    assert Typing(True).tap("EuroSign", 999, "€").out == ["€"]                  # no such key
++
++
++def test_shortcuts_on_other_layouts():
++    assert mesh_pane.windows_key("z", 29) == (90, 0)                            # German: Z sits where the US keyboard has Y
++    assert mesh_pane.windows_key("exclam", 10) == (49, 0) and mesh_pane.windows_key("Cyrillic_es", 54) == (67, 0)
++    assert mesh_pane.windows_key("Nothing", 250) is None
++
++
++def window(servers, current="vms|x"):
++    """Just enough of the main window for the rows and the stops."""
++    w = types.SimpleNamespace(cfg={"mesh": [{"id": i, "name": i.upper(), "skip": skip} for i, _s, skip in servers]}, current=current)
++    w.mesh_servers = {i: s for i, s, _skip in servers if s}
++    return w
++
++
++def test_computers_stand_in_the_list_without_unfolding():
++    s = server([{"_id": "a", "name": "PC", "conn": 1, "agent": {"id": 4, "caps": 31}}])
++    rows = list(mesh_pages.MeshPages.mesh_rows(window([("s", s, [])])))
++    assert ("mesh|s|a", None, "PC  (on)", mesh_pages.ON) in rows and rows[0][2] == "MeshCentral"
++    rows = list(mesh_pages.MeshPages.mesh_rows(window([("s", None, [])])))
++    assert rows[0][2] == "MeshCentral  (not connected)" and len(rows) == 3
++
++
++def test_the_way_through_the_screens_stops_at_what_is_on_and_ticked():
++    s = server([{"_id": x, "name": x, "conn": x != "c", "agent": {"id": 4, "caps": 31}} for x in "abc"])
++    assert mesh_pages.MeshPages.extra_stops(window([("s", s, ["b"])])) == [("mesh|s|a", "a", True), ("mesh|s|b", "b", False), ("mesh|s|c", "c", False)]
++    assert mesh_pages.MeshPages.extra_stops(window([])) == []
++
++
++def test_the_label_does_not_call_a_real_screen_simulated():
++    assert identify.of_other("mesh|s|a", (800, 600), False, {}, False, False) == ["Through MeshCentral", "800 x 600"]
+diff -ruN -x __pycache__ a/tests/test_mesh_setup.py b/tests/test_mesh_setup.py
+--- a/tests/test_mesh_setup.py	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/test_mesh_setup.py	2026-12-25 19:41:50.000000000 +0000
+@@ -0,0 +1,43 @@
++"""The setup of a MeshCentral server: what it writes, and what it refuses. Running it for real was tried in an Ubuntu 26.04, see NOTES.md."""
++import json
++
++from virtmenu import mesh_setup
++
++
++def test_the_server_can_be_run_as_a_file_of_its_own():
++    """People get this file alone, too, so it must not need the rest of Virt Menu."""
++    with open(mesh_setup.__file__) as f:
++        assert "from ." not in f.read()
++
++
++def test_only_names_of_servers_are_taken():
++    """The name goes into nginx's configuration, so nothing else may get through."""
++    for good in ("mesh.example.com", "a-b.c1.example.org"):
++        assert mesh_setup.NAME.fullmatch(good)
++    for bad in ("", "example", "mesh.example.com; }", "-a.example.com", "a b.example.com", "mesh.example.com\n", "../x.com"):
++        assert not mesh_setup.NAME.fullmatch(bad)
++
++
++def test_the_site_has_no_https_until_there_is_a_certificate():
++    first = mesh_setup.site("mesh.example.com", 4430)
++    assert "acme-challenge" in first and "ssl" not in first
++    whole = mesh_setup.site("mesh.example.com", 4430, "/c.pem", "/k.pem")
++    assert "proxy_pass http://127.0.0.1:4430" in whole and "ssl_certificate /c.pem;" in whole and "330s" in whole
++    assert whole.count("{") == whole.count("}") and whole.startswith(mesh_setup.MARK)
++
++
++def test_the_server_is_closed_to_strangers():
++    s = mesh_setup.settings("mesh.example.com", 4431)
++    s = json.loads(s) if isinstance(s, str) else s
++    assert s["settings"]["portBind"] == "127.0.0.1" and s["settings"]["port"] == 4431
++    here = s["domains"][""]
++    assert here["newAccounts"] is False and here["passwordRequirements"]["force2factor"] is True
++
++
++def test_a_wildcard_certificate_covers_one_level():
++    assert mesh_setup.covers("*.example.com", "mesh.example.com") and not mesh_setup.covers("*.example.com", "a.b.example.com") and not mesh_setup.covers("*.example.com", "example.com")
++
++
++def test_nothing_happens_without_root(monkeypatch, capsys):
++    monkeypatch.setattr(mesh_setup.os, "geteuid", lambda: 1000)
++    assert mesh_setup.main(["install", "mesh.example.com"]) == 1 and "sudo" in capsys.readouterr().out
+diff -ruN -x __pycache__ a/virtmenu/advice.py b/virtmenu/advice.py
+--- a/virtmenu/advice.py	2026-12-25 19:43:23.120837303 +0000
++++ b/virtmenu/advice.py	2026-12-25 19:38:20.000000000 +0000
+@@ -15,7 +15,7 @@
+ LEVELS = {"bad": ("✗", "bad", "problem"), "todo": ("▸", "caution", "thing to do"), "caution": ("!", "caution", "warning"),
+           "tip": ("★", "", "suggestion"), "known": ("•", "", "known issue"), "good": ("✓", "good", "check passed"), "note": ("•", "dim-label", "")}
+ QUIET = ("known", "good", "note")               # nothing to do about them
+-SCREENS = ("screen", "remote", "vmrdp", "picture")      # here the room belongs to the picture
++SCREENS = ("screen", "remote", "vmrdp", "picture", "mesh")      # here the room belongs to the picture
+ MARKS = {compat.YES: "good", compat.LIMITED: "caution", compat.NO: "bad", compat.UNKNOWN: "caution"}
+ 
+ 
+diff -ruN -x __pycache__ a/virtmenu/app.py b/virtmenu/app.py
+--- a/virtmenu/app.py	2026-12-25 19:43:23.121057362 +0000
++++ b/virtmenu/app.py	2026-12-25 19:38:20.000000000 +0000
+@@ -28,6 +28,7 @@
+ from .later import LaterPages  # noqa: E402
+ from .look import Look  # noqa: E402
+ from .media_pages import MediaPages  # noqa: E402
++from .mesh_pages import MeshPages  # noqa: E402
+ from .menu import IN_LIST, VM_NODES, Menu, lean_tree  # noqa: E402
+ from .nested_pages import InsidePages  # noqa: E402
+ from .networks import NetworkPages  # noqa: E402
+@@ -86,7 +87,7 @@
+     return full or now - left > 1
+ 
+ 
+-class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, Screens):
++class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, MeshPages, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+     def __init__(self):
+@@ -125,6 +126,7 @@
+         self.go_on_with_builds()
+         self.watch_logs()
+         self.watch_boots()
++        self.start_mesh()
+         self.copying, self.typist = copying.Doorkeeper(self), typist.Typist(self)
+         GLib.timeout_add_seconds(3, patient.keep_on(self.place_new))        # a VM that has the helper now gets its square
+         GLib.timeout_add(5000, self.is_out)     # the last resort, when unasked() in look.py did not get the window out of full screen
+@@ -290,6 +292,7 @@
+         for desk in self.desks.values():
+             desk.drop_main()
+             desk.shut_door()
++        self.stop_mesh()
+         self.copying.close()
+         if self.engine:
+             self.engine.stop()
+diff -ruN -x __pycache__ a/virtmenu/core.py b/virtmenu/core.py
+--- a/virtmenu/core.py	2026-12-25 19:43:23.120145133 +0000
++++ b/virtmenu/core.py	2026-12-25 19:38:20.000000000 +0000
+@@ -108,7 +108,7 @@
+ DEFAULTS = dict(advice=True, advice_on_screen=False, connections=["qemu:///system"], remotes=[], firmware="uefi", screens="both",
+                 cpu="host-passthrough", disk_format="qcow2", interval=2, confirm=True,
+                 scaling="fit", lists_at="far", ai_model="normal", text_size=2, list_chars=40, window=None, display="console", bridge_offered=False,
+-                next_key=None, next_wheel=True)    # the ways to the next VM, see flip.py. None: the Pause key
++                next_key=None, next_wheel=True, mesh=[])    # the ways to the next VM, see flip.py. None: the Pause key. mesh: the MeshCentral servers, see mesh_pages.py
+ 
+ 
+ def load_config():
+diff -ruN -x __pycache__ a/virtmenu/debug.py b/virtmenu/debug.py
+--- a/virtmenu/debug.py	2026-12-25 19:43:23.119561841 +0000
++++ b/virtmenu/debug.py	2026-12-25 19:38:38.000000000 +0000
+@@ -131,7 +131,13 @@
+             user = pwd.getpwuid(int(os.environ["PKEXEC_UID"])).pw_name
+         except (KeyError, ValueError):
+             pass
+-    return [(user, "(user)"), (socket.gethostname(), "(computer)")]
++    try:                                        # a MeshCentral server's address leads to all of the person's computers
++        from . import core
++        servers = [(s["url"].split("//")[1].split("/")[0].split(":")[0], "(MeshCentral server)") for s in core.load_config()["mesh"]]
++    except Exception as e:                      # a report is needed most when something is broken, and that can be the settings
++        log.info("The addresses of MeshCentral servers: %s", e)
++        servers = []
++    return [(user, "(user)"), (socket.gethostname(), "(computer)"), *servers]
+ 
+ 
+ def picture_state(path, size=0, m=None):
+diff -ruN -x __pycache__ a/virtmenu/gpu.py b/virtmenu/gpu.py
+--- a/virtmenu/gpu.py	2026-12-25 19:43:23.120013639 +0000
++++ b/virtmenu/gpu.py	2026-12-25 19:38:20.000000000 +0000
+@@ -2189,6 +2189,8 @@
+                   remove the settings saved for a network card, which then connects by itself
+   net-save DEVICE|UUID
+                   save settings for a network card or a remembered Wi-Fi network that is not connected now
++  mesh-setup install|check NAME, mesh-setup remove [--data]
++                  set up a MeshCentral server here, behind the nginx that runs already, or take it away
+   restore         return handed-over hardware to Ubuntu right now
+ """
+ 
+@@ -2249,6 +2251,9 @@
+             from . import net_change
+             net_change.net_save(args[0], sys.stdin.read())
+             print("READY")
++        elif cmd == "mesh-setup" and args:
++            from . import mesh_setup
++            return mesh_setup.main(args)
+         elif cmd == "bridge" and args and args[0] in ("create", "remove"):
+             from . import bridge
+             getattr(bridge, args[0])()
+diff -ruN -x __pycache__ a/virtmenu/host_pages.py b/virtmenu/host_pages.py
+--- a/virtmenu/host_pages.py	2026-12-25 19:43:23.119591038 +0000
++++ b/virtmenu/host_pages.py	2026-12-25 19:38:20.000000000 +0000
+@@ -73,7 +73,7 @@
+         """Use these computers from now on. The displays of the ones that went are closed first, because they still use their connections. The
+         computers that stay keep theirs, so that open displays go on."""
+         for n, pane in list(self.panes.items()):
+-            if n.split("|")[1] not in uris and not n.startswith("remote|"):
++            if n.split("|")[1] not in uris and not n.startswith(("remote|", "mesh|")):
+                 pane.shut()
+         for n, desk in list(self.desks.items()):
+             if n.split("|")[0] not in uris:
+diff -ruN -x __pycache__ a/virtmenu/identify.py b/virtmenu/identify.py
+--- a/virtmenu/identify.py	2026-12-25 19:43:23.120508900 +0000
++++ b/virtmenu/identify.py	2026-12-25 19:41:30.000000000 +0000
+@@ -67,6 +67,8 @@
+     if kind == "rdp":
+         # A session of Remote Desktop can have a size of its own and is on no monitor, so none is named.
+         return ["Remote Desktop", "Sent by the system in the VM, not taken from a monitor"] + ([f"{size[0]} x {size[1]}"] if size else [])
++    if kind.startswith("mesh|"):                # only the resolution is known. The name of the computer stands above it
++        return ["Through MeshCentral"] + ([f"{size[0]} x {size[1]}"] if size else [])
+     if main:
+         return next((lines for lines in known.values() if lines[0].split(",")[0] == "Screen 1"), ["Screen 1"] + ([f"{size[0]} x {size[1]}"] if size else []))
+     lines = next((lines for lines in known.values() if "Simulated" in lines[1]), None) or \
+diff -ruN -x __pycache__ a/virtmenu/keep_secret.py b/virtmenu/keep_secret.py
+--- a/virtmenu/keep_secret.py	2026-12-25 19:43:23.120613025 +0000
++++ b/virtmenu/keep_secret.py	2026-12-25 19:38:20.000000000 +0000
+@@ -11,12 +11,12 @@
+     Secret = None
+ 
+ 
+-def keep(uuid, title, password):
+-    """True if the keyring took it."""
++def keep(uuid, title, password, what="Remote Desktop of"):
++    """True if the keyring took it. uuid: the VM's, or another name that finds it again. what: goes before the title in the keyring's own list."""
+     if not Secret:
+         return False
+     try:
+-        return Secret.password_store_sync(SCHEMA, {"vm": uuid}, Secret.COLLECTION_DEFAULT, f"Virt Menu: Remote Desktop of {title}", password, None)
++        return Secret.password_store_sync(SCHEMA, {"vm": uuid}, Secret.COLLECTION_DEFAULT, f"Virt Menu: {what} {title}", password, None)
+     except GLib.Error as e:
+         log.info("Keyring: %s", e.message)
+         return False
+diff -ruN -x __pycache__ a/virtmenu/menu.py b/virtmenu/menu.py
+--- a/virtmenu/menu.py	2026-12-25 19:43:23.119609902 +0000
++++ b/virtmenu/menu.py	2026-12-25 19:39:15.000000000 +0000
+@@ -12,7 +12,7 @@
+ from .look import AROUND, LEAST_CHARS, PAGE, lists_width
+ from .ui import ABOVE, SIDE, Facts, Page, Sunken, by_mouse, label, vm_look, watch_cursor
+ 
+-AREAS = [("run", "All VMs", "Every virtual machine, new ones, and remote desktops"),
++AREAS = [("run", "All VMs", "Every virtual machine, new ones, remote desktops and MeshCentral computers"),
+          ("vm", "This VM", "The display and the details of one virtual machine"),
+          ("net", "Networking", "Networks, bridges and Wi-Fi for VMs"),
+          ("pc", "Computer", "This computer: passthrough, storage, checks and preferences")]
+@@ -71,7 +71,7 @@
+     else:
+         def running(row):
+             """Whether the VM in this line runs. None for a line that is not one of a list of VMs."""
+-            return row[2] == STATE_ICONS["running"] if row[0].split("|")[0] in ("vm", "own") else None
++            return row[2] == STATE_ICONS["running"] if row[0].split("|")[0] in ("vm", "own", "mesh") else None
+ 
+         def show(_col, cell, model, it, _data):
+             vm_look(tree, cell, model[it][1], tree.get_selection().iter_is_selected(it), running(model[it]))
+@@ -278,6 +278,7 @@
+         yield "newremote", "remotes", "Connect to RDP, VNC or SPICE", "list-add-symbolic"
+         for i, r in enumerate(self.cfg["remotes"]):
+             yield f"remote|{i}", "remotes", f"{r['name'] or r['host']}  ({r['type'].upper()})", ""
++        yield from self.mesh_rows()
+ 
+     def top_rows(self, uri, v, page):
+         """The VM's name, in the same place in both trees of a VM."""
+@@ -473,7 +474,7 @@
+ 
+     def shows_display(self):
+         """Whether the open page is the display of a VM or a remote desktop."""
+-        return (self.current or "").split("|")[0] in ("screen", "view", "terminal", "remote")
++        return (self.current or "").split("|")[0] in ("screen", "view", "terminal", "remote", "mesh")
+ 
+     def fit_side(self, *_):
+         """Give the menu its width. It depends on the text and on the person's wish only, not on the window or on the VM that is shown. So
+diff -ruN -x __pycache__ a/virtmenu/mesh.py b/virtmenu/mesh.py
+--- a/virtmenu/mesh.py	1970-01-01 00:00:00.000000000 +0000
++++ b/virtmenu/mesh.py	2026-12-25 19:41:30.000000000 +0000
+@@ -0,0 +1,663 @@
++"""Talks to a MeshCentral server: the list of its computers, and the screen of one of them.
++
++MeshCentral is a program for reaching computers from afar. An agent on every computer keeps a connection to the server, and whoever wants to see one
++of them asks the server, too. So nothing has to be opened in the network of either side.
++
++Two kinds of connection, both of them WebSockets with JSON text in them:
++- control.ashx is open all the time. It gives the list of computers and says when one comes or goes. See Server.
++- meshrelay.ashx is opened for each screen. The server ties it to the agent, which then sends the picture and gets the keys. See Screen.
++
++What goes over them is not described anywhere, so this follows MeshCentral's own meshctrl.js and its web page (agent-desktop-0.0.2.js,
++agent-redir-ws-0.1.1.js) in version 1.3.3. There is no GTK in this file: it calls back from its own threads, and the caller has to bring that to the
++window's thread.
++
++The sign-in: with the password once, and a code when the account has two steps. The server then makes a "login token", a name and password of its own
++for this program, which can be taken back on the server at any time. Only that is kept, in the keyring. The person's own password never is, unless
++the server gives no tokens.
++"""
++import base64
++import hashlib
++import json
++import secrets
++import socket
++import ssl
++import struct
++import threading
++import time
++import urllib.parse
++
++import websocket                                # python3-websocket
++
++from .debug import log
++
++AGENT = 1                                       # the bit of a computer's "conn" that says its agent is connected
++DESKTOP = 1                                     # the bit of an agent's "caps" that says it can show a screen
++PATIENCE = 20                                   # seconds for connecting and for an answer
++AWAKE = 40                                      # seconds between two pings. Many proxies cut a connection that is silent for a minute
++WAITS = (5, 10, 20, 40, 60)                     # seconds before connecting again, longer each time
++MACS = (16, 29, 10005)                          # agent types that run on a Mac, see isMacNode() in MeshCentral's page
++OFF, RESTART, SLEEP = 2, 3, 4                   # MeshCentral's numbers for these
++
++
++class MeshError(Exception):
++    """Something the person should read. The text says it in plain words."""
++
++
++class SignIn(MeshError):
++    """The server did not accept the sign-in. Asking again by itself would be wrong: MeshCentral shuts out an address after several failures."""
++
++
++class NeedsCode(SignIn):
++    """The account has a second step. ways: what the server can send a code with: email, sms, msg."""
++
++    def __init__(self, ways=(), sent=""):
++        super().__init__("This account needs a code as well.")
++        self.ways, self.sent = tuple(ways), sent
++
++
++class Unknown(MeshError):
++    """Nobody vouches for the server's certificate, or it is not the one that the person accepted. mark: its fingerprint."""
++
++    def __init__(self, mark, changed=False):
++        super().__init__("The server's certificate has changed since you accepted it." if changed else "Nobody vouches for this server's certificate.")
++        self.mark, self.changed = mark, changed
++
++
++def address(text):
++    """(the address in one form, the login key or ""). A person types "mesh.example.com", or copies the address of the web page with all that hangs
++    on it. Some servers only answer when a login key is in the address (?key=…), so that is kept."""
++    text = text.strip()
++    if not text:
++        raise MeshError("Type the server's address first.")
++    parts = urllib.parse.urlsplit(text if "://" in text else "https://" + text)
++    if parts.scheme not in ("https", "wss"):
++        raise MeshError("MeshCentral is only reached with encryption. The address starts with https://.")
++    try:
++        host, port = parts.hostname, parts.port
++    except ValueError:
++        host = None
++    if not host:
++        raise MeshError("This is not an address. Example: mesh.example.com")
++    folder = parts.path.strip("/")
++    if folder.endswith((".ashx", ".htm", ".html")) or folder == "login":        # a page and no folder
++        folder = folder.rpartition("/")[0]
++    key = urllib.parse.parse_qs(parts.query).get("key", [""])[0]
++    host = f"[{host}]" if ":" in host else host
++    return f"https://{host}{f':{port}' if port and port != 443 else ''}/{folder + '/' if folder else ''}", key
++
++
++def dial(url, page, query=None, mark="", headers=()):
++    """Open a WebSocket to a page of the server. mark: the fingerprint of the certificate that the person accepted, or "" to ask the computer's
++    own list of authorities.
++
++    The sign-in is in the very first message, so the certificate has to be checked before that. That is why the encrypted connection is made here
++    and only then handed to the WebSocket library."""
++    parts = urllib.parse.urlsplit(url)
++    host, port = parts.hostname, parts.port or 443
++    if mark:
++        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++        context.check_hostname, context.verify_mode = False, ssl.CERT_NONE     # compared below instead
++    else:
++        context = ssl.create_default_context()
++    try:
++        raw = socket.create_connection((host, port), timeout=PATIENCE)
++    except socket.gaierror as e:
++        raise MeshError(f"There is no computer named {host}, or this computer has no network.") from e
++    except TimeoutError as e:
++        raise MeshError(f"{host} does not answer on port {port}. Is it on, and does a firewall let this port through?") from e
++    except OSError as e:
++        raise MeshError(f"No connection to {host} on port {port}: {e.strerror or e}") from e
++    try:
++        try:
++            safe = context.wrap_socket(raw, server_hostname=host)
++        except ssl.SSLCertVerificationError as e:
++            log.info("MeshCentral: the certificate of %s: %s", host, e.verify_message)
++            raise Unknown(seen_mark(host, port)) from e
++        except (ssl.SSLError, TimeoutError, ConnectionError) as e:
++            raise MeshError(f"{host} answers on port {port}, but not with encryption. Is this the right port?") from e
++        raw = safe
++        if mark and (now := fingerprint(safe.getpeercert(True))) != mark:
++            raise Unknown(now, changed=True)
++        safe.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)      # a key press must not wait for more to come
++        where = f"wss://{parts.netloc}{parts.path}{page}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
++        try:
++            return websocket.create_connection(where, socket=safe, header=list(headers), timeout=PATIENCE, suppress_origin=True)
++        except websocket.WebSocketBadStatusException as e:
++            raise MeshError(f"There is no MeshCentral at this address (the server answered {e.status_code}). Is the address complete?") from e
++        except (websocket.WebSocketException, OSError) as e:
++            raise MeshError(f"The server at {host} does not talk like MeshCentral. Is this the right address?") from e
++    except BaseException:
++        raw.close()
++        raise
++
++
++def fingerprint(der):
++    """The SHA-256 of a certificate in the way that web browsers show it."""
++    return ":".join(f"{b:02X}" for b in hashlib.sha256(der).digest())
++
++
++def seen_mark(host, port):
++    """The fingerprint of a certificate that could not be checked, so that the person can compare it. Nothing is sent."""
++    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
++    try:
++        with socket.create_connection((host, port), timeout=PATIENCE) as raw, context.wrap_socket(raw, server_hostname=host) as s:
++            return fingerprint(s.getpeercert(True))
++    except OSError as e:
++        raise MeshError(f"No connection to {host} on port {port}: {e}") from e
++
++
++def refused(said):
++    """The exception for the server's "close" message."""
++    why, what = said.get("cause"), said.get("msg")
++    if what == "tokenrequired":
++        return NeedsCode([w for w in ("email", "sms", "msg") if said.get(w + "2fa")], next((w for w in ("email", "sms", "msg") if said.get(w + "2fasent")), ""))
++    if why == "banned":
++        return SignIn("The server has shut out this computer for a while, after too many wrong sign-ins. Wait some minutes, then try again.")
++    if what == "nokey":
++        return SignIn("This server wants a login key in its address, like https://mesh.example.com/?key=… Whoever runs it knows it.")
++    if what == "2farequired":
++        return SignIn("This server wants every account to have a second step. Set it up on the server's web page first.")
++    if why == "notools":
++        return SignIn("The server lets this account use the web page only, and no other programs. Whoever runs it can change that.")
++    if why == "emailvalidation":
++        return SignIn("The server wants this account's email address confirmed first. Its web page does that.")
++    if why == "noauth":
++        return SignIn("The server did not accept this name and password.")
++    return MeshError(f"The server closed the connection ({what or why or 'no reason given'}).")
++
++
++def sign_in(url, key, mark, user, password, code=""):
++    """An open control connection. It is signed in once the server has sent the first message that is not a refusal.
++    code: for the second step, or **email**, **sms** or **msg** to have one sent. Returns (connection, the messages that came already)."""
++    words = [user, password] + ([code] if code else [])
++    head = "x-meshauth: " + ",".join(base64.b64encode(w.encode()).decode() for w in words)
++    ws = dial(url, "control.ashx", {"key": key} if key else None, mark, [head])
++    try:
++        said = []
++        while True:
++            got = ws.recv()
++            if not got:
++                raise MeshError("The server closed the connection without a reason.")
++            m = json.loads(got)
++            if m.get("action") == "close":
++                raise refused(m)
++            said.append(m)
++            if m.get("action") == "userinfo":   # the first message that only an accepted account gets
++                return ws, said
++    except (websocket.WebSocketException, OSError, ValueError) as e:
++        ws.close()
++        raise MeshError("The server stopped answering during the sign-in.") from e
++    except BaseException:
++        ws.close()
++        raise
++
++
++def own_token(ws, name):
++    """Have the server make a login token for this program: (name, password), or None when the server gives none to this account."""
++    ws.send(json.dumps({"action": "createLoginToken", "name": name, "expire": 0, "responseid": "virtmenu"}))
++    until = time.monotonic() + PATIENCE
++    try:
++        while time.monotonic() < until:
++            m = json.loads(ws.recv())
++            if m.get("action") == "createLoginToken":
++                if m.get("tokenUser") and m.get("tokenPass"):
++                    return m["tokenUser"], m["tokenPass"]
++                log.info("MeshCentral gives no login token: %s", m.get("result"))
++                return None
++    except (websocket.WebSocketException, OSError, ValueError):
++        pass
++    return None
++
++
++def first_time(url, key, mark, user, password, code=""):
++    """Sign in with what the person typed. Returns (name, password, whether they are a token of our own)."""
++    ws, _said = sign_in(url, key, mark, user, password, code)
++    try:
++        token = None if user.startswith("~t:") else own_token(ws, f"Virt Menu on {socket.gethostname()}")
++    finally:
++        ws.close()
++    if token:
++        return (*token, True)
++    if code:
++        # The account's password alone would not be enough the next time.
++        raise MeshError("This server gives this account no login tokens, and with a second step Virt Menu can't sign in by itself without one. Whoever runs the server can allow "
++                        "them (passwordRequirements, loginTokens).")
++    return user, password, user.startswith("~t:")
++
++
++class Computer:
++    """One computer of a server, as the lists need it."""
++
++    def __init__(self, node, group=""):
++        """node: what the server says about it. group: the name of its device group."""
++        agent = node.get("agent") or {}
++        self.id, self.name, self.group = node["_id"], node.get("name") or "(no name)", group
++        self.system, self.kind, self.caps = node.get("osdesc") or "", agent.get("id"), agent.get("caps") or 0
++        self.has_agent = bool(agent)
++        self.on = bool((node.get("conn") or 0) & AGENT)
++
++    @property
++    def shows(self):
++        """Whether its screen can be opened now."""
++        return self.on and bool(self.caps & DESKTOP)
++
++    @property
++    def mac(self):
++        return self.kind in MACS
++
++    def __eq__(self, other):
++        return isinstance(other, Computer) and vars(self) == vars(other)
++
++    __hash__ = None
++
++
++class Server:
++    """The lasting connection to one server, in a thread of its own. It connects again by itself when the network was gone, but not after the server
++    refused the sign-in."""
++
++    def __init__(self, url, key, mark, user, password, changed):
++        """changed: called without arguments, from this thread, when there is news in computers or problem."""
++        self.url, self.key, self.mark, self.user, self.password, self.changed = url, key, mark, user, password, changed
++        self.computers, self.groups, self.nodes = [], {}, {}
++        self.problem, self.refused, self.connected, self.listed = "", None, False, False       # listed: the list came
++        self.ws, self.over, self.wake = None, False, threading.Event()
++        self.asked, self.lock = {}, threading.Lock()        # who waits for which answer
++        self.stale = 0.0                        # when to ask for the whole list again, 0 for never
++
++    def start(self):
++        threading.Thread(target=self.run, daemon=True, name="MeshCentral").start()
++        return self
++
++    def close(self):
++        """End it. Waiting threads get told."""
++        self.over = True
++        self.wake.set()
++        ws = self.ws
++        if ws:
++            try:
++                ws.close(timeout=1)
++            except (websocket.WebSocketException, OSError):
++                pass
++
++    def again(self):
++        """Try now, without waiting for the rest of the pause."""
++        self.wake.set()
++
++    def run(self):
++        """Connect, listen until it ends, wait, and once more."""
++        tries = 0
++        while not self.over:
++            try:
++                self.ws, said = sign_in(self.url, self.key, self.mark, self.user, self.password)
++                log.info("MeshCentral: connected")
++                self.problem, self.connected, tries = "", True, 0
++                self.send({"action": "meshes"})
++                self.send({"action": "nodes"})
++                for m in said:
++                    self.heard(m)
++                self.listen()
++                self.problem = "The connection to the server was lost. Virt Menu keeps trying."
++            except (SignIn, Unknown) as e:
++                self.refused, self.problem = e, str(e)
++            except MeshError as e:
++                self.problem = str(e)
++            except Exception:                   # a message that nobody foresaw must not end the thread silently
++                log.exception("MeshCentral")
++                self.problem = "Something unexpected came from the server. The debug report has the details."
++            finally:
++                self.connected = False
++                if self.ws:
++                    try:
++                        self.ws.close(timeout=1)
++                    except (websocket.WebSocketException, OSError):
++                        pass
++                self.ws = None
++                with self.lock:
++                    waiting, self.asked = self.asked, {}
++                for box in waiting.values():
++                    box.append(None)
++            if self.over:
++                return
++            log.info("MeshCentral: %s", self.problem)
++            for c in self.nodes.values():       # nothing is known about them now
++                c["conn"] = 0
++            self.tell()
++            if self.refused:
++                return
++            self.wake.wait(WAITS[min(tries, len(WAITS) - 1)])
++            self.wake.clear()
++            tries += 1
++
++    def listen(self):
++        """Take messages until the connection ends. In the pauses, keep it awake and ask for the list again when something in it changed."""
++        ws, pinged, seen = self.ws, time.monotonic(), time.monotonic()
++        ws.settimeout(1)
++        while not self.over:
++            try:
++                got = ws.recv()
++                if not got:
++                    return
++                seen = time.monotonic()
++                self.heard(json.loads(got))
++            except websocket.WebSocketTimeoutException:
++                pass
++            except ValueError:
++                log.warning("MeshCentral: a message that is no JSON")
++            except (websocket.WebSocketException, OSError) as e:
++                log.info("MeshCentral: %s", e)
++                return
++            now = time.monotonic()
++            if now - pinged > AWAKE:
++                pinged = now
++                self.send({"action": "ping"})
++            if now - seen > 3 * AWAKE:          # pings get an answer, so the line is dead, for example after this computer slept
++                return
++            if self.stale and now > self.stale:
++                self.stale = 0.0
++                self.send({"action": "meshes"})
++                self.send({"action": "nodes"})
++
++    def send(self, message):
++        """One message to the server. False when there is no connection. The library locks, so any thread may."""
++        ws = self.ws
++        try:
++            if ws:
++                ws.send(json.dumps(message))
++                return True
++        except (websocket.WebSocketException, OSError) as e:
++            log.info("MeshCentral: could not send: %s", e)
++        return False
++
++    def ask(self, message, answer, wait=PATIENCE, silence="The MeshCentral server did not answer."):
++        """Send a message and wait for the answer with this action. silence: what to say when none comes. Not from the listening thread, which has to receive it."""
++        box = []
++        with self.lock:
++            self.asked[answer] = box
++        if not self.send(message):
++            raise MeshError("There is no connection to the MeshCentral server now.")
++        until = time.monotonic() + wait
++        while not box and time.monotonic() < until:
++            time.sleep(.01)
++        if not box or box[0] is None:
++            raise MeshError(silence)
++        return box[0]
++
++    def heard(self, m):
++        """One message from the server."""
++        what = m.get("action")
++        with self.lock:                         # answers of an agent all have the action "msg", and their type tells them apart
++            box = self.asked.pop(f"msg:{m.get('type')}" if what == "msg" else what, None)
++        if box is not None:
++            box.append(m)
++        if what == "close":
++            raise refused(m)
++        if what == "ping":
++            self.send({"action": "pong"})
++        elif what == "meshes":
++            self.groups = {g["_id"]: g.get("name") or "" for g in m.get("meshes") or () if "_id" in g}
++            self.tell()
++        elif what == "nodes" and isinstance(m.get("nodes"), dict):
++            self.listed = True
++            self.nodes = {n["_id"]: dict(n, meshid=group) for group, nodes in m["nodes"].items() for n in nodes if "_id" in n}
++            self.tell()
++        elif what == "event" and isinstance(m.get("event"), dict):
++            self.event(m["event"])
++
++    def event(self, e):
++        """Something happened on the server. Coming and going is written down at once. After anything else about the computers, the whole list is
++        fetched again a moment later, because many such events come together."""
++        what = e.get("action")
++        if what == "nodeconnect" and e.get("nodeid") in self.nodes:
++            node = self.nodes[e["nodeid"]]
++            node["conn"] = e.get("conn") or 0
++            if node["conn"] & AGENT and not (node.get("agent") or {}).get("caps"):
++                self.stale = time.monotonic() + 1       # it is here for the first time, and what it can do is not known yet
++            self.tell()
++        elif what in ("nodeconnect", "addnode", "removenode", "changenode", "nodemeshchange", "createmesh", "deletemesh", "meshchange", "devicesessions"):
++            if what != "devicesessions":        # who looks at which screen. That changes nothing in the list
++                self.stale = time.monotonic() + 1
++
++    def tell(self):
++        """Make the list new, and say so if it is different."""
++        now = sorted((Computer(n, self.groups.get(n.get("meshid"), "")) for n in self.nodes.values()), key=lambda c: (c.group.lower(), c.name.lower(), c.id))
++        state = (now, self.problem, self.connected)
++        if state != getattr(self, "told", None):
++            self.computers, self.told = now, state
++            self.changed()
++
++    def computer(self, node):
++        return next((c for c in self.computers if c.id == node), None)
++
++    def power(self, node, what):
++        """Turn off, restart or put to sleep (OFF, RESTART, SLEEP), or "wake"."""
++        if not self.send({"action": "wakedevices", "nodeids": [node]} if what == "wake" else {"action": "poweraction", "nodeids": [node], "actiontype": what}):
++            raise MeshError("There is no connection to the MeshCentral server now.")
++
++    def copied(self, node):
++        """The text that was copied on that computer. Waits for the answer, so not from the window's thread. The agent stays silent when it finds none."""
++        return self.ask({"action": "msg", "type": "getclip", "nodeid": node, "tag": 1}, "msg:getclip", 8,
++                        "No text came. Either nothing is copied there, or its agent can't read it. On Linux it needs the program xclip there.").get("data") or ""
++
++    def put_copied(self, node, text):
++        """Text that can then be pasted on that computer."""
++        self.ask({"action": "msg", "type": "setclip", "nodeid": node, "data": text}, "msg:setclip", 8,
++                 "The agent did not take the text. On Linux it needs the program xclip there. “Type the copied text” works without it.")
++
++
++# ------------------------------------------------ one screen
++
++KEY, MOUSE, COMPRESSION, REFRESH, PAUSE, DISPLAYS, DISPLAY, CAD, UNICODE = 1, 2, 5, 6, 8, 11, 12, 10, 85      # what we send
++PICTURE, COPY, SIZE, ALERT, CURSOR = 3, 4, 7, 65, 88                                                         # what comes, besides DISPLAYS
++JUMBO = 27                                      # wraps a message that is too long for its own 16-bit length
++ALL = 65535                                     # the number that stands for all monitors in one picture
++
++
++def command(what, body=b""):
++    """A message to the agent: what it is, its whole length, and its contents."""
++    return struct.pack(">HH", what, 4 + len(body)) + body
++
++
++class Parts:
++    """Cuts what comes from the agent into messages. One can be spread over several packets, and the agent fills packets up with zeros."""
++
++    def __init__(self):
++        self.rest = b""
++
++    def feed(self, data):
++        """Yield (number, contents) for each complete message."""
++        data = self.rest + data
++        self.rest = b""
++        if len(data) < 4:
++            self.rest = data
++            return
++        what, size, skip = *struct.unpack_from(">HH", data), 0
++        if what == JUMBO and size == 8:
++            if len(data) < 12:
++                self.rest = data
++                return
++            size, what, skip = int.from_bytes(data[4:8], "big"), struct.unpack_from(">H", data, 8)[0], 8
++        if size < 4:
++            log.warning("MeshCentral: a message of length %d from the agent", size)
++            return
++        if len(data) - skip < size:
++            self.rest = data
++            return
++        yield what, data[skip + 4:skip + size]
++
++
++class Screen:
++    """The screen of one computer: a thread that receives, and functions that send keys and the mouse.
++
++    heard: called from the thread with (what, details): ("size", (w, h)), ("tile", (x, y, jpeg)), ("copy", six numbers), ("displays", ([numbers], the
++    one that shows)), ("cursor", number), ("say", text or ""), ("end", why)."""
++
++    def __init__(self, server, node, heard, quality=60, pause=50, display=None):
++        """quality: of the JPEG pictures, in percent. pause: milliseconds between two pictures. display: the monitor to show, None for the agent's
++        own choice."""
++        self.server, self.node, self.heard, self.quality, self.pause, self.display = server, node, heard, quality, pause, display
++        self.ws, self.over, self.live, self.said = None, False, False, ""
++
++    def start(self):
++        threading.Thread(target=self.run, daemon=True, name="MeshCentral screen").start()
++        return self
++
++    def run(self):
++        """Have the server connect us with the agent, then receive until it ends."""
++        why = ""
++        try:
++            self.join()
++            self.receive()
++            why = "" if self.over else self.said or "The connection to this computer ended."
++        except MeshError as e:
++            why = str(e)
++        except Exception:
++            log.exception("A screen through MeshCentral")
++            why = "Something unexpected came from this computer. The debug report has the details."
++        self.live = False
++        if not self.over:
++            self.heard("end", why)
++
++    def join(self):
++        """Both ends call the server with the same made-up number, which is how it knows that they belong together."""
++        s, number = self.server, secrets.token_hex(8)
++        cookies = s.ask({"action": "authcookie"}, "authcookie")
++        query = {"browser": 1, "p": 2, "nodeid": self.node, "id": number, "auth": cookies["cookie"], **({"key": s.key} if s.key else {})}
++        self.ws = dial(s.url, "meshrelay.ashx", query, s.mark)
++        if self.over:                           # closed while this was going on
++            self.ws.close()
++            return
++        folder = urllib.parse.urlsplit(s.url).path      # "*" is the server as the agent knows it
++        s.send({"action": "msg", "type": "tunnel", "nodeid": self.node, "usage": 2,
++                "value": f"*{folder}meshrelay.ashx?p=2&nodeid={self.node}&id={number}&rauth={cookies['rcookie']}"})
++
++    def receive(self):
++        """First the server's word that the agent is there, then its messages."""
++        parts, began, pinged = Parts(), time.monotonic(), time.monotonic()
++        self.ws.settimeout(2)
++        while not self.over:
++            try:
++                kind, data = self.ws.recv_data()
++            except websocket.WebSocketTimeoutException:
++                now = time.monotonic()
++                if not self.live and now - began > 2 * PATIENCE and not self.said:       # said: the person there is being asked
++                    raise MeshError("The agent on this computer does not answer.") from None
++                if self.live and now - pinged > AWAKE:
++                    pinged = now
++                    self.post(json.dumps({"ctrlChannel": 102938, "type": "rtt", "time": int(time.time() * 1000)}))
++                continue
++            except (websocket.WebSocketException, OSError):
++                return
++            if kind == websocket.ABNF.OPCODE_CLOSE:
++                return
++            if not self.live:
++                if data in (b"c", b"cr"):       # cr: the server records the session
++                    self.live = True
++                    self.post("2")              # what we want: 2 is the screen
++                    if data == b"cr":
++                        self.heard("say", "The server records this session.")
++                    continue
++                if kind == websocket.ABNF.OPCODE_TEXT:
++                    self.control(data)
++                continue
++            if kind == websocket.ABNF.OPCODE_TEXT:
++                self.control(data)
++            else:
++                for what, body in parts.feed(data):
++                    self.message(what, body)
++
++    def control(self, data):
++        """Text beside the picture: notes for the person, for example that somebody at the other computer has to agree first."""
++        try:
++            m = json.loads(data)
++        except ValueError:
++            return
++        if not isinstance(m, dict):
++            return
++        if m.get("action") == "close":
++            raise refused(m)
++        if m.get("type") == "console":
++            self.said = m.get("msg") or ""
++            self.heard("say", self.said)
++        elif m.get("type") == "ping":
++            self.post(json.dumps({"ctrlChannel": "102938", "type": "pong"}))
++
++    def message(self, what, b):
++        """One message of the agent. Unknown ones are left alone, because newer agents may send more."""
++        if what == PICTURE and len(b) > 4:
++            self.heard("tile", (*struct.unpack_from(">HH", b), b[4:]))
++        elif what == COPY and len(b) >= 12:
++            self.heard("copy", struct.unpack_from(">6H", b))
++        elif what == SIZE and len(b) >= 4:
++            self.heard("size", struct.unpack_from(">HH", b))
++            self.set_picture()
++            self.post(command(PAUSE, b"\0"))    # it waits for this before it sends the first picture
++            self.post(command(DISPLAYS))
++        elif what == DISPLAYS and len(b) >= 2:
++            n = struct.unpack_from(">H", b)[0]
++            if len(b) >= 2 + 2 * n + 2:
++                all_, now = list(struct.unpack_from(f">{n}H", b, 2)), struct.unpack_from(">H", b, 2 + 2 * n)[0]
++                self.heard("displays", (all_, now))
++                if self.display is not None and self.display in all_ and self.display != now:
++                    self.show(self.display)     # the one that the person had before
++        elif what == CURSOR and b:
++            self.heard("cursor", b[0])
++        elif what == ALERT and b[:1] not in (b".", b""):
++            self.said = b.rstrip(b"\0").decode("utf-8", "replace")
++            self.heard("say", self.said)
++
++    # -- what we send ----------------------------------------------------
++
++    def post(self, data):
++        """To the agent: bytes as they are, text as text. Nothing happens without a connection."""
++        ws = self.ws
++        try:
++            if ws and self.live and not self.over:
++                ws.send(data) if isinstance(data, str) else ws.send_binary(data)
++        except (websocket.WebSocketException, OSError):
++            pass                                # the receiving thread notices it, too, and says so
++
++    def set_picture(self, quality=None, pause=None):
++        """How the picture comes: always JPEG, which every agent can make."""
++        self.quality, self.pause = quality or self.quality, pause or self.pause
++        self.post(command(COMPRESSION, struct.pack(">BBHH", 1, self.quality, 1024, self.pause)))        # 1024: the full size
++
++    def refresh(self):
++        self.post(command(REFRESH))
++
++    def show(self, display):
++        """Another monitor of that computer, or ALL."""
++        self.display = display
++        self.post(command(DISPLAY, struct.pack(">H", display)))
++
++    def key(self, code, down, extended=False):
++        """A key by its Windows number. Agents on Linux and Mac translate it."""
++        self.post(command(KEY, bytes([(4 if down else 3) if extended else (0 if down else 1), code])))
++
++    def text(self, letters):
++        """Characters, whatever keyboard layout the other computer has."""
++        for unit in struct.iter_unpack(">H", letters.encode("utf-16-be")):
++            self.post(command(UNICODE, struct.pack(">BH", 0, *unit)) )
++            self.post(command(UNICODE, struct.pack(">BH", 1, *unit)))
++
++    def ctrl_alt_del(self):
++        """A message of its own, because Windows takes these keys only from a service."""
++        self.post(command(CAD))
++
++    def mouse(self, x, y, button=0, down=False, wheel=0, double=False):
++        """Move, press, release or scroll. button: 1 left, 2 middle, 3 right."""
++        what = 0x88 if double else {0: 0, 1: 2, 2: 0x20, 3: 8}[button] * (1 if down else 2)
++        self.post(command(MOUSE, struct.pack(">BBHH", 0, what, x, y) + (struct.pack(">h", wheel) if wheel else b"")))
++
++    def close(self):
++        """End it. In a thread, because saying goodbye can take a moment."""
++        self.post('{"ctrlChannel":"102938","type":"close"}')
++        self.over = True
++        ws = self.ws
++        if ws:
++            def bye():
++                try:
++                    ws.close(timeout=1)
++                except (websocket.WebSocketException, OSError):
++                    pass
++            threading.Thread(target=bye, daemon=True).start()
+diff -ruN -x __pycache__ a/virtmenu/mesh_pages.py b/virtmenu/mesh_pages.py
+--- a/virtmenu/mesh_pages.py	1970-01-01 00:00:00.000000000 +0000
++++ b/virtmenu/mesh_pages.py	2026-12-25 19:43:17.000000000 +0000
+@@ -0,0 +1,411 @@
++"""MeshCentral computers in the list of VMs: signing in to a server, the page of each computer, and which ones the Pause key stops at.
++
++The settings keep for each server what is no secret: its address, the fingerprint of a certificate that the person accepted, and the choices on its
++page. The name and password that Virt Menu signs in with are in the desktop's keyring, see keep_secret.py, and never in the settings or the log.
++
++A page of a computer is called mesh|<server>|<computer>. The server's part is a made-up number that stays, so that removing one server does not
++make the others change their names."""
++import json
++import secrets
++import urllib.parse
++
++from gi.repository import Gdk, GLib, Gtk
++
++from . import keep_secret
++from .debug import log
++from .ui import Form, Page, Table, button, label, row
++
++try:
++    from . import mesh, mesh_pane
++except ImportError as e:                        # python3-websocket is missing, for example when the package was put in by force
++    log.warning("MeshCentral is not available: %s", e)
++    mesh = None
++
++ON, OFF = "media-playback-start-symbolic", "media-playback-stop-symbolic"      # as for VMs, so that a computer that is on is green as well
++MISSING = "Virt Menu needs the package python3-websocket for this. Put it in with: sudo apt install python3-websocket"
++SPEEDS = [(100, "Up to 10 pictures a second, for a slow connection"), (50, "Up to 20 pictures a second"), (33, "Up to 30 pictures a second"), (16, "Up to 60 pictures a second, for your own network")]
++DEFAULTS = {"quality": 60, "pause": 50, "by_number": False, "skip": []}
++
++
++def ask_code(app, sent):
++    """The code of the second step, or None. sent: the server's word about a code that it sent, if it did."""
++    dlg = Gtk.Dialog(title="Two-step sign-in", transient_for=app, modal=True)
++    dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Sign in", Gtk.ResponseType.OK)
++    dlg.set_default_response(Gtk.ResponseType.OK)
++    code, box = Gtk.Entry(activates_default=True, width_chars=16, halign=Gtk.Align.START), dlg.get_content_area()
++    box.set_property("margin", 18)
++    box.set_spacing(10)
++    box.add(label(sent or "Type the code that your authenticator app shows for MeshCentral now."))
++    box.add(code)
++    dlg.show_all()
++    code.grab_focus()
++    out = code.get_text().replace(" ", "") if dlg.run() == Gtk.ResponseType.OK else None
++    dlg.destroy()
++    return out or None
++
++
++class MeshPages:
++    """The part of the main window that has to do with MeshCentral."""
++    mesh_shown = (None,) * 5                    # what the open page of a computer was made for, see mesh_state()
++    mesh_servers = {}                           # number of a server in the settings -> its mesh.Server, while there is a sign-in for it
++
++    # -- the connections ---------------------------------------------------
++
++    def start_mesh(self):
++        """Connect to every server that was set up. The keyring may be locked and wait for a password, so it is asked in the background."""
++        self.mesh_servers, self.mesh_secrets = {}, {}
++        if mesh:
++            for s in self.cfg["mesh"]:
++                self.connect_mesh(s)
++
++    def connect_mesh(self, s):
++        """s: the server's settings. Its name and password come from this session's memory, or from the keyring."""
++        def got(kept):
++            if s not in self.cfg["mesh"]:       # removed meanwhile
++                return
++            old = self.mesh_servers.pop(s["id"], None)
++            if old:
++                old.close()
++            if kept:
++                who = json.loads(kept)
++                self.mesh_servers[s["id"]] = mesh.Server(s["url"], who.get("key", ""), s.get("mark", ""), who["user"], who["password"],
++                                                         lambda: GLib.idle_add(self.mesh_news, s["id"])).start()
++            self.mesh_news(s["id"])
++        self.bg(lambda: self.mesh_secrets.get(s["id"]) or keep_secret.find("mesh:" + s["id"]), got)
++
++    def stop_mesh(self):
++        for server in self.mesh_servers.values():
++            server.close()
++
++    def mesh_news(self, sid):
++        """Computers came or went, or the connection did. The menu follows, and so does an open page that is about it."""
++        if self.naming is not None:             # a title is being typed in the list, which must not change now, see App.take()
++            GLib.timeout_add(1000, self.mesh_news, sid)
++            return False
++        self.rebuild_tree()
++        kind, *args = self.current.split("|")
++        if kind == "mesh" and args[0] == sid:
++            now, shown, view = self.mesh_state(*args), self.mesh_shown, self.panes.get(self.current)
++            self.mesh_shown = now
++            # It came on, so its screen opens by itself, also after a restart that was asked for here. Or the page says something else now. A
++            # display that ended while the computer stayed on is left alone: it may have ended because the person there wanted that.
++            if now != shown and (not view or not view.pane and now[2] and not shown[2]):
++                self.go(self.current)
++        elif kind == "meshes":
++            self.go(self.current)
++        return False
++
++    def mesh_settings(self, sid):
++        return next((s for s in self.cfg["mesh"] if s["id"] == sid), None)
++
++    def mesh_computer(self, sid, node):
++        server = self.mesh_servers.get(sid)
++        return server and server.computer(node)
++
++    @staticmethod
++    def mesh_says(server):
++        """Why the computers of a server are not there."""
++        return "Virt Menu is not signed in to this server." if not server else server.problem or "Connecting…"
++
++    def mesh_state(self, sid, node):
++        """What the page of a computer depends on."""
++        c, server = self.mesh_computer(sid, node), self.mesh_servers.get(sid)
++        return (c and c.name, c and c.on, c and c.shows, server and server.connected, server and server.problem)
++
++    # -- the menu, and the way through the screens ---------------------------
++
++    def mesh_rows(self):
++        """The rows in the list of VMs. The computers themselves are in no branch, so that they stand there like the VMs, without unfolding anything.
++        What is wrong with a server is said in the first row, because the rows below it can be folded away."""
++        servers = [(s, self.mesh_servers.get(s["id"])) for s in self.cfg.get("mesh", ())]
++        wrong = [s for s, server in servers if not server or server.problem]
++        yield "meshes", None, "MeshCentral" + ("  (not connected)" if wrong else ""), "network-workgroup-symbolic"
++        yield "newmesh", "meshes", "Connect to a server", "list-add-symbolic"
++        for s, _server in servers:
++            yield f"meshserver|{s['id']}", "meshes", f"Settings of {s['name']}", "emblem-system-symbolic"
++        for s, server in servers:
++            for c in server.computers if server else ():
++                yield f"mesh|{s['id']}|{c.id}", None, f"{c.name}  ({'on' if c.on else 'off'})", ON if c.on else OFF
++
++    def extra_stops(self):
++        """The computers that the way through the screens stops at, after the running VMs: [(page, name, whether it can show a screen now)]. All of
++        them, also those that are off, because the way can start at any page."""
++        out = []
++        for s in self.cfg.get("mesh", ()):
++            server = self.mesh_servers.get(s["id"])
++            out += [(f"mesh|{s['id']}|{c.id}", c.name, c.shows and c.id not in s.get("skip", ())) for c in (server.computers if server else ())]
++        return out
++
++    # -- pages ---------------------------------------------------------------
++
++    def page_meshes(self):
++        """All servers, and the two ways to get one."""
++        p = Page("MeshCentral", "MeshCentral reaches computers wherever they are, through a small program on each of them. Here their screens stand beside your VMs, and "
++                 "the key for the next VM goes through them, too.")
++        if not mesh:
++            p.add_row(label(MISSING, "caution"))
++            return p
++        for s in self.cfg["mesh"]:
++            server = self.mesh_servers.get(s["id"])
++            p.heading(s["name"])
++            p.add_row(label(f"{sum(c.on for c in server.computers)} of {len(server.computers)} computers are on." if server and server.connected else self.mesh_says(server)))
++            p.add_row(row(button("Settings", lambda s=s: self.go(f"meshserver|{s['id']}"))))
++        p.add_row(row(button("Connect to a server", lambda: self.go("newmesh"), "suggested-action"), button("Set up a server on this computer", lambda: self.go("meshsetup"))))
++        return p
++
++    def page_newmesh(self):
++        return self.mesh_form(None)
++
++    def mesh_form(self, s, intro=""):
++        """The sign-in. s: the settings of a server that is there already, None for a new one."""
++        p = Page(f"Sign in to {s['name']}" if s else "Connect to a MeshCentral server", intro or "Virt Menu signs in with your password once. The server then gives it a sign-in of its own, "
++                 "which you can take back on the server's page under My Account. Your password is not kept.")
++        if not mesh:
++            p.add_row(label(MISSING, "caution"))
++            return p
++        f = p.add_row(Form())
++        f.entry("url", "Address", s["url"] if s else "", "For example mesh.example.com")
++        f.entry("user", "User name")
++        f.entry("password", "Password", secret=True)
++        go = p.add_row(row(button("Sign in", lambda: self.mesh_sign_in(s, f.answers(), go), "suggested-action")))
++        for key in ("url", "user", "password"):
++            f.rows[key][1].connect("activate", lambda _e: go.get_sensitive() and self.mesh_sign_in(s, f.answers(), go))
++        return p
++
++    def mesh_sign_in(self, s, a, go, mark=None, code=""):
++        """Try to sign in, and ask for whatever the server wants besides. a: what was typed. go: the button, which waits meanwhile. mark: the fingerprint
++        that was accepted. code: that of the second step."""
++        try:
++            url, key = mesh.address(a["url"])
++        except mesh.MeshError as e:
++            self.message(str(e))
++            return
++        if not a["user"] or not a["password"]:
++            self.message("Type your user name and password for MeshCentral.")
++            return
++        mark = mark if mark is not None else s.get("mark", "") if s and s["url"] == url else ""
++
++        def work():
++            """The expected refusals are answers, not faults, so they do not go through the log as such."""
++            try:
++                return mesh.first_time(url, key, mark, a["user"], a["password"], code)
++            except mesh.MeshError as e:
++                return e
++
++        def done(got):
++            go.set_sensitive(True)
++            if isinstance(got, mesh.Unknown):
++                if self.ask("Trust this server?" if not got.changed else "The server's certificate has changed. Trust the new one?",
++                            f"{got} This is usual for a server in your own network. For one on the internet it can mean that somebody else answers in its place, who would then get your "
++                            f"password.\n\nIts fingerprint is:\n{got.mark}", "Trust it", danger=True):
++                    self.mesh_sign_in(s, a, go, got.mark, code)
++            elif isinstance(got, mesh.NeedsCode):
++                typed = ask_code(self, got.sent)
++                if typed:
++                    self.mesh_sign_in(s, a, go, mark, typed)
++            elif isinstance(got, mesh.MeshError):
++                self.message("Signing in did not work.", str(got))
++            else:
++                self.mesh_signed_in(s, url, key, mark, *got)
++        go.set_sensitive(False)
++        self.bg(work, done, "Signing in to MeshCentral", failed=lambda e: (go.set_sensitive(True), self.message("Signing in did not work.", str(e))))
++
++    def mesh_signed_in(self, s, url, key, mark, user, password, token):
++        """It worked: keep what is needed for the next time. token: whether the sign-in is one of our own and not the person's password."""
++        if s is None:
++            s = {"id": secrets.token_hex(4), "name": urllib.parse.urlsplit(url).hostname, **DEFAULTS, "skip": []}
++            self.cfg["mesh"].append(s)
++        s.update(url=url, mark=mark)
++        self.save()
++        kept = json.dumps({"user": user, "password": password, "key": key})
++        self.mesh_secrets[s["id"]] = kept       # also when the keyring takes it, which then need not be asked again
++        self.bg(lambda: keep_secret.keep("mesh:" + s["id"], s["name"], kept, "sign-in to MeshCentral on"),
++                lambda ok: ok or self.message("The sign-in could not be stored.", "The keyring of your desktop did not take it, so Virt Menu will ask you again after the next start.",
++                                              Gtk.MessageType.WARNING))
++        if not token:
++            log.info("MeshCentral gives no tokens, so the password itself is in the keyring")
++            self.message("Your password itself is in the keyring.", "This server gives no login tokens, so Virt Menu had to keep the password. The keyring of your desktop protects it.", Gtk.MessageType.INFO)
++        self.connect_mesh(s)
++        self.go("meshes")
++
++    def page_meshserver(self, sid):
++        """The settings of one server, or its sign-in while there is none."""
++        s, server = self.mesh_settings(sid), self.mesh_servers.get(sid)
++        if not s:
++            return self.page_meshes()
++        if not server or server.refused:        # without python3-websocket there is never one, and the form says so
++            p = self.mesh_form(s, server.problem if server else "")
++            p.add_row(row(button("Remove this server", lambda: self.remove_mesh(s), "destructive-action")))
++            return p
++        p = Page(s["name"], s["url"] + (f"\n{server.problem}" if server and server.problem else ""))
++        f = p.add_row(Form())
++        f.entry("name", "Name in the menu", s["name"])
++        f.spin("quality", "Picture quality", s.get("quality", 60), 1, 100, 5, "In percent. More looks sharper and needs a faster connection.")
++        f.combo("pause", "Speed", SPEEDS, s.get("pause", 50))
++        f.check("by_number", "Send letters as keys, not as characters", s.get("by_number"), "Some games need this. The other computer then goes by its own keyboard layout, "
++                "so letters can come out wrong if it is not the same as yours.")
++
++        def save():
++            a = f.answers()
++            s.update(name=a["name"].strip() or s["name"], quality=a["quality"], pause=int(a["pause"]), by_number=a["by_number"])
++            self.save()
++            self.rebuild_tree()
++            for node, view in self.panes.items():       # what is open gets it at once
++                if node.startswith(f"mesh|{sid}|") and view.pane:
++                    view.pane.link.set_picture(s["quality"], s["pause"])
++                    view.pane.typing.by_number = s["by_number"]
++            self.say(f"Saved the settings of {s['name']}")
++        p.add_row(row(button("Save", save, "suggested-action")))
++        p.heading("Which computers the key for the next VM stops at")
++        p.add_row(label("It stops only at those that are on. When it does, their screen opens, and MeshCentral may tell the person who sits there.", "dim-label"))
++
++        def rows():
++            return [(("0" if c.id in s.get("skip", ()) else "1", c.name, c.group, c.system, "on" if c.on else "off"), c.id) for c in (server.computers if server else ())]
++
++        def ticked(node, on):
++            s["skip"] = [x for x in s.get("skip", ()) if x != node] + [node] * (not on)
++            self.save()
++            table.fill(rows())
++
++        def every(on):
++            s["skip"] = [] if on else [c.id for c in server.computers]
++            self.save()
++            table.fill(rows())
++        table = p.add_row(Table(["Stop here", "Name", "Group", "System", "State"], rows(), ticks={0: ticked}, on_open=lambda node: self.go(f"mesh|{sid}|{node}")))
++        p.add_row(row(button("All", lambda: every(True)), button("None", lambda: every(False))))
++        p.heading("This server")
++        page = lambda: Gtk.show_uri_on_window(self, s["url"], Gdk.CURRENT_TIME)
++        p.add_row(row(button("Open its web page", page, tip="To add computers, among other things"), button("Remove this server", lambda: self.remove_mesh(s), "destructive-action")))
++        return p
++
++    def remove_mesh(self, s):
++        """Forget a server. Nothing changes on the server itself."""
++        if not self.ask(f"Remove {s['name']} from Virt Menu?", "The server and its computers stay as they are. The sign-in that Virt Menu got there stays valid until you delete it on the "
++                        "server's page, under My Account.", "Remove it", danger=True):
++            return
++        for n in [n for n in self.panes if n.startswith(f"mesh|{s['id']}|")]:
++            self.panes[n].shut()
++        server = self.mesh_servers.pop(s["id"], None)
++        if server:
++            server.close()
++        self.mesh_secrets.pop(s["id"], None)
++        self.bg(lambda: keep_secret.forget("mesh:" + s["id"]))
++        self.cfg["mesh"].remove(s)
++        self.save()
++        self.rebuild_tree()
++        self.go("meshes")
++
++    # -- one computer --------------------------------------------------------
++
++    def page_mesh(self, sid, node):
++        """The screen of a computer. When it can't be shown, a page that says why and what can be done."""
++        page, c, server = f"mesh|{sid}|{node}", self.mesh_computer(sid, node), self.mesh_servers.get(sid)
++        self.mesh_shown = self.mesh_state(sid, node)
++        if page in self.panes:
++            view = self.show_view(page, "", None)
++            if not view.pane and c and c.shows: # it had ended, and the person comes back to it
++                view.start()
++            return None
++        if c and c.shows:
++            self.open_mesh(sid, c)
++            return None
++        if not c:
++            return Page("MeshCentral", "This computer is not on the server any more." if server and server.connected and server.listed else self.mesh_says(server))
++        if c.on:
++            p = Page(c.name, "Its agent says that it can't show a screen. That is so for computers without a desktop, and for some kinds of Linux desktop.")
++            p.add_row(row(button("Try anyway", lambda: self.open_mesh(sid, c), "suggested-action")))
++            return p
++        p = Page(c.name, f"{c.name} is off, or its agent has no connection. Its screen opens here by itself when it comes on." if server.connected else server.problem)
++        p.add_row(row(button("Wake it up", lambda: self.mesh_power(sid, c, "wake"), "suggested-action")))
++        p.add_row(label("Waking works only if the computer is set up for it (Wake-on-LAN), and another computer with an agent is on in the same network.", "dim-label"))
++        return p
++
++    def open_mesh(self, sid, c):
++        """Open the display of a computer, with the buttons that go with it."""
++        page, s, server = f"mesh|{sid}|{c.id}", self.mesh_settings(sid), self.mesh_servers[sid]
++
++        def make(on_end, mode):
++            """Look the connection up each time: signing in again makes a new one."""
++            return mesh_pane.MeshPane(on_end, mode, self.mesh_servers[sid], c.id, c.mac, s.get("quality", 60), s.get("pause", 50), s.get("by_number", False))
++
++        def leave():
++            self.panes[page].shut()
++            self.go(f"meshserver|{sid}")
++        view = self.show_view(page, c.name, make, [("Disconnect", leave)])
++        view.pane_items = [None, ("Type the copied text", lambda: self.mesh_type(view)),
++                           (f"Copy my text to {c.name}", lambda: self.mesh_clip_put(view, server, c)), (f"Copy the text from {c.name}", lambda: self.mesh_clip_get(server, c)),
++                           None, ("Restart it…", lambda: self.mesh_power(sid, c, mesh.RESTART)), ("Put it to sleep…", lambda: self.mesh_power(sid, c, mesh.SLEEP)),
++                           ("Shut it down…", lambda: self.mesh_power(sid, c, mesh.OFF))]
++        view.dress()
++
++    def mesh_power(self, sid, c, what):
++        """Ask first, because these reach a computer at which somebody else may be working."""
++        words = {mesh.OFF: ("Shut down", "Afterwards it can be reached again only when somebody turns it on, or when it can be woken over the network."),
++                 mesh.RESTART: ("Restart", "It comes back when its system has started."), mesh.SLEEP: ("Put to sleep", "Afterwards it can be reached again only when it wakes up.")}
++        if what in words and not self.ask(f"{words[what][0]} {c.name}?", f"Whatever is not saved there can be lost. {words[what][1]}", words[what][0], danger=True):
++            return
++        self.bg(lambda: self.mesh_servers[sid].power(c.id, what), lambda _r: self.say(f"Asked for: {'wake up' if what == 'wake' else words[what][0].lower()}, {c.name}"))
++
++    def mesh_type(self, view):
++        """Type what was copied here, letter by letter. That works everywhere, also at a sign-in screen, where nothing can be pasted."""
++        def got(_c, text):
++            if text and view.pane:
++                view.pane.type(text)
++                view.pane.grab()
++            elif not text:
++                self.say("There is no copied text")
++        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_text(got)
++
++    def mesh_clip_put(self, view, server, c):
++        def got(_c, text):
++            if not text:
++                self.say("There is no copied text")
++                return
++            self.bg(lambda: server.put_copied(c.id, text), lambda _r: (self.say(f"The text can be pasted on {c.name} now"), view.pane and view.pane.grab()), f"Copying to {c.name}")
++        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_text(got)
++
++    def mesh_clip_get(self, server, c):
++        def got(text):
++            if text:
++                Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
++            self.say(f"The text from {c.name} can be pasted here now" if text else f"No text is copied on {c.name}")
++        self.bg(lambda: server.copied(c.id), got, f"Copying from {c.name}")
++
++    # -- a server of one's own -------------------------------------------------
++
++    def page_meshsetup(self):
++        """Set up MeshCentral on this computer, behind its web server."""
++        p = Page("Set up a MeshCentral server here", "For a computer that runs the web server nginx already. MeshCentral gets a web address of its own there, for example mesh.example.com. Your other "
++                 "sites are not changed.")
++        f = p.add_row(Form())
++        f.entry("name", "Web address", "", "Add it first where you manage your domain, leading to the same place as your other site.")
++        f.entry("user", "Name for your account", "", "Only you can sign in. Nobody else can make an account.")
++        f.entry("password", "Password for it", "", "At least 10 characters.", secret=True)
++        f.entry("again", "The same once more", "", secret=True)
++        p.add_row(label("The server can then be reached from the internet, and whoever gets into your account controls all of its computers. So choose a password that you use "
++                        "nowhere else. MeshCentral also makes you set up a second step the first time you sign in on its page.", "caution"))
++
++        def go():
++            a = f.answers()
++            name = a["name"].strip().lower().removeprefix("https://").strip("/")
++            if not name or not a["user"]:
++                self.message("Fill in the web address and the name for your account.")
++            elif a["password"] != a["again"]:
++                self.message("The two passwords are not the same.")
++            elif len(a["password"]) < 10:
++                self.message("The password needs at least 10 characters.")
++            else:
++                who = json.dumps({"user": a["user"].strip(), "password": a["password"]}).encode()      # over standard input, where no other program can read it
++                self.root_steps("Setting up MeshCentral", [(["mesh-setup", "install", name, "--stdin"], who)], lambda _out: done(name))
++
++        def done(name):
++            Gtk.show_uri_on_window(self, f"https://{name}/", Gdk.CURRENT_TIME)
++            self.message("Your MeshCentral server is running.", f"Its page opens in your browser. Sign in there once and set up the second step. Then connect Virt Menu to {name}.", Gtk.MessageType.INFO)
++            self.go("newmesh")
++
++        def take_away():
++            if self.ask("Take the MeshCentral server off this computer?", "Its site and program go away. Its accounts and its list of computers stay, and a new setup goes on with them.",
++                        "Take it off", danger=True):
++                self.root_steps("Taking MeshCentral away", [(["mesh-setup", "remove"], None)], lambda _out: self.say("The MeshCentral server is gone"))
++        p.add_row(row(button("Set it up", go, "suggested-action"), button("Take it off this computer", take_away, "destructive-action")))
++        return p
+diff -ruN -x __pycache__ a/virtmenu/mesh_pane.py b/virtmenu/mesh_pane.py
+--- a/virtmenu/mesh_pane.py	1970-01-01 00:00:00.000000000 +0000
++++ b/virtmenu/mesh_pane.py	2026-12-25 19:40:15.000000000 +0000
+@@ -0,0 +1,378 @@
++"""The screen of a MeshCentral computer inside the window: draws its picture, and sends it keys and the mouse.
++
++mesh.Screen does the talking, in a thread of its own. The pictures are small JPEG tiles, which that thread also decodes and puts together, so that a
++busy screen does not hold up the window. The window's thread only draws the result.
++
++Keys: a letter goes over as the character itself, so it comes out right even when the two computers have different keyboard layouts. Shortcuts and
++keys without a character go over as key numbers of Windows, which is what every agent understands, also those on Linux and Mac. Some games look only
++at key numbers, so the server's page has a choice to send everything that way."""
++import threading
++
++import cairo
++import gi
++
++gi.require_version("Gtk", "3.0")
++gi.require_version("Gdk", "3.0")
++from gi.repository import Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
++
++from . import mesh  # noqa: E402
++from .debug import log  # noqa: E402
++from .displays import ACTUAL, FIT, HoldKeys, Pane  # noqa: E402
++
++# GTK's name of a key -> (its number in Windows, whether Windows calls it "extended": the keys that keyboards got later, beside the number pad).
++NAMED = {"BackSpace": (8, 0), "Tab": (9, 0), "ISO_Left_Tab": (9, 0), "Return": (13, 0), "KP_Enter": (13, 1), "Escape": (27, 0), "space": (32, 0),
++         "Page_Up": (33, 1), "Page_Down": (34, 1), "End": (35, 1), "Home": (36, 1), "Left": (37, 1), "Up": (38, 1), "Right": (39, 1), "Down": (40, 1),
++         "Print": (44, 1), "Sys_Req": (44, 1), "Insert": (45, 1), "Delete": (46, 1), "Menu": (93, 1), "Pause": (19, 0),
++         "KP_Page_Up": (33, 0), "KP_Page_Down": (34, 0), "KP_End": (35, 0), "KP_Home": (36, 0), "KP_Left": (37, 0), "KP_Up": (38, 0), "KP_Right": (39, 0),
++         "KP_Down": (40, 0), "KP_Insert": (45, 0), "KP_Delete": (46, 0), "KP_Begin": (12, 0),
++         **{f"F{n}": (111 + n, 0) for n in range(1, 25)}}
++MODIFIERS = {"Shift_L": (16, 0), "Shift_R": (16, 0), "Control_L": (17, 0), "Control_R": (17, 1), "Alt_L": (18, 0), "Meta_L": (18, 0), "Alt_R": (18, 1),
++             "Super_L": (91, 1), "Super_R": (92, 1)}
++# The rest goes by its place on the keyboard: the kernel's number of the key -> Windows' number of what a US keyboard has there.
++PLACES = {**{2 + i: ord(c) for i, c in enumerate("1234567890")}, 12: 189, 13: 187, 26: 219, 27: 221, 39: 186, 40: 222, 41: 192, 43: 220, 51: 188, 52: 190, 53: 191, 86: 226,
++          **{16 + i: ord(c) for i, c in enumerate("QWERTYUIOP")}, **{30 + i: ord(c) for i, c in enumerate("ASDFGHJKL")}, **{44 + i: ord(c) for i, c in enumerate("ZXCVBNM")},
++          **{71 + i: 103 + i for i in range(3)}, **{75 + i: 100 + i for i in range(3)}, **{79 + i: 97 + i for i in range(3)}, 82: 96, 83: 110, 55: 106, 74: 109, 78: 107, 98: 111}
++X_KEYCODES = 8                                  # what X adds to the kernel's number
++SHORTCUT = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.SUPER_MASK | Gdk.ModifierType.MOD4_MASK
++# What the agent's numbers for the pointer mean, as in MeshCentral's own page.
++CURSORS = ("default", "progress", "crosshair", "pointer", "help", "text", "no-drop", "move", "nesw-resize", "ns-resize", "nwse-resize", "w-resize", "alias", "wait", "none",
++           "not-allowed", "col-resize", "row-resize", "copy", "zoom-in", "zoom-out")
++
++
++def windows_key(name, code):
++    """(number, extended) of a key for Windows, or None. name: GTK's name of what it types now. code: X's number of the key itself."""
++    if name in NAMED:
++        return NAMED[name]
++    if len(name) == 1 and name.isascii() and name.isalpha():
++        return ord(name.upper()), 0             # by its letter, so that Ctrl+Z is Ctrl+Z on a keyboard that has Z elsewhere, too
++    place = PLACES.get(code - X_KEYCODES)
++    return (place, int(code - X_KEYCODES == 98)) if place else None
++
++
++class Keys:
++    """Turns presses into what the other computer should get. It has no GTK widget in it, so that it can be tested by itself.
++
++    Shift, Ctrl, Alt and Super are not sent when they go down but when something needs them: a key without a character, or a click. A character is
++    sent as it is, and a Shift that is held down there could change it a second time. One that was tapped alone is sent when it comes up, because the
++    Super key opens the start menu that way."""
++
++    def __init__(self, key, text, by_number=False):
++        """key: a function(number, down, extended). text: a function(characters). by_number: send characters as keys, too."""
++        self.key, self.text, self.by_number = key, text, by_number
++        self.mods, self.sent, self.held, self.alone = {}, set(), {}, None
++
++    def press(self, name, code, letters, shortcut):
++        """letters: what the key types, "" for nothing. shortcut: whether Ctrl, Alt or Super is down."""
++        if name in MODIFIERS:
++            self.mods[code], self.alone = MODIFIERS[name], code
++            return
++        self.alone = None
++        found = windows_key(name, code)
++        if letters and name not in NAMED and not (self.by_number and found) and not shortcut:
++            self.let_go()
++            self.text(letters)
++        elif found:
++            self.hold()
++            self.held[code] = found
++            self.key(found[0], True, bool(found[1]))
++
++    def release(self, name, code):
++        if code in self.held:
++            number, extended = self.held.pop(code)
++            self.key(number, False, bool(extended))
++        elif code in self.mods:
++            number, extended = self.mods.pop(code)
++            if self.alone == code:
++                self.key(number, True, bool(extended))
++                self.key(number, False, bool(extended))
++            elif (number, extended) in self.sent:
++                self.sent.discard((number, extended))
++                self.key(number, False, bool(extended))
++            self.alone = None
++
++    def hold(self):
++        """Have the modifiers that are down here also down there."""
++        self.alone = None
++        for m in self.mods.values():
++            if m not in self.sent:
++                self.sent.add(m)
++                self.key(m[0], True, bool(m[1]))
++
++    def let_go(self):
++        """Have none of them down there."""
++        for m in self.sent:
++            self.key(m[0], False, bool(m[1]))
++        self.sent = set()
++
++    def all_up(self):
++        """The keyboard goes elsewhere. Whatever comes up now is not seen here any more, and must not stay down there."""
++        for number, extended in self.held.values():
++            self.key(number, False, bool(extended))
++        self.let_go()
++        self.held, self.mods, self.alone = {}, {}, None
++
++
++class MeshPane(Pane):
++    """A screen that comes through MeshCentral."""
++    modes = (FIT, ACTUAL)                       # the agent has no way to give the other computer another resolution
++
++    def __init__(self, on_end, mode, server, node, mac=False, quality=60, pause=50, by_number=False):
++        """server: the mesh.Server. node: the computer's number there. quality, pause: see mesh.Screen. by_number: see Keys."""
++        super().__init__(on_end, mode)
++        self.server, self.node, self.mac = server, node, mac
++        self.picture, self.size, self.lock = None, None, threading.Lock()       # the picture is painted in one thread and drawn in another
++        self.dirty = None                       # what has to be drawn again: x, y, right, bottom. None while nothing waits
++        self.displays, self.alone, self.on_monitors = [], None, lambda: None
++        self.line = Gtk.Label(wrap=True, no_show_all=True, margin=4)
++        self.pack_start(self.line, False, False, 0)
++        self.reorder_child(self.line, 0)
++        a = self.area = Gtk.DrawingArea(can_focus=True)
++        E = Gdk.EventMask
++        a.add_events(E.BUTTON_PRESS_MASK | E.BUTTON_RELEASE_MASK | E.POINTER_MOTION_MASK | E.SCROLL_MASK | E.KEY_PRESS_MASK | E.KEY_RELEASE_MASK)
++        for name, fn in (("draw", self._draw), ("button-press-event", self._pressed), ("button-release-event", self._released), ("motion-notify-event", self._moved),
++                         ("scroll-event", self._scrolled), ("key-press-event", self._key), ("key-release-event", self._key_up), ("focus-in-event", self._focus), ("focus-out-event", self._focus)):
++            a.connect(name, fn)
++        self.im, self.typed = Gtk.IMContextSimple(), []             # puts dead keys together, such as ´ and e
++        self.im.connect("commit", lambda _im, s: self.typed.append(s))
++        self.keys = HoldKeys(a)
++        self.link = mesh.Screen(server, node, self._heard, quality, pause)
++        self.typing = Keys(self.link.key, self.link.text, by_number)
++        self.link.start()
++
++    # -- what comes, in the thread of the connection -----------------------
++
++    def _heard(self, what, got=None):
++        """The picture is painted right here. Everything else is for the window's thread."""
++        if what == "size":
++            self._new_size(got)
++        elif what == "tile":
++            self._tile(*got)
++        elif what == "copy":
++            self._copy(*got)
++        else:
++            GLib.idle_add(self._news, what, got)
++
++    def _new_size(self, size):
++        with self.lock:
++            if min(size) < 1 or size == self.size:
++                return
++            self.picture, self.size, self.dirty = cairo.ImageSurface(cairo.Format.RGB24, *size), size, None
++        GLib.idle_add(self._sized)
++
++    def _tile(self, x, y, jpeg):
++        """One part of the picture."""
++        try:
++            loader = GdkPixbuf.PixbufLoader()
++            try:
++                loader.write(jpeg)
++            finally:
++                loader.close()
++            pix = loader.get_pixbuf()
++        except GLib.Error as e:                 # one broken tile is repaired by the next one in its place
++            log.debug("MeshCentral: a tile that is no picture: %s", e.message)
++            return
++        with self.lock:
++            if self.picture and pix:
++                cr = cairo.Context(self.picture)
++                Gdk.cairo_set_source_pixbuf(cr, pix, x, y)
++                cr.paint()
++                self._mark(x, y, pix.get_width(), pix.get_height())
++
++    def _copy(self, from_x, from_y, x, y, w, h):
++        """A part of the picture moved, for example because somebody scrolled. It is copied over a second surface, since it can overlap itself."""
++        with self.lock:
++            if not self.picture or min(w, h) < 1:
++                return
++            part = cairo.ImageSurface(cairo.Format.RGB24, w, h)
++            cr = cairo.Context(part)
++            cr.set_source_surface(self.picture, -from_x, -from_y)
++            cr.paint()
++            cr = cairo.Context(self.picture)
++            cr.set_source_surface(part, x, y)
++            cr.rectangle(x, y, w, h)
++            cr.fill()
++            self._mark(x, y, w, h)
++
++    def _mark(self, x, y, w, h):
++        """This part is new. Many tiles come together, so the window is asked only once for all that came until it gets to it."""
++        d = self.dirty
++        self.dirty = (min(d[0], x), min(d[1], y), max(d[2], x + w), max(d[3], y + h)) if d else (x, y, x + w, y + h)
++        if not d:
++            GLib.idle_add(self._show_new)
++
++    # -- the same, in the window's thread ----------------------------------
++
++    def _news(self, what, got):
++        if self.ended:
++            return False
++        if what == "end":
++            self.end(got)
++        elif what == "say":
++            # For example that the person at the other computer has to agree first.
++            self.line.set_text(got)
++            self.line.set_visible(bool(got))
++        elif what == "cursor":
++            name = CURSORS[got] if got < len(CURSORS) else CURSORS[0]
++            if self.area.get_window():
++                self.area.get_window().set_cursor(Gdk.Cursor.new_from_name(self.area.get_display(), name))
++        elif what == "displays":
++            every, now = got
++            self.displays, self.alone = [d for d in every if d != mesh.ALL], None if now == mesh.ALL else now
++            self.on_monitors()
++        return False
++
++    def _sized(self):
++        """The first picture is about to come, or the other computer changed its resolution."""
++        if self.ended:
++            return False
++        if not self.scroll:
++            self.show_widget(self.area)
++            self.grab()
++        self.set_mode(self.mode)
++        self.area.queue_draw()
++        return False
++
++    def _show_new(self):
++        with self.lock:
++            d, self.dirty = self.dirty, None
++        if d and not self.ended:
++            left, top, by = self._at()
++            self.area.queue_draw_area(int(left + d[0] * by) - 1, int(top + d[1] * by) - 1, int((d[2] - d[0]) * by) + 3, int((d[3] - d[1]) * by) + 3)
++        return False
++
++    def _at(self):
++        """(left, top, scale): where the picture is in the area, and how large one of its pixels is there."""
++        a, (w, h) = self.area.get_allocation(), self.size or (1, 1)
++        by = 1 / self.get_scale_factor() if self.mode == ACTUAL else min(a.width / w, a.height / h)
++        return (a.width - w * by) / 2, (a.height - h * by) / 2, by
++
++    def _draw(self, _w, cr):
++        with self.lock:
++            if self.picture:
++                left, top, by = self._at()
++                cr.translate(left, top)
++                cr.scale(by, by)
++                cr.set_source_surface(self.picture, 0, 0)
++                # Shrinking by a lot needs the better filter, or thin lines in text vanish. At its own size nothing is to be smoothed.
++                cr.get_source().set_filter(cairo.Filter.NEAREST if abs(by * self.get_scale_factor() - 1) < .001 else cairo.Filter.GOOD)
++                cr.paint()
++        return True
++
++    # -- what goes ---------------------------------------------------------
++
++    def _place(self, e):
++        """The pixel of the other screen under the pointer. Outside of it, the nearest one, so that a drag over the edge goes on along it."""
++        (left, top, by), (w, h) = self._at(), self.size or (1, 1)
++        return min(max(int((e.x - left) / by), 0), w - 1), min(max(int((e.y - top) / by), 0), h - 1)
++
++    def _pressed(self, _w, e):
++        """GTK reports a double click as an event of its own, after the second press. Only a Mac has to be told about it."""
++        if e.button not in (1, 2, 3):
++            return False
++        self.area.grab_focus()
++        if e.type == Gdk.EventType.BUTTON_PRESS:
++            self.typing.hold()                  # Ctrl and Shift change what a click does
++            self.link.mouse(*self._place(e), e.button, True)
++        elif e.type == Gdk.EventType._2BUTTON_PRESS and self.mac:
++            self.link.mouse(*self._place(e), double=True)
++        return True
++
++    def _released(self, _w, e):
++        if e.button in (1, 2, 3):
++            self.link.mouse(*self._place(e), e.button, False)
++        return True
++
++    def _moved(self, _w, e):
++        self.link.mouse(*self._place(e))
++        return False                            # HoldKeys wants to see it, too
++
++    def _scrolled(self, _w, e):
++        way = {Gdk.ScrollDirection.UP: 120, Gdk.ScrollDirection.DOWN: -120}.get(e.direction)
++        if way:
++            self.typing.hold()                  # Ctrl with the wheel makes things larger
++            self.link.mouse(*self._place(e), wheel=way)
++        return True
++
++    def _key(self, _w, e):
++        """A key went down. The window has looked at it first, for its own keys."""
++        name = Gdk.keyval_name(e.keyval) or ""
++        if name in ("Caps_Lock", "Num_Lock", "Scroll_Lock", "ISO_Level3_Shift"):
++            return True                         # their effect is in the characters already
++        shortcut = bool(e.state & SHORTCUT)
++        self.typed.clear()
++        half = bool(self.im.get_preedit_string()[0])        # a dead key waits for its letter, and that can also be the space bar
++        if not shortcut and (half or name not in NAMED) and name not in MODIFIERS:
++            if self.im.filter_keypress(e) and not self.typed:
++                return True                     # a dead key, whose letter comes next
++        letters = "".join(self.typed)
++        if half and letters:
++            self.typing.let_go()
++            self.link.text(letters)
++        else:
++            self.typing.press(name, e.hardware_keycode, letters, shortcut)
++        return True
++
++    def _key_up(self, _w, e):
++        self.typing.release(Gdk.keyval_name(e.keyval) or "", e.hardware_keycode)
++        return True
++
++    def _focus(self, _w, e):
++        if e.in_:
++            self.im.focus_in()
++        else:
++            self.im.reset()
++            self.typing.all_up()
++        return False
++
++    # -- what the buttons around the display use ----------------------------
++
++    def source_size(self):
++        return self.size
++
++    def set_mode(self, mode):
++        super().set_mode(mode)
++        by = self.get_scale_factor()
++        self.area.set_size_request(*((self.size[0] // by, self.size[1] // by) if mode == ACTUAL and self.size else (-1, -1)))
++        self.area.queue_draw()
++
++    def send(self, names):
++        """Keys that Ubuntu would keep for itself. Windows takes Ctrl+Alt+Delete only from a service, so that has a message of its own."""
++        if names[-1] == "Delete" and len(names) == 3:
++            self.link.ctrl_alt_del()
++            return
++        keys = [MODIFIERS.get(n) or NAMED[n] for n in names]
++        for down, order in ((True, keys), (False, keys[::-1])):
++            for number, extended in order:
++                self.link.key(number, down, bool(extended))
++
++    def type(self, text):
++        """Type a text, letter by letter. The end of a line is the Enter key, which not every program understands as a character."""
++        self.typing.all_up()
++        for n, line in enumerate(text.replace("\r\n", "\n").split("\n")):
++            for down in (True, False) if n else ():
++                self.link.key(NAMED["Return"][0], down)
++            self.link.text(line)
++
++    def names(self):
++        """[(number or None, name)] of the screens to choose from, None for all in one picture. The same as for a VM, see ScreenView.screens()."""
++        return [(None, "All screens"), *((d, f"Screen {n}") for n, d in enumerate(self.displays, 1))]
++
++    def show_only(self, number):
++        self.alone = number
++        self.link.show(mesh.ALL if number is None else number)
++
++    def screenshot(self):
++        with self.lock:
++            return Gdk.pixbuf_get_from_surface(self.picture, 0, 0, *self.size) if self.picture else None
++
++    def grab(self):
++        self.area.grab_focus()
++
++    def redraw(self):
++        self.link.refresh()
++
++    def close(self):
++        super().close()
++        self.typing.all_up()
++        self.keys.release()
++        self.link.close()
+diff -ruN -x __pycache__ a/virtmenu/mesh_setup.py b/virtmenu/mesh_setup.py
+--- a/virtmenu/mesh_setup.py	1970-01-01 00:00:00.000000000 +0000
++++ b/virtmenu/mesh_setup.py	2026-12-25 19:33:15.000000000 +0000
+@@ -0,0 +1,592 @@
++#!/usr/bin/python3
++"""Sets up a MeshCentral server on this computer, behind the nginx that is here already.
++
++    sudo python3 mesh_setup.py install mesh.example.com     set it up, or go on where it stopped the last time
++    sudo python3 mesh_setup.py check mesh.example.com       only look, and say what "install" would do
++    sudo python3 mesh_setup.py remove                       take the server and its site away. Its data stays
++    sudo python3 mesh_setup.py remove --data                the data as well
++
++Works by itself and as a part of Virt Menu. It needs nothing but Python, so it can be copied to a computer without Virt Menu.
++
++The idea, after "NGINX Reverse-Proxy Setup" in MeshCentral's guide: nginx has the ports 80 and 443, the certificate and the encryption.
++MeshCentral only listens on 127.0.0.1, and nginx passes on what comes for this one name.
++
++What it is careful about:
++- The sites that nginx has now are never written to. The new one is a file of its own, and nginx only reloads after "nginx -t" is content. If it is
++  not, the file goes away again.
++- Every step looks first whether it is done already, so running it again is safe, for example after the DNS entry was made.
++- MeshCentral runs as a user of its own without rights, not as root.
++- Nobody can make an account by themselves. Each account has to set up two-step sign-in.
++"""
++import argparse
++import contextlib
++import getpass
++import json
++import os
++import pwd
++import re
++import secrets
++import shutil
++import socket
++import subprocess
++import sys
++import time
++
++VERSION = "1.3.3"                               # the MeshCentral that this was tested with
++NODE = (22, 21, 1)                              # the oldest Node.js that it runs on
++HOME = "/opt/meshcentral"
++DATA = f"{HOME}/meshcentral-data"
++USER = "meshcentral"
++UNIT = "/etc/systemd/system/meshcentral.service"
++SITE = "/etc/nginx/sites-available/meshcentral"
++LINK = "/etc/nginx/sites-enabled/meshcentral"
++PROOF = "/var/www/meshcentral-acme"             # where Let's Encrypt looks for the proof that the name is ours
++HOOK = "/etc/letsencrypt/renewal-hooks/deploy/meshcentral-nginx"
++MARK = "# Made by Virt Menu's MeshCentral setup."        # only files with this line are ours to change or delete
++NAME = re.compile(r"(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
++ACCOUNT = re.compile(r"[A-Za-z0-9._-]{1,64}")
++
++
++class Stop(Exception):
++    """It cannot go on. The text says why, and what to do."""
++
++
++def say(text):
++    """One line for the person, at once: the window of Virt Menu shows them as they come."""
++    print(text, flush=True)
++
++
++def run(*args, stdin=None, check=True, quiet=False, **kw):
++    """Run a command and return its output. When it fails, stop with what it said, unless check is off."""
++    r = subprocess.run(args, input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
++                       env={**os.environ, "LC_ALL": "C.UTF-8", "DEBIAN_FRONTEND": "noninteractive"}, **kw)
++    if check and r.returncode:
++        said = "" if quiet else (r.stderr.strip() or r.stdout.strip())[-1500:]
++        raise Stop(f"{os.path.basename(args[0])} failed" + (f":\n{said}" if said else "."))
++    return r
++
++
++def read(path):
++    try:
++        with open(path, encoding="utf-8", errors="replace") as f:
++            return f.read()
++    except OSError:
++        return ""
++
++
++def write(path, text, mode=0o644, owner=None):
++    """Write a file in one piece, so that nobody ever sees half of it. Returns whether anything changed."""
++    if read(path) == text and os.path.exists(path):
++        return False
++    new = f"{path}.new"
++    with contextlib.suppress(FileNotFoundError):
++        os.unlink(new)
++    with os.fdopen(os.open(new, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode), "w", encoding="utf-8") as f:
++        f.write(text)
++        os.fchmod(f.fileno(), mode)
++        if owner:
++            who = pwd.getpwnam(owner)
++            os.fchown(f.fileno(), who.pw_uid, who.pw_gid)
++    os.replace(new, path)
++    return True
++
++
++def ours(path):
++    return MARK in read(path)
++
++
++# ------------------------------------------------ what nginx has now
++
++def blocks(text, name):
++    """The contents of every "name { … }" in an nginx configuration. Comments are out already, see plain()."""
++    out = []
++    for m in re.finditer(rf"(?<![\w-]){name}\s*\{{", text):
++        depth, i = 1, m.end()
++        while i < len(text) and depth:
++            depth += {"{": 1, "}": -1}.get(text[i], 0)
++            i += 1
++        out.append(text[m.end():i - 1])
++    return out
++
++
++def plain(text):
++    """The configuration without comments. A # inside a word, such as a colour in a rewrite, is none."""
++    return re.sub(r"(?m)(^|\s)#.*$", r"\1", text)
++
++
++def listens(text, port):
++    """The addresses on which nginx's sites take this port, as "" for all of them, "192.168.1.5:" or "[::]:". And whether one of them expects another
++    proxy in front (proxy_protocol).
++
++    A new site has to listen on the same ones. nginx gives a connection to the sites with the most exact address, so beside a site on 192.168.1.5:443
++    one on 443 would never be asked."""
++    found, wrapped = [], False
++    for server in blocks(plain(text), "server"):
++        for m in re.finditer(r"(?<![\w-])listen\s+([^;]+);", server):
++            where, *words = m[1].split()
++            if where.startswith("unix:"):
++                continue
++            head, _, tail = where.rpartition(":") if not where.endswith("]") else (where, "", "80")
++            if not tail.isdigit():              # an address alone means port 80
++                head, tail = where, "80"
++            if int(tail) != port:
++                continue
++            wrapped = wrapped or "proxy_protocol" in words
++            head = "" if head in ("", "*", "0.0.0.0") else head + ":"
++            if head not in found:
++                found.append(head)
++    # Nothing there yet: everywhere, and with IPv6 only where this computer has it. nginx refuses an address of a kind that is turned off.
++    return found or ["", *(["[::]:"] if os.path.exists("/proc/net/if_inet6") else [])], wrapped
++
++
++def names_of(text):
++    """Every name that nginx's sites answer to."""
++    return {n for s in blocks(plain(text), "server") for m in re.finditer(r"(?<![\w-])server_name\s+([^;]+);", s) for n in m[1].split()}
++
++
++def certificates_in(text):
++    """[(certificate, key)] that the sites use, in the order that they come."""
++    out = []
++    for s in blocks(plain(text), "server"):
++        crt, key = (re.search(rf"(?<![\w-]){k}\s+([^;]+);", s) for k in ("ssl_certificate", "ssl_certificate_key"))
++        if crt and key and (pair := (crt[1].strip().strip("\"'"), key[1].strip().strip("\"'"))) not in out:
++            out.append(pair)
++    return out
++
++
++def covers(pattern, name):
++    """Whether a name in a certificate is this one, or a star that includes it. A star stands for one part only."""
++    pattern = pattern.lower()
++    return pattern == name or pattern.startswith("*.") and pattern[2:] == name.partition(".")[2]
++
++
++def fits(crt, name):
++    """Whether this certificate file is for the name and still good for a week."""
++    r = run("openssl", "x509", "-in", crt, "-noout", "-checkend", str(7 * 86400), "-ext", "subjectAltName", check=False)
++    return not r.returncode and any(covers(n, name) for n in re.findall(r"DNS:([^,\s]+)", r.stdout))
++
++
++# ------------------------------------------------ the files that it writes
++
++def site(name, port, crt="", key="", http=("",), https=("",)):
++    """The nginx site. Without a certificate it only has port 80, which is enough to get one.
++
++    The times: MeshCentral sends something through every open connection each 300 seconds (agentPong and browserPong), and nginx waits 330. With its
++    usual 60 seconds it would cut every quiet agent and every idle screen."""
++    def on(places, port, *words):
++        return "\n".join(f"    listen {' '.join([f'{p}{port}', *words])};" for p in places)
++    text = f"""{MARK} Changes here are lost when it runs again.
++# MeshCentral itself listens on 127.0.0.1:{port} only. Settings: {DATA}/config.json
++
++# A WebSocket needs these words passed on. Everything else must not have them.
++map $http_upgrade $meshcentral_connection {{
++    default upgrade;
++    ''      close;
++}}
++
++server {{
++{on(http, 80)}
++    server_name {name};
++
++    # Let's Encrypt looks here before it gives or renews the certificate.
++    location ^~ /.well-known/acme-challenge/ {{
++        root {PROOF};
++        default_type text/plain;
++    }}
++    location / {{
++        return 301 https://$host$request_uri;
++    }}
++}}
++"""
++    if not crt:
++        return text
++    return text + f"""
++server {{
++{on(https, 443, 'ssl')}
++    server_name {name};
++
++    ssl_certificate {crt};
++    ssl_certificate_key {key};
++    ssl_session_cache shared:meshcentral:10m;
++
++    # MeshCentral sends something each 300 seconds, so a connection that is silent for longer is dead.
++    proxy_send_timeout 330s;
++    proxy_read_timeout 330s;
++
++    # Files that are sent to a computer can be large, and go through without being stored here first.
++    client_max_body_size 0;
++    proxy_request_buffering off;
++    proxy_buffering off;
++
++    location / {{
++        proxy_pass http://127.0.0.1:{port}/;
++        proxy_http_version 1.1;
++        proxy_set_header Upgrade $http_upgrade;
++        proxy_set_header Connection $meshcentral_connection;
++        proxy_set_header Host $host;
++        # Who is really calling. MeshCentral believes this from 127.0.0.1 only. Without it, one stranger who guesses passwords would shut out everyone.
++        proxy_set_header X-Forwarded-Host $host:$server_port;
++        proxy_set_header X-Forwarded-For $remote_addr;
++        proxy_set_header X-Forwarded-Proto $scheme;
++    }}
++}}
++"""
++
++
++def settings(name, port, old=None):
++    """MeshCentral's config.json. old: the one that is there. What the person added to it stays, and so do their choices about accounts."""
++    out = json.loads(json.dumps(old)) if old else {}
++    s, d = out.setdefault("settings", {}), out.setdefault("domains", {}).setdefault("", {})
++    s.update({
++        "cert": name, "WANonly": True,          # agents call this name, and nothing searches the home network
++        "port": port, "portBind": "127.0.0.1", "aliasPort": 443, "exactPorts": True,
++        "redirPort": 0, "mpsPort": 0,           # port 80 is nginx's, and Intel AMT is not used
++        "tlsOffload": "127.0.0.1",              # nginx does the encryption
++        "agentPong": 300, "browserPong": 300})
++    s.setdefault("sessionKey", secrets.token_hex(32))
++    s.setdefault("selfUpdate", False)
++    d.setdefault("title", "MeshCentral")
++    d.setdefault("newAccounts", False)
++    # The agents compare the certificate that they see with the one that MeshCentral knows, so it asks nginx for it. Over 127.0.0.1, because many
++    # routers do not let a computer reach its own outside address.
++    d["certUrl"] = "https://127.0.0.1:443/"
++    rules = d.setdefault("passwordRequirements", {})
++    rules.setdefault("min", 10)
++    rules.setdefault("force2factor", True)
++    return out
++
++
++SERVICE = f"""{MARK}
++[Unit]
++Description=MeshCentral server
++After=network-online.target nginx.service
++Wants=network-online.target
++
++[Service]
++User={USER}
++Group={USER}
++WorkingDirectory={HOME}
++Environment=NODE_ENV=production
++ExecStart=/usr/bin/node {HOME}/node_modules/meshcentral
++Restart=always
++RestartSec=10
++# It faces the internet, so it gets no more of this computer than it needs: its own folder.
++NoNewPrivileges=yes
++ProtectSystem=strict
++ReadWritePaths={HOME}
++ProtectHome=yes
++PrivateTmp=yes
++PrivateDevices=yes
++ProtectKernelModules=yes
++ProtectKernelTunables=yes
++ProtectControlGroups=yes
++RestrictSUIDSGID=yes
++
++[Install]
++WantedBy=multi-user.target
++"""
++
++
++# ------------------------------------------------ the steps
++
++def look(name):
++    """What is here. Stops when something makes the setup impossible, before anything is changed."""
++    if not NAME.fullmatch(name):
++        raise Stop(f"“{name}” is not a name for a server. Example: mesh.example.com")
++    if not shutil.which("nginx") or not os.path.isdir("/etc/nginx"):
++        raise Stop("nginx is not installed on this computer as an Ubuntu package. If yours runs in a container, such as Nginx Proxy Manager, this setup can't add a site to it. "
++                   "Nothing was changed.")
++    if run("systemctl", "is-active", "nginx", check=False).returncode:
++        raise Stop("nginx is installed here, but it isn't running, so your web server is another program or runs somewhere else. Nothing was changed.")
++    if not os.path.isdir("/etc/nginx/sites-enabled"):
++        raise Stop("nginx has no folder /etc/nginx/sites-enabled here, so it isn't set up in Ubuntu's way. Nothing was changed.")
++    now = run("nginx", "-T", check=False)
++    if now.returncode:
++        raise Stop(f"nginx is not content with the sites that it has now. This has to be put right first:\n{now.stderr.strip()[-800:]}")
++    mine = ours(SITE)
++    if os.path.lexists(SITE) and not mine or os.path.lexists(LINK) and not mine:
++        raise Stop(f"There is a site named meshcentral in nginx already, and this setup didn't make it: {SITE}. Nothing was changed.")
++    # Leave out our own file, or it would be taken for one of the others when this runs again
++    others = "".join(p for p in re.split(r"(?m)^(?=# configuration file )", now.stdout) if not p.startswith((f"# configuration file {LINK}:", f"# configuration file {SITE}:")))
++    if name in names_of(others):
++        raise Stop(f"One of your sites in nginx answers to {name} already. Choose another name, or take it out there. Nothing was changed.")
++    http, wrapped1 = listens(others, 80)
++    https, wrapped2 = listens(others, 443)
++    if wrapped1 or wrapped2:
++        raise Stop("Your nginx gets its visitors through another proxy (proxy_protocol). This setup doesn't handle that. Nothing was changed.")
++    if os.path.isdir(HOME) and os.listdir(HOME) and not ours(UNIT) and not os.path.exists(f"{HOME}/.virtmenu"):
++        raise Stop(f"There is something in {HOME} already that this setup didn't put there. Nothing was changed.")
++    try:
++        found = sorted({a[4][0] for a in socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP)})
++    except OSError:
++        found = []
++    pair = next((p for p in certificates_in(others) if fits(p[0], name)), None)
++    own = (f"/etc/letsencrypt/live/{name}/fullchain.pem", f"/etc/letsencrypt/live/{name}/privkey.pem")
++    if not pair and fits(own[0], name):
++        pair = own
++    return {"http": http, "https": https, "found": found, "pair": pair}
++
++
++def free_port():
++    """The port for MeshCentral: the one that it has, else 4430 as in its guide, or the next one that nobody uses."""
++    with contextlib.suppress(ValueError, KeyError, TypeError):
++        return int(json.loads(read(f"{DATA}/config.json"))["settings"]["port"])
++    for port in range(4430, 4530):
++        with contextlib.suppress(OSError), socket.socket() as s:
++            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++            s.bind(("127.0.0.1", port))
++            return port
++    raise Stop("No port between 4430 and 4530 is free.")
++
++
++def node_version():
++    r = run("node", "--version", check=False) if shutil.which("node") else None
++    m = re.match(r"v(\d+)\.(\d+)\.(\d+)", r.stdout) if r else None
++    return tuple(map(int, m.groups())) if m else None
++
++
++def programs():
++    """Node.js and npm from Ubuntu, unless good ones are here."""
++    if (node_version() or (0,)) < NODE or not shutil.which("npm"):
++        have = node_version()
++        if have and have < NODE and run("dpkg", "-S", os.path.realpath(shutil.which("node")), check=False).returncode:
++            raise Stop(f"The Node.js here is version {'.'.join(map(str, have))}, which didn't come from Ubuntu. MeshCentral needs {'.'.join(map(str, NODE))}. Update it first.")
++        say("Installing Node.js from Ubuntu…")
++        run("apt-get", "update", "-q", check=False)
++        run("apt-get", "install", "-y", "-q", "--no-install-recommends", "nodejs", "npm")
++    if (node_version() or (0,)) < NODE:
++        raise Stop(f"Ubuntu's Node.js here is older than {'.'.join(map(str, NODE))}, which MeshCentral needs. Ubuntu 26.04 has a newer one.")
++
++
++def as_user(*args, stdin=None, check=True, quiet=False):
++    """Run something as the server's own user, in its folder."""
++    return run("runuser", "-u", USER, "--", "env", f"HOME={HOME}", *args, stdin=stdin, check=check, quiet=quiet, cwd=HOME)
++
++
++def server(name, port):
++    """The program itself, its user, its settings and its service."""
++    try:
++        pwd.getpwnam(USER)
++    except KeyError:
++        run("useradd", "--system", "--user-group", "--home-dir", HOME, "--shell", "/usr/sbin/nologin", USER)
++    os.makedirs(HOME, mode=0o750, exist_ok=True)
++    os.makedirs(DATA, mode=0o700, exist_ok=True)
++    who = pwd.getpwnam(USER)
++    for d in (HOME, DATA):
++        os.chown(d, who.pw_uid, who.pw_gid)
++    write(f"{HOME}/.virtmenu", MARK + "\n")     # says that the folder is ours, also when this stops halfway
++    try:
++        have = json.loads(read(f"{HOME}/node_modules/meshcentral/package.json"))["version"]
++    except (ValueError, KeyError):
++        have = None
++    # A newer one stays: the person updated it, and its data may not fit an older one any more.
++    if have is None or tuple(map(int, re.findall(r"\d+", have)[:3])) < tuple(map(int, VERSION.split("."))):
++        say(f"Fetching MeshCentral {VERSION}…")
++        run("systemctl", "stop", "meshcentral", check=False)
++        as_user("npm", "install", "--no-audit", "--no-fund", "--loglevel=error", f"meshcentral@{VERSION}")
++    old = read(f"{DATA}/config.json")
++    try:
++        new = settings(name, port, json.loads(old) if old else None)
++    except ValueError as e:
++        raise Stop(f"{DATA}/config.json has a mistake in it: {e}") from e
++    changed = write(f"{DATA}/config.json", json.dumps(new, indent=2) + "\n", 0o600, USER)
++    if write(UNIT, SERVICE):
++        run("systemctl", "daemon-reload")
++        changed = True
++    return changed
++
++
++def account(user, password):
++    """The first account, which may do everything on the server. Only while there is none, and before the server runs, because it keeps the accounts
++    in memory. The password goes to Node over a pipe, and only its hash is on a command line, where other programs could see it."""
++    if '"user' in read(f"{DATA}/meshcentral.db") and re.search(r'"_id":"user/', read(f"{DATA}/meshcentral.db")):
++        say("There is an account already, so no new one was made.")
++        return
++    mc = f"{HOME}/node_modules/meshcentral"
++    code = f"let p='';process.stdin.on('data',d=>p+=d).on('end',()=>require('{mc}/pass').hash(p,(e,s,h)=>{{if(e)process.exit(1);process.stdout.write(s+','+h)}}))"
++    hashed = as_user("node", "-e", code, stdin=password, quiet=True).stdout.strip()
++    run("systemctl", "stop", "meshcentral", check=False)
++    as_user("node", mc, "--createaccount", user, "--hashpass", hashed, quiet=True)
++    as_user("node", mc, "--adminaccount", user, quiet=True)
++    if not re.search(r'"_id":"user/', read(f"{DATA}/meshcentral.db")):
++        raise Stop("MeshCentral did not make the account.")
++    say(f"Made the account {user}.")
++
++
++def put_site(text):
++    """Give nginx the new site, but only keep it if nginx accepts it. Otherwise everything is as it was."""
++    before, linked = read(SITE), os.path.lexists(LINK)
++    if before == text and linked:
++        return
++    write(SITE, text)
++    if not linked:
++        os.symlink(SITE, LINK)
++    test = run("nginx", "-t", check=False)
++    if test.returncode:
++        if before:
++            write(SITE, before)
++        else:
++            os.unlink(SITE)
++        if not linked:
++            os.unlink(LINK)
++        raise Stop(f"nginx did not accept the site, so everything there is as it was before. Your other sites go on.\n{test.stderr.strip()[-800:]}")
++    run("systemctl", "reload", "nginx")
++
++
++def certificate(name):
++    """A certificate from Let's Encrypt, which certbot renews by itself. It is got through our own site on port 80, so certbot changes no site."""
++    if not shutil.which("certbot"):
++        say("Installing certbot from Ubuntu…")
++        run("apt-get", "install", "-y", "-q", "--no-install-recommends", "certbot")
++    os.makedirs(PROOF, mode=0o755, exist_ok=True)
++    os.makedirs(os.path.dirname(HOOK), exist_ok=True)
++    write(HOOK, f"#!/bin/sh\n{MARK}\n# nginx only reads a renewed certificate when it reloads.\nnginx -t -q && systemctl reload nginx\n", 0o755)
++    say("Getting a certificate from Let's Encrypt…")
++    r = run("certbot", "certonly", "--webroot", "-w", PROOF, "-d", name, "--cert-name", name, "--non-interactive", "--agree-tos", "--keep-until-expiring",
++            *([] if os.path.isdir("/etc/letsencrypt/accounts") and any(f for _d, _s, f in os.walk("/etc/letsencrypt/accounts")) else ["--register-unsafely-without-email"]), check=False)
++    if r.returncode:
++        raise Stop(f"Let's Encrypt gave no certificate for {name}. It has to reach this computer on port 80 from the internet under that name. Look at the DNS entry and your router, "
++                   f"then run this again.\n{(r.stderr or r.stdout).strip()[-900:]}")
++    return f"/etc/letsencrypt/live/{name}/fullchain.pem", f"/etc/letsencrypt/live/{name}/privkey.pem"
++
++
++def answers(port, seconds):
++    """Whether something takes connections on this port of this computer within that time."""
++    until = time.monotonic() + seconds
++    while time.monotonic() < until:
++        with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), timeout=2):
++            return True
++        time.sleep(1)
++    return False
++
++
++def install(name, user="", password="", hosts=False):
++    """All steps, one after the other. Without a DNS entry it stops after the server, and goes on from there the next time."""
++    now = look(name)
++    say(f"nginx is here, and none of its sites uses {name}.")
++    programs()
++    port = free_port()
++    changed = server(name, port)
++    if user:
++        account(user, password)
++    pair = now["pair"]
++    if pair:
++        say(f"Using the certificate that you have: {pair[0]}")
++    else:
++        os.makedirs(PROOF, mode=0o755, exist_ok=True)
++        if not now["found"]:
++            raise Stop(f"{name} has no DNS entry yet. Add one where you manage your domain, pointing to the same address as your site, wait some minutes, and run this again. "
++                       "Everything until here is done and stays.")
++        put_site(site(name, port, http=now["http"]))
++        pair = certificate(name)
++    put_site(site(name, port, *pair, now["http"], now["https"]))
++    # nginx first: MeshCentral asks it for the certificate when it starts.
++    run("systemctl", "enable", "-q", "meshcentral")
++    if changed or run("systemctl", "is-active", "meshcentral", check=False).returncode:
++        say("Starting MeshCentral. The first start takes a minute or two…")
++        run("systemctl", "restart", "meshcentral")
++    if not answers(port, 240):
++        raise Stop("MeshCentral did not start. This shows why:  journalctl -u meshcentral -n 50")
++    if hosts:
++        local_name(name)
++    try:
++        with socket.create_connection((name, 443), timeout=6):
++            pass
++    except OSError:
++        say(f"\nNote: this computer doesn't reach {name} itself, because many routers don't lead back in. Other computers do. To put the name into /etc/hosts here, run this again with --hosts.")
++    say(f"\nMeshCentral is ready: https://{name}/")
++
++
++def local_name(name):
++    """A line in /etc/hosts, so that this computer finds its own server without the way over the router."""
++    text = read("/etc/hosts")
++    if not re.search(rf"(?m)^[^#\n]*\s{re.escape(name)}(\s|$)", text):
++        write("/etc/hosts", text.rstrip("\n") + f"\n127.0.0.1 {name} # MeshCentral, by Virt Menu\n")
++
++
++def remove(data=False):
++    """Undo it: the site first, so that nothing leads to a server that is gone. Files that this setup did not make are left alone. Node.js stays, because
++    something else may use it by now, and so does the certificate, which does no harm."""
++    if ours(SITE):
++        with contextlib.suppress(FileNotFoundError):
++            os.unlink(LINK)
++        os.unlink(SITE)
++        if run("nginx", "-t", check=False).returncode == 0:
++            run("systemctl", "reload", "nginx")
++        say("The site is out of nginx. Your other sites were not touched.")
++    if ours(HOOK):
++        os.unlink(HOOK)
++    if ours(UNIT):
++        run("systemctl", "disable", "--now", "-q", "meshcentral", check=False)
++        os.unlink(UNIT)
++        run("systemctl", "daemon-reload")
++        say("The server is stopped and starts no more.")
++    text = read("/etc/hosts")
++    if "# MeshCentral, by Virt Menu" in text:
++        write("/etc/hosts", "".join(x for x in text.splitlines(True) if "# MeshCentral, by Virt Menu" not in x))
++    if ours(f"{HOME}/.virtmenu"):
++        if data:
++            shutil.rmtree(HOME)
++            say("Its accounts, settings and computers are deleted.")
++        else:
++            shutil.rmtree(f"{HOME}/node_modules", ignore_errors=True)
++            say(f"Its accounts, settings and computers are still in {DATA}. Setting it up again goes on with them.")
++
++
++def ask_account():
++    """The first account, typed in a terminal."""
++    if '"_id":"user/' in read(f"{DATA}/meshcentral.db"):
++        return "", ""
++    user = input("Name for your account on MeshCentral: ").strip()
++    if not ACCOUNT.fullmatch(user):
++        raise Stop("Letters, numbers, dots and dashes only, please.")
++    while True:
++        password = getpass.getpass("Password for it, at least 10 characters: ")
++        if len(password) >= 10 and password == getpass.getpass("The same once more: "):
++            return user, password
++        print("Too short, or not the same twice.")
++
++
++def main(argv):
++    p = argparse.ArgumentParser(description="MeshCentral behind the nginx of this computer")
++    p.add_argument("what", choices=("install", "check", "remove"))
++    p.add_argument("name", nargs="?", default="")
++    p.add_argument("--data", action="store_true", help="with remove: delete the accounts and settings, too")
++    p.add_argument("--hosts", action="store_true", help="put the name into this computer's /etc/hosts")
++    p.add_argument("--stdin", action="store_true", help="read the account from standard input as JSON, as Virt Menu does")
++    a = p.parse_args(argv)
++    name = a.name.strip().lower()
++    if os.geteuid():
++        say("Run this with sudo.")
++        return 1
++    try:
++        if a.what == "remove":
++            remove(a.data)
++        elif a.what == "check":
++            now = look(name)
++            say(f"nginx is here, and none of its sites uses {name}.")
++            say(f"Certificate: {now['pair'][0] if now['pair'] else 'none yet for this name. Setting up gets one'}")
++            say("DNS: " + (f"{name} leads to {', '.join(now['found'])}" if now["found"] else f"{name} has no entry yet"))
++            say(f"Port for MeshCentral, on this computer only: {free_port()}")
++            say("Nothing was changed.")
++        else:
++            if a.stdin:
++                who = json.loads(sys.stdin.read(65536) or "{}")
++                user, password = who.get("user", ""), who.get("password", "")
++                if user and (not ACCOUNT.fullmatch(user) or len(password) < 10):
++                    raise Stop("The account needs a name of letters and numbers, and a password of at least 10 characters.")
++            else:
++                look(name)                      # before asking anything
++                user, password = ask_account()
++            install(name, user, password, a.hosts)
++    except Stop as e:
++        say(f"\n{e}")
++        return 1
++    except OSError as e:
++        say(f"\nThis did not work: {e}")
++        return 1
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv[1:]))
+diff -ruN -x __pycache__ a/virtmenu/screens.py b/virtmenu/screens.py
+--- a/virtmenu/screens.py	2026-12-25 19:43:23.121329676 +0000
++++ b/virtmenu/screens.py	2026-12-25 19:38:20.000000000 +0000
+@@ -160,6 +160,8 @@
+         if not desk:
+             self.pack_start(low, False, False, 0)
+ 
++    pane_items = ()                             # further entries for "More", set by whoever opened the display, see MeshPages.open_mesh()
++
+     def dress(self):
+         """Bring the buttons in line with the display: which keys, screens and other things it offers now."""
+         if self.desk:
+@@ -180,6 +182,7 @@
+         items += [("Take a screenshot", self.screenshot)] if p.can_screenshot else []
+         items += [("Copy and paste…", lambda: self.app.message("Copy and paste with this VM", self.app.copying.state(self), Gtk.MessageType.INFO)),
+                   ("Type the copied text…", lambda: self.app.typist.asked(self))] if self.desk else []
++        items += self.pane_items
+         items += [("Lend USB devices to the VM", p.usb_dialog)] if getattr(p, "session", None) else []
+         return items
+ 
+@@ -188,8 +191,11 @@
+         screen has one entry."""
+         if not hasattr(self.pane, "show_only"):
+             return [("Screen 1, main", lambda: None, True)]
+-        now, order = self.pane.alone, self.pane.order()                 # the main screen, until something else is picked
++        now = self.pane.alone                   # the main screen, until something else is picked
+         items = [(name, lambda i=i: self.show_only(i), i == now) for i, name in self.screens()]
++        if hasattr(self.pane, "names"):         # its taskbar and virtual screens are not ours to move
++            return items
++        order = self.pane.order()
+         if self.pane.monitors[0] > 1:
+             # Named after what people see happen: the taskbar goes there. Which screen has it now must be known, because offering all of them
+             # looks as if one could choose, and a desktop that does not say it cannot be told either.
+@@ -251,6 +257,8 @@
+ 
+     def screens(self):
+         """[(number or None, name)] to choose from. The same for every VM, also for one that has a single screen now."""
++        if hasattr(self.pane, "names"):         # another computer, about which less is known than about a VM
++            return self.pane.names()
+         fake, same = self.pane.simulated, self.pane.same
+         return [(None, "All screens"), *((i, f"Screen {n}" + (", simulated" if i in fake else "") + (", main" if self.pane.chief == i + 1 else "") + (f", {same[i]}" if i in same else ""))
+                                          for n, i in enumerate(self.pane.order(), 1))]
+diff -ruN -x __pycache__ a/virtmenu/trail.py b/virtmenu/trail.py
+--- a/virtmenu/trail.py	2026-12-25 19:43:23.119960749 +0000
++++ b/virtmenu/trail.py	2026-12-25 19:38:20.000000000 +0000
+@@ -77,6 +77,8 @@
+             return any(s["uuid"] == args[0] for s in self.drafts_kept())
+         if kind == "remote":
+             return int(args[0]) < len(self.cfg["remotes"])
++        if kind in ("mesh", "meshserver"):
++            return any(s["id"] == args[0] for s in self.cfg.get("mesh", ()))
+         return kind not in ("hosterr", "build") and (kind not in ("vms", "nets", "pools", "create") or args[0] in self.hosts)
+ 
+     def went_from(self, before, chosen):

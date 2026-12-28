@@ -1,0 +1,81 @@
+diff -ruN -x __pycache__ -x .pytest_cache a/README.md b/README.md
+--- a/README.md	2026-12-26 06:38:04.598576759 +0000
++++ b/README.md	2026-12-26 06:38:04.603054746 +0000
+@@ -514,14 +514,15 @@
+   sign-in screen.
+ - Pause, a click with the wheel and Ctrl+F11 stop at those that are on, after your VMs and this computer.
+ - **Settings of** the server: picture quality, speed, whether letters go as keys (some games need it), and which computers the key for the next VM stops at.
+-- **MeshCentral > Set up a server on this computer** installs one behind the nginx that runs here already, under a web address of its own. It adds one site and leaves the others alone. It goes into `/var/www/meshcentral`, which only its own user can look into; an install in `/opt/meshcentral` moves there. A certificate that certbot has for the address is used as it is. If nginx has a site for the address already, a tick lets MeshCentral's take its place, and taking the server off brings yours back. Two-step sign-in is required unless you take that tick away, also later (in a terminal: `--two-step off`). nginx has to approve the
++- **MeshCentral > Set up a server on this computer** installs one behind the nginx that runs here already, under a web address of its own. It adds one site and leaves the others alone. It goes into `/var/www/meshcentral`, which only its own user can look into; an install in `/opt/meshcentral` moves there. A certificate that certbot has for the address is used as it is. If nginx has a site for the address already, a tick lets MeshCentral's take its place, and taking the server off brings yours back. Two-step sign-in is required unless you choose otherwise, also later (in a terminal: `--two-step off`). nginx has to approve the
+   new site before it is used, or the old state comes back. The same page takes it off again. In a terminal: `sudo virtmenu-gpu mesh-setup install mesh.example.com`.
++- **A server that is here already**: fill in the page again with the same address. What says **As it is now** stays, so only what you choose changes.
+ - **Its database**: MeshCentral's built-in one, or MySQL or MariaDB. On the setup page, or with `--database existing|new|builtin`. **A database that exists** takes its address, name, user and password. **A new one** is made
+   in the MySQL of this computer, which is installed if it is missing, with a user and a made-up password of its own. An empty database gets everything that the server has. Before that, a copy of the server's data goes to
+   `/var/www/meshcentral/before-database-change-…`, and if anything is missing afterwards, the server goes on with the old database. A database that has a MeshCentral already is used as it is and never written over; if the
+   server has accounts as well, that needs the tick **Use what is in the database** (`--take`). Its computers only come back if the server also has the keys that it had then, in the old `meshcentral-data` folder.
+ - **Wayland**, which Ubuntu 26.04 has: the agent for Linux that server 1.3.3 hands out by itself can't show it, so the setup makes the server hand out the MeshCentral project's newer test version. Computers with the
+-  older agent get it by themselves when they connect. The tick **Show Wayland desktops of Linux computers**, or `--wayland on|off` in the command, changes it later. A server that somebody else runs needs the same change there.
++  older agent get it by themselves when they connect. The choice **Wayland desktops of Linux computers**, or `--wayland on|off` in the command, changes it later. A server that somebody else runs needs the same change there.
+ 
+ ## Text and screens
+ 
+diff -ruN -x __pycache__ -x .pytest_cache a/tests/test_mesh_setup.py b/tests/test_mesh_setup.py
+--- a/tests/test_mesh_setup.py	2026-12-26 06:38:04.598960241 +0000
++++ b/tests/test_mesh_setup.py	2026-12-26 06:38:04.604387379 +0000
+@@ -252,3 +252,10 @@
+ def test_the_password_of_the_database_is_in_no_draft():
+     from virtmenu import later
+     assert "db_password" in later.SECRET
++
++
++def test_what_nobody_chose_stays_as_it_is_on_a_server_that_is_here():
++    """Someone who only wants another database must not get two-step sign-in back by accident."""
++    here = mesh_setup.settings("mesh.example.com", 4431, two_step=False, wayland=False)
++    again = mesh_setup.settings("mesh.example.com", 4431, here)
++    assert again["domains"][""]["passwordRequirements"]["force2factor"] is False and again["settings"]["agentDownloads"]["manifest"] == ""
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/mesh_pages.py b/virtmenu/mesh_pages.py
+--- a/virtmenu/mesh_pages.py	2026-12-26 06:38:04.599300245 +0000
++++ b/virtmenu/mesh_pages.py	2026-12-26 06:38:04.608390395 +0000
+@@ -502,12 +502,14 @@
+         f.entry("password", "Password for it", "", "At least 10 characters.", secret=True)
+         f.entry("again", "The same once more", "", secret=True)
+         f.check("replace", "Replace the site, if nginx has one for this address already", False, "Your file is kept, and taking the server off puts it back. Without the tick, the setup stops at such a site.")
+-        f.check("two_step", "Require two-step sign-in", True, "A code from an authenticator app besides the password. The app takes the secret as text, too, without a camera. You can "
+-                "change this later: fill in this page again with the same address.")
+-        note(f, "two_step", mesh_setup.RISK, lambda on: not on)
+-        f.check("wayland", "Show Wayland desktops of Linux computers", True, "Ubuntu 26.04 has one. The server hands out MeshCentral's newer agent for that, and computers that have the older one "
+-                "get it by themselves. You can change this later, too.")
+-        note(f, "wayland", mesh_setup.TRIAL, lambda on: on)
++        # Only root may read the settings of a server that is here, so this page can't show them. Everything that can be changed later therefore starts with
++        # "as it is now", and only what the person chooses is changed. A tick would have to claim something, and would turn it back on by accident.
++        f.combo("two_step", "Two-step sign-in", [("", "As it is now (a new server: required)"), ("on", "Required"), ("off", "Not required")], "",
++                "A code from an authenticator app besides the password. The app takes the secret as text, too, without a camera. You can change this later: fill in this page again with the same address.")
++        note(f, "two_step", mesh_setup.RISK, lambda c: c == "off")
++        f.combo("wayland", "Wayland desktops of Linux computers", [("", "As it is now (a new server: shown)"), ("on", "Shown"), ("off", "Not shown")], "",
++                "Ubuntu 26.04 has one. The server hands out MeshCentral's newer agent for that, and computers that have the older one get it by themselves. You can change this later, too.")
++        note(f, "wayland", mesh_setup.TRIAL, lambda c: c != "off")
+         # Its database. Each choice brings its own fields and its own warning, so the page stays short for those who don't care.
+         f.combo("store", "Database", [("", "As it is now (a new server: built-in)"), ("existing", "MySQL or MariaDB: a database that exists"), ("new", "MySQL: make a new database on this computer"),
+                                       ("builtin", "Go back to the built-in one")], "", "Where the accounts and computers are kept. An empty database gets everything that this server has now, after a copy was put aside.")
+@@ -538,17 +540,19 @@
+                 self.message("The password needs at least 10 characters.")
+             else:
+                 who, more = {"user": a["user"].strip(), "password": a["password"]}, ["--replace"] if a["replace"] else []
++                for key, option in (("two_step", "--two-step"), ("wayland", "--wayland")):
++                    more += [option, a[key]] if a[key] else []
+                 if a["store"]:
+                     more += ["--database", a["store"], *(["--take"] if a["take"] and a["store"] == "existing" else [])]
+                     who["database"] = {"database": a["db_name"]}
+                     if a["store"] == "existing":        # the password exactly as typed: it was made elsewhere, and a form cuts off spaces at its ends
+                         who["database"].update(host=a["db_host"], port=a["db_port"], user=a["db_user"], password=f.fields["db_password"]())
+                 who = json.dumps(who).encode()  # over standard input, where no other program can read it
+-                self.root_steps("Setting up MeshCentral", [(["mesh-setup", "install", name, "--stdin", "--two-step", "on" if a["two_step"] else "off", "--wayland", "on" if a["wayland"] else "off", *more], who)], lambda _out: done(name, a["two_step"]))
++                self.root_steps("Setting up MeshCentral", [(["mesh-setup", "install", name, "--stdin", *more], who)], lambda _out: done(name, a["two_step"] != "off"))
+ 
+         def done(name, second):
+             Gtk.show_uri_on_window(self, f"https://{name}/", Gdk.CURRENT_TIME)
+-            self.message("Your MeshCentral server is running.", f"Its page opens in your browser. Sign in there once{' and set up the second step' if second else ''}. Then connect Virt Menu to {name}.", Gtk.MessageType.INFO)
++            self.message("Your MeshCentral server is running.", f"Its page opens in your browser. Sign in there once{', and set up the second step if it asks for one' if second else ''}. Then connect Virt Menu to {name}.", Gtk.MessageType.INFO)
+             self.go("newmesh")
+ 
+         def take_away():

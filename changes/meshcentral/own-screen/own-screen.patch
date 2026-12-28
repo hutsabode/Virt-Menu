@@ -1,0 +1,223 @@
+diff -ruN -x __pycache__ -x .pytest_cache a/README.md b/README.md
+--- a/README.md	2026-12-26 06:41:08.000000000 +0000
++++ b/README.md	2026-12-26 07:06:48.595045390 +0000
+@@ -526,6 +526,8 @@
+   of its own, which is kept in your desktop's keyring and can be deleted on the server under **My Account**.
+ - The list follows the server by itself: new computers, new names, and which ones are on. A lost connection to the server, or to a computer whose screen is open, is noticed after about 20 seconds, and Virt Menu connects
+   again by itself. Until then the page says so.
++- **The computer you are at**, if it has two or more monitors, opens with one that Virt Menu is not on, also when you move the window or go to full screen. Otherwise the picture would contain itself again and again. The arrow
++  beside **Full screen**, or the numbers in the bar of full screen, choose another one or all.
+ - A computer that is off can be woken, and its screen opens by itself when it comes on. **More** has restart, sleep and shut down, and copies text in both directions. **Type the copied text** also works at a
+   sign-in screen.
+ - Pause, a click with the wheel and Ctrl+F11 stop at those that are on, after your VMs and this computer.
+diff -ruN -x __pycache__ -x .pytest_cache a/tests/test_mesh.py b/tests/test_mesh.py
+--- a/tests/test_mesh.py	2026-12-26 06:09:43.000000000 +0000
++++ b/tests/test_mesh.py	2026-12-26 07:03:14.277109022 +0000
+@@ -311,3 +311,22 @@
+         s.ws, s.join = Line(*([(mesh.websocket.ABNF.OPCODE_TEXT, says)] if says else []), (mesh.websocket.ABNF.OPCODE_CLOSE, b"")), lambda: None
+         s.run()
+         assert told[-1][0] == how
++
++
++def test_this_computer_does_not_show_itself_in_itself():
++    """Its own screen contains this window, and so on without end. The monitor that the window is not on doesn't."""
++    from virtmenu.mesh_pane import other_monitor
++    above, below = (0, 0, 1920, 1080), (0, 1080, 1920, 1080)
++    assert other_monitor({1: above, 2: below}, [above, below], 0) == 2 and other_monitor({1: above, 2: below}, [above, below], 1) == 1
++    assert other_monitor({1: below, 2: above}, [above, below], 0) == 1                                  # the agent may count in another order
++    assert other_monitor({1: (0, 0, 3840, 2160), 2: (0, 2160, 3840, 2160)}, [(0, 0, 1920, 1080), (0, 1080, 1920, 1080)], 1) == 1       # and in other units
++    assert other_monitor({1: above}, [above], 0) is None                                                # nothing to step aside to
++    assert other_monitor({1: above, 2: below}, [above], 0) is None                                      # another computer of the same name
++    assert other_monitor({1: above, 2: above}, [above, below], 0) is None                               # an agent that doesn't know the places
++    assert other_monitor({}, [above, below], 0) is None
++
++
++def test_a_computer_knows_itself_by_its_own_name(monkeypatch):
++    monkeypatch.setattr(mesh.socket, "gethostname", lambda: "Desk.example")
++    assert mesh.Computer({"_id": "1", "name": "My own name for it", "rname": "DESK"}).here
++    assert not mesh.Computer({"_id": "1", "name": "desk", "rname": "other"}).here and not mesh.Computer({"_id": "1"}).here
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/mesh.py b/virtmenu/mesh.py
+--- a/virtmenu/mesh.py	2026-12-26 06:09:43.000000000 +0000
++++ b/virtmenu/mesh.py	2026-12-26 07:02:55.558793897 +0000
+@@ -238,6 +238,7 @@
+         self.id, self.name, self.group = node["_id"], node.get("name") or "(no name)", group
+         self.system, self.kind, self.caps = node.get("osdesc") or "", agent.get("id"), agent.get("caps") or 0
+         self.has_agent = bool(agent)
++        self.host = (node.get("rname") or "").split(".")[0].lower()     # what the computer calls itself. The name above may be one that a person chose
+         self.on = bool((node.get("conn") or 0) & AGENT)
+ 
+     @property
+@@ -246,6 +247,11 @@
+         return self.on and bool(self.caps & DESKTOP)
+ 
+     @property
++    def here(self):
++        """Whether it is probably the computer that this runs on. Two can have the same name, so whoever needs to be sure has to look further."""
++        return bool(self.host) and self.host == socket.gethostname().split(".")[0].lower()
++
++    @property
+     def mac(self):
+         return self.kind in MACS
+ 
+@@ -458,7 +464,7 @@
+ # ------------------------------------------------ one screen
+ 
+ KEY, MOUSE, COMPRESSION, REFRESH, PAUSE, DISPLAYS, DISPLAY, CAD, UNICODE = 1, 2, 5, 6, 8, 11, 12, 10, 85      # what we send
+-PICTURE, COPY, SIZE, ALERT, CURSOR = 3, 4, 7, 65, 88                                                         # what comes, besides DISPLAYS
++PICTURE, COPY, SIZE, ALERT, PLACES, CURSOR = 3, 4, 7, 65, 82, 88                                             # what comes, besides DISPLAYS
+ JUMBO = 27                                      # wraps a message that is too long for its own 16-bit length
+ ALL = 65535                                     # the number that stands for all monitors in one picture
+ 
+@@ -504,7 +510,7 @@
+     """The screen of one computer: a thread that receives, and functions that send keys and the mouse.
+ 
+     heard: called from the thread with (what, details): ("size", (w, h)), ("tile", (x, y, jpeg)), ("copy", six numbers), ("displays", ([numbers], the
+-    one that shows)), ("cursor", number), ("say", text or ""), ("end", why), and ("lost", why) in place of that when the agent only fell silent."""
++    one that shows)), ("places", {number: (x, y, width, height)}) of these monitors in the picture of all, ("cursor", number), ("say", text or ""), ("end", why), and ("lost", why) in place of that when the agent only fell silent."""
+ 
+     def __init__(self, server, node, heard, quality=60, pause=50, display=None):
+         """quality: of the JPEG pictures, in percent. pause: milliseconds between two pictures. display: the monitor to show, None for the agent's
+@@ -656,6 +662,8 @@
+                 self.heard("displays", (all_, now))
+                 if self.display is not None and self.display in all_ and self.display != now:
+                     self.show(self.display)     # the one that the person had before
++        elif what == PLACES and len(b) % 10 == 0:
++            self.heard("places", {n: at for n, *at in struct.iter_unpack(">5H", b)})
+         elif what == CURSOR and b:
+             self.heard("cursor", b[0])
+         elif what == ALERT and b[:1] not in (b".", b""):
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/mesh_pages.py b/virtmenu/mesh_pages.py
+--- a/virtmenu/mesh_pages.py	2026-12-26 06:38:18.000000000 +0000
++++ b/virtmenu/mesh_pages.py	2026-12-26 07:02:55.561183219 +0000
+@@ -419,7 +419,7 @@
+                 on_end(f"{why} Virt Menu connects again when it is back." if lost else why)
+                 if lost:
+                     self.mesh_again(page, time.monotonic() + 600)
+-            pane = mesh_pane.MeshPane(ended, mode, self.mesh_servers[sid], c.id, c.mac, s.get("quality", 60), s.get("pause", 50), s.get("by_number", False))
++            pane = mesh_pane.MeshPane(ended, mode, self.mesh_servers[sid], c.id, c.mac, s.get("quality", 60), s.get("pause", 50), s.get("by_number", False), c.here)
+             return pane
+ 
+         def leave():
+diff -ruN -x __pycache__ -x .pytest_cache a/virtmenu/mesh_pane.py b/virtmenu/mesh_pane.py
+--- a/virtmenu/mesh_pane.py	2026-12-26 06:09:43.000000000 +0000
++++ b/virtmenu/mesh_pane.py	2026-12-26 07:03:14.276682544 +0000
+@@ -49,6 +49,24 @@
+     return (place, int(code - X_KEYCODES == 98)) if place else None
+ 
+ 
++def other_monitor(theirs, ours, at):
++    """The monitor to show of this very computer, so that its picture does not contain itself: one that the window is not on. None when it can't be told.
++
++    theirs: {number: (x, y, width, height)} as the agent says. ours: the same as a list, as the desktop says. at: which of ours the window is on.
++    The two may count in different units, because the desktop can enlarge everything. So what is compared is where the middle of each monitor is in the whole."""
++    def middles(places):
++        left, top = min(p[0] for p in places), min(p[1] for p in places)
++        wide, high = max(p[0] + p[2] for p in places) - left, max(p[1] + p[3] for p in places) - top
++        return [((x + w / 2 - left) / max(wide, 1), (y + h / 2 - top) / max(high, 1)) for x, y, w, h in places]
++    if len(theirs) != len(ours) or len(ours) < 2:
++        return None                             # one monitor, or a computer that only has the same name
++    numbers, spots, mine = list(theirs), middles(list(theirs.values())), middles(ours)
++    pairs = [min(range(len(spots)), key=lambda i: (spots[i][0] - x) ** 2 + (spots[i][1] - y) ** 2) for x, y in mine]
++    if len(set(pairs)) < len(pairs):
++        return None                             # two of ours would be the same one of theirs, for example when the agent doesn't know the places
++    return next(n for i, n in enumerate(numbers) if i != pairs[at])
++
++
+ class Keys:
+     """Turns presses into what the other computer should get. It has no GTK widget in it, so that it can be tested by itself.
+ 
+@@ -117,13 +135,14 @@
+     lost = False                                # it ended because the other computer fell silent, see MeshPages.mesh_again()
+     modes = (FIT, ACTUAL)                       # the agent has no way to give the other computer another resolution
+ 
+-    def __init__(self, on_end, mode, server, node, mac=False, quality=60, pause=50, by_number=False):
+-        """server: the mesh.Server. node: the computer's number there. quality, pause: see mesh.Screen. by_number: see Keys."""
++    def __init__(self, on_end, mode, server, node, mac=False, quality=60, pause=50, by_number=False, here=False):
++        """server: the mesh.Server. node: the computer's number there. here: whether it is probably this very computer, see other_monitor(). quality, pause: see mesh.Screen. by_number: see Keys."""
+         super().__init__(on_end, mode)
+         self.server, self.node, self.mac = server, node, mac
+         self.picture, self.size, self.lock = None, None, threading.Lock()       # the picture is painted in one thread and drawn in another
+         self.dirty = None                       # what has to be drawn again: x, y, right, bottom. None while nothing waits
+         self.displays, self.alone, self.on_monitors = [], None, lambda: None
++        self.places, self.avoid, self.said, self.why, self.told = {}, here, "", "", False      # avoid: choose the monitor for the person, until they choose one
+         self.line = Gtk.Label(wrap=True, no_show_all=True, margin=4)
+         self.pack_start(self.line, False, False, 0)
+         self.reorder_child(self.line, 0)
+@@ -139,6 +158,8 @@
+         self.link = mesh.Screen(server, node, self._heard, quality, pause)
+         self.typing = Keys(self.link.key, self.link.text, by_number)
+         self.link.start()
++        if here:
++            GLib.timeout_add(1000, self._step_aside)
+ 
+     # -- what comes, in the thread of the connection -----------------------
+ 
+@@ -211,8 +232,8 @@
+             self.end(got)
+         elif what == "say":
+             # For example that the person at the other computer has to agree first.
+-            self.line.set_text(got)
+-            self.line.set_visible(bool(got))
++            self.said = got
++            self._write()
+         elif what == "cursor":
+             name = CURSORS[got] if got < len(CURSORS) else CURSORS[0]
+             if self.area.get_window():
+@@ -220,7 +241,45 @@
+         elif what == "displays":
+             every, now = got
+             self.displays, self.alone = [d for d in every if d != mesh.ALL], None if now == mesh.ALL else now
++            self._step_aside()
+             self.on_monitors()
++        elif what == "places":
++            self.places = got
++        return False
++
++    def _write(self):
++        """The line above the picture: what the other computer said, or else what this program did by itself."""
++        text = self.said or self.why
++        self.line.set_text(text)
++        self.line.set_visible(bool(text))
++
++    def _step_aside(self):
++        """This computer's own screen contains this window, and in it the screen again, without end. So show a monitor that the window is not on, and go on
++        doing so when the window moves or full screen opens on another one. Every second is enough, and there is no signal that covers both."""
++        if not self.avoid or self.ended:
++            return False
++        window = self.area.get_toplevel().get_window() if self.area.get_mapped() else None
++        if window and self.displays:
++            d = window.get_display()
++            every = [d.get_monitor(i) for i in range(d.get_n_monitors())]
++            ours = [(g.x, g.y, g.width, g.height) for g in (m.get_geometry() for m in every)]
++            now = d.get_monitor_at_window(window).get_geometry()
++            other = other_monitor({n: p for n, p in self.places.items() if n in self.displays}, ours, ours.index((now.x, now.y, now.width, now.height)))
++            if other is not None and other != self.alone:
++                self.alone = other
++                self.link.show(other)
++                self.on_monitors()
++                if not self.told:               # said once. The line goes away again, because in full screen it takes room from the picture
++                    self.told, self.why = True, ("This is the computer you are at, so you see its other monitor. The one that Virt Menu is on would show itself again and again. "
++                                                 "Beside “Full screen” you can choose any of them, or all.")
++                    self._write()
++                    GLib.timeout_add_seconds(15, self._said_enough)
++        return True
++
++    def _said_enough(self):
++        if not self.ended:
++            self.why = ""
++            self._write()
+         return False
+ 
+     def _sized(self):
+@@ -360,7 +419,10 @@
+         return [(None, "All screens"), *((d, f"Screen {n}") for n, d in enumerate(self.displays, 1))]
+ 
+     def show_only(self, number):
+-        self.alone = number
++        """What the person chose. From then on nothing is chosen for them."""
++        self.avoid, self.alone = False, number
++        if self.why:
++            self._said_enough()
+         self.link.show(mesh.ALL if number is None else number)
+ 
+     def screenshot(self):

@@ -1,0 +1,565 @@
+diff -ruN orig/virtmenu/tests/test_page_memory.py src/virtmenu/tests/test_page_memory.py
+--- orig/virtmenu/tests/test_page_memory.py	1970-01-01 00:00:00.000000000 +0000
++++ src/virtmenu/tests/test_page_memory.py	2026-12-28 00:10:22.927918698 +0000
+@@ -0,0 +1,33 @@
++"""What a page holds must go with the page. GTK 3 leaves the contents of a scrolling part alone when that is destroyed, see ui.Scroll."""
++import os
++import re
++
++import pytest
++
++import virtmenu
++
++
++def test_the_contents_of_a_page_hear_that_it_closed():
++    """Timers and connections end in a "destroy" handler. In a page, that was never called, so they went on for ever."""
++    gi = pytest.importorskip("gi")
++    gi.require_version("Gtk", "3.0")
++    from gi.repository import Gtk
++    if not Gtk.init_check([])[0]:
++        pytest.skip("needs a display")
++    from virtmenu.ui import Page, Scroll
++    p, gone = Page("A page"), []
++    inner, deep = Scroll(), Gtk.Label(label="deep inside")        # a scrolling part within the page, as in Boot messages
++    inner.add(deep)
++    p.add_row(inner)
++    for name, w in (("page", p), ("inner", inner), ("deep", deep)):
++        w.connect("destroy", lambda *_, name=name: gone.append(name))
++    p.destroy()
++    assert sorted(gone) == ["deep", "inner", "page"]
++
++
++def test_everything_that_scrolls_takes_its_contents_along():
++    """One of GTK's own would bring the fault back, only in one place, where nobody notices it."""
++    folder = os.path.dirname(virtmenu.__file__)
++    own = [f for f in sorted(os.listdir(folder)) if f.endswith(".py")
++           and re.search(r"Gtk\.ScrolledWindow\(|class (?!Scroll\()\w+\(Gtk\.ScrolledWindow", open(os.path.join(folder, f), encoding="utf-8").read())]
++    assert own == []
+diff -ruN orig/virtmenu/tests/test_qemu_memory.py src/virtmenu/tests/test_qemu_memory.py
+--- orig/virtmenu/tests/test_qemu_memory.py	2026-12-27 23:02:56.000000000 +0000
++++ src/virtmenu/tests/test_qemu_memory.py	2026-12-28 00:10:22.928248069 +0000
+@@ -150,3 +150,11 @@
+     qemu.send("Scanout", "(uuuuay)", W, H, W * 4, 0x12345678, bytes(SIZE))
+     f.thread.join(5)
+     assert not f.thread.is_alive() and isinstance(f.failed, ValueError)
++
++
++def test_a_screenshot_works_while_a_picture_is_on_its_way():
++    """ScreenView.take_screenshot() takes "waiting" for the widget that covers a picture, as Direct Access has it. A display without one must not use that name for something else."""
++    import inspect
++
++    from virtmenu import qemu_pane
++    assert "self.waiting" not in inspect.getsource(qemu_pane.QemuPane)
+diff -ruN orig/virtmenu/virtmenu/advice.py src/virtmenu/virtmenu/advice.py
+--- orig/virtmenu/virtmenu/advice.py	2026-12-27 23:27:18.000000000 +0000
++++ src/virtmenu/virtmenu/advice.py	2026-12-28 00:10:22.935277154 +0000
+@@ -10,7 +10,7 @@
+ from .debug import log
+ from .details import system_of
+ from .names import ADD_HELPER, HELPER_DISC
+-from .ui import button, clear, label, row
++from .ui import Scroll, button, clear, label, row
+ 
+ # level: (mark, style, how several are counted). In the order in which they are shown.
+ LEVELS = {"bad": ("✗", "bad", "problem"), "todo": ("▸", "caution", "thing to do"), "caution": ("!", "caution", "warning"),
+@@ -266,7 +266,7 @@
+         both = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+         for w in (self.said, self.lines):
+             both.pack_start(w, False, False, 0)
+-        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, margin_start=28, margin_end=16, margin_bottom=6, no_show_all=True)
++        self.scroll = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER, margin_start=28, margin_end=16, margin_bottom=6, no_show_all=True)
+         self.scroll.add(both)
+         both.show_all()
+         self.said.hide()
+diff -ruN orig/virtmenu/virtmenu/ai_room.py src/virtmenu/virtmenu/ai_room.py
+--- orig/virtmenu/virtmenu/ai_room.py	2026-12-26 05:49:53.000000000 +0000
++++ src/virtmenu/virtmenu/ai_room.py	2026-12-28 00:10:22.935360345 +0000
+@@ -4,7 +4,7 @@
+ from gi.repository import GLib, Gtk, Pango
+ 
+ from .here import computer
+-from .ui import button, clear, label, row
++from .ui import Scroll, button, clear, label, row
+ 
+ # What the page offers while nothing was asked yet. A click only writes the words into the line, so that they can be changed before they are sent.
+ EXAMPLES = {"vm": ("Is this VM set up well?", "Give it more memory", "The monitor stays dark"),
+@@ -37,7 +37,7 @@
+             head.pack_end(w, False, False, 0)
+         self.pack_start(head, False, False, 0)
+         self.lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_end=12)
+-        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
++        self.scroll = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER)
+         self.scroll.add(self.lines)
+         self.pack_start(self.scroll, True, True, 0)
+         self.status, self.spin = label("", "dim-label"), Gtk.Spinner()
+diff -ruN orig/virtmenu/virtmenu/bootlog_pages.py src/virtmenu/virtmenu/bootlog_pages.py
+--- orig/virtmenu/virtmenu/bootlog_pages.py	2026-12-27 23:27:18.000000000 +0000
++++ src/virtmenu/virtmenu/bootlog_pages.py	2026-12-28 00:10:22.933901135 +0000
+@@ -13,7 +13,7 @@
+ from . import bootlog, core, debug, gpu, guest
+ from .displays import terminal_keys
+ from .miniatures import decoded
+-from .ui import Page, button, clear, label, row
++from .ui import Page, Scroll, button, clear, label, row
+ 
+ F_NAMES = {**{58 + n: f"F{n}" for n in range(1, 11)}, 87: "F11", 88: "F12"}      # by their Linux numbers
+ DARK = bytes(range(41))
+@@ -434,7 +434,7 @@
+                 bad.pack_start(more, False, False, 0)
+             bad.show_all()
+         screen = Messages(uuid, lambda: GLib.idle_add(lambda: not p.in_destruction() and judge() and False), as_list=True)
+-        frame = Gtk.ScrolledWindow(height_request=380)
++        frame = Scroll(height_request=380)
+         frame.add(screen)
+         p.add_row(row(button("Keep them…", lambda: self.keep_boot(uri, uuid), tip="Lets libvirt keep what the VM writes to its serial port"),
+                       button("Set up in the VM…", lambda: self.boot_inside(uri, uuid), tip="Lets the VM's system report errors from its first moment"),
+diff -ruN orig/virtmenu/virtmenu/cards.py src/virtmenu/virtmenu/cards.py
+--- orig/virtmenu/virtmenu/cards.py	2026-12-27 23:27:18.000000000 +0000
++++ src/virtmenu/virtmenu/cards.py	2026-12-28 00:10:22.933702443 +0000
+@@ -6,12 +6,12 @@
+ 
+ from gi.repository import GLib, GObject, Gtk
+ 
+-from .ui import label
++from .ui import Scroll, label
+ 
+ CANCELS = (Gtk.ResponseType.CANCEL, Gtk.ResponseType.CLOSE)
+ 
+ 
+-class Fitting(Gtk.ScrolledWindow):
++class Fitting(Scroll):
+     """Scrolls only when there is no room. An ordinary one asks for the height that its content has when no line is wrapped, so in a narrower window
+     the last lines of a longer text were cut off. This one asks for the height at the width that it really gets."""
+ 
+diff -ruN orig/virtmenu/virtmenu/compare.py src/virtmenu/virtmenu/compare.py
+--- orig/virtmenu/virtmenu/compare.py	2026-12-27 18:59:36.000000000 +0000
++++ src/virtmenu/virtmenu/compare.py	2026-12-28 00:10:22.933600456 +0000
+@@ -10,7 +10,7 @@
+ from . import distro, explain, gpu, intent
+ from .distro import HOST
+ from .cards import ask_card
+-from .ui import XmlEditor, button, label, pretty, row
++from .ui import Scroll, XmlEditor, button, label, pretty, row
+ 
+ 
+ @dataclasses.dataclass
+@@ -134,7 +134,7 @@
+         self.view = GtkSource.View(buffer=self.buf, show_line_numbers=True, monospace=True, editable=editable,
+                                    cursor_visible=editable, left_margin=6, insert_spaces_instead_of_tabs=True, tab_width=2)
+         self.view.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+-        self.scroll = Gtk.ScrolledWindow(shadow_type=Gtk.ShadowType.IN, min_content_height=160)
++        self.scroll = Scroll(shadow_type=Gtk.ShadowType.IN, min_content_height=160)
+         self.scroll.add(self.view)
+         self.box.pack_start(self.scroll, True, True, 0)
+         color, strong = ("#d9f2dd", "#93d8a0") if editable else ("#fbdfe0", "#f2a5a9")
+@@ -340,12 +340,12 @@
+         self.end.pack_start(label(intro), False, False, 0)
+         self.answers = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+         self.end.pack_start(self.answers, False, False, 0)
+-        page = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
++        page = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER)
+         page.add(self.end)
+         self.stack.add_named(page, "end")
+         self.full = label("")
+         self.full.set_selectable(True)
+-        story = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, max_content_height=190)
++        story = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, max_content_height=190)
+         story.add(self.full)
+         self.full.show()
+         story.set_no_show_all(True)
+diff -ruN orig/virtmenu/virtmenu/displays.py src/virtmenu/virtmenu/displays.py
+--- orig/virtmenu/virtmenu/displays.py	2026-12-27 23:27:18.000000000 +0000
++++ src/virtmenu/virtmenu/displays.py	2026-12-28 00:10:22.933645920 +0000
+@@ -19,7 +19,7 @@
+ from . import distro
+ from .cards import ask_card
+ from .debug import log  # noqa: E402
+-from .ui import make_menu, open_menu  # noqa: E402
++from .ui import Scroll, make_menu, open_menu  # noqa: E402
+ 
+ # SPICE objects define their own connect(), which hides the signal method.
+ on = GObject.GObject.connect
+@@ -158,7 +158,7 @@
+     def show_widget(self, w):
+         """Put the live screen in place of the note "Connecting"."""
+         if self.scroll is None:
+-            self.scroll = Gtk.ScrolledWindow()
++            self.scroll = Scroll()
+             self.scroll.get_style_context().add_class("vm-screen")
+             self.pack_start(self.scroll, True, True, 0)
+             self.shaped = Shaped()
+diff -ruN orig/virtmenu/virtmenu/draft.py src/virtmenu/virtmenu/draft.py
+--- orig/virtmenu/virtmenu/draft.py	2026-12-27 18:59:36.000000000 +0000
++++ src/virtmenu/virtmenu/draft.py	2026-12-28 00:10:22.935651051 +0000
+@@ -6,7 +6,7 @@
+ from . import drivers, gpu, vital
+ from .advice import tip
+ from .distro import HOST
+-from .ui import Facts, button, label, narrow, roomy, row
++from .ui import Facts, Scroll, button, label, narrow, roomy, row
+ 
+ NEEDS = "dialog-warning-symbolic"
+ OVERVIEW = "finish"                             # the part with everything, and with the whole XML
+@@ -109,7 +109,7 @@
+             box.pack_start(label(question), False, False, 0)
+         for w in widgets:
+             box.pack_start(w, False, False, 0)
+-        page = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
++        page = Scroll(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+         page.add(box)
+         self.parts[key] = dict(icon=icon, title=title, value="", needs=[], visible=True)
+         self.stack.add_named(wrap(page) if wrap else page, key)
+diff -ruN orig/virtmenu/virtmenu/gpu_pages.py src/virtmenu/virtmenu/gpu_pages.py
+--- orig/virtmenu/virtmenu/gpu_pages.py	2026-12-27 23:27:18.000000000 +0000
++++ src/virtmenu/virtmenu/gpu_pages.py	2026-12-28 00:10:22.933136339 +0000
+@@ -11,7 +11,7 @@
+ from .cards import ask_card
+ from .distro import HOST
+ from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
+-from .ui import Form, Page, Table, button, clear, label, row
++from .ui import Form, Page, Scroll, Table, button, clear, label, row
+ 
+ URI = gpu.URI
+ 
+@@ -653,7 +653,7 @@
+         close = dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+         close.set_sensitive(False)
+         view = Gtk.TextView(editable=False, monospace=True, margin=10, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+-        sw = Gtk.ScrolledWindow(vexpand=True)
++        sw = Scroll(vexpand=True)
+         sw.add(view)
+         dlg.get_content_area().pack_start(sw, True, True, 0)
+         buf, out = view.get_buffer(), []
+@@ -788,13 +788,14 @@
+         # above the log it would push that down while the person reads or clicks. For the same reason the log keeps its height on a VM's page.
+         p.heading("What the program did last")
+         view = Gtk.TextView(editable=False, monospace=True, margin=10)
+-        sw = Gtk.ScrolledWindow(vexpand=not uri, min_content_height=360)
++        sw = Scroll(vexpand=not uri, min_content_height=360)
+         sw.add(view)
+         p.add_row(sw, not uri)
+ 
+         def refresh():
+             view.get_buffer().set_text(debug.tail(debug.LOG, 200))
+-            GLib.idle_add(lambda: sw.get_vadjustment().set_value(sw.get_vadjustment().get_upper()) and False)
++            # A moment later, when the text has its height. The person can have left the page by then, and the adjustment went with it.
++            GLib.idle_add(lambda: sw.get_child() and sw.get_vadjustment().set_value(sw.get_vadjustment().get_upper()) and False)
+             return False
+         p.add_row(row(button("Refresh", refresh), copier(lambda: view.get_buffer().get_property("text"))))
+         if uri:
+diff -ruN orig/virtmenu/virtmenu/look.py src/virtmenu/virtmenu/look.py
+--- orig/virtmenu/virtmenu/look.py	2026-12-27 23:27:18.000000000 +0000
++++ src/virtmenu/virtmenu/look.py	2026-12-28 00:10:22.934918772 +0000
+@@ -384,7 +384,11 @@
+         """Give every window of the program the chosen text size."""
+         size = self.points()
+         Gtk.Settings.get_default().set_property("gtk-font-name", f"{self.family} {size:.1f}")
+-        self.list_css.load_from_data(f".menu-tree, .menu-tool {{ font-size: {self.list_points():.1f}pt; }} .menu-tree.large {{ font-size: {size:.1f}pt; }}".encode())
++        # The headings of the list of VMs take the large size only for their words. The button around the words keeps the small one, which nobody can see:
++        # GTK 3 loses memory each time the font of such a button changes, and it changes whenever the list turns from VMs to MeshCentral or back.
++        small, large = f"font-size: {self.list_points():.1f}pt;", f"font-size: {size:.1f}pt;"
++        self.list_css.load_from_data(f".menu-tree, .menu-tool, .menu-tree header button {{ {small} }} "
++                                     f".menu-tree.large, .menu-tree.large header button label {{ {large} }}".encode())
+         XmlEditor.extra = size - self.usual
+         for e in list(XmlEditor.open):
+             e.dress()
+diff -ruN orig/virtmenu/virtmenu/menu.py src/virtmenu/virtmenu/menu.py
+--- orig/virtmenu/virtmenu/menu.py	2026-12-27 22:18:27.000000000 +0000
++++ src/virtmenu/virtmenu/menu.py	2026-12-28 00:10:22.933348368 +0000
+@@ -12,7 +12,7 @@
+ from .in_vm_pages import TITLE
+ from .details import COMPUTERS, KINDS, kind_of
+ from .look import AROUND, LEAST_CHARS, PAGE, lists_width
+-from .ui import ABOVE, SIDE, Facts, Page, Sunken, WindowFrame, by_mouse, button, label, roomy, vm_look, watch_cursor
++from .ui import ABOVE, SIDE, Facts, Page, Scroll, Sunken, WindowFrame, button, by_mouse, label, roomy, vm_look, watch_cursor
+ 
+ AREAS = [("run", "All VMs", "The list of your VMs. The left side shows the screen of the one that you choose"),
+          ("vm", "This VM", "Shows the information about the VM that you choose in the list, in place of its screen. Another click brings the screen back"),
+@@ -847,7 +847,7 @@
+         view.connect("row-activated", lambda _v, path, _c: GLib.idle_add(lambda node: self.go(node) and False, self.parts[path][0]))
+         view.get_accessible().set_name("The VM and its hardware")
+         view.get_style_context().add_class("vm-list")       # as close together as the lines of the list beside it
+-        scrolls = [Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True) for _ in range(2)]
++        scrolls = [Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True) for _ in range(2)]
+         # Each lies in an opening of its own, with some of the panel around it, as wide as around the buttons below.
+         self.parts_box, self.list_box = (Sunken(s, margin=GAP) for s in scrolls)
+         scrolls[0].add(view)
+@@ -879,7 +879,7 @@
+         tree.connect("row-activated", self._activated)
+         tree.connect("row-expanded", self.fold, True)
+         tree.connect("row-collapsed", self.fold, False)
+-        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
++        scroll = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+         scroll.add(tree)
+         self.page_menu = Sunken(scroll, margin=GAP)
+         scroll.show_all()
+diff -ruN orig/virtmenu/virtmenu/notebook_pages.py src/virtmenu/virtmenu/notebook_pages.py
+--- orig/virtmenu/virtmenu/notebook_pages.py	2026-12-27 23:27:18.000000000 +0000
++++ src/virtmenu/virtmenu/notebook_pages.py	2026-12-28 00:10:22.933631314 +0000
+@@ -6,7 +6,7 @@
+ from . import debug, notebook
+ from .cards import Card, choose_path, yes_or_cancel
+ from .here import computer
+-from .ui import Form, Page, Sunken, Table, beside, button, label, row
++from .ui import Form, Page, Scroll, Sunken, Table, beside, button, label, row
+ 
+ PRIVATE = "Only you see this. It is in a file on this computer and not in the VM or on a server. The file is not encrypted, so better keep passwords elsewhere."
+ WAIT = 800                                      # milliseconds after the last letter until it is saved
+@@ -68,7 +68,7 @@
+         text = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False, left_margin=8, right_margin=8, top_margin=6, bottom_margin=6)
+         text.get_buffer().set_text(a["text"])
+         text.get_accessible().set_name("Good to know")
+-        scroll = Gtk.ScrolledWindow(min_content_height=110, hexpand=True)
++        scroll = Scroll(min_content_height=110, hexpand=True)
+         scroll.add(text)
+         f._add("text", "Good to know", Sunken(scroll), "What runs there, who to call, what to be careful with. It is saved while you type.")
+         f.rows["text"][0].set_yalign(0)
+diff -ruN orig/virtmenu/virtmenu/overview.py src/virtmenu/virtmenu/overview.py
+--- orig/virtmenu/virtmenu/overview.py	2026-12-27 17:48:34.000000000 +0000
++++ src/virtmenu/virtmenu/overview.py	2026-12-28 00:10:22.935633768 +0000
+@@ -4,7 +4,7 @@
+ from . import core, notebook
+ from .graphs import vm_sampler
+ from .vm_pages import memory_held
+-from .ui import Page, button, clear, label, row
++from .ui import Page, Scroll, button, clear, label, row
+ 
+ 
+ def in_pairs(lines):
+@@ -61,7 +61,7 @@
+ 
+     def make_under(self):
+         """The room under the page. It scrolls when it gets too little height."""
+-        self.under = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC, propagate_natural_height=True, no_show_all=True)
++        self.under = Scroll(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC, propagate_natural_height=True, no_show_all=True)
+         return self.under
+ 
+     def fill_under(self):
+diff -ruN orig/virtmenu/virtmenu/qemu_pane.py src/virtmenu/virtmenu/qemu_pane.py
+--- orig/virtmenu/virtmenu/qemu_pane.py	2026-12-27 20:26:10.000000000 +0000
++++ src/virtmenu/virtmenu/qemu_pane.py	2026-12-28 00:10:22.933174518 +0000
+@@ -29,7 +29,7 @@
+         self.get_sound, self.give_back = sound, give_back
+         self.held, self.pressed, self.wheel = set(), set(), [0.0, 0.0]     # the keys and buttons that the VM believes to be down, and parts of a step of the wheel
+         self.locked, self.back = False, None    # whether the mouse is held here, and the place on the monitor that it is put back to after each move
+-        self.waiting, self.dirty = False, []    # whether the window's thread is about to look, and which parts are new. None among them: everything
++        self.due, self.dirty = False, []      # whether the window's thread is about to look, and which parts are new. None among them: everything
+         self.drawn_shape, self.asked, self.timer = None, None, 0
+         a = self.area = Gtk.DrawingArea(can_focus=True)
+         a.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK |
+@@ -58,8 +58,8 @@
+     def _news(self, area):
+         """In the feed's thread. Many changes in a row become one drawing."""
+         self.dirty.append(area)
+-        if not self.waiting:
+-            self.waiting = True
++        if not self.due:
++            self.due = True
+             GLib.idle_add(self._look)
+ 
+     def _hopeless(self):
+@@ -70,7 +70,7 @@
+ 
+     def _look(self):
+         """In the window's thread: draw what is new."""
+-        self.waiting = False
++        self.due = False
+         parts, self.dirty = self.dirty, []
+         if self.ended:
+             return False
+diff -ruN orig/virtmenu/virtmenu/screens.py src/virtmenu/virtmenu/screens.py
+--- orig/virtmenu/virtmenu/screens.py	2026-12-27 23:27:18.000000000 +0000
++++ src/virtmenu/virtmenu/screens.py	2026-12-28 00:10:22.936102842 +0000
+@@ -14,7 +14,7 @@
+ from .miniatures import decoded
+ from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD
+ from .usb_panel import UsbPanel
+-from .ui import Facts, Form, Page, button, label, menu_button, on_a_monitor, row
++from .ui import Facts, Form, Page, Scroll, button, label, menu_button, on_a_monitor, row
+ 
+ SERVERS = ("spice", "vnc")                     # the servers that show the virtual screen, the one to open first
+ STRAIGHT = qemu_line.KIND                    # the same screen straight from QEMU, see qemu_screen.py. It needs no server
+@@ -62,7 +62,7 @@
+         self.bring = Gtk.ToggleButton(label="More and notes", tooltip_text="Show them below the VM's screen, which gets smaller meanwhile", no_show_all=True)
+         self.bring.get_style_context().add_class("in-line")
+         self.bring.connect("toggled", lambda _b: self.queue_resize())
+-        self.texts = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
++        self.texts = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
+         self.texts.add(inside)
+         self.pack_start(self.texts, False, False, 0)
+ 
+@@ -1818,6 +1818,8 @@
+         box = f.rows["host"][1]
+ 
+         def got(ips):
++            if not p.get_parent():              # the person left while the VM was being asked, and the fields went with the page
++                return
+             for ip in ips:
+                 box.append(ip, ip)
+             if ips and not f["host"]:
+diff -ruN orig/virtmenu/virtmenu/share_grid.py src/virtmenu/virtmenu/share_grid.py
+--- orig/virtmenu/virtmenu/share_grid.py	2026-12-27 23:27:18.000000000 +0000
++++ src/virtmenu/virtmenu/share_grid.py	2026-12-28 00:10:22.933809339 +0000
+@@ -11,7 +11,7 @@
+ from .distro import HOST  # noqa: E402
+ from .look import highlight  # noqa: E402
+ from .share_options import HERE  # noqa: E402
+-from .ui import make_menu, open_menu, point_with, round_box  # noqa: E402
++from .ui import Scroll, make_menu, open_menu, point_with, round_box  # noqa: E402
+ 
+ BELOW = 14                                      # between the grid and the empty computer, as between all rows of a page
+ WIDE, HIGH = 150, 84                            # a spot at its largest, unless the text needs more
+@@ -58,7 +58,7 @@
+         self.wide, self.timer, self.waited, self.placed = WIDE, 0, 0, False
+         self.set_property("has-tooltip", True)
+         self.connect("query-tooltip", self._tell)
+-        self.frame = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.AUTOMATIC, overlay_scrolling=False)
++        self.frame = Scroll(vscrollbar_policy=Gtk.PolicyType.AUTOMATIC, overlay_scrolling=False)
+         self.frame.add(self)
+         self.frame.connect("size-allocate", self._sized)
+         self.frame.connect("map", self._find_page)
+diff -ruN orig/virtmenu/virtmenu/terminal.py src/virtmenu/virtmenu/terminal.py
+--- orig/virtmenu/virtmenu/terminal.py	2026-12-27 18:59:36.000000000 +0000
++++ src/virtmenu/virtmenu/terminal.py	2026-12-28 00:10:22.933255348 +0000
+@@ -614,11 +614,13 @@
+         f.entry("user", "User name", saved.get("user", ""))
+ 
+         def found(ips):
++            if not p.get_parent():              # the person left while the VM was being asked, and the fields went with the page
++                return
+             for ip in ips:
+                 box.append(ip, ip)
+             if ips and not f["host"]:
+                 box.get_child().set_text(ips[0])
+-            if not ips and p.get_parent():      # the VM may still be starting
++            if not ips:                         # the VM may still be starting
+                 GLib.timeout_add_seconds(4, lambda: ask() and False)
+ 
+         known = [x for x in [self.cfg.get("rdp", {}).get(uuid, {}).get("host")] if x]
+diff -ruN orig/virtmenu/virtmenu/ui.py src/virtmenu/virtmenu/ui.py
+--- orig/virtmenu/virtmenu/ui.py	2026-12-27 23:27:18.000000000 +0000
++++ src/virtmenu/virtmenu/ui.py	2026-12-28 00:10:22.933189825 +0000
+@@ -138,6 +138,27 @@
+             y += high + self.get_spacing()
+ 
+ 
++class Scroll(Gtk.ScrolledWindow):
++    """A part of the window that scrolls. When it goes, what is inside goes too. Use this one everywhere instead of GTK's own.
++
++    GTK 3 does not do that by itself: to scroll, it wraps the contents in one more widget, a viewport, and when the scrolling part is destroyed it
++    takes the contents out of that and leaves them alone. Nothing in them ever hears "destroy". So their timers went on for ever, and where a widget
++    and a function knew each other, a whole page stayed in memory at every visit."""
++
++    def __init__(self, **how):
++        super().__init__(**how)
++        self.connect("destroy", Scroll._empty)
++
++    @staticmethod
++    def _empty(scroll):
++        """Runs just before GTK takes it apart, while the contents can still be found."""
++        inside = scroll.get_child()
++        if isinstance(inside, Gtk.Viewport):    # a list, a text or a terminal can scroll without one, and GTK does destroy those
++            inside = inside.get_child()
++            if inside:
++                inside.destroy()
++
++
+ def slim(w):
+     """Let the widgets of a finished page get narrower than they would like, so that the page fits into the left window. With enough room they keep
+     their usual width. Texts beside a tick box wrap, fields get shorter, and long choices end in dots."""
+@@ -169,7 +190,7 @@
+ 
+ def narrow(w):
+     """Let a row of buttons get narrower than it is. It then scrolls sideways, instead of making the whole window wider for everyone."""
+-    out = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_width=True)
++    out = Scroll(vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_width=True)
+     out.add(w)
+     return out
+ 
+@@ -177,7 +198,7 @@
+ def roomy(w):
+     """Keep a whole page inside the room that the left window has for it. A page that needs more scrolls, in both directions if it has to. Without
+     this, one page with a wide row would make the program's window larger, on a small monitor even larger than that."""
+-    out = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
++    out = Scroll(hexpand=True, vexpand=True)
+     out.add(w)
+     return out
+ 
+@@ -187,7 +208,7 @@
+         c.destroy()
+ 
+ 
+-class Page(Gtk.ScrolledWindow):
++class Page(Scroll):
+     """A scrolling page with a heading. Add content with add_row()."""
+ 
+     def __init__(self, title, intro=""):
+@@ -634,7 +655,7 @@
+         """ticks: {column: function(payload, on)} for columns of tick boxes. Their cells are "1", "0", or "" for no box.
+         running: for a list of VMs, a function(payload) that says whether that one runs, or None when it is no VM yet. See vm_look().
+         on_name: a function(payload, place) for a double click on a line's name, the first column. place is what edit_title() needs first."""
+-        scroll = Gtk.ScrolledWindow(min_content_height=height)
++        scroll = Scroll(min_content_height=height)
+         super().__init__(scroll)
+         ticks, boxes, self.running = ticks or {}, [], running
+         self.store = Gtk.ListStore(*([str] * len(columns)), object)
+@@ -732,7 +753,7 @@
+         # everything sits in one box, so that it can move to a window of its own
+         self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+         self.pack_start(self.body, True, True, 0)
+-        sw = Gtk.ScrolledWindow(min_content_height=160, shadow_type=Gtk.ShadowType.IN)
++        sw = Scroll(min_content_height=160, shadow_type=Gtk.ShadowType.IN)
+         sw.add(self.view)
+         self.body.pack_start(sw, True, True, 0)
+         self._find_bar()
+diff -ruN orig/virtmenu/virtmenu/usb_panel.py src/virtmenu/virtmenu/usb_panel.py
+--- orig/virtmenu/virtmenu/usb_panel.py	2026-12-27 18:59:36.000000000 +0000
++++ src/virtmenu/virtmenu/usb_panel.py	2026-12-28 00:10:22.934710109 +0000
+@@ -7,7 +7,7 @@
+ 
+ from . import usb
+ from .distro import HOST
+-from .ui import Sunken, add_line, beside, button, label
++from .ui import Scroll, Sunken, add_line, beside, button, label
+ 
+ HINT = "Click a device to choose it. Hold Ctrl to choose several."
+ LEAST = 1.5                                     # so many lines show at least in a small window, so that the messages under the list, which may ask something, stay in sight
+@@ -49,7 +49,7 @@
+         self.list.connect("selected-rows-changed", self.picked)
+         # The list reaches down as far as there is room, see PageBox, and the advice stays at the bottom of the window. GTK passes the wish for more
+         # height on to everything around the list, and drops it by itself while the list is folded away.
+-        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, vexpand=True)
++        self.scroll = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, vexpand=True)
+         self.scroll.add(self.list)
+         self.add_it = button("Add", self.add_chosen, tip="Give the chosen devices to this VM")
+         self.remove_it = button("Remove", self.remove_chosen, tip=f"Take the chosen devices out of this VM and give them back to {HOST}")
+diff -ruN orig/virtmenu/virtmenu/vm_pages.py src/virtmenu/virtmenu/vm_pages.py
+--- orig/virtmenu/virtmenu/vm_pages.py	2026-12-27 23:27:18.000000000 +0000
++++ src/virtmenu/virtmenu/vm_pages.py	2026-12-28 00:10:22.935484577 +0000
+@@ -20,7 +20,7 @@
+ from .graphs import VM_GRAPHS, Graphs, vm_sampler
+ from .host_pages import MACS, isos
+ from .pick_hardware import HardwarePicker
+-from .ui import Facts, Form, Lines, Options, Page, Sunken, Table, XmlEditor, XmlPage, add_line, beside, button, clear, edit_title, label, menu_button, row
++from .ui import Facts, Form, Lines, Options, Page, Scroll, Sunken, Table, XmlEditor, XmlPage, add_line, beside, button, clear, edit_title, label, menu_button, row
+ 
+ 
+ # The XML that belongs to a part of a new VM: elements of the definition, and kinds of devices.
+@@ -829,7 +829,7 @@
+         box = f.combo("model", "Processor model", [("host-passthrough", "Same as this computer (fastest)"),
+                                                    ("host-model", "Close match (easier to migrate)"), ("", "Hypervisor default")], cur)
+         self.bg(lambda: h.open().getCPUModelNames("x86_64", 0),
+-                lambda names: [box.append(n, n) for n in names if n != cur], failed=lambda e: None)
++                lambda names: box.get_parent() and [box.append(n, n) for n in names if n != cur], failed=lambda e: None)
+         topo = cpu.find("topology") if cpu is not None else None
+         f.check("topology", "Set sockets, cores and threads by hand", topo is not None,
+                 "Helps Windows Home, which only uses one socket.")
+@@ -1340,7 +1340,7 @@
+         free = [c for c in ticks if c.free]
+         every = Gtk.CheckButton(label="All of them")
+         if disks:
+-            sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
++            sw = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+                                     max_content_height=360)
+             sw.add(listing)
+ 

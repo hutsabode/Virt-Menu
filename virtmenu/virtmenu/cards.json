@@ -1,0 +1,609 @@
+{
+ "format": 1,
+ "updated": "2026-12-22",
+ "about": "How graphics cards behave in VMs, by family. try: likeliest first. log: regular expressions for kernel, QEMU, libvirt or guest logs. Nothing here was tried on real hardware by us.",
+ "families": [
+  {
+   "id": "kepler",
+   "name": "GeForce GTX 600 and 700",
+   "vendor": "10de",
+   "ids": [
+    "0fc0-12ff"
+   ]
+  },
+  {
+   "id": "maxwell",
+   "name": "GeForce GTX 900 and 750",
+   "vendor": "10de",
+   "ids": [
+    "1340-15ef",
+    "1600-17ff"
+   ]
+  },
+  {
+   "id": "pascal",
+   "name": "GeForce GTX 10",
+   "vendor": "10de",
+   "ids": [
+    "15f0-15ff",
+    "1b00-1dff"
+   ]
+  },
+  {
+   "id": "rtx20",
+   "name": "GeForce RTX 20",
+   "vendor": "10de",
+   "ids": [
+    "1e00-1f7f"
+   ]
+  },
+  {
+   "id": "gtx16",
+   "name": "GeForce GTX 16",
+   "vendor": "10de",
+   "ids": [
+    "1f80-1fff",
+    "2180-21ff"
+   ]
+  },
+  {
+   "id": "rtx30",
+   "name": "GeForce RTX 30",
+   "vendor": "10de",
+   "ids": [
+    "2200-25ff"
+   ]
+  },
+  {
+   "id": "rtx40",
+   "name": "GeForce RTX 40",
+   "vendor": "10de",
+   "ids": [
+    "2600-28ff"
+   ]
+  },
+  {
+   "id": "rtx50",
+   "name": "GeForce RTX 50 and RTX PRO Blackwell",
+   "vendor": "10de",
+   "ids": [
+    "2b80-2fff"
+   ]
+  },
+  {
+   "id": "polaris",
+   "name": "Radeon RX 400 and 500",
+   "vendor": "1002",
+   "ids": [
+    "67c0-67ff",
+    "6980-699f",
+    "6fdf-6fdf"
+   ]
+  },
+  {
+   "id": "vega",
+   "name": "Radeon RX Vega",
+   "vendor": "1002",
+   "ids": [
+    "6860-687f"
+   ]
+  },
+  {
+   "id": "vega20",
+   "name": "Radeon VII",
+   "vendor": "1002",
+   "ids": [
+    "66a0-66af"
+   ]
+  },
+  {
+   "id": "navi1",
+   "name": "Radeon RX 5000",
+   "vendor": "1002",
+   "ids": [
+    "7310-731f",
+    "7340-734f",
+    "7360-7362"
+   ]
+  },
+  {
+   "id": "navi21",
+   "name": "Radeon RX 6800 and 6900",
+   "vendor": "1002",
+   "ids": [
+    "73a0-73bf"
+   ]
+  },
+  {
+   "id": "navi22",
+   "name": "Radeon RX 6700 and 6750",
+   "vendor": "1002",
+   "ids": [
+    "73c0-73df"
+   ]
+  },
+  {
+   "id": "navi23",
+   "name": "Radeon RX 6600 and 6650",
+   "vendor": "1002",
+   "ids": [
+    "73e0-73ff"
+   ]
+  },
+  {
+   "id": "navi24",
+   "name": "Radeon RX 6400 and 6500",
+   "vendor": "1002",
+   "ids": [
+    "7420-743f"
+   ]
+  },
+  {
+   "id": "rx7000",
+   "name": "Radeon RX 7000",
+   "vendor": "1002",
+   "ids": [
+    "7440-749f"
+   ]
+  },
+  {
+   "id": "rx9000",
+   "name": "Radeon RX 9000",
+   "vendor": "1002",
+   "ids": [
+    "7550-755f",
+    "7590-759f"
+   ]
+  },
+  {
+   "id": "arca",
+   "name": "Intel Arc A series",
+   "vendor": "8086",
+   "ids": [
+    "5690-56bf"
+   ]
+  },
+  {
+   "id": "arcb",
+   "name": "Intel Arc B series",
+   "vendor": "8086",
+   "ids": [
+    "e202-e223"
+   ]
+  }
+ ],
+ "problems": [
+  {
+   "id": "amd-reset-old",
+   "area": "Reset",
+   "title": "The card may not start a second time",
+   "sure": "confirmed",
+   "what": "These Radeon cards often do not reset. The first start of the VM works, and the next one hangs or stays black until the computer restarts.",
+   "try": [
+    "Install the vendor-reset module, which resets these chips properly. It has to load early. The original does not build on recent kernels such as 6.17, so look for a maintained copy.",
+    "Shut the VM down from inside its own system, never with Force off.",
+    "Restart the computer before starting the VM again."
+   ],
+   "sources": [
+    "vr",
+    "nick",
+    "kstrl"
+   ],
+   "where": [
+    "polaris",
+    "vega",
+    "vega20",
+    "navi1"
+   ],
+   "log": [
+    "vfio-pci .*not ready \\d+ms after (FLR|bus reset|.* reset)",
+    "Unable to power on device, stuck in D3",
+    "Unable to change power state from D3(hot|cold) to D0"
+   ]
+  },
+  {
+   "id": "rx6800-good",
+   "area": "Reset",
+   "title": "This card usually resets well",
+   "sure": "confirmed",
+   "what": "Owners report that RX 6800, 6800 XT and 6900 XT cards do not have the reset fault of older Radeons, so the VM can be started again and again.",
+   "try": [
+    "Start the VM, shut it down and start it again once before you rely on it.",
+    "If it does hang, load the BIOS defaults and set the passthrough options again. That fixed one RX 6800 XT."
+   ],
+   "sources": [
+    "vr41",
+    "l16700"
+   ],
+   "where": [
+    "navi21"
+   ]
+  },
+  {
+   "id": "rx6800-buses",
+   "area": "Devices",
+   "title": "Pass the graphics part, not the bridges",
+   "sure": "one",
+   "what": "An RX 6800 XT shows up on three buses in a row, because it has its own PCIe switch. Only the last one, with the graphics and sound, goes to the VM.",
+   "try": [
+    "Choose the graphics and its HDMI sound, and leave the bridges alone."
+   ],
+   "sources": [
+    "pve6800"
+   ],
+   "where": [
+    "navi21"
+   ]
+  },
+  {
+   "id": "rx6600-maker",
+   "area": "Reset",
+   "title": "Whether it resets depends on the card's maker",
+   "sure": "confirmed",
+   "what": "Reports on RX 6600, 6650 and 6700 cards differ by maker. A Gigabyte AORUS Elite and an ASUS Dual RX 6700 XT failed, and an XFX RX 6650 XT probably does too.",
+   "try": [
+    "Test a second start of the VM before you rely on it.",
+    "Load the BIOS defaults and set the passthrough options again.",
+    "Let Ubuntu's amdgpu driver take the card and release it again before each start.",
+    "The vendor-reset module does not cover these cards."
+   ],
+   "sources": [
+    "vr41",
+    "l16700",
+    "kstrl"
+   ],
+   "where": [
+    "navi22",
+    "navi23"
+   ]
+  },
+  {
+   "id": "rebar-43",
+   "area": "Code 43",
+   "title": "Resizable BAR can cause Code 43",
+   "sure": "confirmed",
+   "what": "With Resizable BAR on, some Radeon cards from Vega on show Code 43 in Windows. RX 6500 XT and 6600 XT cards were fixed by turning it off.",
+   "try": [
+    "Turn off Resizable BAR (also called Smart Access Memory) in the BIOS.",
+    "Install AMD's newest driver in the VM.",
+    "Give the VM a copy of the card's own video BIOS."
+   ],
+   "sources": [
+    "pvewiki",
+    "pve6800"
+   ],
+   "where": [
+    "vega",
+    "vega20",
+    "navi1",
+    "navi21",
+    "navi22",
+    "navi23",
+    "navi24",
+    "rx7000",
+    "rx9000"
+   ],
+   "guests": [
+    "windows11",
+    "windows10"
+   ]
+  },
+  {
+   "id": "rx7000-reset",
+   "area": "Reset",
+   "title": "Starting the VM twice is unreliable",
+   "sure": "confirmed",
+   "what": "Reports of reset trouble cover the whole RX 7000 series. AMD's support says that passthrough is not supported on them.",
+   "try": [
+    "Reserve the card for VMs from power-on, so Ubuntu's amdgpu driver never uses it.",
+    "Turn the card's ROM BAR off for the VM. An RX 7600 XT worked that way.",
+    "Hide the VM from the driver.",
+    "If the card is stuck, switch the computer fully off, not just restart it."
+   ],
+   "sources": [
+    "l17000"
+   ],
+   "where": [
+    "rx7000"
+   ],
+   "guests": [
+    "windows11",
+    "windows10"
+   ]
+  },
+  {
+   "id": "rx9000-reset",
+   "area": "Reset",
+   "title": "The card may not reset after Windows shuts down",
+   "sure": "confirmed",
+   "what": "RX 9070 XT passthrough works on recent kernels, but the card often does not reset after a Windows VM shuts down.",
+   "try": [
+    "Let Ubuntu's amdgpu driver take the card and release it again before each start.",
+    "Put the computer to sleep for a few seconds and wake it. That resets the card.",
+    "Restart the computer."
+   ],
+   "sources": [
+    "l19070"
+   ],
+   "where": [
+    "rx9000"
+   ],
+   "guests": [
+    "windows11",
+    "windows10"
+   ]
+  },
+  {
+   "id": "nv-ok",
+   "area": "Code 43",
+   "title": "NVIDIA allows this card in a VM",
+   "sure": "confirmed",
+   "what": "Since driver 465.89, NVIDIA's driver no longer refuses to start in a VM, so the old Code 43 tricks are not needed. One card serves one VM. GeForce cards cannot be split.",
+   "try": [
+    "Install a driver newer than 465.89 in the VM.",
+    "If Code 43 still shows, turn off Resizable BAR in the BIOS.",
+    "Then try a copy of the card's own video BIOS."
+   ],
+   "sources": [
+    "nvvm",
+    "pvewiki"
+   ],
+   "where": [
+    "kepler",
+    "maxwell",
+    "pascal",
+    "rtx20",
+    "gtx16",
+    "rtx30",
+    "rtx40",
+    "rtx50"
+   ]
+  },
+  {
+   "id": "nv-usb",
+   "area": "Devices",
+   "title": "The card has four parts",
+   "sure": "confirmed",
+   "what": "GTX 16 and RTX 20 cards can also have a USB-C and a serial controller. All parts share one group, and Ubuntu's i2c_nvidia_gpu driver likes to take the serial one.",
+   "try": [
+    "Give all parts of the card to the VM together.",
+    "If the serial part is still in use, stop i2c_nvidia_gpu from loading."
+   ],
+   "sources": [
+    "pve1660"
+   ],
+   "where": [
+    "rtx20",
+    "gtx16"
+   ]
+  },
+  {
+   "id": "nv-primary",
+   "area": "Video BIOS",
+   "title": "The card may need its video BIOS as a file",
+   "sure": "confirmed",
+   "what": "When a GTX 10 card shows the computer's start screen, its video BIOS is changed at power-on and the VM gets a bad copy.",
+   "try": [
+    "Let the other graphics show the start screen, with the BIOS setting for the first graphics.",
+    "Give the VM a clean copy of this card's video BIOS.",
+    "Move the card to another slot."
+   ],
+   "sources": [
+    "nvrom",
+    "pvewiki"
+   ],
+   "where": [
+    "pascal",
+    "maxwell"
+   ]
+  },
+  {
+   "id": "rtx50-reset",
+   "area": "Reset",
+   "title": "The card can hang the whole computer",
+   "sure": "confirmed",
+   "what": "After a VM shuts down, an RTX 50 or RTX PRO card can stop answering and freeze the computer. Reports and a proposed kernel change put the fault in NVIDIA's firmware.",
+   "try": [
+    "Install NVIDIA's firmware update for the card, if there is one.",
+    "Keep the card out of deep sleep: set d3cold_allowed to 0 for it, and disable_idle_d3=1 for vfio-pci.",
+    "Shut the VM down from inside its own system, never with Force off.",
+    "If it is stuck, switch the computer fully off."
+   ],
+   "sources": [
+    "cloudrift",
+    "l150",
+    "nv50k",
+    "pve50"
+   ],
+   "where": [
+    "rtx50"
+   ],
+   "log": [
+    "vfio-pci .*not ready \\d+ms after FLR; giving up"
+   ]
+  },
+  {
+   "id": "nv-gsp",
+   "area": "Black screen",
+   "title": "The screen goes black when NVIDIA's driver loads",
+   "sure": "one",
+   "what": "An RTX 3060 in an Ubuntu VM worked for nvidia-smi, but the desktop did not start. The Xorg log said Failed to allocate push buffer.",
+   "try": [
+    "In the VM, set NVreg_EnableGpuFirmware=0 for the nvidia module, rebuild the initramfs and restart. This needs NVIDIA's closed driver.",
+    "Try another driver version."
+   ],
+   "sources": [
+    "ur3060"
+   ],
+   "where": [
+    "rtx20",
+    "gtx16",
+    "rtx30"
+   ],
+   "guests": [
+    "ubuntu26.04",
+    "ubuntu24.04",
+    "debian",
+    "fedora",
+    "mint",
+    "arch"
+   ],
+   "log": [
+    "Failed to allocate push buffer"
+   ]
+  },
+  {
+   "id": "arcb-43",
+   "area": "Code 43",
+   "title": "Old QEMU versions give Code 43",
+   "sure": "confirmed",
+   "what": "An Arc B580 showed Code 43 until QEMU 9.2.0 and kernel 6.12.9. Ubuntu 26.04 has newer versions. A display connected at power-on also crashed the computer for some.",
+   "try": [
+    "Connect the display after Ubuntu has started.",
+    "Update the host."
+   ],
+   "sources": [
+    "arcb"
+   ],
+   "where": [
+    "arcb"
+   ],
+   "guests": [
+    "windows11",
+    "windows10"
+   ]
+  },
+  {
+   "id": "arca-out",
+   "area": "Black screen",
+   "title": "The card may show nothing, or crash the computer",
+   "sure": "confirmed",
+   "what": "Arc A750 and A770 owners report no picture, or a computer crash when the VM shuts down.",
+   "try": [
+    "Connect the display after the computer has started.",
+    "Save your work in Ubuntu before you shut the VM down."
+   ],
+   "sources": [
+    "arca"
+   ],
+   "where": [
+    "arca"
+   ]
+  },
+  {
+   "id": "intel-split",
+   "area": "Splitting",
+   "title": "Built-in Intel graphics can be split between VMs",
+   "sure": "one",
+   "what": "With an extra module, recent Intel graphics show up as up to 7 parts. It is experimental, and Secure Boot has to be off or the module signed.",
+   "try": [
+    "Give a VM one of the extra parts, never the first one, which Ubuntu uses."
+   ],
+   "sources": [
+    "sriov"
+   ]
+  }
+ ],
+ "sources": {
+  "vr": {
+   "title": "vendor-reset: reset fix for older Radeon cards",
+   "url": "https://github.com/gnif/vendor-reset",
+   "kind": "project"
+  },
+  "vr41": {
+   "title": "vendor-reset issue 41: RX 6000 cards",
+   "url": "https://github.com/gnif/vendor-reset/issues/41",
+   "kind": "report"
+  },
+  "nick": {
+   "title": "Nicholas Sherlock: working around the AMD reset bug",
+   "url": "https://www.nicksherlock.com/2020/11/working-around-the-amd-gpu-reset-bug-on-proxmox/",
+   "kind": "guide"
+  },
+  "kstrl": {
+   "title": "KSTRL Works: the AMD reset bug by generation",
+   "url": "https://kstrlworks.com/blog/amd-gpu-reset-bug-vendor-reset/",
+   "kind": "guide"
+  },
+  "l16700": {
+   "title": "Level1Techs: RX 6700 XT reset bug",
+   "url": "https://forum.level1techs.com/t/6700xt-reset-bug/181814",
+   "kind": "report"
+  },
+  "pve6800": {
+   "title": "Proxmox forum: Radeon 6800 XT and beyond",
+   "url": "https://forum.proxmox.com/threads/gpu-passthrough-radeon-6800xt-and-beyond.86932/",
+   "kind": "report"
+  },
+  "l17000": {
+   "title": "Level1Techs: the state of RX 7000 passthrough",
+   "url": "https://forum.level1techs.com/t/the-state-of-amd-rx-7000-series-vfio-passthrough-april-2024/210242",
+   "kind": "report"
+  },
+  "l19070": {
+   "title": "Level1Techs: RX 9070 XT on recent kernels",
+   "url": "https://forum.level1techs.com/t/9070xt-passthrough-on-latest-kernels-improvements/252915",
+   "kind": "report"
+  },
+  "nvvm": {
+   "title": "StorageReview: NVIDIA allows GeForce cards in VMs",
+   "url": "https://www.storagereview.com/news/nvidia-enables-beta-support-for-virtualization-on-geforce-gpus",
+   "kind": "news"
+  },
+  "cloudrift": {
+   "title": "CloudRift: NVIDIA RTX 50 reset fault",
+   "url": "https://labs.cloudrift.ai/research/bug-bounty-nvidia-reset-bug",
+   "kind": "report"
+  },
+  "l150": {
+   "title": "Level1Techs: RTX 50 reset fault by card",
+   "url": "https://forum.level1techs.com/t/do-your-rtx-5090-or-general-rtx-50-series-has-reset-bug-in-vm-passthrough/228549",
+   "kind": "report"
+  },
+  "nv50k": {
+   "title": "Linux kernel list: RTX 50 function reset",
+   "url": "https://ratatoskr.run/lkml/2026/04/3515801/t",
+   "kind": "kernel"
+  },
+  "pve50": {
+   "title": "Proxmox forum: RTX 50 reset fault",
+   "url": "https://forum.proxmox.com/threads/passthrough-rtx-6000-5090-cpu-soft-bug-lockup-d3cold-to-d0-after-guest-shutdown.168424/latest",
+   "kind": "report"
+  },
+  "pve1660": {
+   "title": "Proxmox forum: GTX 1660 Super passthrough",
+   "url": "https://forum.proxmox.com/threads/nvidia-gtx-1660-super-gpu-passthrough-to-win10-vm.65019/",
+   "kind": "report"
+  },
+  "nvrom": {
+   "title": "NVIDIA vBIOS VFIO Patcher",
+   "url": "https://github.com/Marvo2011/NVIDIA-vBIOS-VFIO-Patcher",
+   "kind": "project"
+  },
+  "arcb": {
+   "title": "Level1Techs: Arc B580 passthrough",
+   "url": "https://forum.level1techs.com/t/fixed-intel-arc-b580-pcie-passthrough-issues/223070",
+   "kind": "report"
+  },
+  "arca": {
+   "title": "Level1Techs: Arc A770 passthrough",
+   "url": "https://forum.level1techs.com/t/make-intel-arc-a770-a750-a380-vfio-passthrough-work/191709",
+   "kind": "report"
+  },
+  "sriov": {
+   "title": "i915-sriov-dkms: splitting Intel graphics",
+   "url": "https://github.com/strongtz/i915-sriov-dkms",
+   "kind": "project"
+  },
+  "pvewiki": {
+   "title": "Proxmox wiki: PCI passthrough",
+   "url": "https://pve.proxmox.com/wiki/PCI_Passthrough",
+   "kind": "guide"
+  },
+  "ur3060": {
+   "title": "Unraid forum: RTX 3060 stays black in an Ubuntu VM",
+   "url": "https://forums.unraid.net/topic/200164-solved-nvidia-gpu-passthrough-to-ubuntulinux-vm-black-screen-despite-nvidia-smi-working-gsp-firmware-issue/",
+   "kind": "report"
+  }
+ }
+}

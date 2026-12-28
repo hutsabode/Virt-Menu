@@ -1,0 +1,391 @@
+diff -ruN a/README.md b/README.md
+--- a/README.md	2026-12-27 17:59:34.498367793 +0000
++++ b/README.md	2026-12-27 17:59:34.505786408 +0000
+@@ -254,6 +254,10 @@
+ for an account of another computer, it shows the change that corrects them and asks. If you choose **Leave it as it is**, the VM stays as it is and the question doesn't
+ come again. You can still correct it later: open its **Sound** page, choose PipeWire and press **Use this way**. Virt Menu never changes a VM's sound by itself.
+ 
++New VMs on this computer start with PipeWire. When the sound of a VM that exists already goes another way, or nowhere, Virt Menu offers PipeWire for it, once a test VM was heard
++that way. All such VMs are in one window with a tick box for each, and you see the change of each. What you untick or leave stays as it is, and the question doesn't come again unless
++the VM's sound goes yet another way later. JACK is left alone, and so is a VM without a sound card: Advice tells you when a VM has none.
++
+ PipeWire and JACK play without an open window. The VM reaches only the sound of the account that chose it, and only while that account is signed in.
+ 
+ ## VMs that start with the computer
+diff -ruN a/tests/test_sound.py b/tests/test_sound.py
+--- a/tests/test_sound.py	2026-12-27 17:59:34.499540843 +0000
++++ b/tests/test_sound.py	2026-12-27 17:59:34.506155156 +0000
+@@ -132,6 +132,108 @@
+     assert not asked.host.saved and asked.told and not asked.asking_sound
+ 
+ 
++def with_card(audio="", graphics="spice"):
++    return ET.fromstring(f"<domain><name>v</name><devices><sound model='ich9'/>{audio}<graphics type='{graphics}'/></devices></domain>")
++
++
++def test_which_vms_are_offered_pipewire():
++    ways = {"": "spice", "<audio id='1' type='spice'/>": "spice", "<audio id='1' type='none'/>": "none", "<audio id='1' type='pulseaudio'/>": "pulseaudio",
++            "<audio id='1' type='pipewire'/>": "", "<audio id='1' type='jack'/>": "", "<audio id='1' type='file'/>": "", "<audio id='1' type='spice'/><audio id='2' type='none'/>": ""}
++    assert {a: sound.elsewhere(with_card(a)) for a in ways} == ways
++    assert sound.elsewhere(with_card(graphics="vnc")) == "none"         # as when SPICE was turned off
++    assert sound.elsewhere(imported("<audio id='1' type='spice'/>")) == ""      # no sound card
++    assert all(sound.elsewhere(sound.change(with_card(a), "pipewire", 1000)) == "" for a in ways)
++
++
++def test_a_new_vm_has_pipewire_before_anything_was_tried(monkeypatch):
++    """The form said SPICE until the test VMs were through, and a VM that was created before that kept it."""
++    monkeypatch.setattr(sound, "found", {})
++    for trouble, want in (("", "pipewire"), ("It is not running.", "spice")):
++        monkeypatch.setattr(sound, "look", lambda *_a, t=trouble: (t, ""))
++        assert [r[0] for r in sound.rows() if r[3]] == [want]
++
++
++def test_a_vm_without_a_word_about_sound_gets_pipewire_here(monkeypatch):
++    from virtmenu import core
++    monkeypatch.setattr(sound, "look", lambda *_a: ("", ""))
++    monkeypatch.setattr(core.Host, "virtio_display", lambda *_a: False)
++    monkeypatch.setattr(core.Host, "offers_line", lambda *_a: False)
++    nobody = types.SimpleNamespace(listAllDomains=lambda *_a: [], getDomainCapabilities=lambda *_a: "<domainCapabilities/>")      # a computer without VMs, so that no libvirt has to run
++    monkeypatch.setattr(core.Host, "open", lambda _s: nobody)
++    asked = dict(name="n", memory=1024, vcpus=1, cpu="host-passthrough", firmware="uefi", machine="q35", tpm=False, network="none", graphics="both", virt="qemu", os="")
++    args = {(uri, way): core.Host(uri)._settings(dict(asked, **({"sound": way} if way else {}))) for uri, way in ((gpu.URI, ""), (gpu.URI, "spice"), ("qemu+ssh://far/system", ""))}
++    kinds = [[a for a in x if a.startswith("id=1,type=")] for x in args.values()]
++    assert kinds == [["id=1,type=pipewire"], ["id=1,type=spice"], ["id=1,type=spice"]]
++
++
++@pytest.fixture
++def offered(asked, monkeypatch):
++    """The window with three VMs: one through SPICE, one silent, one through PipeWire already. offered.untick: whose tick the person takes away."""
++    from virtmenu import sound_pages
++    roots = {"a": with_card(), "b": with_card("<audio id='1' type='none'/>"), "c": with_card("<audio id='1' type='pipewire'/>")}
++    for u, r in roots.items():
++        r.find("name").text = u
++    h = asked.host
++    h.roots, h.sound_faults, h.sound_ways, h.xml = roots, {}, {u: sound.elsewhere(r) for u, r in roots.items()}, lambda u: roots[u]
++    asked.hosts, asked.builds, asked.untick = {gpu.URI: h}, {}, ()
++    monkeypatch.setattr(sound_pages, "found", {"pipewire": (True, "", "")})
++
++    def review(_w, title, _intro, changes, *_a, **_k):
++        asked.questions.append((title, [c.title for c in changes]))
++        for c in changes:
++            c.skipped = c.title in asked.untick
++        return asked.answer
++    monkeypatch.setattr(sound_pages.compare, "review", review)
++    return asked
++
++
++def test_pipewire_is_offered_for_all_at_once(offered):
++    offered.answer, offered.untick = True, ("b",)
++    for _ in range(3):
++        offered.ask_about_sound(gpu.URI)
++    assert [names for _t, names in offered.questions] == [["a", "b"]]
++    assert [(r.findtext("name"), sound.current(r)) for r in offered.host.saved] == [("a", "pipewire")] and not offered.asking_sound
++
++
++def test_a_no_to_pipewire_counts_until_the_sound_goes_another_way(offered):
++    for _ in range(3):
++        offered.ask_about_sound(gpu.URI)
++    assert len(offered.questions) == 1 and not offered.host.saved
++    offered.host.roots["a"] = with_card(graphics="vnc")         # SPICE was turned off, so the VM is silent now
++    offered.host.roots["a"].find("name").text = "a"
++    offered.host.sound_ways["a"] = "none"
++    offered.ask_about_sound(gpu.URI)
++    assert offered.questions[1][1] == ["a"]
++
++
++def test_pipewire_is_not_offered_where_it_does_not_work_or_was_decided(offered, monkeypatch):
++    from virtmenu import sound_pages
++    monkeypatch.setattr(sound_pages, "found", {"pipewire": (False, "It is not running.", "start")})
++    offered.ask_about_sound(gpu.URI)
++    monkeypatch.setattr(sound_pages, "found", {"pipewire": (True, "", "")})
++    offered.sound_way_chosen("a", "spice")          # on the Sound page or in the form
++    offered.builds["b"] = dict(running=True)        # its system is being installed
++    offered.ask_about_sound(gpu.URI)
++    assert not offered.questions
++
++
++def test_one_vm_that_fails_does_not_hold_up_the_others(offered):
++    offered.answer = True
++
++    def define(root):
++        if root.findtext("name") == "a":
++            raise sound_core().HostError("no")
++        offered.host.saved.append(root)
++    offered.host.define = define
++    offered.ask_about_sound(gpu.URI)
++    assert [r.findtext("name") for r in offered.host.saved] == ["b"] and "a: no" in offered.told[0][1] and not offered.asking_sound
++
++
++def sound_core():
++    from virtmenu import core
++    return core
++
++
+ def test_other_qemu_options_stay():
+     root = ET.fromstring(VM)
+     extra = ET.SubElement(root, sound.QEMU + "commandline")
+diff -ruN a/virtmenu/advice.py b/virtmenu/advice.py
+--- a/virtmenu/advice.py	2026-12-27 17:59:34.502478095 +0000
++++ b/virtmenu/advice.py	2026-12-27 17:59:34.508213375 +0000
+@@ -107,8 +107,10 @@
+     trouble, _fix = sound.look(way)
+     if trouble:
+         out.append(tip("bad", f"Its sound is set to {sound.NAMES[way]}, but that does not work now, so the VM may not start. {trouble}", f"hw|{at}|sound", "Sound"))
+-    elif way == "spice" and sound.found.get("pipewire", (False,))[0]:
+-        out.append(tip("tip", "Its sound goes through SPICE. PipeWire works on this computer and has less lag.", f"hw|{at}|sound", "Sound"))
++    elif (other := sound.elsewhere(root)) and sound.found.get("pipewire", (False,))[0]:      # stays here for those who said no to offer_pipewire()
++        out.append(tip("tip", f"Its sound {sound.ELSEWHERE[other]}. PipeWire works on this computer, and with it you hear the VM whenever it runs.", f"hw|{at}|sound", "Sound"))
++    elif root.find("devices/sound") is None and not now["cards"]:       # a graphics card brings its own sound
++        out.append(tip("tip", "It has no sound card, so it is silent. You can add one, model ICH9.", f"add|{at}", "Add one"))
+     for wrong in sound.faults(root):            # stays here for those who said no to the question of ask_about_sound()
+         out.append(tip("caution", sound.FAULTS[wrong] + " To correct it, open Sound, choose PipeWire and press Use this way. Nothing changes before you approve it.", f"hw|{at}|sound", "Sound"))
+     devs = gpu.scan()
+diff -ruN a/virtmenu/build_pages.py b/virtmenu/build_pages.py
+--- a/virtmenu/build_pages.py	2026-12-27 17:59:34.501042278 +0000
++++ b/virtmenu/build_pages.py	2026-12-27 17:59:34.508234449 +0000
+@@ -453,6 +453,8 @@
+             self.message("The plan was not started.", "Keep the uuid in the VM's XML as it is.")
+             return
+         builder.save(spec)
++        if s.get("sound"):
++            self.sound_way_chosen(spec["uuid"], s["sound"])       # it was chosen in the form just now
+         self.forget_kept(spec["uuid"])
+         self.talk = ()
+         self.talks.pop(("draft", "ai"), None)       # the next new VM starts with an empty page of the AI
+@@ -648,7 +650,7 @@
+ def mac_xml(h, a, cfg):
+     """A VM of parts that macOS brings drivers for. The images are the person's own."""
+     s = dict(name=a["name"], memory=a["memory"] * 1024, vcpus=a["vcpus"], size=a["size"], format="qcow2", machine="q35", tpm=False, firmware="uefi",
+-             network=a["network"], graphics="both", virt="auto", cpu=cfg["cpu"], os="")
++             network=a["network"], graphics="both", virt="auto", cpu=cfg["cpu"], os="", sound="spice")       # its sound card is taken out below, so there is nothing for PipeWire
+     text, _pool = h.draft_vm(s, str(builder.uuids.uuid4()), [])
+     root = ET.fromstring(text)
+     devs = root.find("devices")
+diff -ruN a/virtmenu/compare.py b/virtmenu/compare.py
+--- a/virtmenu/compare.py	2026-12-27 17:59:34.501103111 +0000
++++ b/virtmenu/compare.py	2026-12-27 17:59:34.508299861 +0000
+@@ -429,8 +429,10 @@
+     return answer == Gtk.ResponseType.OK
+ 
+ 
+-def review(parent, title, intro, changes, approve, font="Monospace 10", notes=(), refuse="Cancel"):
+-    """Show the changes in a window. True if the person approved; the texts are in the changes. refuse: what the button for no says."""
++def review(parent, title, intro, changes, approve, font="Monospace 10", notes=(), refuse="Cancel", tick=False):
++    """Show the changes in a window. True if the person approved; the texts are in the changes. refuse: what the button for no says.
++    tick: with several changes, each gets a tick box, and those without a tick are marked as skipped.
++    The button for yes stays usable without any tick: then nothing is changed, which is what the ticks say."""
+     dlg, box = _window(parent, title)
+     dlg.add_button(refuse, Gtk.ResponseType.CANCEL)
+     yes = dlg.add_button(approve, Gtk.ResponseType.OK)
+@@ -439,6 +441,13 @@
+         box.pack_start(label(intro), False, False, 0)
+     for text in notes:
+         box.pack_start(label("!  " + text, "caution"), False, False, 0)
++    if tick and len(changes) > 1:
++        ticks = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=6, column_spacing=12)
++        for c in changes:
++            w = Gtk.CheckButton(label=c.title, active=True)
++            w.connect("toggled", lambda w, c=c: setattr(c, "skipped", not w.get_active()))
++            ticks.add(w)
++        box.pack_start(ticks, False, False, 0)
+     view = Compare(changes, yes.set_sensitive, font)
+     box.pack_start(view, True, True, 0)
+     dlg.connect("key-press-event", lambda _d, e: e.keyval == Gdk.KEY_Return and view.right.view.is_focus() and
+diff -ruN a/virtmenu/core.py b/virtmenu/core.py
+--- a/virtmenu/core.py	2026-12-27 17:59:34.501683223 +0000
++++ b/virtmenu/core.py	2026-12-27 17:59:34.508320962 +0000
+@@ -272,6 +272,7 @@
+         self.uri, self.conn = uri, None
+         self.known_hw = {}                      # VM -> (when, its definition, its hardware list)
+         self.titles = {}                        # {UUID: title} of the VMs, "" for none
++        self.sound_ways = {}                    # VM -> its way of sound if that is not PipeWire, for offer_pipewire()
+         self.sound_faults = {}                  # VM -> what is wrong with its sound settings, for ask_about_sound()
+ 
+     @property
+@@ -316,7 +317,9 @@
+             self.titles[uuid] = (root.findtext("title") or "").strip()
+             # Looked at whenever a definition is new or different, so a VM that was imported just now is noticed, whichever program did it. A VM that
+             # is gone once it is off has nothing that could be saved.
+-            self.sound_faults[uuid] = sound.faults(root) if self.local and _try(d.isPersistent) else []
++            stays = self.local and _try(d.isPersistent)
++            self.sound_faults[uuid] = sound.faults(root) if stays else []
++            self.sound_ways[uuid] = sound.elsewhere(root) if stays and self.uri == gpu.URI else ""      # only there the hook opens the way to PipeWire
+         self.known_hw[uuid] = (time.monotonic(), now or text, out)
+         return out
+ 
+@@ -855,11 +858,13 @@
+         if a["graphics"] != "none" and self.offers_line():      # virt-install has no option for this kind, so it is written into the XML
+             n = args.count("--graphics") + 1
+             args += ["--xml", f"./devices/graphics[{n}]/@type={qemu_line.GRAPHICS}", "--xml", f"./devices/graphics[{n}]/@p2p=yes"]
+-        if a.get("sound", "spice") != "spice" and a["graphics"] != "none" or a.get("sound") in ("pipewire", "jack"):
++        # Whoever asks for a VM without a word about sound gets PipeWire where it can work. On another computer nobody would hear that.
++        voice = a.get("sound") or (sound.usual(a.get("sound_uid")) if self.uri == gpu.URI else "spice")
++        if voice != "spice" and a["graphics"] != "none" or voice in ("pipewire", "jack"):
+             i = args.index("--audio") if "--audio" in args else None
+             if i is not None:
+                 del args[i:i + 2]               # SPICE's own
+-            args += sound.install_options(a["sound"], name, a.get("sound_uid", os.getuid()))
++            args += sound.install_options(voice, name, a.get("sound_uid", os.getuid()))
+         for u in a.get("usb") or ():
+             args += ["--hostdev", f"0x{u['vendor']}:0x{u['product']}"]
+         return args
+diff -ruN a/virtmenu/sound.py b/virtmenu/sound.py
+--- a/virtmenu/sound.py	2026-12-27 17:59:34.503738327 +0000
++++ b/virtmenu/sound.py	2026-12-27 17:59:34.508357271 +0000
+@@ -106,6 +106,23 @@
+     return [e for a in root.findall("devices/audio[@type='pipewire']") for e in a if e.tag in ("input", "output") and e.get("latency", "").isdigit() and int(e.get("latency")) < RESERVE]
+ 
+ 
++# The ways of sound that offer_pipewire() asks about, and what each means for the person. JACK is left alone, because it is chosen for music programs and
++# reaches PipeWire, too. So are ways that only make sense when somebody set them up on purpose, such as "file", which records.
++ELSEWHERE = {"spice": "goes through SPICE, which plays only while Virt Menu shows the VM, and not in every kind of display", "none": "is not played at all",
++             **dict.fromkeys(("pulseaudio", "alsa", "oss", "sdl"), "goes to an older sound system, which a VM usually can't reach here")}
++
++
++def elsewhere(root):
++    """The way of a VM's sound if it is one of ELSEWHERE, otherwise "". This only looks.
++
++    A VM without a sound card has nothing to play, so changing the way would not help it. With several ways at once, somebody arranged them by hand."""
++    ways = root.findall("devices/audio")
++    if root.find("devices/sound") is None or len(ways) > 1:
++        return ""
++    kind = ways[0].get("type", "") if ways else current(root)
++    return kind if kind in ELSEWHERE else ""
++
++
+ # What faults() can find, in words for the person.
+ FAULTS = {"crackle": "PipeWire has so small a reserve of sound that it may crackle.",
+           "account": "Its sound is meant for an account that this computer doesn't have, as in a VM from another computer. It may not start like this."}
+@@ -312,10 +329,17 @@
+ 
+ def rows():
+     """The choices for a form, with what is known of them. The one with the least lag that works is recommended."""
+-    best = least_lag(found) if found else "spice"
++    best = least_lag(found) if found else usual()
+     return [(k, NAMES[k], WHAT[k] if not found or k not in found or found[k][0] else f"Doesn't work here now. {found[k][1]}", k == best) for k in NAMES]
+ 
+ 
++def usual(uid=None):
++    """The way of sound for a new VM as long as nothing was tried out: PipeWire, unless something is plainly missing for it.
++
++    Trying takes some seconds. It used to be SPICE until then, so a VM that was created quickly, or whose form was kept and opened again, stayed with SPICE."""
++    return "spice" if look("pipewire", uid)[0] else "pipewire"
++
++
+ def least_lag(found):
+     return next((k for k in BY_LAG if found.get(k, (False,))[0]), "spice")
+ 
+diff -ruN a/virtmenu/sound_pages.py b/virtmenu/sound_pages.py
+--- a/virtmenu/sound_pages.py	2026-12-27 17:59:34.501000827 +0000
++++ b/virtmenu/sound_pages.py	2026-12-27 17:59:34.508372091 +0000
+@@ -30,6 +30,7 @@
+         known = self.cfg.setdefault("sound_asked", {})
+         uuid = next((u for u, wrong in h.sound_faults.items() if set(wrong) - set(known.get(u, ())) and self.vm(uri, u)), None)
+         if uuid is None:
++            self.offer_pipewire(uri)            # what is broken comes first
+             return
+         self.asking_sound = True
+ 
+@@ -68,6 +69,83 @@
+             self.bg(save, lambda _r: (over(), self.poll()), f"Changing the sound settings of {name}", failed)
+         self.bg(work, show, failed=over)
+ 
++    def pipewire_later(self, uri):
++        """The VMs whose sound goes another way than PipeWire, and whose owner was not asked about that way yet. A VM that is being built is not finished."""
++        known, h = self.cfg.setdefault("sound_asked", {}), self.hosts[uri]
++        return [u for u, way in h.sound_ways.items() if way and f"way {way}" not in known.get(u, ()) and self.vm(uri, u) and not (self.builds.get(u) or {}).get("running")]
++
++    def sound_way_chosen(self, uuid, way):
++        """The person decided about this way of sound for this VM, so there is no need to ask."""
++        known = self.cfg.setdefault("sound_asked", {})
++        known[uuid] = sorted({*known.get(uuid, ()), f"way {way}"})
++        self.save()
++
++    def offer_pipewire(self, uri):
++        """Offer PipeWire for the VMs that don't have it, all in one window with a tick box for each, because there can be many at the first start.
++
++        It is only offered where a test VM was really heard through PipeWire. A no counts for the way that the VM has now: when that changes later, for
++        example because SPICE was turned off and the VM became silent, the question is a new one."""
++        if uri != URI or not self.pipewire_later(uri):
++            return
++        if not found:                           # not tried yet. The next look at the VMs asks, when the result is there
++            self.survey_sound(lambda: None)
++            return
++        if not found.get("pipewire", (False,))[0]:
++            return
++        self.asking_sound = True
++        h = self.hosts[uri]
++
++        def over(_r=None):
++            self.asking_sound = False
++
++        def work():
++            out = []
++            for u in self.pipewire_later(uri):
++                old = h.xml(u)
++                if way := sound.elsewhere(old):
++                    out.append((u, way, old.findtext("name"), *(pretty(ET.tostring(x, encoding="unicode")) for x in (old, change(copy.deepcopy(old), "pipewire")))))
++            return out
++
++        def show(vms):
++            if not vms or self.busy_for_sound():
++                over()
++                return
++            changes = [compare.Change(name, old, new, compare.check_xml, "xml", "The VM's definition in libvirt.", key=u) for u, _way, name, old, new in vms]
++            ways = {}
++            for _u, way, name, *_ in vms:
++                ways.setdefault(sound.ELSEWHERE[way], []).append(name)
++            now = "\n".join(f"•  {', '.join(names)}: the sound {what}." for what, names in ways.items())
++            yes = compare.review(self, "Let these VMs play through PipeWire?" if len(vms) > 1 else f"Let {vms[0][2]} play through PipeWire?",
++                                 f"{now}\n\nPipeWire works on this computer. With it you hear a VM whenever it runs, however its screen is shown. A VM that runs now gets the change after it was shut "
++                                 f"down and started again. {'What you untick' if len(vms) > 1 else 'If you leave it, it'} stays as it is, and Virt Menu won't ask about that again.",
++                                 changes, "Use PipeWire", refuse="Leave them as they are" if len(vms) > 1 else "Leave it as it is", tick=True)
++            for u, way, *_ in vms:
++                self.sound_way_chosen(u, way)
++            take = [c for c in changes if yes and not c.skipped]
++            if not take:
++                over()
++                return
++
++            def save():
++                """Each VM on its own, so that one that fails doesn't keep the others from their change."""
++                wrong = []
++                for c in take:
++                    try:
++                        if pretty(ET.tostring(h.xml(c.key), encoding="unicode")) != c.before:       # never write over what somebody else changed meanwhile
++                            raise core.HostError("its settings were changed by something else in the meantime. Its Sound page can still do it.")
++                        h.define(ET.fromstring(c.text))
++                    except (core.HostError, core.libvirt.libvirtError) as e:
++                        wrong.append(f"{c.title}: {e}")
++                if wrong:
++                    raise core.HostError("\n".join(wrong))
++
++            def failed(e):
++                over()
++                self.poll()
++                self.message("Not every VM was changed.", str(e))
++            self.bg(save, lambda _r: (over(), self.poll()), "Setting the sound to PipeWire", failed)
++        self.bg(work, show, failed=over)
++
+     def busy_for_sound(self):
+         """Whether a question would get in the way now: something is being done, another window waits for an answer, a VM fills the monitor, or an
+         editor holds changes that were not saved."""
+@@ -128,6 +206,7 @@
+                 return
+ 
+             def saved(_r):
++                self.sound_way_chosen(uuid, kind)
+                 if h.dom(uuid).isActive() and self.ask("Restart the VM now?", "The change takes effect when it starts the next time. It is shut down and started again. Save your "
+                                                        "work in it first.", "Restart it"):
+                     self.start_afresh(uri, uuid)
+diff -ruN a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+--- a/virtmenu/vm_pages.py	2026-12-27 17:59:34.503565129 +0000
++++ b/virtmenu/vm_pages.py	2026-12-27 17:59:34.508387485 +0000
+@@ -617,6 +617,7 @@
+                 self.message("The VM was not created.", str(e))
+ 
+             def done(new):
++                self.sound_way_chosen(new, a["sound"])     # it was chosen in the form just now
+                 self.data[uri] = h.snapshot()
+                 self.forget_kept(state["uuid"])
+                 self.drop_draft(uri)

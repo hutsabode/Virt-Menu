@@ -1,0 +1,444 @@
+diff -ruN -x bin a/README.md b/README.md
+--- a/README.md	2026-12-26 07:10:56.000000000 +0000
++++ b/README.md	2026-12-26 07:37:05.858488347 +0000
+@@ -510,6 +510,7 @@
+ column of the VM. It is the same for Windows and Linux.
+ 
+ - It is a second Virt Menu of its own, not a copy of the first window. It runs on this computer, and the VM's web browser shows it. **Put the icon into** the VM makes an icon there, and it can open by itself at each sign-in.
++  The VM's guest agent puts it there, or Virt Menu's own helper from version 2.8.0 on, so a VM without an agent can have it, too.
+ - **Whoever uses that VM can then do in Virt Menu whatever you can**, and so can a harmful program in it. What needs your password still asks on this computer's own screen.
+ - Only a VM with this turned on gets in, over the private network that ends inside this computer, and with a code. Turning it off ends it at once.
+ - Virt Menu has to be open on this computer. VMs show there over VNC, without sound. Direct Access stays with the first window, and SPICE goes to whoever opened it last.
+diff -ruN -x bin a/helper/show.c b/helper/show.c
+--- a/helper/show.c	2026-12-26 06:41:08.000000000 +0000
++++ b/helper/show.c	2026-12-26 07:37:05.866937600 +0000
+@@ -263,6 +263,14 @@
+     struct show *s = &shows[which];
+     int ok = 1;
+     if (kind == SHOW_BEAT) return h->size == 0;
++    if (kind == SHOW_ICON && h->size < SHOW_ADDRESS) {
++        char address[SHOW_ADDRESS] = "";
++        if (h->size && !get(from, address, h->size)) return 0;
++        /* It goes into a command, so it may only be what Virt Menu's own addresses look like: a page on the private network */
++        if (h->size && (strncmp(address, "http://10.213.", 14) || strspn(address, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:/.#-_") != h->size)) return 0;
++        tell(SHOWN_ICON, (uint32_t)show_icon(address, h->a == 1), 0, NULL, 0);
++        return 1;
++    }
+     if (kind == SHOW_TAKE && !h->size) {
+         show_lock();
+         ok = resize(s, h->a, h->b);
+@@ -338,7 +346,7 @@
+             memset(now, 0, sizeof now);
+             int n = show_places(now, SHOWS);
+             if (n != count || memcmp(now, told, sizeof now)) {
+-                tell(SHOWN_MONITORS, (uint32_t)n, 0, now, (uint32_t)n * sizeof *now);
++                tell(SHOWN_MONITORS, (uint32_t)n, SHOW_CAN_ICON, now, (uint32_t)n * sizeof *now);
+                 memcpy(told, now, sizeof told);
+                 count = n;
+             }
+diff -ruN -x bin a/helper/show.h b/helper/show.h
+--- a/helper/show.h	2026-12-26 06:41:08.000000000 +0000
++++ b/helper/show.h	2026-12-26 07:37:05.867985237 +0000
+@@ -17,10 +17,15 @@
+ #define SHOW_SILENCE 2500                           /* ms without a word from Virt Menu, after which every monitor is given back */
+ 
+ /* Every message starts with four numbers: kind | monitor << 8, a, b and the size of what follows. */
+-enum { SHOW_TAKE = 1, SHOW_ROWS, SHOW_NOW, SHOW_POINTER, SHOW_GIVE, SHOW_BEAT };    /* to the VM. TAKE: a, b are the picture's size */
+-enum { SHOWN_MONITORS = 1, SHOWN_NOW, SHOWN_INPUT, SHOWN_LEFT, SHOWN_CLOCK };    /* from the VM. LEFT: the person here wants it back */
++enum { SHOW_TAKE = 1, SHOW_ROWS, SHOW_NOW, SHOW_POINTER, SHOW_GIVE, SHOW_BEAT, SHOW_ICON };    /* to the VM. TAKE: a, b are the picture's size */
++enum { SHOWN_MONITORS = 1, SHOWN_NOW, SHOWN_INPUT, SHOWN_LEFT, SHOWN_CLOCK, SHOWN_ICON };    /* from the VM. LEFT: the person here wants it back */
+ /* NOW: a pictures are on the screen, and drawing took b microseconds. CLOCK: a microseconds went by from a key or button that was pressed
+- * here to the next change of the picture. Both ends of each time are read from the same clock, because those of two VMs differ. */
++ * here to the next change of the picture. Both ends of each time are read from the same clock, because those of two VMs differ.
++ * ICON to the VM: put an icon that opens this address where people look for programs, or take it away when there is no address. a is 1 when
++ * it shall also open by itself at each sign-in. ICON from the VM: a is 1 when that worked.
++ * MONITORS also says in b what this helper can do besides, so that an older one never gets a message that it does not know. */
++#define SHOW_CAN_ICON 1
++#define SHOW_ADDRESS 120                            /* longest one, with its zero */
+ 
+ struct place {                                      /* one of this VM's monitors, as Virt Menu gets to know it */
+     int32_t x, y, w, h;
+@@ -63,5 +68,6 @@
+ void show_leave(int monitor);                       /* the person gives the monitor back */
+ 
+ int show_places(struct place *to, int most);        /* the monitors, in an order that stays the same */
++int show_icon(const char *address, int start);      /* see ICON. address: checked, or "" */
+ void show_wake(void);                               /* something in shows[] is new. Called by the connection */
+ #endif
+diff -ruN -x bin a/helper/show_linux.c b/helper/show_linux.c
+--- a/helper/show_linux.c	2026-12-26 06:41:08.000000000 +0000
++++ b/helper/show_linux.c	2026-12-26 07:37:05.866954536 +0000
+@@ -5,6 +5,7 @@
+ #define _GNU_SOURCE
+ #include <dirent.h>
+ #include <dlfcn.h>
++#include <errno.h>
+ #include <fcntl.h>
+ #include <grp.h>
+ #include <poll.h>
+@@ -340,6 +341,53 @@
+     }
+ }
+ 
++/* ---- the icon that opens Virt Menu ---- */
++
++/* Writes one file below the person's home and makes the folders on the way. */
++static int put_file(const char *home, const char *name, const char *text, mode_t mode)
++{
++    char path[600];
++    if (snprintf(path, sizeof path, "%s/%s", home, name) >= (int)sizeof path) return 0;
++    for (char *p = path + strlen(home) + 1; (p = strchr(p, '/')); *p++ = '/') {
++        *p = 0;
++        if (mkdir(path, 0755) && errno != EEXIST) return 0;
++    }
++    unlink(path);
++    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
++    size_t n = strlen(text);
++    int ok = fd >= 0 && write(fd, text, n) == (ssize_t)n;
++    if (fd >= 0 && close(fd)) ok = 0;
++    return ok;
++}
++
++/* Puts it among the programs of the person who is signed in. This part of the helper runs with that person's rights, so everything goes below their
++ * home. The names are those of virtmenu/in_vm.py, which puts the same icon there for everybody when the VM has a guest agent. */
++int show_icon(const char *address, int start)
++{
++    static const char *names[] = {".local/share/virtmenu-window.sh", ".local/share/applications/virtmenu-window.desktop", ".config/autostart/virtmenu-window.desktop",
++                                  ".local/share/icons/hicolor/scalable/apps/virtmenu-window.svg"};
++    const char *home = getenv("HOME");
++    char script[1200], entry[900], path[600];
++    if (!home || *home != '/' || strlen(home) > 300 || strpbrk(home, "\"'`$\\%\n")) return 0;      /* letters that would mean something in the files below */
++    for (int i = 0; i < 4; i++) {                   /* what was wanted before */
++        snprintf(path, sizeof path, "%s/%s", home, names[i]);
++        unlink(path);
++    }
++    if (!*address) { note("The Virt Menu icon was taken away."); return 1; }
++    /* Chrome and its relatives can show the page as a window of its own, without tabs. Firefox can't, so it gets a new window. */
++    snprintf(script, sizeof script, "#!/bin/sh\n"
++             "# Opens Virt Menu, which runs on the computer that this VM is on. Its page \"On this VM's monitors\" put this here and takes it away again.\n"
++             "for b in google-chrome google-chrome-stable chromium chromium-browser microsoft-edge brave-browser; do\n"
++             "    command -v \"$b\" >/dev/null && exec \"$b\" --app='%s'\ndone\n"
++             "command -v firefox >/dev/null && exec firefox --new-window '%s'\nexec xdg-open '%s'\n", address, address, address);
++    snprintf(entry, sizeof entry, "[Desktop Entry]\nType=Application\nName=Virt Menu\nComment=Start and switch the VMs of this computer\nExec=\"%s/%s\"\n"
++             "Icon=virtmenu-window\nTerminal=false\nCategories=System;\n", home, names[0]);
++    int ok = put_file(home, names[0], script, 0755) && put_file(home, names[1], entry, 0644) && (!start || put_file(home, names[2], entry, 0644)) &&
++             put_file(home, names[3], "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"><rect x=\"4\" y=\"8\" width=\"56\" height=\"40\" rx=\"5\" fill=\"#24466b\"/><rect x=\"8\" y=\"12\" width=\"14\" height=\"32\" rx=\"2\" fill=\"#8fb8e0\"/><path d=\"M11 18h8M11 24h8M11 30h8M11 36h5\" stroke=\"#24466b\" stroke-width=\"2.4\" stroke-linecap=\"round\"/><rect x=\"25\" y=\"12\" width=\"31\" height=\"32\" rx=\"2\" fill=\"#0f2238\"/><path d=\"M36 20l12 8-12 8z\" fill=\"#6fd08c\"/><path d=\"M22 56h20M32 48v8\" stroke=\"#24466b\" stroke-width=\"5\" stroke-linecap=\"round\"/></svg>", 0644);
++    note(ok ? "The Virt Menu icon is among the programs." : "The Virt Menu icon could not be written.");
++    return ok;
++}
++
+ /* ---- whose desktop is it? ---- */
+ 
+ static const char *value(const char *all, size_t n, const char *name)
+diff -ruN -x bin a/helper/show_windows.c b/helper/show_windows.c
+--- a/helper/show_windows.c	2026-12-26 06:41:08.000000000 +0000
++++ b/helper/show_windows.c	2026-12-26 07:37:05.867525914 +0000
+@@ -1,7 +1,10 @@
+ /* The window on a Windows VM's monitor that shows another picture. show.h explains the whole. */
++#define COBJMACROS                                  /* the shortcut is made by Windows' own objects, called from C */
+ #include <winsock2.h>
+ #include <windows.h>
+ #include <windowsx.h>
++#include <initguid.h>
++#include <shlobj.h>
+ #include "show.h"
+ 
+ #define WAKE (WM_APP + 1)
+@@ -169,6 +172,60 @@
+     return DefWindowProcW(w, m, a, b);
+ }
+ 
++/* ---- the icon that opens Virt Menu ---- */
++
++/* A shortcut to Edge, which shows the page as a window of its own, without tabs. Edge is part of Windows 10 and 11. */
++static BOOL make_shortcut(const wchar_t *file, const wchar_t *program, const wchar_t *words)
++{
++    IShellLinkW *link = NULL;
++    IPersistFile *disk = NULL;
++    wchar_t mine[MAX_PATH];
++    if (FAILED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&link))) return FALSE;
++    GetModuleFileNameW(NULL, mine, MAX_PATH);
++    IShellLinkW_SetPath(link, program);
++    IShellLinkW_SetArguments(link, words);
++    IShellLinkW_SetIconLocation(link, mine, 0);     /* the helper has Virt Menu's icon */
++    BOOL ok = SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&disk)) && SUCCEEDED(IPersistFile_Save(disk, file, TRUE));
++    if (disk) IPersistFile_Release(disk);
++    IShellLinkW_Release(link);
++    return ok;
++}
++
++/* Puts it on everybody's desktop, and into the folder of what starts by itself. The same places and names as in virtmenu/in_vm.py, which does this
++ * through the guest agent, so either way finds what the other one made. */
++int show_icon(const char *address, int start)
++{
++    static const int places[] = {CSIDL_COMMON_DESKTOPDIRECTORY, CSIDL_COMMON_STARTUP};
++    static const wchar_t *homes[] = {L"ProgramFiles(x86)", L"ProgramFiles"};
++    wchar_t edge[MAX_PATH] = L"", folder[MAX_PATH], shortcut[MAX_PATH + 40], page[MAX_PATH + 40], where[SHOW_ADDRESS], words[SHOW_ADDRESS + 16];
++    int ok = 1;
++    MultiByteToWideChar(CP_UTF8, 0, address, -1, where, SHOW_ADDRESS);
++    swprintf(words, SHOW_ADDRESS + 16, L"--app=%ls", where);
++    for (int i = 0; i < 2 && !*edge; i++) {
++        wchar_t home[MAX_PATH];
++        DWORD n = GetEnvironmentVariableW(homes[i], home, MAX_PATH - 60);
++        if (!n || n >= MAX_PATH - 60) continue;
++        swprintf(edge, MAX_PATH, L"%ls\\Microsoft\\Edge\\Application\\msedge.exe", home);
++        if (GetFileAttributesW(edge) == INVALID_FILE_ATTRIBUTES) *edge = 0;
++    }
++    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
++    for (int i = 0; i < 2; i++) {
++        if (FAILED(SHGetFolderPathW(NULL, places[i], NULL, 0, folder))) { ok = 0; continue; }
++        swprintf(shortcut, MAX_PATH + 40, L"%ls\\Virt Menu.lnk", folder);
++        swprintf(page, MAX_PATH + 40, L"%ls\\Virt Menu.url", folder);
++        DeleteFileW(shortcut);                      /* what was wanted before */
++        DeleteFileW(page);
++        if (!*address || (i && !start)) continue;
++        /* Without Edge, a page address that opens in whatever browser there is */
++        if (*edge ? !make_shortcut(shortcut, edge, words) : !WritePrivateProfileStringW(L"InternetShortcut", L"URL", where, page)) ok = 0;
++    }
++    if (SUCCEEDED(com)) CoUninitialize();
++    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);      /* the desktop shows it at once */
++    if (!ok) note("The Virt Menu icon could not be made (%lu).", GetLastError());
++    else note(*address ? "The Virt Menu icon is on the desktop." : "The Virt Menu icon was taken away.");
++    return ok;
++}
++
+ /* ---- the windows ---- */
+ 
+ static void close_one(int n)
+diff -ruN -x bin a/helper/version.h b/helper/version.h
+--- a/helper/version.h	2026-12-26 06:41:08.000000000 +0000
++++ b/helper/version.h	2026-12-26 07:37:05.867030409 +0000
+@@ -1,8 +1,8 @@
+ /* The version of the helper itself. Virt Menu and All Shot ship the same file, so raise this with every change. */
+ #ifdef _WIN32
+-#define HELPER_NUMBERS 2,7,0,0
+-#define HELPER_VERSION "2.7.0"
++#define HELPER_NUMBERS 2,8,0,0
++#define HELPER_VERSION "2.8.0"
+ #else                                           /* 2.6.2 to 2.6.5 changed nothing for Windows, so there were no such files for it */
+-#define HELPER_VERSION "2.7.0"
++#define HELPER_VERSION "2.8.0"
+ #endif
+ #define HELPER_MARK "VM-PICTURE-HELPER "        /* in the file before the version, so that a copy can be recognized */
+diff -ruN -x bin a/tests/test_in_vm.py b/tests/test_in_vm.py
+--- a/tests/test_in_vm.py	2026-12-26 06:18:28.000000000 +0000
++++ b/tests/test_in_vm.py	2026-12-26 07:37:05.860947303 +0000
+@@ -245,6 +245,31 @@
+     assert len(a.ran[0][-1]) < 32000            # the longest command that Windows takes
+ 
+ 
++class Helper:
++    """Virt Menu's own helper in a VM, as in_vm.py sees it."""
++
++    def __init__(self, can=1, works=True):
++        self.can, self.works, self.asked = can, works, []
++
++    def icon(self, url, start=False):
++        self.asked.append((url, start))
++        return self.works
++
++
++def test_our_own_helper_makes_the_icon_when_there_is_no_agent():
++    url, h = in_vm.address("10.213.77.1", CODE), Helper()
++    assert "desktop" in in_vm.put_icon(Agent(None), url, True, h) and h.asked == [(url, True)]
++    assert in_vm.take_icon(Agent(None), h) is True and h.asked[-1] == ("", False)
++    in_vm.put_icon(Agent("linux"), url, True, h)
++    assert len(h.asked) == 2                    # the agent comes first
++    with pytest.raises(RuntimeError, match="log says why"):
++        in_vm.put_icon(Agent(None), url, True, Helper(works=False))
++    old = Helper(can=0)
++    with pytest.raises(RuntimeError, match=in_vm.ICON_HELPER):
++        in_vm.put_icon(Agent(None), url, True, old)
++    assert in_vm.take_icon(Agent(None), old) is False and not old.asked      # an older one would end the connection over a message that it does not know
++
++
+ def test_no_agent():
+     with pytest.raises(RuntimeError, match="agent"):
+         in_vm.put_icon(Agent(None), "http://x", False)
+diff -ruN -x bin a/tests/test_lend.py b/tests/test_lend.py
+--- a/tests/test_lend.py	2026-12-26 06:41:08.000000000 +0000
++++ b/tests/test_lend.py	2026-12-26 07:37:05.863726211 +0000
+@@ -220,6 +220,17 @@
+     until(lambda: vm.ended and not room.guests)
+ 
+ 
++def test_the_icon_is_asked_for_and_answered(room):
++    vm = room.helper()
++    guest, answers = room.guest(), []
++    t = threading.Thread(target=lambda: answers.append(guest.icon("http://10.213.77.1:47801/#abc", True)))
++    t.start()
++    until(lambda: (lend.ICON, 0, 1, 0, b"http://10.213.77.1:47801/#abc") in vm.got)
++    vm.say(lend.ICON_IS, 0, 1)
++    t.join(3)
++    assert answers == [True] and guest.can == 0             # this stand-in says nothing about what it can do
++
++
+ def test_a_second_virt_menu_gets_the_monitors_size():
+     vnc = Vnc()
+     ended = []
+diff -ruN -x bin a/virtmenu/in_vm.py b/virtmenu/in_vm.py
+--- a/virtmenu/in_vm.py	2026-12-26 06:41:08.000000000 +0000
++++ b/virtmenu/in_vm.py	2026-12-26 07:37:05.868598446 +0000
+@@ -30,6 +30,8 @@
+ import time
+ 
+ from .debug import log
++from .lend import CAN_ICON
++from .names import ADD_HELPER
+ 
+ SHOWN_IN = os.environ.get("VIRTMENU_IN_VM", "")     # in the second Virt Menu: the VM that shows it. Empty in the usual one
+ PORT = 47801                    # within the range that gpu.link_firewall() opens. The pictures use 47800 and the VM's number, which is at least 2
+@@ -515,6 +517,7 @@
+ # ------------------------------------------------ the icon in the VM
+ 
+ NAME = "Virt Menu"
++ICON_HELPER = "2.8.0"                           # the first helper that can put the icon into its VM
+ SCRIPT, ENTRY, START, PICTURE = ("/usr/local/bin/virtmenu-window", "/usr/share/applications/virtmenu-window.desktop", "/etc/xdg/autostart/virtmenu-window.desktop",
+                                  "/usr/share/icons/hicolor/scalable/apps/virtmenu-window.svg")
+ POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+@@ -579,11 +582,18 @@
+         raise RuntimeError("Windows did not make the icon. " + out[-300:])
+ 
+ 
+-def put_icon(agent, url, start):
+-    """Put the icon into a running VM through its guest agent. start: it also opens by itself when somebody signs in. Returns where the icon is, in words."""
++def put_icon(agent, url, start, helper=None):
++    """Put the icon into a running VM. start: it also opens by itself when somebody signs in. Returns where the icon is, in words.
++
++    The guest agent does it when the VM has one. Otherwise Virt Menu's own helper does, which is a lend.Guest, or None when that isn't there."""
+     system = agent.system()
+     if not system:
+-        raise RuntimeError("The VM's guest agent does not answer. It has to be installed in the VM for this. Or open the address by hand in the VM's browser.")
++        if helper and helper.can & CAN_ICON:
++            if not helper.icon(url, start):
++                raise RuntimeError("The helper in the VM could not make the icon. Its log says why, see Debug report.")
++            return "on the desktop in Windows, among the programs in Linux"
++        raise RuntimeError(f"Virt Menu's helper in the VM does not do it yet: that takes version {ICON_HELPER}, which {ADD_HELPER} brings. The VM has no guest agent that could do it instead. "
++                           "Or open the address by hand in the VM's browser.")
+     if system[0] == "windows":
+         _powershell(agent, windows_script(url, start))
+         return "on the desktop"
+@@ -599,11 +609,11 @@
+     return "among the programs"
+ 
+ 
+-def take_icon(agent):
+-    """Take the icon out again. Returns False when the VM's agent does not answer."""
+-    system = agent.system()
++def take_icon(agent, helper=None):
++    """Take the icon out again. Returns False when nobody in the VM can do it. The helper is asked in any case, because it could have been the one that made it."""
++    system, gone = agent.system(), bool(helper and helper.can & CAN_ICON and helper.icon(""))
+     if not system:
+-        return False
++        return gone
+     if system[0] == "windows":
+         _powershell(agent, WINDOWS_AWAY)
+     else:
+diff -ruN -x bin a/virtmenu/in_vm_pages.py b/virtmenu/in_vm_pages.py
+--- a/virtmenu/in_vm_pages.py	2026-12-26 06:41:08.000000000 +0000
++++ b/virtmenu/in_vm_pages.py	2026-12-26 07:37:05.871868065 +0000
+@@ -136,7 +136,7 @@
+             p.add_row(row(button(f"Put the icon into {name}", lambda: self.in_vm_icon(uri, uuid, f["start"]), "suggested-action"),
+                           button("Turn it off", lambda: self.in_vm_off(uri, uuid))))
+             p.add_row(label("The icon is on the desktop in Windows, and among the programs in Linux. It opens a window that you can put on any of the VM's monitors. "
+-                            "The VM has to run for this, with its guest agent."))
++                            "The VM has to run for this, with Virt Menu's helper or a guest agent."))
+             if address:
+                 host = address.rpartition(".")[0] + ".1"
+                 by_hand = p.add_row(label(f"Without the icon, open this in the VM's browser:\n{in_vm.address(host)}\nand type the code {mine['code']}"))
+@@ -162,13 +162,13 @@
+     def in_vm_off(self, uri, uuid):
+         """Turn it off: the window goes at once. The icon would lead nowhere, so it goes as well if the VM can be asked."""
+         self.cfg["in_vms"].pop(uuid, None)
+-        self.in_vm_known.pop(uuid, None)
++        address = self.in_vm_known.pop(uuid, None)
+         self.save()
+         self.look_in_vm()
+         v, h = self.vm(uri, uuid), self.hosts[uri]
+         stays = f"Off. If {v['name']} has the icon, it is still there and leads nowhere"
+         if v["state"] == "running":
+-            self.bg(lambda: in_vm.take_icon(guest.Agent(h.dom(uuid))), lambda gone: self.say("Off, and the icon is gone" if gone else stays), failed=lambda e: self.say(f"{stays}. {e}"))
++            self.bg(lambda: in_vm.take_icon(guest.Agent(h.dom(uuid)), self.lender and self.lender.guests.get(address)), lambda gone: self.say("Off, and the icon is gone" if gone else stays), failed=lambda e: self.say(f"{stays}. {e}"))
+         else:
+             self.say(stays)
+         self.go(f"invm|{uri}|{uuid}")
+@@ -186,7 +186,7 @@
+         mine["start"] = start
+         self.save()
+         url = in_vm.address(address.rpartition(".")[0] + ".1", mine["code"])
+-        self.bg(lambda: in_vm.put_icon(guest.Agent(h.dom(uuid)), url, start),
++        self.bg(lambda: in_vm.put_icon(guest.Agent(h.dom(uuid)), url, start, self.lender and self.lender.guests.get(address)),
+                 lambda where: self.message(f"{v['name']} has the icon now.", f"It is called {in_vm.NAME} and is {where} in the VM." + (" It also opens by itself at the next sign-in." if start else ""),
+                                            Gtk.MessageType.INFO), "Putting the icon into the VM")
+ 
+diff -ruN -x bin a/virtmenu/lend.py b/virtmenu/lend.py
+--- a/virtmenu/lend.py	2026-12-26 06:41:08.000000000 +0000
++++ b/virtmenu/lend.py	2026-12-26 07:37:05.869131943 +0000
+@@ -14,6 +14,7 @@
+ """
+ import collections
+ import ctypes
++import queue
+ import socket
+ import struct
+ import threading
+@@ -26,8 +27,9 @@
+ 
+ PORT = 47800                                    # helper/show.h: 47800 + a VM's number belongs to its picture, and no VM has the number 0
+ HELLO = b"VMSHOW1\0"
+-TAKE, ROWS_ARE, NOW, POINTER, GIVE, BEAT = 1, 2, 3, 4, 5, 6                 # to the VM
+-MONITORS, SHOWN, INPUT, LEFT, CLOCK = 1, 2, 3, 4, 5                         # from the VM
++TAKE, ROWS_ARE, NOW, POINTER, GIVE, BEAT, ICON = 1, 2, 3, 4, 5, 6, 7        # to the VM
++MONITORS, SHOWN, INPUT, LEFT, CLOCK, ICON_IS = 1, 2, 3, 4, 5, 6             # from the VM
++CAN_ICON = 1                                    # what a helper can do besides, see helper/show.h
+ MOST = 8                                        # monitors of one VM
+ PLACE = struct.Struct("<4iI108s")
+ SILENT = 5                                      # seconds without a sign that a picture was shown, after which the VM counts as hanging
+@@ -419,6 +421,7 @@
+ 
+     def __init__(self, s, address, changed):
+         self.s, self.address, self.changed, self.monitors, self.loans, self.turn = s, address, changed, [], {}, threading.Lock()
++        self.can, self.icons = 0, queue.Queue()
+ 
+     def say(self, kind, monitor, a=0, b=0, data=b""):
+         """Raises OSError when the VM is gone, except in give-backs, which have no use then."""
+@@ -431,6 +434,17 @@
+             if kind not in (GIVE, BEAT):
+                 raise
+ 
++    def icon(self, url, start=False):
++        """Put the icon that opens this address into the VM, or take it away when url is "". Waits for the answer, so not for the window's own thread. Returns
++        whether it worked."""
++        while not self.icons.empty():           # an answer that came too late last time
++            self.icons.get_nowait()
++        self.say(ICON, 0, int(start), 0, url.encode())
++        try:
++            return self.icons.get(timeout=8)
++        except queue.Empty:
++            return False
++
+     def lend(self, monitor, source, ended, title=""):
+         """Cover this monitor, from 0, with a picture. What it showed for another loan ends."""
+         old = self.loans.pop(monitor, None)
+@@ -446,6 +460,7 @@
+             kind, monitor = kind & 255, kind >> 8
+             loan = self.loans.get(monitor)
+             if kind == MONITORS and a <= MOST and size == a * PLACE.size:
++                self.can = b
+                 data, before = self._read(size), [m.name for m in self.monitors]
+                 self.monitors = [Monitor(x, y, w, h, bool(main), "".join(c for c in name.split(b"\0")[0].decode("utf-8", "replace") if c.isprintable()))
+                                  for x, y, w, h, main, name in PLACE.iter_unpack(data)]
+@@ -453,10 +468,13 @@
+                     # One was plugged in or out, so the same number can mean another monitor now. Another resolution alone changes no names
+                     for loan in list(self.loans.values()):
+                         loan.stop("The VM has other monitors now.")
++                log.info("Lending monitors: the VM at %s has %s", self.address, "; ".join(f"{m.width} x {m.height} at {m.x}, {m.y}, {m.name}" for m in self.monitors) or "none")
+                 self.changed()
+             elif kind == SHOWN and not size:
+                 if loan:
+                     loan.shown(a, b)
++            elif kind == ICON_IS and not size:
++                self.icons.put(a == 1)
+             elif kind == CLOCK and not size:
+                 if loan:
+                     loan.times.add("press", a / 1e6)

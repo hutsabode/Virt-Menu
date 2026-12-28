@@ -1,0 +1,257 @@
+diff --git a/README.md b/README.md
+index 4f83775..9eddff1 100644
+--- a/README.md
++++ b/README.md
+@@ -410,6 +410,7 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+   row or column. It passes over gaps and over whatever is off. There is always a free row and column around what is there, and more come while you hold a screen at
+   the edge. The squares shrink so that all of them stay in the window, as far as the names stay readable. Beyond that, the grid scrolls. Point at a square to see its
+   whole name. The grid is under **All VMs**, **Mouse and keyboard for all**.
++- To remove a VM or computer, click it in the grid, then click **Remove** below the grid. The Delete key and a right click on it do the same. It asks first. A VM itself is not deleted.
+ - To add a VM or computer, drag the empty computer below the grid into a free square. Its setup opens: choose a VM, or allow a computer with Deskflow or Barrier.
+   The square stays in the grid until that is done. Click it to go on with the setup or to remove it.
+ - Copied text goes along with Windows and KDE, not with GNOME inside the VM.
+diff --git a/tests/test_share.py b/tests/test_share.py
+index db0271d..a1a000f 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -389,6 +389,59 @@ def test_dragging_in_the_grid():
+     grid._stop()
+ 
+ 
++def test_removing_from_the_grid():
++    gi = pytest.importorskip("gi")
++    gi.require_version("Gtk", "3.0")
++    from gi.repository import Gdk, Gtk
++    if not Gtk.init_check([])[0]:
++        pytest.skip("needs a display")
++    from virtmenu.share_grid import Grid
++    out = []
++    grid = Grid({"a": {"name": "nas", "spot": [1, 0]}, "empty:1": {"name": share.NEW, "spot": [2, 0]}}, lambda *_: None, on_remove=out.append)
++    says = grid.remover.get_child().get_text
++    press = type("E", (), {"keyval": Gdk.KEY_Delete})
++    assert not grid.remover.get_sensitive() and not grid._key(None, press) and out == [], "nothing is chosen"
++    grid.choose("a")
++    assert says() == "Remove nas" and grid.remover.get_sensitive()
++    grid.remover.clicked()
++    assert grid._key(None, press) and out == ["a", "a"]
++    grid.choose("empty:1")
++    assert says() == "Remove the empty square"
++    grid.choose("gone")
++    assert grid.chosen is None and not grid.remover.get_sensitive()
++
++
++def test_the_page_removes_only_after_a_yes(home, monkeypatch):
++    from virtmenu import share_others_pages
++    config = share.load()
++    share.place(config, "other:AB:nas", "nas", "", [1, 0])
++    share.place(config, "vm", "win11", "10.213.77.3", [-1, 0])
++    square = share.add_empty(config, (2, 0))
++    share.save(config)
++    monkeypatch.setattr(share, "keep_running", lambda *_: None)
++
++    class Window(share_others_pages.ShareOthersPages):
++        yes, asked, went = False, [], []
++
++        def ask(self, title, text, _button):
++            self.asked.append((title, text))
++            return self.yes
++
++        def go(self, page):
++            self.went.append(page)
++    w = Window()
++    w.remove_screen("other:AB:nas")
++    assert "other:AB:nas" in share.load()["vms"] and w.asked[0][0] == "Remove nas from the grid?"
++    w.yes = True
++    w.remove_screen("other:AB:nas")
++    w.remove_screen("vm")
++    assert share.load()["vms"] == {} and "The VM itself is not deleted" in w.asked[-1][1]
++    w.remove_screen(square)
++    assert share.load()["empty"] == {} and len(w.asked) == 3, "an empty square goes without a question"
++    w.remove_screen("vm")
++    assert len(w.asked) == 3 and w.went[-1] == "others", "gone already"
++
++
+ def test_far_apart():
+     spots = {(0, 0): "here", (40, 0): "a", (40, -30): "b", (12, 0): "c"}
+     assert share.neighbour(spots, (0, 0), "right") == "c" and share.neighbour(spots, (12, 0), "right") == "a"
+diff --git a/virtmenu/share_grid.py b/virtmenu/share_grid.py
+index 161b0e2..50677fb 100644
+--- a/virtmenu/share_grid.py
++++ b/virtmenu/share_grid.py
+@@ -14,28 +14,37 @@ BELOW = 14                                      # between the grid and the empty
+ WIDE, HIGH = 150, 84                            # a spot at its largest, unless the text needs more
+ ARROWS = {Gdk.KEY_Left: "left", Gdk.KEY_Right: "right", Gdk.KEY_Up: "top", Gdk.KEY_Down: "bottom"}
+ ENTER = (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space)
++DELETE = (Gdk.KEY_Delete, Gdk.KEY_KP_Delete)
+ 
+ 
+ class Grid(Gtk.DrawingArea):
+     """Drag a screen to another spot. On a spot that is taken, the two change places. The arrow keys move the chosen one.
+     on_move(uuid, spot) hears about it. There is always a free row and column around what is there, and more come while a screen is held
+     at the edge. The spots shrink so that all of it stays in the window, as far as the names stay readable. Then it scrolls.
+-    "frame" is what goes on the page, and "spare" goes below it: the empty computer, which is dragged from there into a free spot.
++    "frame" is what goes on the page. Below it go "remover", the button that removes the chosen screen, and "spare", the empty computer, which is
++    dragged from there into a free spot.
+ 
+     An empty square in the grid is a VM or computer that is still to be set up. A click on it opens that."""
+ 
+-    def __init__(self, vms, on_move, chosen=None, on_new=None, on_open=None):
++    def __init__(self, vms, on_move, chosen=None, on_new=None, on_open=None, on_remove=None):
+         """vms: {id: dict with name and spot}, for the screens around this computer. on_move: called with (id, spot) after the person moved one.
+         chosen: the one that is marked at first. on_new: called with the spot where the person dropped the empty computer. on_open: called with
+-        the id of an empty square that was clicked.
++        the id of an empty square that was clicked. on_remove: called with the id of what the person wants out of the grid.
+ 
+         The area draws everything itself and is in a scrolled window, .frame, because the grid can become larger than the page."""
+         super().__init__(can_focus=True, halign=Gtk.Align.START, valign=Gtk.Align.START)
+         self.vms, self.on_move, self.chosen, self.drag, self.over = vms, on_move, chosen, None, None
+-        self.on_new, self.on_open = on_new, on_open
++        self.on_new, self.on_open, self.on_remove = on_new, on_open, on_remove
+         self.held = None                        # the empty computer is in the hand: where the pointer holds it, seen from its corner
+         self.sizes, self.inside = {}, None
+         self.spare = Spare(self)
++        # One large button with the name on it, not a small cross in each square, which would be hard to see and to hit, and easy to hit by mistake.
++        # It is there from the start, so that nobody has to know about it, and nothing on the page jumps when something is chosen.
++        self.remover = Gtk.Button(halign=Gtk.Align.START)
++        self.remover.set_size_request(200, 48)  # easy to hit also for someone who does not see well
++        self.remover.add(Gtk.Label(ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=60))
++        self.remover.connect("clicked", lambda *_: self.remove())
++        self.choose(chosen)
+         self.page, self.listens = None, 0       # see _find_page()
+         self.room = {"left": share.ACROSS, "right": share.ACROSS, "top": share.UP_DOWN, "bottom": share.UP_DOWN}
+         self.wide, self.timer, self.waited, self.placed = WIDE, 0, 0, False
+@@ -63,7 +72,21 @@ class Grid(Gtk.DrawingArea):
+     def _describe(self):
+         def where(x, y):
+             return ", ".join(t for t in (f"{abs(x)} {'left' if x < 0 else 'right'}" if x else "", f"{abs(y)} {'up' if y < 0 else 'down'}" if y else "") if t)
+-        self.get_accessible().set_description("Seen from this computer: " + ("; ".join(f"{v['name']}: {where(*v['spot'])}" for v in self.vms.values()) or "nothing yet"))
++        self.get_accessible().set_description("Press Delete to remove the chosen one. Seen from this computer: " + ("; ".join(f"{v['name']}: {where(*v['spot'])}" for v in self.vms.values()) or "nothing yet"))
++
++    def choose(self, uuid):
++        """Mark this one, or none. The button below the grid says what it would remove."""
++        self.chosen = uuid if uuid in self.vms else None
++        name = self.vms[self.chosen]["name"] if self.chosen else ""
++        self.remover.get_child().set_text("Click a computer in the grid to remove it" if not name else
++                                          "Remove the empty square" if self.chosen.startswith(share.EMPTY) and name == share.NEW else f"Remove {name}")
++        self.remover.set_sensitive(bool(name))
++        self.queue_draw()
++
++    def remove(self):
++        """Ask for the chosen one to be taken out. The page does it, because it knows what else belongs to it."""
++        if self.chosen in self.vms and self.on_remove:
++            self.on_remove(self.chosen)
+ 
+     # -- how large it is
+ 
+@@ -98,13 +121,13 @@ class Grid(Gtk.DrawingArea):
+             self._sized()
+ 
+     def _height(self):
+-        """How much of the page there is for the grid and the empty computer below it, from the grid's upper edge to the end of what can be seen.
++        """How much of the page there is for the grid and the empty computer below it, without the button between the two, from the grid's upper edge to the end of what can be seen.
+         When much stands above the grid, the person has to scroll anyway, so not more than a third of the page is taken off for that."""
+         if not self.page or (page := self.page.get_allocated_height()) <= 1:
+             return 500                          # not on the screen yet
+         above = self.frame.translate_coordinates(self.page.get_child(), 0, 0)
+         above = above[1] + self.page.get_vadjustment().get_value() if above else 0
+-        return page - min(above, page / 3) - 2 * BELOW
++        return page - min(above, page / 3) - 2 * BELOW - self.remover.get_preferred_height()[1] - BELOW
+ 
+     def _sized(self, *_):
+         """As large as fits into the width of the page and into its height, together with the empty computer below the grid. If that were out of
+@@ -272,10 +295,20 @@ class Grid(Gtk.DrawingArea):
+         self.on_move(uuid, spot)
+ 
+     def _press(self, _w, e):
+-        """Take hold of a screen. A click on an empty square lets go of the chosen one."""
++        """Take hold of a screen. A click on a free place lets go of the chosen one. The right button opens a menu for the screen below it."""
++        if e.button == 3 and e.type == Gdk.EventType.BUTTON_PRESS and not self.drag:
++            self.choose(self.at(self.spot_at(e.x, e.y)))
++            if self.chosen:
++                self.menu = Gtk.Menu(attach_widget=self)        # kept, or Python would throw it away while it is open
++                entry = Gtk.MenuItem(label=self.remover.get_child().get_text())
++                entry.connect("activate", lambda *_: self.remove())
++                self.menu.append(entry)
++                self.menu.show_all()
++                self.menu.popup_at_pointer(e)
++            return True
+         if e.button == 1 and e.type == Gdk.EventType.BUTTON_PRESS:
+             self.grab_focus()
+-            self.chosen = self.at(self.spot_at(e.x, e.y))
++            self.choose(self.at(self.spot_at(e.x, e.y)))
+             self.drag = (e.x, e.y, e.x, e.y) if self.chosen else None
+             self.over = None
+             self.queue_draw()
+@@ -310,7 +343,11 @@ class Grid(Gtk.DrawingArea):
+         return True
+ 
+     def _key(self, _w, e):
+-        """The arrows move the chosen one. Without one, they go on to the next widget as everywhere. Enter opens the setup of an empty square."""
++        """The arrows move the chosen one. Without one, they go on to the next widget as everywhere. Enter opens the setup of an empty square,
++        and Delete removes the chosen one."""
++        if e.keyval in DELETE and self.chosen:
++            self.remove()
++            return True
+         if e.keyval in ENTER and (self.chosen or "").startswith(share.EMPTY) and self.on_open:
+             self.on_open(self.chosen)
+             return True
+diff --git a/virtmenu/share_others_pages.py b/virtmenu/share_others_pages.py
+index d275936..30437b8 100644
+--- a/virtmenu/share_others_pages.py
++++ b/virtmenu/share_others_pages.py
+@@ -55,7 +55,7 @@ class ShareOthersPages:
+         """The grid with all screens. What is dragged counts at once."""
+         config = share.load()
+         p.heading("Where the screens are")
+-        p.add_row(label("Drag the VMs and computers to where their monitors stand. The pointer goes from each one to the next in its row or column. For more squares, hold one at the edge of the grid."))
++        p.add_row(label("Drag the VMs and computers to where their monitors stand. The pointer goes from each one to the next in its row or column. For more squares, hold one at the edge of the grid. To remove one, click it, then click the button below the grid."))
+         lost = label("", "caution")
+ 
+         def look():
+@@ -85,8 +85,9 @@ class ShareOthersPages:
+             square = share.add_empty(now, spot)
+             share.save(now)
+             later(square)
+-        grid = Grid(config["vms"] | config["empty"], moved, chosen, new, later)
++        grid = Grid(config["vms"] | config["empty"], moved, chosen, new, later, lambda uuid: GLib.idle_add(lambda: self.remove_screen(uuid) and False))
+         p.add_row(grid.frame)
++        p.add_row(grid.remover)
+         p.add_row(grid.spare)
+         p.add_row(lost)
+         lost.set_no_show_all(True)
+@@ -134,7 +135,7 @@ class ShareOthersPages:
+             on = key in (status.get("vms") or {})
+             p.add_row(row(label(f"{'✓' if on else '•'}  {v['name']}: " + ("connected" if on else "not connected now") + (", not encrypted" if key.startswith(share.PLAIN) else ""),
+                                 "good" if on else ""),
+-                          button("Remove", lambda key=key: self.forget_other(key))))
++                          button("Remove", lambda key=key: self.remove_screen(key))))
+         self.how_rows(p)
+         p.heading("Settings")
+         f = p.add_row(Form())
+@@ -247,10 +248,24 @@ class ShareOthersPages:
+         share.keep_running(__version__)
+         self.go("others")
+ 
+-    def forget_other(self, key):
++    def remove_screen(self, uuid):
++        """Take a VM, a computer or an empty square out of the grid. It asks first, because a computer then has to be allowed again and a VM has to be
++        set up again. An empty square holds nothing that could be lost."""
+         config = share.load()
+-        config["vms"].pop(key, None)
++        if uuid in config["empty"]:
++            return self.forget_square(uuid)
++        if uuid not in config["vms"]:           # gone in the meantime
++            return self.go("others")
++        name = config["vms"][uuid]["name"]
++        text = (f"The mouse and keyboard no longer go to {name}. If its Deskflow or Barrier still runs, it asks to join again on this page. It gets nothing until you allow it."
++                if uuid.startswith("other:") else
++                f"The mouse and keyboard no longer go to {name}. The VM itself is not deleted. To share with it again, set it up on its page Mouse and keyboard.")
++        if not self.ask(f"Remove {name} from the grid?", text, "Remove"):
++            return
++        config = share.load()                   # it can have changed while the question was open
++        config["vms"].pop(uuid, None)
+         share.save(config)
++        share.keep_running(__version__)         # the program in the background ends when nothing is left to share with
+         self.go("others")
+ 
+     def others_on(self):

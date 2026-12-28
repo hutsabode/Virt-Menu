@@ -1,0 +1,295 @@
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache a/virtmenu/README.md b/README.md
+--- a/virtmenu/README.md	2026-12-27 17:11:12.000000000 +0000
++++ b/README.md	2026-12-27 17:23:26.963775380 +0000
+@@ -68,6 +68,8 @@
+ - **Details > Disks** has every disk, drive, floppy and USB stick of the VM on one page. You put images in, swap them and take them out while the VM runs. Drives and sticks are added at its end.
+ - **More**, below a VM's screen, leads to the snapshots, a shared folder, the BIOS setup, and to clone, move or delete.
+ - **Terminal** opens a command prompt inside a running VM, also when it has no working screen. In a Linux VM with the guest agent it is a root shell.
++  While a VM starts, the page waits and the terminal opens by itself. It says what is missing only when no guest agent is in the VM. A VM with an old helper gets both with
++  one step: **Insert Deskflow CD** there brings the new helper and the guest agent. A Linux VM without the agent that has a sign-in on its serial port opens that instead.
+   It is a page of its own where you type at the prompt. In Windows, **Get a full prompt** sets up Windows' own SSH server for this computer only. Until then each
+   line runs by itself. **Bring the DOS prompt here** shows the one command that DOS needs (`ctty com1`).
+ - **Disk type** starts at the fastest that the VM's system has a driver for: VirtIO for Linux, BSD and Windows, IDE for DOS, SATA when the system is not known.
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache a/virtmenu/tests/test_terminal.py b/tests/test_terminal.py
+--- a/virtmenu/tests/test_terminal.py	2026-12-25 01:57:15.000000000 +0000
++++ b/tests/test_terminal.py	2026-12-27 17:22:48.895185900 +0000
+@@ -96,3 +96,38 @@
+     assert winssh.host_key(f"warning\r\nHOSTKEY {key} nt authority\\system@PC\r\n") == key
+     with pytest.raises(GpuError):
+         winssh.host_key("something else")
++
++
++@pytest.mark.parametrize("line,seen,young,console,shows", [
++    ("connected", False, False, True, "wait"),          # it is there and only slow
++    ("disconnected", True, False, False, "wait"),       # it answered before, so it is not missing
++    ("disconnected", False, True, False, "wait"),       # the VM is just starting
++    ("disconnected", False, False, True, "console"),    # none, but one can sign in on the serial port
++    ("disconnected", False, False, False, "help"), ("", True, True, False, "help"), ("", False, False, True, "console")])
++def test_the_warning_comes_only_when_something_is_missing(line, seen, young, console, shows):
++    assert terminal.without_agent(line, seen, young, console) == shows
++
++
++def test_an_agent_that_is_slow_or_old_is_still_found(monkeypatch):
++    import libvirt
++
++    from virtmenu import guest
++    dom = type("Dom", (), {"XMLDesc": lambda _s, _f: f"<domain><devices><channel><target name='{terminal.CHANNEL}' state='{state}'/></channel></devices></domain>"})()
++    answers = []
++
++    def call(_self, cmd, *_a, **_k):
++        got = answers.pop(0) if answers else None
++        if got != cmd:
++            raise libvirt.libvirtError("no answer")
++        return {"id": "ubuntu", "pretty-name": "Ubuntu"} if cmd == "guest-get-osinfo" else {}
++    monkeypatch.setattr(guest.Agent, "call", call)
++    monkeypatch.setattr(guest.time, "sleep", lambda _s: None)
++    state = "connected"
++    answers[:] = ["", "", "guest-get-osinfo"]
++    assert guest.patient_system(dom) == ("linux", "Ubuntu")
++    answers[:] = ["", "guest-ping", ""]
++    assert guest.patient_system(dom) == ("linux", "Linux")
++    assert guest.patient_system(dom, 0) is None
++    state = "disconnected"
++    answers[:] = ["", "", "guest-get-osinfo"]
++    assert guest.patient_system(dom) is None and len(answers) == 2       # asked once, and no waiting
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache a/virtmenu/virtmenu/guest.py b/virtmenu/guest.py
+--- a/virtmenu/virtmenu/guest.py	2026-12-27 16:53:08.000000000 +0000
++++ b/virtmenu/guest.py	2026-12-27 17:21:51.341338418 +0000
+@@ -72,6 +72,34 @@
+     return "windows" if re.search(r"microsoft\.com/win|<hyperv", dom.XMLDesc(0)) else "linux"
+ 
+ 
++def agent_line(dom):
++    """What libvirt knows about the guest agent without asking it: "connected" (its service runs in the VM), "disconnected" (not installed, or not started yet),
++    or "" when this VM has no line to one."""
++    for t in ET.fromstring(dom.XMLDesc(0)).findall("devices/channel/target"):
++        if t.get("name") == "org.qemu.guest_agent.0":
++            return t.get("state", "disconnected")
++    return ""
++
++
++def patient_system(dom, wait=15):
++    """Agent.system(), for an agent that is there but busy or slow, as after a start. An old one that cannot name its system answers a ping, and then the
++    VM's settings have to tell. Without an agent this takes no longer than Agent.system()."""
++    import libvirt
++    agent, end = Agent(dom), time.monotonic() + wait
++    while not (found := agent.system()):
++        if agent_line(dom) != "connected":
++            return None
++        try:
++            agent.call("guest-ping", 5)
++            kind = likely_system(dom)
++            return agent.system() or (kind, kind.capitalize())
++        except libvirt.libvirtError:
++            if time.monotonic() > end:
++                return None
++        time.sleep(1)
++    return found
++
++
+ def answers(dom, wait=2.5):
+     """The version of the helper that runs in this VM now, or None. All Shot may have put it there: both programs use the
+     same one. It calls the computer over a private network card of either program (helper/stills.c)."""
+diff -ruN -x bin -x __pycache__ -x .pytest_cache -x .ruff_cache a/virtmenu/virtmenu/terminal.py b/virtmenu/terminal.py
+--- a/virtmenu/virtmenu/terminal.py	2026-12-27 16:55:09.000000000 +0000
++++ b/virtmenu/terminal.py	2026-12-27 17:28:59.723616200 +0000
+@@ -5,6 +5,7 @@
+ Linux VM without a serial port. Windows' own SSH server, which can be set up from here, gives it a full one. DOS can move its own prompt to the serial port with CTTY.
+ """
+ import base64
++import os
+ import re
+ import threading
+ import time
+@@ -12,14 +13,17 @@
+ 
+ from gi.repository import GLib, Gtk, Vte
+ 
+-from . import core, debug, drivers, guest, winssh
++from . import bootlog, core, debug, drivers, guest, winssh
+ from .displays import FIT, Pane, SerialPane, terminal_keys
+ from .gpu import GpuError
+ from .names import HELPER_DISC
+ from .ui import Form, Page, button, label, row
++from .virtual_screen import dotted
+ 
+ CHANNEL = "org.qemu.guest_agent.0"
+ MARK = "@@virtmenu@@"
++YOUNG = 90                                      # seconds after a start in which the VM's guest agent may still be on its way
++LONG = 30                                       # seconds without an answer, after which the waiting page says what can be done
+ WIN = r"C:\Windows\System32\cmd.exe"
+ WIN_FOLDER = f"C:\\Program Files\\{guest.WIN_DIR}\\terminal"    # only administrators may write there
+ 
+@@ -62,6 +66,31 @@
+     return any(t.get("name") == CHANNEL for t in root.findall("devices/channel/target"))
+ 
+ 
++def age(name):
++    """Seconds since this VM of this computer was started. Unknown counts as long ago."""
++    try:
++        return time.time() - os.stat(f"/run/libvirt/qemu/{name}.pid").st_mtime
++    except OSError:
++        return float("inf")
++
++
++def signs_in(uuid):
++    """Whether the VM's system has a console on its serial port, where one can sign in without the guest agent."""
++    try:
++        return bootlog.speaks(bootlog.read(uuid)[0])
++    except OSError:
++        return False
++
++
++def without_agent(line, seen, young, console):
++    """What Terminal shows when no guest agent answers: "wait", "console" or "help". The help is a warning, and it is only right when something is
++    missing in the VM, not when it is just not awake yet. line: guest.agent_line(). seen: it answered before. young: the VM was started just now.
++    console: signs_in()."""
++    if line == "connected" or line and (seen or young):
++        return "wait"
++    return "console" if console else "help"
++
++
+ class LinuxPane(SerialPane):
+     """A root shell on the VM's serial port."""
+ 
+@@ -366,15 +395,21 @@
+         h = self.hosts[uri]
+ 
+         full = self.cfg.get("winssh", {}).get(uuid)
++        seen, helper = uuid in self.cfg.get("agents", ()), self.helper_in(uuid)[0]       # None: none as far as we know
+ 
+         def look():
+             dom = h.dom(uuid)
+-            system = guest.Agent(dom).system()
+-            return system, ET.fromstring(dom.XMLDesc(0)), next(iter(h.addresses(uuid)), "") if system and system[0] == "windows" and full else ""
++            system = guest.patient_system(dom)
++            way = "" if system else without_agent(guest.agent_line(dom), seen, h.local and age(name) < YOUNG, h.local and signs_in(uuid))
++            there = guest.answers(dom) if way == "help" and h.local and helper is None else helper
++            return system, ET.fromstring(dom.XMLDesc(0)), next(iter(h.addresses(uuid)), "") if system and system[0] == "windows" and full else "", way, there
+ 
+         def got(result):
+             desk.asking = False
+-            (system, root, address) = result
++            (system, root, address, way, there) = result
++            if system and not seen:             # from now on, silence means that it is not awake yet
++                self.cfg["agents"] = sorted({*self.cfg.get("agents", ()), uuid})
++                self.save()
+             if desk.kind != "terminal":
+                 return                          # the person went on to another page
+             if address:
+@@ -384,8 +419,22 @@
+                 self.open_terminal(uri, uuid, desk, name, "linux" if port else "lines", (system, port), windows=system[0] == "windows")
+             elif old_machine(root) and port_of(root):
+                 self.open_terminal(uri, uuid, desk, name, "serial", dos=True)
++            elif way == "console" and port_of(root) == "/dev/ttyS0":
++                self.open_terminal(uri, uuid, desk, name, "serial")
++                view = self.panes.get(f"terminalview|{uri}|{uuid}")
++
++                def enter():
++                    """The sign-in was written before this window was connected. Enter brings it again."""
++                    if view and view.pane and not view.pane.ended:
++                        view.pane.term.feed_child(b"\r")
++                    return False
++                GLib.timeout_add(1000, enter)
++            elif way == "wait":
++                self.terminal_wait(uri, uuid, desk, name, seen)
+             else:
+-                desk.put_page("terminal", self.terminal_help(uri, uuid, desk, name, root))
++                p = self.terminal_help(uri, uuid, desk, name, root, helper=there)
++                desk.put_page("terminal", p)
++                self.await_agent(uri, uuid, desk, name, p)
+ 
+         def failed(e):
+             desk.asking = False
+@@ -393,6 +442,50 @@
+                 desk.put_page("terminal", Page("Terminal", str(e)))
+         self.bg(look, got, failed=failed)
+ 
++    def terminal_wait(self, uri, uuid, desk, name, seen):
++        """The guest agent is in the VM, or may be, and is not awake yet. No warning, the terminal opens by itself."""
++        p = Page("Terminal", "Waiting for the VM's system. The terminal opens here by itself.")
++        more = p.add_row(label(""))
++        more.set_no_show_all(True)
++        desk.put_page("terminal", p)
++        began = time.monotonic()
++
++        def silent():
++            """Nothing yet. Returns whether to go on waiting."""
++            if time.monotonic() - began < LONG or age(name) < YOUNG:
++                return True
++            if not seen and guest.agent_line(self.hosts[uri].dom(uuid)) != "connected":
++                self.show_terminal(uri, uuid, desk, name)       # so it was never there, and now the page says what to do
++                return False
++            more.set_text("The guest agent is in this VM, but it has not answered for a while. The VM may be busy. If it stays like this, restart the agent in the VM. "
++                          "Linux: sudo systemctl restart qemu-guest-agent. Windows: restart the service QEMU Guest Agent. “Other ways…” has a terminal without it.")
++            more.show()
++            return True
++        self.await_agent(uri, uuid, desk, name, p, silent)
++
++    def await_agent(self, uri, uuid, desk, name, page, silent=lambda: True):
++        """Open the terminal as soon as the guest agent answers, as long as this page shows. silent: called after each look without an answer. It
++        returns whether to go on."""
++        shows = lambda: desk.pages.get("terminal") is page and desk.kind == "terminal" and not page.in_destruction()
++
++        def got(system):
++            if not shows():
++                return
++            if system:
++                self.show_terminal(uri, uuid, desk, name)
++            elif silent():
++                again()
++
++        def look():
++            if shows():
++                dom = self.hosts[uri].dom(uuid)
++                self.bg(lambda: guest.agent_line(dom) == "connected" and guest.Agent(dom).system(), got, failed=lambda e: debug.log.info("Terminal: %s", e))
++            return False
++
++        def again():
++            GLib.timeout_add_seconds(2, look)
++        again()
++
+     def terminal_head(self, uri, uuid, desk, name, windows=False, full=False, dos=False):
+         """The one line above the terminal."""
+         for c in desk.head.get_children():
+@@ -469,21 +562,32 @@
+         root = ET.fromstring(self.hosts[uri].dom(uuid).XMLDesc(0))
+         desk.put_page("terminal", self.terminal_help(uri, uuid, desk, name, root, chosen=True))
+ 
+-    def terminal_help(self, uri, uuid, desk, name, root, chosen=False):
+-        """The ways to a command line in a VM that has no guest agent running."""
++    def terminal_help(self, uri, uuid, desk, name, root, chosen=False, helper=None):
++        """The ways to a command line in a VM that has no guest agent running. helper: the version of Virt Menu's helper in it, None without one."""
+         h, old = self.hosts[uri], old_machine(root)
+         again = lambda *_: self.show_terminal(uri, uuid, desk, name)
+-        p = Page("Terminal", "" if chosen else "The guest agent does not answer in this VM. It is the small program that opens a terminal without a screen, a network or a password.")
+-        if not has_channel(root):
++        what = "It is the small program that opens a terminal without a screen, a network or a password."
++        # A new helper's disc brings the guest agent, too, so for a VM with an old helper this is one and the same step
++        outdated = helper is not None and helper < guest.our_version(guest.likely_system(h.dom(uuid)))
++        p = Page("Terminal", "" if chosen else f"The helper in this VM is an older one{f' ({dotted(helper)})' if helper else ''}. Update it, and the terminal works: the update also "
++                 "brings the QEMU guest agent, which opens it." if outdated else "The QEMU guest agent is missing in this VM. " + what)
++        if not has_channel(root) and has_channel(h.xml(uuid)):
++            p.heading("Connect the guest agent")
++            p.add_row(label("The connection for the guest agent is added. The VM has it from its next start."))
++            p.add_row(row(button("Shut down and start again", lambda: self.start_afresh(uri, uuid), "suggested-action")))
++        elif not has_channel(root):
+             p.heading("Connect the guest agent")
+             p.add_row(label("The VM has no connection for the guest agent yet."))
+             p.add_row(row(button("Add it…", lambda: self.approve_settings(uri, uuid, "Guest agent", add_channel), "suggested-action")))
+-        p.heading("With the guest agent")
++        p.heading("With the guest agent" if chosen else "Update the helper" if outdated else "Install the guest agent")
++        if not chosen and h.local and not old:
++            p.add_row(label("Virt Menu puts its CD into the VM and shows you what to press there. It installs the guest agent" + (" and the new helper." if outdated else " and Virt Menu's helper.")))
++            p.add_row(row(button(HELPER_DISC, lambda: self.helper_disc(uri, uuid), "suggested-action")))
+         if not chosen:
+-            p.add_row(label("Linux: run this once in the VM, on its screen or over SSH. For Ubuntu and Debian:"))
++            p.add_row(label("Or only the guest agent, in Ubuntu and Debian:"))
+             p.add_row(Gtk.Label(label="sudo apt install qemu-guest-agent", xalign=0, selectable=True)).get_style_context().add_class("monospace")
+-            p.add_row(label(f"Windows: press {HELPER_DISC} below the VM's screen, then run virtmenu-helper from the CD. It installs the guest agent, too."))
+-        acts = [button("Open the terminal" if chosen else "Try again", again, "suggested-action")]
++            p.add_row(label("The terminal then opens here by itself."))
++        acts = [button("Open the terminal" if chosen else "Try again", again, *(["suggested-action"] if chosen else []))]
+         if h.local and drivers.disc() and not old:
+             acts.append(button("Put in the driver disc", lambda: self.do("Putting in the driver disc", lambda: h.insert_disc(uuid, drivers.disc()))))
+         p.add_row(row(*acts))

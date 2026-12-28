@@ -1,0 +1,417 @@
+diff --git a/README.md b/README.md
+index 717097e..569d114 100644
+--- a/README.md
++++ b/README.md
+@@ -339,7 +339,9 @@ Use this computer's mouse and keyboard on the VM's own monitor, as if it stood n
+ Open the VM's **Mouse and keyboard**, press *Set up* and drag it into place in the grid. Virt Menu puts its helper into the VM and gives the VM a card on the private
+ network, without a restart if it can. A small program (`virtmenu-share`) then runs in the background after every sign-in, also without Virt Menu's window.
+ 
+-- Ubuntu's desktop asks once after every sign-in. Turn on the switch in its window, then click *Share*. GNOME does not remember the answer.
++- Ubuntu's desktop asks at every start, so after each sign-in and each update of Virt Menu. Turn on the switch in its window, then click *Share*. GNOME 50 cannot
++  remember the answer. Tick *Start without Ubuntu's question*, and Virt Menu takes the mouse from GNOME directly. That changes no setting of Ubuntu. If GNOME does
++  not offer it, for example after an upgrade, the question comes back.
+ - *Scroll Lock* keeps the mouse in the VM for games. *Super+Shift+Escape* always brings it back. A VM that hangs loses it after about three seconds.
+ - The grid shows this computer in the middle, the VMs, and computers with Deskflow or Barrier. The pointer goes from each screen straight to the next one in its
+   row or column. It passes over gaps and over whatever is off. There is always a free row and column around what is there, and more come while you hold a screen at
+diff --git a/tests/test_share.py b/tests/test_share.py
+index a8a97cd..cbfbabf 100644
+--- a/tests/test_share.py
++++ b/tests/test_share.py
+@@ -21,7 +21,7 @@ def home(tmp_path, monkeypatch):
+ 
+ 
+ def test_nothing_is_chosen_at_first_and_a_damaged_file_does_no_harm(home):
+-    empty = {"text": True, "asked": 0, "others": False, "port": 24800, "vms": {}}
++    empty = {"text": True, "asked": 0, "others": False, "port": 24800, "unasked": False, "vms": {}}
+     assert share.load() == empty
+     for text in ("", "[]", '{"vms": 3}', '{"vms": {"a": {"side": "up", "address": "10.213.77.2"}, "b": {"side": "left", "address": "1.2.3.4"}}}'):
+         share._write(share.config_path(), text)
+@@ -254,6 +254,37 @@ def test_the_pointer_goes_straight_from_one_vm_to_the_next(agent):
+     assert agent.inside is None and agent.capture.released[0] == "top"
+ 
+ 
++def test_without_the_question_and_with_it_when_the_desktop_has_no_other_way(agent, home, monkeypatch):
++    from virtmenu import share_agent
++    made = []
++
++    class Way:
++        keys = None
++
++        def __init__(self, on):
++            self.on, self.did = on, []
++            made.append(self)
++
++        def __getattr__(self, name):
++            return lambda *_a: self.did.append(name)
++    monkeypatch.setattr(share_agent, "Capture", type("Asks", (Way,), {}))
++    monkeypatch.setattr(share_agent, "Direct", type("AsksNot", (Way,), {}))
++    old = agent.capture = Way(None)             # Ubuntu's question is open, and the person ticks the box
++    agent.state = "asking"
++    share.save(agent.config | {"unasked": True})
++    monkeypatch.setattr(agent.others, "look", lambda: None)
++    vms = agent.config["vms"]
++    monkeypatch.setattr(share, "load", lambda: agent.config | {"unasked": True, "vms": vms})
++    agent.reload()
++    assert "stop" in old.did and type(made[-1]).__name__ == "AsksNot" and agent.state == "starting"
++    made[-1].on("broken", "no such interface")
++    agent.changed()
++    assert type(made[-1]).__name__ == "Asks" and agent.state == "asking"
++    made[-1].on("refused")
++    agent.changed()
++    assert type(made[-1]).__name__ == "Asks" and agent.state == "refused"       # a no stays a no
++
++
+ def test_the_pointer_passes_over_a_vm_that_is_off(agent):
+     agent.guests["a"].on = False
+     agent.changed()
+diff --git a/tests/test_share_foreign.py b/tests/test_share_foreign.py
+index 0daf962..6d592bd 100644
+--- a/tests/test_share_foreign.py
++++ b/tests/test_share_foreign.py
+@@ -18,7 +18,7 @@ from gi.repository import GLib  # noqa: E402
+ 
+ class Agent:
+     def __init__(self):
+-        self.config, self.guests, self.texts = {"text": True, "others": True, "port": share.OTHERS_PORT, "vms": {}}, {}, []
++        self.config, self.guests, self.texts = {"text": True, "others": True, "port": share.OTHERS_PORT, "unasked": False, "vms": {}}, {}, []
+ 
+     def changed(self):
+         pass
+diff --git a/virtmenu/share.py b/virtmenu/share.py
+index 8035545..05d4795 100644
+--- a/virtmenu/share.py
++++ b/virtmenu/share.py
+@@ -69,7 +69,7 @@ def _write(path, text):
+ 
+ def load():
+     """{"text": share copied text, "asked": counts up when the person wants to be asked again, "vms": {uuid: {"name", "spot", "address"}},
+-    "others": let Deskflow and Barrier in, "port": where they call}. Those are among the VMs, with "other:" in front of what they are known by,
++    "others": let Deskflow and Barrier in, "port": where they call, "unasked": the person does not want Ubuntu's question}. Those are among the VMs, with "other:" in front of what they are known by,
+     and no address. "other:plain:" is one that the person let in without encryption.
+     A spot is where it is in the grid, seen from this computer: [right, down]. Up to 1.10.0 there was a "side" instead."""
+     data = _read(config_path())
+@@ -80,7 +80,7 @@ def load():
+         spot = v.get("spot") if "spot" in v else SIDES.get(v.get("side"))
+         if in_grid(spot):
+             good[u] = {"name": str(v.get("name") or "?"), "address": v["address"], "spot": free_spot(good, spot)}
+-    return {"text": data.get("text") is not False, "asked": int(data.get("asked") or 0), "others": data.get("others") is True,
++    return {"text": data.get("text") is not False, "asked": int(data.get("asked") or 0), "others": data.get("others") is True, "unasked": data.get("unasked") is True,
+             "port": port if type(port := data.get("port")) is int and 1024 <= port <= 65535 else OTHERS_PORT, "vms": good}
+ 
+ 
+diff --git a/virtmenu/share_agent.py b/virtmenu/share_agent.py
+index eb42b9b..2e73a3f 100644
+--- a/virtmenu/share_agent.py
++++ b/virtmenu/share_agent.py
+@@ -16,7 +16,7 @@ from .debug import log  # noqa: E402
+ from .scancodes import SCANCODES  # noqa: E402
+ from .share import SILENT  # noqa: E402
+ from .share_foreign import Others  # noqa: E402
+-from .share_input import Capture  # noqa: E402
++from .share_input import Capture, Direct  # noqa: E402
+ 
+ BUTTONS = {0x110: 1, 0x112: 2, 0x111: 3, 0x113: 4, 0x114: 5}
+ SCROLL_LOCK = 70
+@@ -109,6 +109,7 @@ class Agent:
+         self.inside = self.pointer = None       # the VM that has the mouse
+         self.locked, self.state, self.trouble, self.said = False, "waiting", "", None
+         self.repeat, self.retry_at, self.retries, self.away = 0, 0.0, 0, set()
++        self.no_direct = False                  # GNOME's own interface failed, so the portal has to do until the person chooses again
+         self.texts = {}                         # uuid -> what was copied last on either side, so that nothing goes back and forth
+         self.clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD) if Gdk.Display.get_default() else None
+         self.monitor = Gio.File.new_for_path(share.config_path()).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, None)
+@@ -129,6 +130,12 @@ class Agent:
+             return
+         if self.config["asked"] != old["asked"]:
+             self.state, self.trouble, self.retry_at, self.retries = "waiting", "", 0.0, 0
++        if self.config["unasked"] != old["unasked"]:            # the other way counts at once, also while Ubuntu's question is open
++            self.leave()
++            if self.capture:
++                self.capture.stop()
++            self.capture, self.no_direct = None, False
++            self.state, self.trouble, self.retry_at, self.retries = "waiting", "", 0.0, 0
+         for uuid, guest in list(self.guests.items()):
+             if self.config["vms"].get(uuid, {}).get("address") != old["vms"].get(uuid, {}).get("address"):
+                 guest.close("not chosen any more")
+@@ -202,7 +209,8 @@ class Agent:
+         spots = self.spots()
+         here = [side for side in share.SIDES if share.neighbour(spots, share.HERE, side)]
+         if here and not self.capture and self.state in ("waiting", "again") and time.monotonic() >= self.retry_at:
+-            self.state, self.capture = "asking", Capture(self.heard)
++            direct = self.config["unasked"] and not self.no_direct
++            self.state, self.capture = "starting" if direct else "asking", (Direct if direct else Capture)(self.heard)
+             self.capture.start()
+         if self.capture:
+             self.capture.use(here)
+@@ -232,9 +240,14 @@ class Agent:
+     def on_broken(self, text):
+         """The desktop took the permission to catch the mouse away, or it failed. Try again after five seconds, three times, and then only when the
+         person asks, or the desktop's question would come up for ever."""
+-        self.capture = None
++        early, self.capture = self.state == "starting", None
+         if self.inside:
+             self.leave()
++        if early:                               # without the question it never began, so ask after all
++            log.warning("Sharing the mouse: this desktop has no way without its question: %s", text)
++            self.no_direct, self.state, self.retry_at = True, "waiting", 0.0
++            GLib.idle_add(lambda: self.changed() and False)     # not from inside the old capture's own call
++            return
+         self.retries += 1
+         self.state, self.trouble = "again" if self.retries < 4 else "broken", text
+         self.retry_at = time.monotonic() + 5
+diff --git a/virtmenu/share_input.py b/virtmenu/share_input.py
+index 9db0dee..2d8f56b 100644
+--- a/virtmenu/share_input.py
++++ b/virtmenu/share_input.py
+@@ -14,6 +14,8 @@ from .share import edge
+ from .share_keys import Keys
+ 
+ NAME, PATH, INPUT = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.InputCapture"
++# The part of GNOME that the portal itself uses, see Direct
++MUTTER, MUTTER_PATH = "org.gnome.Mutter.InputCapture", "/org/gnome/Mutter/InputCapture"
+ REQUEST, SESSION = "org.freedesktop.portal.Request", "org.freedesktop.portal.Session"
+ KEYBOARD, POINTER = 1, 2
+ (CONNECT, DISCONNECT, SEAT, DEVICE, MODIFIERS) = (1, 2, 3, 5, 9)
+@@ -66,19 +68,20 @@ class Capture:
+ 
+     # -- D-Bus
+ 
+-    def _call(self, method, args, then, interface=INPUT, path=PATH):
+-        """Call the portal without waiting. then: called with the answer. An answer that comes after stop() is ignored."""
++    def _call(self, method, args, then, interface=INPUT, path=PATH, name=NAME, failed=None):
++        """Call the desktop without waiting. then: called with the answer. An answer that comes after stop() is ignored. failed: called with the
++        reason instead of giving up, for a call that may go wrong without harm."""
+         def done(bus, result):
+             try:
+                 answer, fds = bus.call_with_unix_fd_list_finish(result)
+             except GLib.Error as e:
+                 if not self.stopping:
+                     log.warning("Sharing the mouse: %s: %s", method, e.message)
+-                    self._broken(e.message)
++                    (failed or self._broken)(e.message)
+                 return
+             if not self.stopping:
+                 then(answer.unpack(), fds)
+-        self.bus.call_with_unix_fd_list(NAME, path, interface, method, args, None, Gio.DBusCallFlags.NONE, -1, None, None, done)
++        self.bus.call_with_unix_fd_list(name, path, interface, method, args, None, Gio.DBusCallFlags.NONE, -1, None, None, done)
+ 
+     def _ask(self, method, args, options, then, more=()):
+         """A portal call whose answer comes later, as a signal. "more" comes after the options."""
+@@ -94,6 +97,10 @@ class Capture:
+         options = {"handle_token": GLib.Variant("s", token), **options}
+         self._call(method, GLib.Variant(f"({kinds}a{{sv}}{others})", (*(v for _k, v in args), options, *(v for _k, v in more))), lambda *_: None)
+ 
++    def _command(self, method, then=lambda *_: None, options=None):
++        """One of the short orders to our session: Enable, Disable, Release and ConnectToEIS all look the same."""
++        self._call(method, GLib.Variant("(oa{sv})", (self.session, options or {})), then)
++
+     def _broken(self, text):
+         self.stop()
+         self.on("broken", text)
+@@ -125,7 +132,7 @@ class Capture:
+                 lambda _b, _s, _p, _i, _n, values, heard=heard: values[0] == self.session and not self.stopping and heard(values[1])))
+         self.watches.append(self.bus.signal_subscribe(NAME, SESSION, "Closed", self.session, None, Gio.DBusSignalFlags.NONE,
+                                                       lambda *_: self.stopping or self._broken("The desktop ended it.")))
+-        self._call("ConnectToEIS", GLib.Variant("(oa{sv})", (self.session, {})), self._connected)
++        self._command("ConnectToEIS", self._connected)
+ 
+     def _connected(self, answer, fds):
+         """The desktop gave us that connection. Hand it to libei and start watching the edges."""
+@@ -165,14 +172,14 @@ class Capture:
+         self.setting = True
+         if self.armed:
+             self.armed = False
+-            self._call("Disable", GLib.Variant("(oa{sv})", (self.session, {})), lambda *_: self._send_ways())
++            self._command("Disable", lambda *_: self._send_ways())
+         else:
+             self._send_ways()
+ 
+     def _send_ways(self):
+         """Tell the desktop which edges to watch. One side can consist of several pieces, when the monitors are not equally high. The numbers of
+         the pieces are ours, so that we know the side again later."""
+-        self.ways, barriers, self.barriers = {}, [], {}
++        self.ways, barriers, self.barriers, self.sent = {}, [], {}, self.zone_set
+         for side in sorted(self.sides):
+             parts, self.ways[side] = edge(self.zones, side)
+             for part in parts:
+@@ -182,15 +189,16 @@ class Capture:
+         self._ask("SetPointerBarriers", [("o", self.session)], {}, self._ways_set, [("aa{sv}", barriers), ("u", self.zone_set)])
+ 
+     def _ways_set(self, code, results):
+-        """The desktop took the edges, or some of them. When the wishes changed meanwhile, they are sent again. Otherwise watching begins."""
++        """The desktop took the edges, or some of them. When the wishes or the monitors changed meanwhile, they are sent again. Otherwise watching
++        begins."""
+         self.setting = False
+         if failed := results.get("failed_barriers"):
+             log.warning("Sharing the mouse: the desktop did not take the edges %s", [self.barriers.get(n) for n in failed])
+-        if set(self.ways) != self.sides:
++        if set(self.ways) != self.sides or self.sent != self.zone_set:
+             self._set_ways()
+         elif not code and len(failed or ()) < len(self.barriers):
+             self.armed = True
+-            self._call("Enable", GLib.Variant("(oa{sv})", (self.session, {})), lambda *_: None)
++            self._command("Enable")
+ 
+     def _activated(self, options):
+         """The pointer hit one of our edges, and from now on the mouse and keyboard come to us. Work out how far along the edge it was, from 0 to
+@@ -222,17 +230,17 @@ class Capture:
+             at = min(max(at, part[n]), part[n + 2])
+             line = part[1 - n] + {"left": 2, "top": 2, "right": -3, "bottom": -3}[side]
+             options["cursor_position"] = GLib.Variant("(dd)", (line, at) if n else (at, line))
+-        self._call("Release", GLib.Variant("(oa{sv})", (self.session, options)), lambda *_: None)
++        self._command("Release", options=options)
+         if set(self.ways) != self.sides:
+             self._set_ways()
+ 
+     def _deactivated(self, _options):
+-        """The desktop took the mouse back. When that was not our doing, the person pressed its emergency keys."""
++        """The desktop took the mouse back. When that was not our doing, the person pressed its emergency keys. GNOME stops watching the edges then,
++        without saying so, and the pointer could never go out again. So the edges are always sent anew."""
+         if self.activation is not None:         # not our doing: Super+Shift+Escape
+             self.activation = None
+             self.on("taken_back")
+-            if set(self.ways) != self.sides:
+-                self._set_ways()
++            self._set_ways()
+ 
+     def _disabled(self, _options):
+         self.armed = False
+@@ -305,5 +313,73 @@ class Capture:
+             self.lib.ei_unref(self.ei)
+             self.ei = None
+         if self.session:
+-            self.bus.call(NAME, self.session, SESSION, "Close", None, None, Gio.DBusCallFlags.NONE, -1, None, None)
++            self._close()
+             self.session = None
++
++    def _close(self):
++        """Tell the desktop that we are done. Nobody waits for the answer, because the program may be on its way out."""
++        self.bus.call(NAME, self.session, SESSION, "Close", None, None, Gio.DBusCallFlags.NONE, -1, None, None)
++
++
++class Direct(Capture):
++    """The same without Ubuntu's question, for a person who chose that in Virt Menu.
++
++    The portal shows its window at every start of this program, and GNOME 50 in Ubuntu 26.04 cannot remember the answer (GNOME 51 can). Behind the
++    portal stands this interface of GNOME's Mutter. It serves every program of the person that runs outside a sandbox, so using it changes no
++    setting and opens nothing that was closed before. Super+Shift+Escape works as before, because Mutter itself looks after that.
++
++    GNOME calls the interface private, so it can change with a new version. When it is not there or does not do as expected, "broken" comes before
++    "ready", and share_agent.py goes back to the portal and its question."""
++
++    def start(self):
++        self._call("CreateSession", GLib.Variant("(u)", (KEYBOARD | POINTER,)), self._made, MUTTER, MUTTER_PATH, MUTTER)
++
++    def _command(self, method, then=lambda *_: None, options=None):
++        """Mutter's orders go to the session itself, and only Release takes options. Mutter says no to an order that comes too late, such as Release
++        when the person pressed Super+Shift+Escape in the same moment. The portal hides that. Here it goes to the log, and the next step follows."""
++        args = GLib.Variant("(a{sv})", ({k: v for k, v in (options or {}).items() if k == "cursor_position"},)) if method == "Release" else None
++        self._call(method, args, then, MUTTER + ".Session", self.session, MUTTER, None if method == "ConnectToEIS" else lambda _why: then())
++
++    def _made(self, answer, _fds):
++        """The session is there. Mutter's signals carry bare values in a fixed order, so they are put into the shape that the portal gives them."""
++        self.session = answer[0]
++        for signal, heard in (
++                ("Activated", lambda way, turn, place: self._activated({"barrier_id": way, "activation_id": turn, "cursor_position": place})),
++                ("Deactivated", lambda _turn: self._deactivated({})), ("Disabled", lambda: self._disabled({})), ("ZonesChanged", self._moved),
++                ("Closed", lambda: self._broken("The desktop ended it."))):
++            self.watches.append(self.bus.signal_subscribe(
++                MUTTER, MUTTER + ".Session", signal, self.session, None, Gio.DBusSignalFlags.NONE,
++                lambda _b, _s, _p, _i, _n, values, heard=heard: self.stopping or heard(*values.unpack())))
++        self._command("ConnectToEIS", self._connected)
++
++    def _moved(self):
++        """The monitors changed. Mutter forgets the edges and stops watching by itself then, and does not say so."""
++        self.armed = False
++        self._deactivated({})
++        self._look()
++
++    def _look(self):
++        self._command("GetZones", lambda *found: found and self._zones(0, {"zone_set": found[0][0], "zones": found[0][1]}))
++
++    def _send_ways(self):
++        """Tell Mutter the edges, one at a time. It gives each piece a number of its own, so those are kept to know the side again. An edge that it
++        does not take is left out, like the portal does it."""
++        self.ways, self.barriers, parts, self.sent = {}, {}, [], self.zone_set
++        for side in sorted(self.sides):
++            pieces, self.ways[side] = edge(self.zones, side)
++            parts += [(side, piece) for piece in pieces]
++
++        def add(*_):
++            if not parts:
++                self._ways_set(0 if self.barriers else 1, {})
++                return
++            side, piece = parts.pop()
++
++            def taken(answer, _fds):
++                self.barriers[answer[0]] = side
++                add()
++            self._call("AddBarrier", GLib.Variant("(u(iiii))", (self.zone_set, piece)), taken, MUTTER + ".Session", self.session, MUTTER, add)
++        self._command("ClearBarriers", add)
++
++    def _close(self):
++        self.bus.call(MUTTER, self.session, MUTTER + ".Session", "Close", None, None, Gio.DBusCallFlags.NONE, -1, None, None)
+diff --git a/virtmenu/share_others_pages.py b/virtmenu/share_others_pages.py
+index 6ad0bfc..03516b4 100644
+--- a/virtmenu/share_others_pages.py
++++ b/virtmenu/share_others_pages.py
+@@ -8,6 +8,8 @@ HOW = ("1.  On the other computer or VM, open Deskflow, Barrier or Input Leap an
+        "3.  With TLS, it shows a fingerprint. If it is the one below, trust it.\n"
+        "4.  It appears on this page. Click Allow, then drag it into place.")
+ 
++ASK_HINT = ("Ubuntu 26.04 cannot remember your answer to its question, so it asks after every sign-in and every update of Virt Menu. With this, Virt Menu takes the mouse from GNOME "
++            "directly. It works only in GNOME. Super+Shift+Escape still brings the mouse back.")
+ TEXT_HINT = "Works with Windows and with KDE, such as Ubuntu Studio. GNOME inside a VM does not let programs do this. A screen gets the text when the mouse goes there."
+ 
+ 
+@@ -72,13 +74,15 @@ class ShareOthersPages:
+         self.every(1, look)
+ 
+     def text_row(self, p, config):
+-        """The switch for copied text. The settings are read again at the click, because the grid on the same page may have changed them meanwhile."""
+-        def switch(b):
++        """The switches for copied text and for Ubuntu's question. The settings are read again at the click, because the grid on the same page may
++        have changed them meanwhile."""
++        def switch(b, what):
+             now = share.load()
+-            now["text"] = b.get_active()
++            now[what] = b.get_active()
+             share.save(now)
+         f = p.add_row(Form())
+-        f.check("text", "Share copied text", config["text"], hint=TEXT_HINT).connect("toggled", switch)
++        f.check("text", "Share copied text", config["text"], hint=TEXT_HINT).connect("toggled", switch, "text")
++        f.check("unasked", "Start without Ubuntu's question", config["unasked"], hint=ASK_HINT).connect("toggled", switch, "unasked")
+ 
+     def page_others(self):
+         """The grid of all screens on top, then Deskflow and Barrier, which only some people need.
+@@ -137,7 +141,7 @@ class ShareOthersPages:
+                             "✗  Ubuntu does not hand over the mouse: " + (status.get("trouble") or "no reason was given"), "caution" if state == "refused" else "bad"))
+             p.add_row(row(button("Ask again", self.ask_desktop_again, "suggested-action")))
+         elif state == "asking":
+-            p.add_row(label("!  Ubuntu asks for your permission now. Turn on the switch in its window, then click Share.", "caution"))
++            p.add_row(label("!  Ubuntu asks for your permission now. Turn on the switch in its window, then click Share. To never see it again, tick Start without Ubuntu's question below.", "caution"))
+ 
+     def waiting_rows(self, p, others):
+         """Computers that knocked and were not let in yet. The person decides, and the fingerprint shows whether it is really the one that they
+diff --git a/virtmenu/share_pages.py b/virtmenu/share_pages.py
+index 8228cd1..ca142c4 100644
+--- a/virtmenu/share_pages.py
++++ b/virtmenu/share_pages.py
+@@ -13,7 +13,7 @@ HOW = ("•  Push the pointer against the edge of Ubuntu's screens where the VM
+        "it goes back, or on to the next screen in the grid.\n"
+        "•  Scroll Lock keeps the mouse in the VM, for games. Press it again to let go.\n"
+        "•  Super+Shift+Escape always brings the mouse back to Ubuntu. If a VM hangs, it comes back by itself after about three seconds.\n"
+-       "•  Ubuntu asks once after every sign-in if Virt Menu may do this. Turn on the switch in that window, then click Share.\n"
++       "•  Ubuntu asks at every start if Virt Menu may do this. Turn on the switch in that window, then click Share. Tick Start without Ubuntu's question, and it does not ask.\n"
+        "•  Quit Deskflow, Input Leap or Synergy on both sides, so that two programs don't fight over the mouse.")
+ 
+ 
+@@ -30,6 +30,8 @@ def state_text(status, uuid, name, on):
+         return "", f"Starts to work when {name} is on."
+     if not size:
+         return "caution", f"!  Waiting for the helper in {name}. It answers soon after the VM's desktop is up."
++    if state in ("starting", "waiting"):        # nothing to click: the question is switched off, or did not come up yet
++        return "caution", "!  Connecting to Ubuntu's desktop."
+     if state != "ready":
+         return "caution", "!  Ubuntu asks for your permission now. Turn on the switch in its window, then click Share."
+     if status.get("inside") == uuid:

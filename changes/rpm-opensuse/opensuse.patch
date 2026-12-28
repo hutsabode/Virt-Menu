@@ -1,0 +1,407 @@
+diff --git a/build.sh b/build.sh
+index 4180ee3..3a53160 100755
+--- a/build.sh
++++ b/build.sh
+@@ -8,6 +8,8 @@ d=$(mktemp -d)
+ trap 'rm -rf "$d"' EXIT
+ version=$(sed -n 's/^Version: //p' debian/control)
+ sh stage.sh "$d"
++# The rule for SELinux. Ubuntu uses AppArmor.
++rm -r "$d/usr/share/virtmenu"
+ install -d "$d/DEBIAN"
+ install -m 644 debian/control debian/conffiles debian/triggers "$d/DEBIAN/"
+ install -m 755 debian/postinst debian/prerm debian/postrm "$d/DEBIAN/"
+diff --git a/data/ubuntu-cloudimage-keyring.gpg b/data/ubuntu-cloudimage-keyring.gpg
+new file mode 100644
+index 0000000000000000000000000000000000000000..51b69de69072f205d1d36212e02a4306c118d461
+GIT binary patch
+literal 2444
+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
+CeRJdh
+
+literal 0
+HcmV?d00001
+
+diff --git a/data/virtmenu.cil b/data/virtmenu.cil
+new file mode 100644
+index 0000000..dab84c8
+--- /dev/null
++++ b/data/virtmenu.cil
+@@ -0,0 +1,19 @@
++; A rule for SELinux, for Fedora and openSUSE only. libvirt's QEMU service may run the hooks for VMs, the small programs in /etc/libvirt/hooks that work at the start
++; and stop of a VM. Virt Menu's hook hands hardware over there, so it needs root's full rights, which the type virt_hook_unconfined_t stands for.
++;
++; Fedora 45 and openSUSE Tumbleweed and Leap 16 only watch that service so far ("permissive") and don't hold it back, so hooks work there without this rule, and it is
++; not loaded. Once a system does hold the service back, no VM with a hook would start. The package loads the rule there, see rpm/virtmenu.spec.
++; SELinux's own switch virt_hooks_unconfined is no help: it only counts for the service for networks.
++;
++; Only root can put files into the folder with the hooks, so this gives no rights to anybody who doesn't have them already.
++; "optional": on a system that doesn't know one of these names, the rule does nothing, instead of being an error.
++(optional virtmenu_qemu_hook
++    ; a hook that the service starts runs under the type for hooks, not under the service's own
++    (typetransition virtqemud_t virt_hook_t process virt_hook_unconfined_t)
++    (allow virtqemud_t virt_hook_t (file (getattr open read execute map ioctl)))
++    (allow virtqemud_t virt_hook_unconfined_t (process (transition)))
++    ; the service hands the VM's definition over through a pipe, and hears when the hook has ended
++    (allow virt_hook_unconfined_t virtqemud_t (fd (use)))
++    (allow virt_hook_unconfined_t virtqemud_t (fifo_file (getattr read write append ioctl lock)))
++    (allow virt_hook_unconfined_t virtqemud_t (process (sigchld)))
++)
+diff --git a/rpm/virtmenu.spec b/rpm/virtmenu.spec
+index ffda02a..8f85c04 100644
+--- a/rpm/virtmenu.spec
++++ b/rpm/virtmenu.spec
+@@ -15,7 +15,10 @@ AutoReqProv:    no
+ 
+ # "a or b": Fedora's name first, then openSUSE's. rpm then takes the one that exists.
+ Requires:       python3 >= 3.12
+-Requires:       (python3-gobject or python3-gobject-Gdk)
++Requires:       python3-gobject
++# openSUSE has the parts for windows and for drawing in packages of their own. On Fedora they are in the one above, which always brings python3-gobject-base.
++Requires:       (python3-gobject-Gdk or python3-gobject-base)
++Requires:       (python3-gobject-cairo or python3-gobject-base)
+ Requires:       (python3-cairo or python3-pycairo)
+ Requires:       (lz4-libs or liblz4-1)
+ Requires:       python3-xlib
+@@ -37,7 +40,7 @@ Requires:       (qemu-kvm or qemu-x86)
+ Requires:       qemu-ui-spice-core
+ Requires:       qemu-ui-dbus
+ Requires:       qemu-ui-opengl
+-Requires:       qemu-char-spice
++Requires:       (qemu-char-spice or qemu-chardev-spice)
+ Requires:       qemu-audio-spice
+ Requires:       qemu-audio-dbus
+ Requires:       qemu-audio-pipewire
+@@ -74,6 +77,14 @@ Requires:       xdg-desktop-portal
+ Requires:       udisks2
+ Requires:       (pipewire-utils or pipewire-tools)
+ Requires:       dracut
++# On openSUSE, the bare libraries also answer to the names gtk3, gtksourceview4 and libsecret, and polkit comes without pkexec. The lines above are content with those,
++# but then the window does not start and no password can be asked for. So these are named once more, for openSUSE only: distribution-release exists only there.
++Requires:       (typelib-1_0-Gtk-3_0 if distribution-release)
++Requires:       (typelib-1_0-GtkSource-4 if distribution-release)
++Requires:       (typelib-1_0-Secret-1 if distribution-release)
++Requires:       (pkexec if distribution-release)
++# for the rule in virtmenu.cil
++Requires:       (policycoreutils if selinux-policy-targeted)
+ # Fedora's tool for the kernel options. openSUSE has its own ways, see distro.py.
+ Requires:       (grubby if fedora-release-common)
+ Recommends:     virtmenu-drivers
+@@ -105,21 +116,34 @@ cp -a %{staged}/. %{buildroot}/
+ /usr/share/applications/virtmenu.desktop
+ /usr/share/icons/hicolor/scalable/apps/virtmenu.svg
+ /usr/share/polkit-1/actions/org.virtmenu.policy
++/usr/share/virtmenu
+ %doc /usr/share/doc/virtmenu/README.md
+ 
+ # In all of these, $1 is how many versions of the package are there afterwards: 1 at the first installation or 0 at the removal, 2 or 1 at an update.
+ 
+ %post
+-# SELinux keeps libvirt from running hooks, the small programs at the start and stop of a VM, until this switch is on. Passthrough, boot messages and the sound of
+-# PipeWire need Virt Menu's hook. The switch counts for every hook in /etc/libvirt/hooks, and only root can put one there. A file remembers that it was us.
+-if [ -x /usr/sbin/selinuxenabled ] && /usr/sbin/selinuxenabled && [ "$(getsebool virt_hooks_unconfined 2>/dev/null)" = "virt_hooks_unconfined --> off" ]; then
+-    if setsebool -P virt_hooks_unconfined 1; then
+-        mkdir -p /var/lib/virtmenu && touch /var/lib/virtmenu/selinux-hooks
+-        echo "virtmenu: SELinux now lets libvirt run hooks (virt_hooks_unconfined). Virt Menu needs that to hand hardware to VMs."
++# SELinux may keep libvirt from running hooks, the small programs at the start and stop of a VM, which passthrough, boot messages and the sound of PipeWire need.
++# Fedora 45, openSUSE Tumbleweed and Leap 16 only watch the service that starts them, and then nothing has to change here. virtmenu.cil is a rule for the day when one
++# of them holds the service back. So the kernel is asked first. The copy in /var/lib remembers that the rule was loaded, and which one. A new version replaces it.
++if [ -e /var/lib/virtmenu/selinux.cil ]; then
++    cmp -s /usr/share/virtmenu/virtmenu.cil /var/lib/virtmenu/selinux.cil && load= || load=1
++elif /usr/sbin/virtmenu-gpu selinux-blocks; then load=1
++else load=
++fi
++if [ -n "$load" ]; then
++    if semodule -X 200 -i /usr/share/virtmenu/virtmenu.cil; then
++        install -D -m 644 /usr/share/virtmenu/virtmenu.cil /var/lib/virtmenu/selinux.cil
++        echo "virtmenu: SELinux has a new rule, virtmenu, which lets libvirt run its scripts at the start and stop of VMs. Passthrough needs it on this system."
+     else
+-        echo "virtmenu: VMs with passthrough will not start until you run: sudo setsebool -P virt_hooks_unconfined 1"
++        echo "virtmenu: SELinux did not take the rule for passthrough. To try again: sudo semodule -X 200 -i /usr/share/virtmenu/virtmenu.cil"
+     fi
+ fi
++# The first RPMs, from 1.58.0 on, turned on SELinux's switch virt_hooks_unconfined instead, and left this file to remember it. It only helps hooks for networks, so it goes off again,
++# unless there are such hooks by now.
++if [ -e /var/lib/virtmenu/selinux-hooks ]; then
++    [ -n "$(find /etc/libvirt/hooks -path '*network*' -type f 2>/dev/null)" ] || setsebool -P virt_hooks_unconfined 0 || :
++    rm -f /var/lib/virtmenu/selinux-hooks
++fi
+ # libvirt only notices a new hook folder when it starts. Running VMs are not affected.
+ if [ -d /run/systemd/system ]; then
+     systemctl try-restart libvirtd.service virtqemud.service 2>/dev/null || :
+@@ -141,6 +165,21 @@ if [ -n "$user" ] && [ "$user" != root ] && getent group libvirt >/dev/null && !
+     usermod -aG libvirt "$user" && echo "virtmenu: log out and back in once, so that $user may manage virtual machines." || :
+ fi
+ 
++%posttrans
++# openSUSE installs libvirt without starting it, and leaves its usual network for VMs off. Ubuntu and Fedora do both by themselves. Without it, Virt Menu would find no
++# libvirt until the next restart, and new VMs would not start for lack of a network. This is done once, at the first installation: whoever turns something off later
++# keeps it off. It stands here and not in %%post, because by now all other packages are ready.
++if [ "$1" = 1 ] && [ -d /run/systemd/system ] && grep -qs "^ID.*suse" /etc/os-release; then
++    systemctl daemon-reload || :
++    for unit in virtlogd virtlockd virtqemud virtnetworkd virtnodedevd virtsecretd virtstoraged virtnwfilterd; do
++        ! systemctl is-enabled --quiet $unit.socket 2>/dev/null || systemctl start $unit.socket || :
++    done
++    if virsh -q -c qemu:///system net-info default 2>/dev/null | grep -q '^Autostart:.*no'; then
++        virsh -q -c qemu:///system net-autostart default >/dev/null && virsh -q -c qemu:///system net-start default >/dev/null &&
++            echo "virtmenu: libvirt's network \"default\" is on now and starts with the computer, so that VMs have a network." || :
++    fi
++fi
++
+ # The driver disc comes from another package. Whenever it changes, the Deskflow CD is made anew with what is on it.
+ %triggerin -- virtmenu-drivers
+ /usr/sbin/virtmenu-gpu tools-disc || echo "virtmenu: the Deskflow CD has only Virt Menu's helper this time."
+@@ -158,11 +197,6 @@ if [ "$1" = 0 ]; then
+         fi
+     fi
+     [ ! -e /etc/systemd/system/virtmenu-wheel.service ] || /usr/sbin/virtmenu-gpu wheel off || :
+-    if [ -e /var/lib/virtmenu/selinux-hooks ]; then
+-        # Other programs' hooks may rely on the switch by now
+-        if [ -z "$(find /etc/libvirt/hooks -type f ! -path /etc/libvirt/hooks/qemu.d/virtmenu 2>/dev/null)" ]; then setsebool -P virt_hooks_unconfined 0 || :; fi
+-        rm -f /var/lib/virtmenu/selinux-hooks
+-    fi
+ fi
+ # Python's own copies of the program, which no package knows about
+ find /usr/lib/virtmenu -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || :
+@@ -170,6 +204,9 @@ find /usr/lib/virtmenu -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev
+ %postun
+ if [ "$1" = 0 ]; then
+     # What the program made for itself. The setups and backups of the VMs' definitions in /etc/virtmenu stay.
++    # Our rule for SELinux goes, too, also when somebody loaded it by hand as "check-system" advises
++    if [ -x /usr/sbin/semodule ] && semodule -l 2>/dev/null | grep -qx virtmenu; then semodule -X 200 -r virtmenu || :; fi
++    rm -f /var/lib/virtmenu/selinux.cil
+     rm -rf /var/lib/virtmenu/tools
+     rmdir --ignore-fail-on-non-empty /var/lib/virtmenu 2>/dev/null || :
+     # a VM whose drive still holds the helper disc would not start without it
+diff --git a/stage.sh b/stage.sh
+index 6584fca..4d854e7 100644
+--- a/stage.sh
++++ b/stage.sh
+@@ -18,6 +18,8 @@ install -m 644 virtmenu/styles/*.xml "$d/usr/lib/virtmenu/virtmenu/styles/"
+ # The page that shows Virt Menu in a VM's browser, with noVNC (MPL 2.0) and pako (MIT) and their licences
+ cp -r virtmenu/in_vm_page "$d/usr/lib/virtmenu/virtmenu/"
+ chmod -R u=rwX,go=rX "$d/usr/lib/virtmenu/virtmenu/in_vm_page"
++# Ubuntu's public key for its images, from its package ubuntu-keyring. Not every system has a package with it, and without it no download could be checked.
++install -m 644 data/ubuntu-cloudimage-keyring.gpg "$d/usr/lib/virtmenu/"
+ install -m 755 data/vfio-bind "$d/usr/lib/virtmenu/vfio-bind"
+ install -m 755 data/virtmenu-share "$d/usr/lib/virtmenu/virtmenu-share"
+ install -m 755 helper/bin/linux/virtmenu-helper "$d/usr/lib/virtmenu/helper/linux/"
+@@ -39,6 +41,7 @@ install -D -m 644 data/virtmenu-backup.service "$d/usr/lib/systemd/user/virtmenu
+ install -D -m 644 data/virtmenu-backup.timer "$d/usr/lib/systemd/user/virtmenu-backup.timer"
+ install -D -m 755 data/libvirt-hook "$d/etc/libvirt/hooks/qemu.d/virtmenu"
+ install -D -m 644 data/apparmor-sound "$d/etc/apparmor.d/abstractions/libvirt-qemu.d/virtmenu"
++install -D -m 644 data/virtmenu.cil "$d/usr/share/virtmenu/virtmenu.cil"
+ install -D -m 644 data/org.virtmenu.policy "$d/usr/share/polkit-1/actions/org.virtmenu.policy"
+ install -D -m 644 data/virtmenu.desktop "$d/usr/share/applications/virtmenu.desktop"
+ install -D -m 644 data/virtmenu.svg "$d/usr/share/icons/hicolor/scalable/apps/virtmenu.svg"
+diff --git a/tests/test_distro.py b/tests/test_distro.py
+new file mode 100644
+index 0000000..fc1c4d1
+--- /dev/null
++++ b/tests/test_distro.py
+@@ -0,0 +1,55 @@
++"""What differs between Ubuntu, Fedora and openSUSE."""
++import os
++
++import pytest
++
++from virtmenu import builder, distro, gpu
++
++
++@pytest.fixture
++def kernel(tmp_path, monkeypatch):
++    """SELinux's files in /sys, with the kernel's answer to the question whether libvirt may run a hook."""
++    monkeypatch.setattr(gpu, "P", lambda path: str(tmp_path) + path)
++    root = tmp_path / "sys/fs/selinux"
++    (root / "class/file/perms").mkdir(parents=True)
++    (root / "class/file/index").write_text("6")
++    (root / "class/file/perms/execute").write_text("14")
++    (root / "enforce").write_text("1")
++
++    def answers(text):
++        # The kernel answers in the same open file, after what was asked. In a plain file, that is the text behind the question
++        asked = "system_u:system_r:virtqemud_t:s0 system_u:object_r:virt_hook_t:s0 6"
++        (root / "access").write_text(" " * len(asked) + text)
++    return root, answers
++
++
++@pytest.mark.parametrize("answer, blocked", (
++    ("0 ffffffff 0 ffffffff 1 0", True),        # a system that holds the service back, without Virt Menu's rule
++    ("2000 ffffffff 0 ffffffff 1 0", False),    # with it: permission 14 is there
++    ("0 ffffffff 0 ffffffff 1 1", False),       # Fedora 45: not allowed, but the service is only watched
++    ("", False)))                               # no answer is no reason to warn
++def test_the_kernel_says_whether_selinux_blocks_the_hook(kernel, answer, blocked):
++    root, answers = kernel
++    answers(answer)
++    assert distro.hooks_blocked() == blocked
++
++
++def test_without_selinux_nothing_is_blocked(kernel):
++    root, answers = kernel
++    answers("0 ffffffff 0 ffffffff 1 0")
++    (root / "enforce").write_text("0")
++    assert not distro.hooks_blocked()
++    os.unlink(root / "enforce")
++    assert not distro.hooks_blocked()
++
++
++def test_a_missing_key_does_not_blame_ubuntu(tmp_path, monkeypatch):
++    class Answer:
++        def __enter__(self): return self
++        def __exit__(self, *_): pass
++        def read(self, _n): return b""
++    monkeypatch.setattr(builder, "CACHE", str(tmp_path))
++    monkeypatch.setattr(builder, "_get", lambda _url: Answer())
++    monkeypatch.setattr(builder, "KEYRINGS", (str(tmp_path / "none"),))
++    with pytest.raises(builder.BuildError, match="public key is missing"):
++        builder.image_of(next(iter(builder.IMAGES)))
+diff --git a/virtmenu/builder.py b/virtmenu/builder.py
+index c39ab8a..c0f402d 100644
+--- a/virtmenu/builder.py
++++ b/virtmenu/builder.py
+@@ -29,7 +29,8 @@ from .core import HostError
+ 
+ FOLDER = os.path.expanduser("~/.local/share/virtmenu/builds")
+ CACHE = os.path.expanduser("~/.cache/virtmenu")
+-KEYRING = "/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg"
++# Ubuntu's public key, which its images are checked with. The system's own copy comes first, because updates renew it. openSUSE has none, so Virt Menu brings one along.
++KEYRINGS = ("/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg", "/usr/lib/virtmenu/ubuntu-cloudimage-keyring.gpg")
+ IMAGES = {"ubuntu26.04": ("https://cloud-images.ubuntu.com/releases/resolute/release/", "ubuntu-26.04-server-cloudimg-amd64.img"),
+           "ubuntu24.04": ("https://cloud-images.ubuntu.com/releases/noble/release/", "ubuntu-24.04-server-cloudimg-amd64.img")}
+ DESKTOPS = {"ubuntu": ("Ubuntu, with the GNOME desktop", "ubuntu-desktop"), "kubuntu": ("Kubuntu, with the KDE desktop", "kubuntu-desktop"),
+@@ -88,7 +89,10 @@ def image_of(system, progress=lambda done, total: None, stopped=lambda: False):
+                     out.write(r.read(1 << 20))
+         except OSError as e:
+             raise BuildError(f"Ubuntu's download site does not answer: {e}") from e
+-        r = subprocess.run(["gpgv", "--keyring", KEYRING, f"{work}/SHA256SUMS.gpg", f"{work}/SHA256SUMS"], capture_output=True, text=True)
++        keyring = next((k for k in KEYRINGS if os.path.exists(k)), None)
++        if not keyring:                         # else gpgv would fail, and the message below would blame Ubuntu's list
++            raise BuildError("Ubuntu's public key is missing on this computer, so the images cannot be checked. Install Virt Menu again, which brings it along.")
++        r = subprocess.run(["gpgv", "--keyring", keyring, f"{work}/SHA256SUMS.gpg", f"{work}/SHA256SUMS"], capture_output=True, text=True)
+         if r.returncode:
+             raise BuildError("The list of Ubuntu's images is not signed with Ubuntu's key, so nothing was downloaded.\n" + r.stderr.strip()[-300:])
+         with open(f"{work}/SHA256SUMS", encoding="ascii") as f:
+diff --git a/virtmenu/distro.py b/virtmenu/distro.py
+index 3ef63e1..07bac5e 100644
+--- a/virtmenu/distro.py
++++ b/virtmenu/distro.py
+@@ -120,12 +120,29 @@ def open_folders():
+                 gpu.log(f"The group libvirt may not pass {folder}: {out}")
+ 
+ 
++SELINUX_RULE = "/usr/share/virtmenu/virtmenu.cil"
++
++
+ def hooks_blocked():
+-    """Whether SELinux keeps libvirt from running hooks. The package turns the switch for that on. Somebody can have turned it off since, or SELinux on."""
++    """Whether SELinux keeps libvirt from running hooks. The package brings a rule that allows it, and loads it
++    where it is needed at the installation. The system can have become stricter since.
++
++    The kernel is asked, because it knows all rules and also whether it only watches the service instead of holding it back, as Fedora 45 does."""
+     from . import gpu
+     if gpu.read("/sys/fs/selinux/enforce") != "1":
+         return False
+-    return gpu.read("/sys/fs/selinux/booleans/virt_hooks_unconfined").startswith("0")
++    try:
++        with open(gpu.P("/sys/fs/selinux/class/file/index"), encoding="ascii") as f:
++            kind = int(f.read())
++        with open(gpu.P("/sys/fs/selinux/class/file/perms/execute"), encoding="ascii") as f:
++            execute = 1 << int(f.read()) - 1    # the kernel counts permissions from 1
++        with open(gpu.P("/sys/fs/selinux/access"), "r+b", buffering=0) as f:
++            f.write(f"system_u:system_r:virtqemud_t:s0 system_u:object_r:virt_hook_t:s0 {kind}".encode())
++            answer = f.read(4096).split()
++        allowed, flags = int(answer[0], 16), int(answer[5], 16)
++    except (OSError, ValueError, IndexError):   # not allowed to ask, or a system without these names. Then nothing is known, and nothing is claimed
++        return False
++    return not allowed & execute and not flags & 1                              # 1: only watched
+ 
+ 
+ def keyboard():
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index 7532881..b63244d 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -481,7 +481,7 @@ def checks():
+                 "If this stays, run: sudo virtmenu-gpu open-folders") if shut else ("ok" if hook else "fail", "VM start/stop hook",
+                 "Installed." if hook else "Missing. Reinstall the virtmenu package."))
+     if distro.hooks_blocked():
+-        out.append(("fail", "SELinux", "It keeps libvirt from running the hook, so no VM can take hardware. Run: sudo setsebool -P virt_hooks_unconfined 1"))
++        out.append(("fail", "SELinux", f"It keeps libvirt from running the hook, so no VM can take hardware. Run: sudo semodule -X 200 -i {distro.SELINUX_RULE}"))
+     ovmf = any(os.path.isdir(P(d)) for d in ("/usr/share/OVMF", "/usr/share/edk2/ovmf")) or bool(glob.glob(P("/usr/share/qemu/ovmf-x86_64*")))
+     out.append(("ok" if ovmf else "fail", "UEFI firmware for VMs",
+                 "Installed." if ovmf else "Run: " + distro.how_to_install("ovmf")))
+@@ -2354,6 +2354,7 @@ USAGE = """usage: virtmenu-gpu COMMAND
+   wheel on|off    let Virt Menu have the click with the wheel on this computer's
+                   desktop, for the person who asks, or never again
+   look-in FOLDER  read the files in a backup, for the window, which asks in JSON
++  selinux-blocks  for the installer: ends with 0 when SELinux keeps libvirt from running hooks, else with 1
+   open-folders    let the group libvirt see libvirt's hooks and boot messages, where only root may (Fedora)
+   restore         return handed-over hardware to this computer right now
+ """
+@@ -2382,6 +2383,8 @@ def main(argv):
+         elif cmd == "apply":
+             edits = json.loads(sys.stdin.read(4 << 20) or "{}") if "edits" in args[1:] else {}
+             print("REBOOT" if apply(json.loads(args[0]), connect(), edits) else "READY")
++        elif cmd == "selinux-blocks":
++            return 0 if distro.hooks_blocked() else 1
+         elif cmd == "open-folders":
+             distro.open_folders()
+         elif cmd == "images":
+diff --git a/virtmenu/media.py b/virtmenu/media.py
+index 1402bf0..8a2d424 100644
+--- a/virtmenu/media.py
++++ b/virtmenu/media.py
+@@ -9,6 +9,8 @@ FOLDER = os.path.expanduser("~/virtmenu-media")
+ FLOPPY = {"720": "720 KB", "1440": "1.44 MB", "2880": "2.88 MB"}
+ STICK = {"64": "64 MB", "512": "512 MB", "2000": "2 GB", "16000": "16 GB", "32000": "32 GB"}
+ START = 1 << 20             # where the partition of a new stick begins
++# openSUSE has set mtools to write DOS names in small letters. A name shall look the same on every system, and as DOS itself shows it.
++os.environ["MTOOLS_LOWER_CASE"] = "0"
+ 
+ 
+ def new_name(folder, stem, ext="img"):

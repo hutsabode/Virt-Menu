@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+# Never leave a machine reserving hardware for a program that is gone.
+if [ "$1" = remove ] && { [ -s /etc/virtmenu/reserved.json ] || { [ -s /etc/virtmenu/plans.json ] && ! grep -qx '{}' /etc/virtmenu/plans.json; }; }; then
+    if ! /usr/sbin/virtmenu-gpu undo all; then
+        echo "virtmenu: shut down the VMs that use passthrough, then remove the package again." >&2
+        exit 1
+    fi
+fi
+# Its program goes with the package. On an update it stays.
+if [ "$1" = remove ] && [ -e /etc/systemd/system/virtmenu-wheel.service ]; then
+    /usr/sbin/virtmenu-gpu wheel off || true
+fi
+rm -rf /usr/lib/virtmenu/virtmenu/__pycache__
+exit 0

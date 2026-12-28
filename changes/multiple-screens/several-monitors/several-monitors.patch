@@ -1,0 +1,704 @@
+diff --git a/README.md b/README.md
+index a939450..175ce9f 100644
+--- a/README.md
++++ b/README.md
+@@ -425,6 +425,8 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
+ - The corners of your screens stay closed as well, about 90 pixels from each end. The buttons of a large window are there.
+ - The edge of full screen: the arrow beside *Full screen* lets you choose what the mouse does at the left, right or lower edge when the VM has another screen there. It stays, it goes on
+   to a real monitor at the VM's card, or this monitor shows the VM's next screen. From the VM's own monitor the mouse comes back the same way, or with *Scroll Lock*. The upper edge is always the bar's.
++- Full screen on several monitors: the same arrow has *Full screen on several monitors…*. There you choose which of the VM's screens fills which monitor of this computer. *Full screen*
++  then uses all of them at once, and the mouse goes from one to the other. *F11* ends it everywhere. It works with Direct Access. RDP, SPICE and VNC use one monitor.
+ - *Scroll Lock* keeps the mouse in the VM for games. *Super+Shift+Escape* always brings it back. A VM that hangs loses it after about three seconds.
+ - The grid shows this computer in the middle, the VMs, and computers with Deskflow or Barrier. The pointer goes from each screen straight to the next one in its
+   row or column. It passes over gaps and over whatever is off. There is always a free row and column around what is there, and more come while you hold a screen at
+diff --git a/tests/test_spread.py b/tests/test_spread.py
+new file mode 100644
+index 0000000..dbda22d
+--- /dev/null
++++ b/tests/test_spread.py
+@@ -0,0 +1,39 @@
++"""Full screen on several monitors: which of the VM's screens goes where. See virtmenu/spread.py."""
++import pytest
++
++pytest.importorskip("gi")
++spread = pytest.importorskip("virtmenu.spread")
++
++TWO = {"DP-1": (0, (0, 0, 1920, 1080)), "HDMI-1": (1, (0, 1080, 1920, 1080))}
++
++
++def test_only_what_is_there():
++    """A monitor that is off and a screen that the VM lost are left out, but nothing else is."""
++    assert spread.usable({"DP-1": 0, "HDMI-1": 3, "DP-9": 1}, TWO, [0, 1]) == {"DP-1": 0}
++
++
++@pytest.mark.parametrize("bad", [None, [], "x", 3])
++def test_a_broken_setting_counts_as_none(bad):
++    assert spread.usable(bad, TWO, [0, 1]) == {}
++
++
++def test_suggestion_begins_where_virt_menu_is():
++    """The main screen comes first in order, whatever its number is."""
++    assert spread.suggested(TWO, "HDMI-1", [2, 0, 1]) == {"HDMI-1": 2, "DP-1": 0}
++
++
++def test_suggestion_for_a_vm_with_one_screen():
++    assert spread.suggested(TWO, "HDMI-1", [0]) == {"HDMI-1": 0}
++
++
++def test_two_monitors_change_places():
++    """The main window takes the screen of the other monitor, which gets the one that was here."""
++    assert spread.swapped({"HDMI-1": 0, "DP-1": 1}, "HDMI-1", 0, 1) == {"HDMI-1": 1, "DP-1": 0}
++
++
++def test_a_screen_that_shows_nowhere_changes_only_the_main_window():
++    assert spread.swapped({"HDMI-1": 0, "DP-1": 1}, "HDMI-1", 0, 2) == {"HDMI-1": 2, "DP-1": 1}
++
++
++def test_all_screens_in_one_picture_leave_the_other_monitor_alone():
++    assert spread.swapped({"HDMI-1": 0, "DP-1": 1}, "HDMI-1", 0, None) == {"HDMI-1": 0, "DP-1": 1}
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index a1baf26..b4e1890 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -48,6 +48,7 @@ from .identify import Identify  # noqa: E402
+ from .layout_page import LayoutPages  # noqa: E402
+ from .diagnose_page import DiagnosePages  # noqa: E402
+ from .sound_pages import SoundPages  # noqa: E402
++from .spread import Spread, SpreadPages  # noqa: E402
+ from .terminal import TerminalPages  # noqa: E402
+ from .trail import Trail  # noqa: E402
+ from .ui import Page, WindowFrame, XmlEditor, button, label, slim  # noqa: E402
+@@ -96,7 +97,7 @@ def f11_counts(now, did, seen, left, full):
+     return full or now - left > 1
+ 
+ 
+-class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, Screens):
++class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, SpreadPages, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+     def __init__(self):
+@@ -105,6 +106,7 @@ class App(Gtk.Window, CardPlace, Menu, AdvicePages, OverviewPages, VmPages, Host
+         patient.for_window.on = True
+         super().__init__(title=f"Virt Menu {__version__}")
+         self.cfg = core.load_config()
++        self.spread = Spread(self)
+         XmlEditor.look = self.cfg.setdefault("editor", dict(XmlEditor.look))
+         XmlEditor.remember = staticmethod(lambda: self.save())
+         self.hosts = {u: core.Host(u) for u in self.cfg["connections"]}
+diff --git a/virtmenu/core.py b/virtmenu/core.py
+index e8d29d1..7da15f8 100644
+--- a/virtmenu/core.py
++++ b/virtmenu/core.py
+@@ -113,6 +113,7 @@ DEFAULTS = dict(advice=True, connections=["qemu:///system"], remotes=[], firmwar
+                 next_here=True,                  # whether this computer is a stop on that way, see here.py
+                 next_wheel_here=False,           # whether the wheel's click counts on this computer's desktop, too, see WheelHere there
+                 at_edge={},                      # {VM: what the mouse does at the edge of full screen when the VM has another screen there}, see beyond.py
++                spread={},                       # {VM: {monitor of this computer: number of the VM's screen, from 0}} for full screen, see spread.py
+                 mesh=[],                         # the MeshCentral servers, see mesh_pages.py
+                 lend_ok={},                      # by uuid: what the person agreed to show on this VM's monitors, see lend_pages.py
+                 in_vms={})                       # the VMs that may show a Virt Menu of their own, by uuid: the code and whether it opens by itself, see in_vm.py
+diff --git a/virtmenu/glass.py b/virtmenu/glass.py
+index 1fa40a0..c9b05f5 100644
+--- a/virtmenu/glass.py
++++ b/virtmenu/glass.py
+@@ -65,7 +65,8 @@ class Glass(Gtk.GLArea):
+     It draws with OpenGL, because a large picture that is new many times a second has to be scaled by the graphics card. All positions
+     come from view(). Drawing and mouse both use it, so a click always lands on what is seen there.
+     """
+-    def __init__(self, pane, heads=()):
++    def __init__(self, pane, heads=(), first=None):
++        """first: for a further window of the same view, the area in the main window. That one has the keyboard and the clock for both, see spread.py."""
+         super().__init__(can_focus=True, hexpand=True, vexpand=True, auto_render=False)
+         self.pane, self.heads, self.drawn = pane, list(heads), {}
+         self.shape = self.program = self.warped = None      # the pointer that shows, the drawing program, where our own jump goes
+@@ -86,10 +87,13 @@ class Glass(Gtk.GLArea):
+         self.connect("key-release-event", self._key)
+         self.connect("focus-out-event", self._focus_out)
+         self.connect("enter-notify-event", lambda _w, e: self._show_shape(True, (e.x, e.y)))
+-        self.add_tick_callback(lambda *_: self.pane.tick())
++        self.first, self.only = first, None     # only: which screen a further window shows
++        if not first:
++            self.add_tick_callback(lambda *_: self.pane.tick())
+         self.keys, self.at = HoldKeys(self), (0, 0)
+         self.changing = False                   # while the picture changes to the VM's next screen, see _show_next()
+         self.warped_at = 0.0                    # when that jump was asked for
++        self.taking = False                     # whether this further window has taken the keyboard from the main one, see lock()
+         self.beyond = None                      # while the VM's pointer is on a monitor of the VM's own card, see beyond.py
+         self.clicks = 0                         # how many are in the log since the monitors last moved, see _note_click()
+ 
+@@ -322,6 +326,15 @@ class Glass(Gtk.GLArea):
+         if found:
+             self.pane.memory.send(MOVE_TO, found[1], found[2], found[0].index + 1)
+ 
++    def has_pointer(self):
++        """Whether this computer's pointer is over this area now."""
++        win = self.get_window()
++        if not win or not self.get_mapped():
++            return False
++        _w, x, y, _m = win.get_device_position(self.get_display().get_default_seat().get_pointer())
++        a = self.get_allocation()               # its window is the one around it
++        return a.x <= x < a.x + a.width and a.y <= y < a.y + a.height
++
+     def _aim_again(self):
+         """The screens are drawn elsewhere now, for example since full screen began, so the pointer is over another place of the VM without
+         having moved. Tell the VM, or a click would still go to the old place."""
+@@ -338,6 +351,8 @@ class Glass(Gtk.GLArea):
+         """The mouse moved. Normally the VM gets the place, so both pointers stay together. While locked it gets only how far the mouse
+         moved, which is what games want, and the pointer here is brought back to the middle before it reaches an edge."""
+         self.at = e.x, e.y
++        if self.first:
++            self.first.keys._moved()            # the mouse is still over the VM, so the keyboard stays held for it
+         if self.locked:
+             a = self.get_allocation()
+             mid = a.width // 2, a.height // 2
+@@ -372,7 +387,7 @@ class Glass(Gtk.GLArea):
+         shown = view[0][0]
+         if choice == CARD and shown.index in pane.simulated:        # what stands beside a simulated screen on the desktop does not stand beside it in the room
+             return None
+-        way = Beyond(shown, [h for h in pane.heads if h is not shown and (choice == SHOW or h.index not in pane.simulated)])
++        way = Beyond(shown, [h for h in pane.heads if h is not shown and not pane.elsewhere(self, h) and (choice == SHOW or h.index not in pane.simulated)])
+         return way if len(way.heads) > 1 else None
+ 
+     def _host_goes_on(self, side):
+@@ -406,14 +421,14 @@ class Glass(Gtk.GLArea):
+         """This monitor shows the VM's next screen from now on. The pointer stays held until the desktop has noticed that it is, because only then can it be put on
+         the other side of the picture. What the hand does meanwhile counts, too."""
+         self.changing = True
+-        self.pane.show_next(head.index)
++        self.pane.show_next(head.index, self)
+ 
+         def there():
+             self.changing = False
+             if self.beyond is way:              # else the person took the mouse back in the meantime
+                 now, across, down = way.share()
+                 if now is not head:             # already on to a third one
+-                    self.pane.show_next(now.index)
++                    self.pane.show_next(now.index, self)
+                 view = self.view()
+                 _h, left, top, w, h = view[0] if view else (None, 0, 0, 1, 1)
+                 self.come_back((left + across * w, top + down * h) if view else None)
+@@ -514,7 +529,7 @@ class Glass(Gtk.GLArea):
+         down = e.type == Gdk.EventType.KEY_PRESS
+         if e.keyval == Gdk.KEY_Scroll_Lock:
+             if down:
+-                self.lock(not self.locked)
++                self.pane.lock(not self.pane.locked)        # it can be held in another window of the same view
+             return True
+         if e.keyval == Gdk.KEY_F11:
+             return False                        # full screen. The window sees every key first and acts on this one, see App._key()
+@@ -529,8 +544,13 @@ class Glass(Gtk.GLArea):
+         self.keys.release()
+         if on:
+             blank = Gdk.Cursor.new_from_name(self.get_display(), "none")
++            if self.first:                      # the desktop holds the mouse only for a window that has the keyboard, so this one needs it now
++                self.first.keys.pause = self.taking = True
++                self.first.keys.release()
++                self.get_toplevel().take_keys(True)
+             if seat.grab(self.get_window(), Gdk.SeatCapabilities.ALL, True, blank, None, None) != Gdk.GrabStatus.SUCCESS:
+                 self.keys.pause = False
++                self._keys_back()
+                 self.keys.look()
+                 return
+             self.last = self.at                 # where the pointer is before it goes to the middle
+@@ -540,12 +560,21 @@ class Glass(Gtk.GLArea):
+             seat.ungrab()
+             self.locked, self.beyond, self.changing = False, None, False
+             self.keys.look()
++            self._keys_back()
+         self._show_shape(True)
+         self.queue_render()
+ 
++    def _keys_back(self):
++        """On a further monitor: the main window has the keyboard again, as always."""
++        if self.first and self.taking:
++            self.first.keys.pause = self.taking = False
++            self.get_toplevel().take_keys(False)
++
+     def _focus_out(self, *_):
+         """The keyboard goes elsewhere. Keys that are down are let go in the VM, which would not see them come up, and the mouse is freed."""
+         self.pane.let_go()
+-        if self.locked:
+-            self.lock(False)
++        if any(g.taking and g is not self for g in self.pane.glasses()):
++            return False                        # it only goes to the area on another monitor that holds the mouse now
++        if self.pane.locked:
++            self.pane.lock(False)
+         return False
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 7d57dab..3fe560e 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -35,7 +35,7 @@ OFF_ICON = "media-playback-stop-symbolic"
+ IN_LIST = {"overview": "overview", "cpu": "cpu", "memory": "memory", "firmware": "firmware", "boot": "boot", "xml": "overview"}
+ LIST_NODES = ("vm", "screen", "view", "clone", "move", "made", "manage")        # these lead from a VM's own screen to the list, for another VM
+ SHOW_NODES = (*LIST_NODES, "virtual", "picture", "share", "terminal", "bootlog", "power", "performance", "vmrdp", "invm")
+-SET_NODES = ("facts", "hw", "group", "more", "add", "gpu", "inside", "vmdrivers", "snapshots", "wrong", "vmdebug", *IN_LIST)
++SET_NODES = ("facts", "hw", "group", "more", "add", "gpu", "inside", "vmdrivers", "snapshots", "wrong", "vmdebug", "spread", *IN_LIST)
+ VM_NODES = (*SHOW_NODES, *SET_NODES, "own")
+ PC_NODES = ("home", "host", "drivers", "pools", "pool", "newpool", "poolxml", "problems", "connections", "prefs", "layout", "debug", "sources", "program", "awake", "images", "next")
+ BASIC = ("overview", "cpu", "memory", "firmware", "boot")
+diff --git a/virtmenu/picture.py b/virtmenu/picture.py
+index 7e7fc7b..cce2609 100644
+--- a/virtmenu/picture.py
++++ b/virtmenu/picture.py
+@@ -94,7 +94,7 @@ class PicturePane(Beside):
+         self.hide_note()
+         over = Gtk.Overlay()
+         self.pack_start(over, True, True, 0)
+-        self.area = Glass(self, [self.main])
++        self.area, self.further = Glass(self, [self.main]), []       # further: the areas on other monitors in full screen, see spread.py
+         over.add(self.area)
+         self.held = set()
+         box = self.waiting = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=24, halign=Gtk.Align.CENTER,
+@@ -170,12 +170,20 @@ class PicturePane(Beside):
+     @property
+     def locked(self):
+         """Whether the mouse belongs to the VM alone, for games. The glass decides that."""
+-        return self.area.locked
++        return any(g.locked for g in self.glasses())
+ 
+     @property
+     def beyond(self):
+         """Whether the VM's pointer is on a monitor of its own card now, and this computer's pointer is held here meanwhile."""
+-        return bool(self.area.beyond)
++        return any(g.beyond for g in self.glasses())
++
++    def glasses(self):
++        """Every area that shows screens of this VM: the one in the main window, and those on further monitors."""
++        return [self.area, *self.further]
++
++    def elsewhere(self, glass, head):
++        """Whether another area than this one shows that screen. The mouse then gets there over this computer's own monitors."""
++        return any(head in g.heads for g in self.glasses() if g is not glass)
+ 
+     # -- following the VM --------------------------------------------------
+ 
+@@ -246,11 +254,12 @@ class PicturePane(Beside):
+             self._follow_heads()
+             self._keep_record()
+         self._say_missing(s, alive, now)
++        for a in self.glasses():
++            a.look_beyond(alive)
++            if a.news():
++                a.queue_render()
++            a._show_shape()
+         a = self.area
+-        a.look_beyond(alive)
+-        if a.news():
+-            a.queue_render()
+-        a._show_shape()
+         if now - self.stats_at > 30:
+             if a.frames:
+                 log.info("Direct Access: %s", self.stats())
+@@ -397,6 +406,19 @@ class PicturePane(Beside):
+         stands in when the wanted one is not here: all of them would be a picture that nobody asked for."""
+         alone = self.alone
+         self.area.show_heads(self.heads if alone is None else [h for h in self.heads if h.index == alone] or self.heads[:1])
++        self.share_out()
++
++    def share_out(self):
++        """Give each further area its screen. Screens are made anew when their number changes, so they are looked up by number each time."""
++        for g in self.further:
++            g.show_heads([h for h in self.heads if h.index == g.only])
++
++    def show_again(self, choice):
++        """Show what was chosen before, or what full screen on several monitors wants here. The buttons that say which one shows follow."""
++        self.choice = choice
++        self._choose()
++        if self.on_monitors:
++            self.on_monitors()
+ 
+     def show_only(self, index=None):
+         """One monitor, or with None all of them in one picture. Whoever picks the main screen stays with the main screen, so the
+@@ -406,9 +428,13 @@ class PicturePane(Beside):
+         if self.memory.state():
+             self.ask(time.monotonic())
+ 
+-    def show_next(self, index):
++    def show_next(self, index, glass=None):
+         """The mouse went over the edge to this screen, so it is the one to show. The buttons that say which one shows have to follow."""
+         log.info("Direct Access: the mouse went on to monitor %d, which shows here now", index + 1)
++        if glass in self.further:               # that happened on another monitor, so the picture changes there
++            glass.only = index
++            self.share_out()
++            return
+         self.show_only(index)
+         if self.on_monitors:
+             self.on_monitors()
+@@ -581,7 +607,13 @@ class PicturePane(Beside):
+ 
+     def lock(self, on):
+         """Give the mouse to the VM, or take it back."""
+-        self.area.lock(on)
++        if on:
++            # Where the mouse is now. The desktop lets a program hold the pointer only in the window that it is over.
++            next((g for g in self.further if g.has_pointer()), self.area).lock(True)
++            return
++        for g in self.glasses():
++            if g.locked:
++                g.lock(False)
+ 
+     # -- the rest of a pane ------------------------------------------------
+ 
+@@ -607,7 +639,8 @@ class PicturePane(Beside):
+ 
+     def redraw(self):
+         """Draw again, for example after another window covered this one."""
+-        self.area.queue_render()
++        for g in self.glasses():
++            g.queue_render()
+ 
+     def grab(self):
+         """Let the keyboard go to the VM: to its console while that is what shows, otherwise to the picture. It happens a moment later,
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index a7281cd..160fd5b 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -190,12 +190,14 @@ class ScreenView(Gtk.Box):
+     def screen_items(self):
+         """What the arrow beside "Full screen" offers: every screen of the VM, and to make another one the main one. A display that shows one
+         screen has one entry."""
++        # On its own page, because each of this computer's monitors is a choice of its own. For every VM and every kind of display.
++        several = [None, ("Full screen on several monitors…", lambda: self.app.go("spread|" + "|".join(self.node.split("|")[1:3])))] if self.desk else []
+         if not hasattr(self.pane, "show_only"):
+-            return [("Screen 1, main", lambda: None, True)]
++            return [("Screen 1, main", lambda: None, True), *several]
+         now = self.pane.alone                   # the main screen, until something else is picked
+         items = [(name, lambda i=i: self.show_only(i), i == now) for i, name in self.screens()]
+         if hasattr(self.pane, "names"):         # its taskbar and virtual screens are not ours to move
+-            return items
++            return items + several
+         order = self.pane.order()
+         if self.pane.monitors[0] > 1:
+             # Named after what people see happen: the taskbar goes there. Which screen has it now must be known, because offering all of them
+@@ -203,7 +205,7 @@ class ScreenView(Gtk.Box):
+             items += [None, *([(f"Move the taskbar to Screen {n}", lambda n=n, i=i: self.make_main(n, i)) for n, i in enumerate(order, 1) if i + 1 != self.pane.chief]
+                               if self.pane.chief else [("Move the taskbar: not possible now", self.why_no_main)])]
+         both, edge = self.pane.both(), self.pane.at_edge()
+-        return items + [None, ("The VM's desktop uses only the card's screens", lambda: self.use_virtual(False), not both),
++        return items + [*several, None, ("The VM's desktop uses only the card's screens", lambda: self.use_virtual(False), not both),
+                         ("The VM's desktop uses the virtual screen, too", lambda: self.use_virtual(True), both),
+                         None, *((text, lambda way=way: self.use_edge(way), way == edge) for way, text in (
+                             (beyond.STAY, "At the edge of full screen: the mouse stays"),
+@@ -1032,7 +1034,7 @@ class Screens:
+             self.leave_full(why)
+         elif isinstance(view, ScreenView):
+             debug.log.info("Full screen starts, asked for by %s, on the page %s", why, self.current)
+-            self.fullscreen()
++            self.spread.enter(view)
+             self.fill(view)
+ 
+     def fill(self, view):
+@@ -1111,6 +1113,7 @@ class Screens:
+         for d in self.desks.values():
+             d.dress()
+         self.place_advice()
++        self.spread.follow(view if self.full and isinstance(view, ScreenView) else None)
+         if isinstance(view, ScreenView) and view.pane:
+             view.pane.grab()
+             for wait in (2, 6):
+diff --git a/virtmenu/spread.py b/virtmenu/spread.py
+new file mode 100644
+index 0000000..b6120b1
+--- /dev/null
++++ b/virtmenu/spread.py
+@@ -0,0 +1,299 @@
++"""Full screen on several of this computer's monitors, with one of the VM's screens on each.
++
++Direct Access receives every screen of the VM all the time, so it only takes a further window for each monitor that draws another one of them. The main
++window stays what it is: it has the bar at the top and the keyboard. The further windows leave the keyboard to it, so F11, Pause and all that is typed go
++where they always go, whichever monitor the mouse is on. Only while one of them holds the mouse, for a game or for a monitor at the VM's card, it has the keyboard, too. The mouse needs nothing special either. It crosses from monitor to monitor as this computer has
++them arranged, and each window tells the VM the place on the screen that it shows.
++
++What was on those monitors stays there, behind the windows, and is back as soon as they close.
++
++The person chooses for each VM which of its screens goes on which monitor. A monitor is remembered by the name of its connector, such as DP-1, because the
++order in which the desktop lists them can change with every start."""
++from gi.repository import Gdk, GLib, Gtk
++
++from .debug import log
++from .flip import WHEEL
++from .glass import Glass
++from .identify import Label
++from .ui import Form, Page, button, label, row
++
++LOOK = 200                                      # milliseconds between two looks at whether all is still as it should be
++
++
++def monitors_of(display):
++    """{name: (number, (x, y, width, height))} of this computer's monitors. Two with the same name, or without one, are told apart by their place."""
++    out = {}
++    for n in range(display.get_n_monitors()):
++        m = display.get_monitor(n)
++        g = m.get_geometry()
++        name = m.get_model() or "Monitor"
++        if name in out:
++            name = f"{name} at {g.x}, {g.y}"
++        out[name] = n, (g.x, g.y, g.width, g.height)
++    return out
++
++
++def usable(chosen, monitors, screens):
++    """{monitor: screen of the VM} without what is not there now: a monitor that is off, or a screen that the VM does not have. chosen comes from the
++    settings file, so nothing about its form is taken for granted."""
++    if not isinstance(chosen, dict):
++        return {}
++    return {m: s for m, s in chosen.items() if m in monitors and s in screens}
++
++
++def suggested(monitors, here, order):
++    """What the page offers when nothing was chosen before: the VM's main screen where Virt Menu is, and the next ones on the other monitors, from left to
++    right and from top to bottom. order: the VM's screens as they are numbered for the person."""
++    names = [here, *sorted((m for m in monitors if m != here), key=lambda m: monitors[m][1][:2])]
++    return dict(zip(names, order))
++
++
++def swapped(at, home, before, now):
++    """The arrangement after the main window went from one screen of the VM to another one. If that one is on another monitor, the two change places, so
++    that no screen shows twice while another one is gone. now: None for all of them in one picture, which changes nothing elsewhere."""
++    return {m: now if m == home and now is not None else before if s == now and m != home and before is not None else s for m, s in at.items()}
++
++
++def now_of(window):
++    """The X server's time of right now. GNOME gives the keyboard only to a window that can say that the person asked for it just now."""
++    try:
++        import gi
++        gi.require_version("GdkX11", "3.0")
++        from gi.repository import GdkX11
++        return GdkX11.x11_get_server_time(window.get_window())
++    except (ImportError, ValueError, TypeError):            # not a window of the X server
++        return Gdk.CURRENT_TIME
++
++
++class Further(Gtk.Window):
++    """The window on one further monitor. It shows one of the VM's screens and takes the mouse there. The keyboard stays with the main window, except
++    while the mouse is held here."""
++
++    def __init__(self, app, pane, number, area, screen):
++        super().__init__(title="Virt Menu", accept_focus=False, focus_on_map=False, skip_taskbar_hint=True, skip_pager_hint=True, decorated=False)
++        self.app, self.pane, self.number, self.area = app, pane, number, area
++        self.get_style_context().add_class("vm-full")               # black around the picture, as in the main window
++        self.set_default_size(area[2], area[3])
++        self.glass = Glass(pane, first=pane.area)
++        self.add(self.glass)
++        pane.further.append(self.glass)
++        self.show_screen(screen)
++        self.glass.connect("button-press-event", self._pressed)
++        self.wheel = Gtk.GestureMultiPress(widget=self, button=WHEEL)       # as in flip.py, where the reasons are
++        self.wheel.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
++        self.wheel.connect("begin", self._wheel, False)
++        self.wheel.connect("end", self._wheel, True)
++        # While it holds the mouse it has the keyboard, too. F11, Pause and the like then still belong to the main window, and the rest to the VM.
++        for name, act in (("key-press-event", app._key), ("key-release-event", app._key_up)):
++            self.connect(name, lambda _w, e, act=act: act(app, e))
++        self.connect("delete-event", lambda *_: True)                # it goes with full screen, not alone
++        self.come()
++
++    def come(self):
++        """Fill the monitor."""
++        self.show_all()
++        self.move(*self.area[:2])
++        self.fullscreen_on_monitor(self.get_screen(), self.number)
++
++    def show_screen(self, screen):
++        self.glass.only = screen
++        self.pane.share_out()
++
++    def take_keys(self, on):
++        """Get the keyboard, or give it back to the main window. See Glass.lock()."""
++        self.set_accept_focus(on)
++        if on:
++            self.glass.grab_focus()
++        elif self.app.closed or self.app.get_window().get_state() & Gdk.WindowState.ICONIFIED:
++            return                              # the main window is out of the way on purpose, and must not come back for this
++        to = self if on else self.app
++        to.present_with_time(now_of(to))
++
++    def _pressed(self, _w, e):
++        """A click here means the VM, also after the keyboard was with another program. This window cannot take the keyboard, so the main one does."""
++        if not self.app.is_active():
++            self.app.present_with_time(e.time)
++            self.pane.grab()
++        return False                            # the VM gets the click as well
++
++    wheel_ours = False
++
++    def _wheel(self, g, seq, up):
++        """A click with the wheel goes to the next VM, as on the main monitor."""
++        if not up:
++            self.wheel_ours = bool(self.app.cfg["next_wheel"] and (not self.pane.locked or self.pane.beyond))
++            if self.wheel_ours:
++                g.set_state(Gtk.EventSequenceState.CLAIMED)
++        elif self.wheel_ours:
++            self.wheel_ours = False
++            GLib.idle_add(lambda: self.app.next_vm("the wheel") and False)      # after GTK is done with the event. This window goes away then
++
++    def close_down(self):
++        """Give the mouse back if it is held here, and go."""
++        if self.glass.locked:
++            self.glass.lock(False)
++        if self.glass in self.pane.further:
++            self.pane.further.remove(self.glass)
++        self.destroy()
++
++
++class Spread:
++    """Keeps the further windows right while full screen is on: for the VM that shows, with the screens and monitors that are there."""
++
++    def __init__(self, app):
++        self.app, self.view, self.pane = app, None, None
++        self.at, self.windows = {}, {}          # {monitor: screen}, {monitor: Further}
++        self.home, self.shown, self.before = None, None, None       # the main window's monitor, the screen that it showed last, and what it showed before full screen
++        self.timer, self.moved_from = 0, None
++        app.connect("window-state-event", lambda *_: GLib.idle_add(self.look) and False)
++
++    def chosen(self, view):
++        """What the person chose for this VM, as far as it is there now."""
++        pane, uuid = view.pane, view.node.split("|")[-1]
++        if not hasattr(pane, "share_out"):      # RDP, SPICE and VNC bring one picture, for one window
++            return {}
++        screens = [h.index for h in pane.heads if h.shape()]
++        return usable(self.app.cfg["spread"].get(uuid), monitors_of(self.app.get_display()), screens)
++
++    def enter(self, view):
++        """Put the main window in full screen: on the monitor where it is, or on the first chosen one when that one takes no part."""
++        at, monitors, here = self.chosen(view), monitors_of(self.app.get_display()), self.main_monitor()
++        if not at or here in at:
++            self.app.fullscreen()
++            return
++        self.moved_from = self.app.get_position()
++        self.app.fullscreen_on_monitor(self.app.get_screen(), monitors[next(iter(at))][0])
++
++    def main_monitor(self):
++        """The name of the monitor that has the main window."""
++        d = self.app.get_display()
++        g = d.get_monitor_at_window(self.app.get_window()).get_geometry()
++        return next((name for name, (_n, area) in monitors_of(d).items() if area == (g.x, g.y, g.width, g.height)), None)
++
++    def follow(self, view):
++        """Full screen shows this VM now. None: it is over."""
++        if view is not self.view:
++            self.drop()
++            self.view = view
++        if view and not self.timer:
++            self.timer = GLib.timeout_add(LOOK, self.again)
++        if not view and self.moved_from:        # back to where the window came from
++            to, self.moved_from = self.moved_from, None
++            GLib.timeout_add(300, lambda: not self.app.full and self.app.move(*to) and False)
++
++    def again(self):
++        if not self.view or self.app.closed:
++            self.timer = 0
++            return False
++        self.look()
++        return True
++
++    def drop(self):
++        """Close the further windows, and let the main one show again what it showed before."""
++        for w in self.windows.values():
++            w.close_down()
++        if self.before and not self.pane.ended:
++            self.pane.show_again(self.before)
++        self.windows, self.at, self.pane, self.before, self.shown, self.home = {}, {}, None, None, None, None
++
++    def look(self):
++        """Compare what is there with what should be there, and correct it. Screens of the VM come and go while it starts, and a monitor can be unplugged."""
++        view = self.view
++        if not view:
++            return False
++        if view.pane is not self.pane:          # connected anew
++            self.drop()
++            self.pane = view.pane
++        pane, monitors = self.pane, monitors_of(self.app.get_display())
++        if pane is None or pane.ended or not hasattr(pane, "share_out"):
++            return False
++        gdk = self.app.get_window()
++        if not gdk or gdk.get_state() & Gdk.WindowState.ICONIFIED:       # this computer's own desktop has its turn, see here.py
++            for w in self.windows.values():
++                w.hide()
++            return False
++        if not self.at:
++            self.begin(self.chosen(view))
++        for m, w in self.windows.items():       # the mouse can have gone on to another screen there, see beyond.py
++            self.at[m] = w.glass.only
++        now = pane.alone
++        if self.at and now != self.shown:       # a button in the bar, or the mouse went over the edge
++            self.at, self.shown = swapped(self.at, self.home, self.shown, now), now
++        there = usable(self.at, monitors, [h.index for h in pane.heads if h.shape()])
++        there.pop(self.home, None)
++        for m, w in list(self.windows.items()):
++            if m not in there or (w.number, w.area) != monitors[m]:
++                self.windows.pop(m).close_down()
++        for m, screen in there.items():
++            if m not in self.windows:
++                log.info("Full screen: monitor %d of the VM shows on %s", screen + 1, m)
++                self.windows[m] = Further(self.app, pane, *monitors[m], screen)
++            elif self.windows[m].glass.only != screen:
++                self.windows[m].show_screen(screen)
++            if not self.windows[m].get_visible():
++                self.windows[m].come()
++        return False
++
++    def begin(self, chosen):
++        """The VM's screens are known for the first time. A single one that shows where the main window is needs all of this, too, because it says which one."""
++        if not chosen:
++            return
++        self.at, self.home, self.before = chosen, self.main_monitor(), self.pane.choice
++        if self.home in chosen:
++            self.pane.show_again(chosen[self.home])
++        self.shown = self.pane.alone
++
++
++class SpreadPages:
++    """The page where the person says which of the VM's screens goes on which monitor."""
++
++    def page_spread(self, uri, uuid):
++        v, monitors = self.vm(uri, uuid), monitors_of(self.get_display())
++        back = f"screen|{uri}|{uuid}"
++        view = self.panes.get(f"gpuview|{uri}|{uuid}")
++        pane = view and view.pane
++        order = pane.order() if pane and hasattr(pane, "order") else []
++        saved = self.cfg["spread"].get(uuid)
++        saved = saved if isinstance(saved, dict) else {}
++        here = self.spread.main_monitor()
++        now = saved or suggested(monitors, here, order)
++        # Also the screens that the VM does not have right now, for example because it is off. They keep their place in the choice.
++        known = [*order, *sorted({s for s in saved.values() if isinstance(s, int) and s not in order})]
++        names = dict((i, n) for i, n in view.screens() if i is not None) if order else {}
++        p = Page(f"Full screen of {v['name']} on several monitors", "Choose which screen of the VM fills which monitor of this computer. Full screen then uses all of them "
++                 "at once, and the mouse goes from one to the other as this computer has them arranged. F11 ends it everywhere, and what was on the monitors is there again.")
++        f = p.add_row(Form())
++        for m in [*monitors, *(m for m in saved if m not in monitors)]:
++            if m in monitors:
++                x, y, w, h = monitors[m][1]
++                hint = f"{w} x {h}, at {x}, {y}" + (". Virt Menu is on this one now" if m == here else "")
++            else:
++                hint = "Not there now"
++            f.combo(m, m, [("", "Leave it as it is"), *((str(i), names.get(i, f"Screen {i + 1} of the card, not there now")) for i in known)],
++                    str(now[m]) if m in now else "", hint)
++        if len(known) < 2:
++            p.add_row(label("This VM has one screen now, or its screens aren't known yet. They are known while Direct Access shows its picture.", "dim-label"))
++        p.add_row(label("This works with Direct Access. RDP, SPICE and VNC still use one monitor."))
++
++        def keep(answers):
++            self.cfg["spread"] = {**{u: c for u, c in self.cfg["spread"].items() if u != uuid}, **({uuid: answers} if answers else {})}
++            self.save()
++            log.info("Full screen on several monitors: %s", answers or "off")
++            self.go(back)
++
++        def save(start=False):
++            answers = {m: int(s) for m, s in f.answers().items() if s}
++            keep(answers)
++            twice = len(set(answers.values())) < len(answers)
++            self.say("Saved. Full screen " + ("uses " + ", ".join(answers) if answers else "uses the monitor where Virt Menu is") + (". One screen shows on more than one" if twice else ""))
++            if start and self.showing_screen() and not self.covers_all():
++                self.toggle_fullscreen("the page about several monitors")
++        p.add_row(row(button("Save", save, "suggested-action"), button("Save and show", lambda: save(True)), button("Show the monitors' names", self.name_monitors),
++                      button("Only one monitor, as at first", lambda: keep({}))))
++        return p
++
++    def name_monitors(self):
++        """For a few seconds, each monitor of this computer shows its name, as Identify does it for the VM's screens."""
++        self.unlabel()
++        self.labels = [Label(self, m, [m, f"{area[2]} x {area[3]}"], lambda area=area: area) for m, (_n, area) in monitors_of(self.get_display()).items()]
++        self.labels_clock = GLib.timeout_add_seconds(5, self.desktop_label_over)

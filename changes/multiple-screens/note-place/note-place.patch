@@ -1,0 +1,68 @@
+diff --git a/tests/test_identify.py b/tests/test_identify.py
+index dd6117c..4f59afc 100644
+--- a/tests/test_identify.py
++++ b/tests/test_identify.py
+@@ -210,6 +210,12 @@ def test_a_label_can_stand_in_the_upper_left_corner():
+         went = []
+         lab.move = lambda *at, went=went: went.append(at)
+         assert lab.follow()
+-        assert went == [(round(100 + (800 - lab.size[0]) / 2), round(200 + (600 - lab.size[1]) / 2)) if corner is None else (112, 262)]
++        assert went == [(round(100 + (800 - lab.size[0]) / 2), round(200 + (600 - lab.size[1]) / 2)) if corner is None else (240, 262)]
++        lab.destroy()
++    for wide, high, corner, at in ((800, 600, 90, (140, 102)), (100, 600, 0, (12, 62))):    # a taller bar of ours, and a screen with little room
++        lab = identify.Label(w, "vm", ["1 of 4"], lambda wide=wide, high=high: (0, 0, wide, high), corner)
++        went = []
++        lab.move = lambda *to, went=went: went.append(to)
++        assert lab.follow() and went == [at]
+         lab.destroy()
+     w.destroy()
+diff --git a/virtmenu/here.py b/virtmenu/here.py
+index 8d25fef..0c4755c 100644
+--- a/virtmenu/here.py
++++ b/virtmenu/here.py
+@@ -241,7 +241,7 @@ class Here:
+     def to_desktop(self):
+         """This computer's turn. The window goes out of the way with everything that belongs to it, and stays in full screen if it was."""
+         log.info("Next is this computer")
+-        area = self.get_display().get_monitor_at_window(self.get_window()).get_workarea()     # without the desktop's own bars
++        area = self.get_display().get_monitor_at_window(self.get_window()).get_geometry()
+         if self.full:
+             self.full.away()                    # the bar is a window of its own, and would stay
+         self.iconify()
+@@ -251,7 +251,8 @@ class Here:
+         ways = [k for k, other in self.wanted_shortcuts() if not other] if self.shortcuts.media else []
+         way = f"{flip.ways(self.cfg)}: next VM" if ways and same(ways[0], accelerator(flip.key_of(self.cfg))) else f"{flip.FIXED}: next VM" if ways else "Virt Menu is in the dock"
+         self.unlabel()
+-        self.labels = [identify.Label(self, computer(), ["This computer", way], lambda: (area.x, area.y, area.width, area.height), 0)]     # in the corner, as on the VMs
++        self.labels = [identify.Label(self, computer(), ["This computer", way], lambda: (area.x, area.y, area.width, area.height),
++                                      self.full.height if self.full else 0)]      # in the same place as on the VMs
+         self.labels_clock = GLib.timeout_add(2500, self.desktop_label_over)
+ 
+     def desktop_label_over(self):
+diff --git a/virtmenu/identify.py b/virtmenu/identify.py
+index 07144ba..7785be2 100644
+--- a/virtmenu/identify.py
++++ b/virtmenu/identify.py
+@@ -84,7 +84,10 @@ class Label(Gtk.Window):
+     It is almost transparent, so that the VM's screen stays visible behind it. That screen can be light or dark, so the letters are white with a
+     dark outline, which can be read on both. GTK's own labels cannot have an outline, so the text is drawn here."""
+     MARGIN, GROUND, SOLID = 14, 0.12, 0.85      # pixels around the text, and how solid the ground is: normally, and on a desktop that has no transparency
+-    AWAY = 12                                   # pixels between a label in the corner and the edges
++    AWAY = 12                                   # pixels that stay free between a label in the corner and what is next to it
++    # Where a label in the corner stands, seen from the upper left corner of the screen. Ubuntu has its dock at the left, up to about 90 pixels wide, and
++    # its bar at the top, and a VM with Ubuntu shows its own in the same places. The label stands clear of both everywhere, so that it never jumps.
++    ASIDE, BELOW = 140, 62
+ 
+     def __init__(self, app, vm, lines, place, corner=None):
+         """vm: its name, which comes first. lines: see screen_lines(). place: a function that gives (x, y, width, height) of the screen that it belongs to, on the monitor, or None when that is gone.
+@@ -153,7 +156,9 @@ class Label(Gtk.Window):
+         if self.corner is None:
+             self.move(round(at[0] + (at[2] - self.size[0]) / 2), round(at[1] + (at[3] - self.size[1]) / 2))
+         else:
+-            self.move(round(at[0] + self.AWAY), round(at[1] + self.corner + self.AWAY))
++            # A very narrow screen has no room for that, and there the whole text matters more.
++            aside = max(self.AWAY, min(self.ASIDE, at[2] - self.size[0] - self.AWAY))
++            self.move(round(at[0] + aside), round(at[1] + max(self.BELOW, self.corner + self.AWAY)))
+         return True
+ 
+ 

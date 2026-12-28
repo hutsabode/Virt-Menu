@@ -1,0 +1,277 @@
+diff --git a/README.md b/README.md
+index dc7a09e..c8c75c8 100644
+--- a/README.md
++++ b/README.md
+@@ -222,6 +222,8 @@ PipeWire and JACK play without an open window. The VM reaches only the sound of
+ 
+ **All VMs** has a column **Starts at boot** with a tick box for each VM, and buttons to tick all or none. Virt Menu says when two of them need the same disk or graphics card, because those can't run together.
+ 
++**This computer** stands below the VMs in the same list. Its page leads to its own screen, its hardware, storage and settings. It can also be suspended, restarted or shut down there. Virt Menu asks first and names the VMs that would stop with it.
++
+ ## Networks and Wi-Fi
+ 
+ The networks are listed as in virt-manager's Connection Details: details on the right of the list, and buttons to create, start and stop. The same
+diff --git a/tests/test_here_pages.py b/tests/test_here_pages.py
+new file mode 100644
+index 0000000..b206e86
+--- /dev/null
++++ b/tests/test_here_pages.py
+@@ -0,0 +1,46 @@
++"""This computer's line in the list of VMs, and what its power buttons say and do."""
++import types
++
++import pytest
++
++gi = pytest.importorskip("gi")
++gi.require_version("Gtk", "3.0")
++pages = pytest.importorskip("virtmenu.here_pages")
++
++
++def window(yes=True):
++    """Just enough of the main window: this computer with two connections, and another computer. asked and done record what happens."""
++    def host(local):
++        return types.SimpleNamespace(local=local)
++    w = types.SimpleNamespace(asked=[], done=[], hosts={"qemu:///session": host(True), pages.gpu.URI: host(True), "qemu+ssh://other/system": host(False)}, data={
++        pages.gpu.URI: {"vms": [{"name": "A", "state": "running"}, {"name": "B", "state": "shut off"}, {"name": "C", "state": "paused"}]},
++        "qemu:///session": "no answer", "qemu+ssh://other/system": {"vms": [{"name": "Far", "state": "running"}]}})
++    w.here_host = lambda: pages.HerePages.here_host(w)
++    w.running_here = lambda: pages.HerePages.running_here(w)
++    w.ask = lambda text, detail, button, danger=False: w.asked.append((text, detail, button, danger)) or yes
++    w.bg = lambda fn, *_a, **_k: fn()
++    return w
++
++
++def test_it_is_in_one_list_only():
++    w = window()
++    assert [uri for uri in w.hosts if pages.HerePages.here_row(w, uri)] == [pages.gpu.URI]
++    del w.hosts[pages.gpu.URI]
++    assert [uri for uri in w.hosts if pages.HerePages.here_row(w, uri)] == ["qemu:///session"]
++
++
++def test_names_in_words():
++    assert [pages.names(x) for x in ([], ["A"], ["A", "B"], ["A", "B", "C"])] == ["", "A", "A and B", "A, B and C"]
++
++
++@pytest.mark.parametrize("what", list(pages.POWER))
++def test_power_asks_first_and_names_the_vms(monkeypatch, what):
++    ran = []
++    monkeypatch.setattr(pages.core, "tool", ran.append)
++    no = window(yes=False)
++    pages.HerePages.here_power(no, what)
++    assert not ran
++    text, detail, _button, danger = no.asked[0]
++    assert pages.computer() in text and "A and C" in detail and "Far" not in detail and danger
++    pages.HerePages.here_power(window(), what)
++    assert ran == [["systemctl", what]]
+diff --git a/virtmenu/app.py b/virtmenu/app.py
+index b608cae..40631c5 100644
+--- a/virtmenu/app.py
++++ b/virtmenu/app.py
+@@ -24,6 +24,7 @@ from .driver_pages import DriverPages  # noqa: E402
+ from .firmware_pages import FirmwarePages  # noqa: E402
+ from .flip import FIXED, Flip  # noqa: E402
+ from .here import Here  # noqa: E402
++from .here_pages import HerePages  # noqa: E402
+ from .gpu_pages import GpuPages  # noqa: E402
+ from .host_pages import HostPages  # noqa: E402
+ from .later import LaterPages  # noqa: E402
+@@ -88,7 +89,7 @@ def f11_counts(now, did, seen, left, full):
+     return full or now - left > 1
+ 
+ 
+-class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, MeshPages, Here, Screens):
++class App(Gtk.Window, Menu, AdvicePages, VmPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, MeshPages, Here, HerePages, Screens):
+     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
+     page, and the work in the background."""
+     def __init__(self):
+diff --git a/virtmenu/details.py b/virtmenu/details.py
+index 92a8621..504bab1 100644
+--- a/virtmenu/details.py
++++ b/virtmenu/details.py
+@@ -10,6 +10,7 @@ from gi.repository import Gdk, Gtk
+ from . import assistant as ai
+ from . import compare, core, firmware, gpu, vm_order
+ from .gpu_pages import usb_devices
++from .here import HERE
+ from .ui import Facts, Page, XmlEditor, XmlPage, button, label, pretty, row
+ 
+ ICONS = dict(disk="drive-harddisk-symbolic", interface="network-wired-symbolic", graphics="video-display-symbolic", video="video-x-generic-symbolic",
+@@ -470,6 +471,9 @@ class DetailPages:
+         if node.startswith("later|"):
+             self.kept_menu(node.split("|")[1], ev, tree)
+             return True
++        if node == HERE:                        # this computer, which has a menu of its own
++            self.here_menu(event=ev, widget=tree)
++            return True
+         found = self.tree_vm(at[0]) if at else None
+         if not found:
+             return False
+@@ -482,6 +486,9 @@ class DetailPages:
+     def tree_menu_key(self, tree):
+         """The menu key, or Shift and F10, on the chosen row."""
+         model, it = tree.get_selection().get_selected()
++        if it and model[it][0] == HERE:
++            self.here_menu(widget=tree, rect=tree.get_cell_area(model.get_path(it), tree.get_column(0)))
++            return True
+         found = self.tree_vm(model.get_path(it)) if it else None
+         if not found:
+             return False
+diff --git a/virtmenu/here_pages.py b/virtmenu/here_pages.py
+new file mode 100644
+index 0000000..f5eab9b
+--- /dev/null
++++ b/virtmenu/here_pages.py
+@@ -0,0 +1,87 @@
++"""This computer among the VMs: its line in both lists, its page with the way to its screen, hardware and settings, and its power buttons.
++
++It gets the same things as a VM as far as they make sense. Its hardware and settings have had pages of their own for long, under Computer, so its page
++leads there and nothing is there twice. What a VM has and a real computer cannot have, such as clone and delete, is left out.
++
++Its power buttons reach the real computer. Everything on it stops with it, the VMs and Virt Menu included, so each says so and asks first."""
++import gi
++
++gi.require_version("Gtk", "3.0")
++from gi.repository import Gdk, Gtk  # noqa: E402
++
++from . import core, gpu  # noqa: E402
++from .here import HERE, computer  # noqa: E402
++from .ui import Page, button, label, row  # noqa: E402
++
++# What systemctl is asked for: (the words on the button, what the question says besides the VMs). Suspend stops nothing for good, but VMs with a
++# graphics card of their own often don't get over it, because the card loses its power and its driver in the VM is not told.
++POWER = {"suspend": ("Suspend", "It sleeps until somebody wakes it up, and so does everything on it. A VM that has a real graphics card may not work after that until it is "
++                     "shut down and started again."),
++         "reboot": ("Restart", "Everything that is open on it closes, and Virt Menu, too. What is not saved is lost."),
++         "poweroff": ("Shut down", "Everything that is open on it closes, and Virt Menu, too. What is not saved is lost. Somebody has to turn it on again by hand.")}
++
++
++def names(vms):
++    """The VMs of a warning in words: "A", "A and B" or "A, B and C"."""
++    return " and ".join(x for x in (", ".join(vms[:-1]), *vms[-1:]) if x)
++
++
++class HerePages:
++    """This computer's part of the main window beside its turn in Next VM, which here.Here has."""
++
++    def here_host(self):
++        """The connection in whose list this computer stands. Two connections can lead to it, the system's and the person's own, and it is there only once."""
++        return gpu.URI if gpu.URI in self.hosts else next((uri for uri, h in self.hosts.items() if h.local), None)
++
++    def here_row(self, uri):
++        """Its line for the tree of all VMs, below them, as it also comes after them in Next VM: [(id, text, state)]. It is always on, or nobody would see it."""
++        return [(HERE, f"{computer()}  (this computer)", "running")] if uri == self.here_host() else []
++
++    def running_here(self):
++        """The names of the VMs that would stop with this computer, on all connections to it."""
++        return [v["name"] for uri, h in self.hosts.items() if h.local and isinstance(self.data.get(uri), dict) for v in self.data[uri]["vms"] if v["state"] in ("running", "paused")]
++
++    def here_buttons(self):
++        return [button(text + "…", lambda w=what: self.here_power(w)) for what, (text, _why) in POWER.items()]
++
++    def here_links(self):
++        """[(text, page)] of what a VM has on its own pages, too. The names are those of the pages."""
++        uri = self.here_host()
++        return [("Hardware", f"host|{uri}"), ("Storage", f"pools|{uri}"), *([("Mouse and keyboard", "others"), ("Graphics cards and passthrough", "gpu-status")] if uri == gpu.URI else []),
++                ("Networking", f"nets|{uri}"), ("Settings of Next VM", "next")]
++
++    def page_here(self):
++        """Like the page of a VM: its screen first, then its power, then its hardware and settings."""
++        p = Page(computer(), "This is the computer that the VMs run on.")
++        p.add_row(row(button("Show its screen", self.to_desktop, "suggested-action"), *self.here_buttons()))
++        p.add_row(label("Its screen is the desktop itself, so Virt Menu gets out of the way for it.", "dim-label"))
++        p.heading("Hardware and settings")
++        for text, page in self.here_links():
++            p.add_row(row(button(text, lambda at=page: self.go(at))))
++        return p
++
++    def here_menu(self, event=None, widget=None, rect=None):
++        """Its right-click menu. rect: where it opens without a mouse."""
++        m = Gtk.Menu()
++        m.attach_to_widget(widget)
++        entries = [("Show its screen", self.to_desktop), *((text, lambda at=page: self.go(at)) for text, page in self.here_links()),
++                   *((text + "…", lambda w=what: self.here_power(w)) for what, (text, _why) in POWER.items())]
++        for text, fn in entries:
++            w = Gtk.MenuItem(label=text)
++            w.connect("activate", lambda _w, fn=fn: fn())
++            m.append(w)
++        m.show_all()
++        if rect:
++            m.popup_at_rect(widget.get_bin_window(), rect, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
++        else:
++            m.popup_at_pointer(event)
++        self.open_menu = m
++        return m
++
++    def here_power(self, what):
++        """Shut the real computer down, restart it or let it sleep. Always asks, also when questions are turned off for VMs: this one closes everything."""
++        text, why = POWER[what]
++        vms = self.running_here()
++        with_it = f"\n\nThese VMs run on it now and {'sleep' if what == 'suspend' else 'stop'} with it: {names(vms)}." if vms else ""
++        if self.ask(f"{text} the real computer {computer()}, not a VM?", why + with_it, f"{text} this computer", danger=True):
++            self.bg(lambda: core.tool(["systemctl", what]), None, f"Asking this computer: {text.lower()}")
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 488c4c4..cdb367e 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -71,7 +71,7 @@ def lean_tree(store, headed=False):
+     else:
+         def running(row):
+             """Whether the VM in this line runs. None for a line that is not one of a list of VMs."""
+-            return row[2] == STATE_ICONS["running"] if row[0].split("|")[0] in ("vm", "own", "mesh") else None
++            return row[2] == STATE_ICONS["running"] if row[0].split("|")[0] in ("vm", "own", "mesh", "here") else None
+ 
+         def show(_col, cell, model, it, _data):
+             vm_look(tree, cell, model[it][1], tree.get_selection().iter_is_selected(it), running(model[it]))
+@@ -267,6 +267,8 @@ class Menu:
+             for v in d["vms"]:
+                 at = f"{uri}|{v['uuid']}"
+                 yield f"vm|{at}", top, f"{v['name']}  ({core.shown(v['state'])})", STATE_ICONS.get(v["state"], OFF_ICON)
++            for i, text, state in self.here_row(uri):                   # after the VMs, as in Next VM
++                yield i, top, text, STATE_ICONS[state]
+             for s in self.drafts_kept(uri):
+                 yield f"later|{s['uuid']}", top, f"{s['name']}  ({self.kept_state(s)})", "document-edit-symbolic"
+             yield f"create|{uri}", top, "Create a virtual machine", "list-add-symbolic"
+diff --git a/virtmenu/ui.py b/virtmenu/ui.py
+index 4dc75ff..25b133b 100644
+--- a/virtmenu/ui.py
++++ b/virtmenu/ui.py
+@@ -466,6 +466,10 @@ class Table(Sunken):
+                 col = Gtk.TreeViewColumn(c, cell)
+                 col.set_cell_data_func(cell, lambda _c, cell, model, it, i: (cell.set_property("visible", model[it][i] != ""), cell.set_active(model[it][i] == "1"), running and self._bar(cell, model[it][self.n])), i)
+                 cell.connect("toggled", lambda _c, path, i=i: self.store[path][i] and ticks[i](self.store[path][self.n], self.store[path][i] != "1"))
++                if running:                     # a line without a box, such as this computer's, is not drawn there, and its green bar would end before it
++                    rest = Gtk.CellRendererText()
++                    col.pack_start(rest, True)
++                    col.set_cell_data_func(rest, lambda _c, cell, model, it, _d: vm_look(self.view, cell, "", self.view.get_selection().iter_is_selected(it), running(model[it][self.n])))
+                 boxes.append(col)
+             else:
+                 cell = Gtk.CellRendererText(xpad=SIDE, ypad=ABOVE)
+diff --git a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+index e0e4238..39c823e 100644
+--- a/virtmenu/vm_pages.py
++++ b/virtmenu/vm_pages.py
+@@ -16,6 +16,7 @@ from .details import device_keys, kind_of, mib, put_part, system_of, take_part,
+ from .draft import OVERVIEW, Draft, driver_tick
+ from .gpu_pages import UsbPicker
+ from .graphs import VM_GRAPHS, Graphs, vm_sampler
++from .here import HERE
+ from .host_pages import MACS, isos
+ from .ui import Facts, Form, Lines, Options, Page, Sunken, Table, XmlEditor, XmlPage, add_line, beside, button, clear, edit_title, label, menu_button, row
+ 
+@@ -166,11 +167,11 @@ class VmPages:
+         only one of them would run."""
+         p = Page("Virtual machines")
+         d = self.data[uri]
+-        rows = [((v["name"], core.shown(v["state"]), "1" if v.get("boot") else "0"), v) for v in d["vms"]] + [((s["name"], self.kept_state(s), ""), dict(kept=s["uuid"])) for s in self.drafts_kept(uri)]
+-        table = Table(["Name", "State", "Starts at boot"], rows, ticks={2: lambda v, on: self.boot_with(uri, [v], on)}, on_open=lambda v: self.go(f"later|{v['kept']}" if "kept" in v else f"own|{uri}|{v['uuid']}"), height=320,
+-                      running=lambda v: None if "kept" in v else v["state"] == "running",
+-                      on_name=lambda v, place: self.go(f"later|{v['kept']}") if "kept" in v else self.start_title(uri, self.vm(uri, v["uuid"]) or v, place),
+-                      on_menu=lambda v, ev, w: self.kept_menu(v["kept"], ev, w) if "kept" in v else self.vm_menu(uri, self.vm(uri, v["uuid"]) or v, ev, w))
++        rows = [((v["name"], core.shown(v["state"]), "1" if v.get("boot") else "0"), v) for v in d["vms"]] + [((text, state, ""), dict(here=True)) for _i, text, state in self.here_row(uri)] + [((s["name"], self.kept_state(s), ""), dict(kept=s["uuid"])) for s in self.drafts_kept(uri)]
++        table = Table(["Name", "State", "Starts at boot"], rows, ticks={2: lambda v, on: self.boot_with(uri, [v], on)}, on_open=lambda v: self.go(HERE if "here" in v else f"later|{v['kept']}" if "kept" in v else f"own|{uri}|{v['uuid']}"), height=320,
++                      running=lambda v: True if "here" in v else None if "kept" in v else v["state"] == "running",
++                      on_name=lambda v, place: self.go(HERE if "here" in v else f"later|{v['kept']}") if "kept" in v or "here" in v else self.start_title(uri, self.vm(uri, v["uuid"]) or v, place),
++                      on_menu=lambda v, ev, w: self.here_menu(ev, w) if "here" in v else self.kept_menu(v["kept"], ev, w) if "kept" in v else self.vm_menu(uri, self.vm(uri, v["uuid"]) or v, ev, w))
+         p.add_row(beside(table, *([button("Start all at boot", lambda: self.boot_with(uri, d["vms"], True)), button("Start none at boot", lambda: self.boot_with(uri, d["vms"], False))] if d["vms"] else [])), True)
+         p.add_row(label("Double-click a VM, here or in the menu, to change its title. Press Enter for the VM's own screen. Right-click it to run, suspend, clone, move, delete or edit it.", "dim-label"))
+         clash = p.add_row(label("", "caution"))

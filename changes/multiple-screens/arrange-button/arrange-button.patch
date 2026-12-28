@@ -1,0 +1,219 @@
+diff --git a/README.md b/README.md
+index 580d573..4cb12d2 100644
+--- a/README.md
++++ b/README.md
+@@ -56,6 +56,8 @@ If the VM's system shows the same picture on several monitors, the arrow beside
+   A copy of the definition is kept in `~/.local/state/virtmenu/deleted`.
+ - A passed-through card is listed as **Graphics Card: NVIDIA** and **Sound Card: NVIDIA**, or AMD or Intel, and only in the VM that has it.
+ - Channels, controllers and other parts that hardly anyone changes have a page of their own, **More hardware**.
++- **Arrange** and **Set Screens** are the last two buttons there. *Arrange* opens *Arrange all screens* from any page, also while your monitors show the arrangement. *Set Screens* puts everything on the
++  monitors as you arranged it, like *Show* on that page, and says there what is missing. It is lit while they show it, and a second click ends that.
+ - **All VMs** says how much memory the running VMs hold. They give it back when they are shut down.
+ - When a VM needs more memory than is free, Virt Menu asks before it starts. It can start with less, for this time only. The VM's setting stays as it is.
+ - The title bar shows the version. After an update, a window that was open offers to restart as the new version.
+diff --git a/tests/test_menu.py b/tests/test_menu.py
+index b1ea6a6..ee2e425 100644
+--- a/tests/test_menu.py
++++ b/tests/test_menu.py
+@@ -155,7 +155,7 @@ def test_what_has_a_button_below_the_list_is_not_in_it():
+     m.hosts, m.data = {"qemu:///system": None}, {"qemu:///system": dict(vms=[dict(uuid="u", name="v", state="running")])}
+     m.cfg, m.here_row, m.drafts_kept = {"remotes": [dict(name="pc", host="h", type="rdp")]}, lambda _u: [], lambda _u: []
+     assert [r[0] for r in m.rows_run()] == ["vms|qemu:///system", f"vm|{AT}"]
+-    assert [text for _key, text, _tip in menu.TOOLS] == ["Create", "Input", "RemoteDesktop", "RDP/VNC/SPICE", "AI"]
++    assert [text for _key, text, _tip in menu.TOOLS] == ["Create", "Input", "RemoteDesktop", "RDP/VNC/SPICE", "AI", "Arrange", "Set Screens"]
+     assert {menu.area_of(key) for key, *_x in menu.TOOLS} | {menu.area_of(page) for page in menu.TOOL_PAGES} == {"run"}
+ 
+ 
+diff --git a/tests/test_own_screen.py b/tests/test_own_screen.py
+index 0fabd03..9332106 100644
+--- a/tests/test_own_screen.py
++++ b/tests/test_own_screen.py
+@@ -110,7 +110,7 @@ def test_a_change_on_one_monitor_leaves_the_others_alone():
+ 
+         def stop(self):
+             self.on = False
+-    w = wall_windows.Wall(types.SimpleNamespace(lent_over={}))
++    w = wall_windows.Wall(types.SimpleNamespace(lent_over={}, closed=True))
+     w.lend = lambda owner, number, source, again=False: (Loan(), "")
+     w.show([], [("win", 0, "a"), ("win", 3, "b")])
+     first, other = w.loans
+diff --git a/tests/test_titles.py b/tests/test_titles.py
+index 4913cc6..09eb7ea 100644
+--- a/tests/test_titles.py
++++ b/tests/test_titles.py
+@@ -81,3 +81,21 @@ def test_a_display_does_not_take_the_keyboard_while_a_title_is_typed():
+     display.grab_focus()
+     assert w.get_focus() is display
+     w.destroy()
++
++
++def test_a_marked_entry_that_opens_a_page_opens_it_again():
++    """Choose where each screen goes… did nothing for a VM that had a choice already, because GTK reports a mark only when it moves."""
++    from gi.repository import Gtk
++    if not Gtk.init_check([])[0]:
++        pytest.skip("no display here")
++    from virtmenu import screens
++    done, b = [], Gtk.MenuButton()
++    screens.fill(b, [("One", lambda: done.append("one"), False), ("Choose…", lambda: done.append("page"), True, True), ("Other", lambda: done.append("other"))])
++    one, choose, other = b.get_popup().get_children()
++    assert done == [] and choose.get_active()           # making the menu is not a click
++    choose.activate(); choose.activate()
++    assert done == ["page", "page"]
++    one.activate()                                      # the entry that loses its mark must stay quiet
++    assert done == ["page", "page", "one"] and not choose.get_active()
++    one.activate(); other.activate(); choose.activate()
++    assert done == ["page", "page", "one", "other", "page"]
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 1da3df7..08e13ba 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -25,7 +25,9 @@ TOOLS = [("create", "Create", "Create a virtual machine"),
+          ("others", "Input", "Mouse and keyboard for all"),
+          ("remotes", "RemoteDesktop", "Remote desktops: the connections that you have saved"),
+          ("newremote", "RDP/VNC/SPICE", "Connect to RDP, VNC or SPICE"),
+-         ("ask", "AI", "Ask the AI, or tell it what to do. It gets the whole left side")]
++         ("ask", "AI", "Ask the AI, or tell it what to do. It gets the whole left side"),
++         ("wall", "Arrange", "Arrange all screens: where your monitors stand, and what each one shows"),
++         ("setscreens", "Set Screens", "Put everything on the monitors as it is arranged. Once more ends it, as F11 does")]
+ # Which of them is lit on pages that have another id than the button: the pages of the grid, and a saved remote desktop.
+ TOOL_PAGES = {"square": "others", "edit": "others", "options": "others", "hotkey": "others", "remote": "remotes"}
+ STATE_ICONS = {"running": "media-playback-start-symbolic", "paused": "media-playback-pause-symbolic"}
+@@ -268,8 +270,9 @@ class Menu:
+             first = first or b
+             # GTK also reports a click for the button of the group that goes out, which would turn This VM off.
+             b.connect("clicked", lambda b, a=area: b.get_active() and self.open_area(a))
+-        # AI and MeshCentral came last, so that the eight others keep the places that the person knows.
+-        for b in (*(b for k, b in self.tools.items() if k != "ask"), *(b for k, b in self.tabs.items() if k != "mesh"), self.tools["ask"], self.tabs["mesh"]):
++        # AI and MeshCentral, and then Arrange and Set Screens, came last, so that the others keep the places that the person knows.
++        for b in (*(b for k, b in self.tools.items() if k not in ("ask", "wall", "setscreens")), *(b for k, b in self.tabs.items() if k != "mesh"), self.tools["ask"], self.tabs["mesh"],
++                  self.tools["wall"], self.tools["setscreens"]):
+             b.get_style_context().add_class("menu-tool")
+             place = Gtk.FlowBoxChild(can_focus=False)   # the Tab key goes to the button itself, not to the place around it, too
+             place.add(b)
+@@ -385,6 +388,8 @@ class Menu:
+         if key == "ask":                                # from a new VM, the AI is about that one
+             subject = self.advice_subject()
+             self.go(f"ask|{subject[1]}" if subject[0] == "draft" else "ask")
++        elif key == "setscreens":                       # no page of its own but an action, and lit while the monitors show it
++            self.set_screens()
+         elif key != "create":
+             self.go(key)
+         elif len(self.hosts) < 2:
+@@ -404,7 +409,7 @@ class Menu:
+         """Light the button whose page is open. Only for show_tab(), which keeps the clicks of set_active() quiet."""
+         kind = (self.current or "").split("|")[0]
+         for key, b in self.tools.items():
+-            b.set_active(key == TOOL_PAGES.get(kind, kind))
++            b.set_active(self.wall.on if key == "setscreens" else key == TOOL_PAGES.get(kind, kind))
+         self.add_button.set_active(kind == "add" and self.vm_of(self.current) == self.cursor_vm())
+ 
+     def open_area(self, area):
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index fc1132a..3548e4b 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -91,17 +91,20 @@ class PageBox(Gtk.Box):
+ 
+ def fill(menu_of, items):
+     """Give a menu button these entries. An entry is (text, function), with a third value, whether it is the chosen one, for one of several
+-    possibilities, or None for a line in between. They are made anew each time, because they depend on the display that is open."""
++    possibilities, or None for a line in between. A fourth value, True, is for a choice that opens a page: it does so on every click, also while
++    it is the chosen one, because people come back to change what they chose there. They are made anew each time, because they depend on the display that is open."""
+     menu, first = Gtk.Menu(), None
+     for it in items:
+         if it is None:
+             first = None                        # what follows is another choice
+             menu.append(Gtk.SeparatorMenuItem())
+-        elif len(it) == 3:
++        elif len(it) > 2:
+             item = Gtk.RadioMenuItem.new_with_label_from_widget(first, it[0])
+             first = first or item
+             item.set_active(it[2])
+-            item.connect("toggled", lambda w, fn=it[1]: w.get_active() and fn())
++            # GTK sends "toggled" only when the mark moves, so a click on the marked entry says nothing. It sends "activate" for every click, and
++            # also to the entry that loses its mark, which is why get_active() is asked. Connected after set_active(), which counts as a click, too.
++            item.connect("activate" if len(it) > 3 and it[3] else "toggled", lambda w, fn=it[1]: w.get_active() and fn())
+             menu.append(item)
+         else:
+             item = Gtk.MenuItem(label=it[0])
+@@ -141,7 +144,7 @@ class ScreenButtons(Gtk.Box):
+         pane = view and view.pane
+         items = view.screen_items() if pane else self.items_when_off()
+         fill(self.which, items)
+-        now = next((i[0] for i in items if i and len(i) == 3 and i[2]), "")
++        now = next((i[0] for i in items if i and len(i) > 2 and i[2]), "")
+         self.which.set_tooltip_text("Which screen of the VM to see here, and which one is the main one" + (f". Now: {now}" if now else ""))
+ 
+     def send(self, key):
+@@ -166,7 +169,7 @@ class ScreenButtons(Gtk.Box):
+         way = self.app.cfg["spread"].get(self.uuid)
+         return [("Full screen on one monitor", lambda: self.keep(None), way is None),
+                 ("Full screen as if the VM ran on this computer", lambda: self.keep(like_here.WAY), way == like_here.WAY),
+-                ("Choose where each screen goes…", lambda: self.app.go(f"spread|{self.uri}|{self.uuid}"), isinstance(way, dict)),
++                ("Choose where each screen goes…", lambda: self.app.go(f"spread|{self.uri}|{self.uuid}"), isinstance(way, dict), True),
+                 ("Arrange the screens of all VMs…", lambda: self.app.go("wall")),
+                    ("Choose the layout of the monitors…", self.app.place_monitors)]
+ 
+@@ -236,7 +239,7 @@ class ScreenView(Gtk.Box):
+         way = self.app.cfg["spread"].get(self.node.split("|")[-1])
+         several = [None, ("Full screen on one monitor", lambda: self.use_spread(None), way is None),
+                    ("Full screen as if the VM ran on this computer", lambda: self.use_spread(like_here.WAY), way == like_here.WAY),
+-                   ("Choose where each screen goes…", lambda: self.app.go("spread|" + "|".join(self.node.split("|")[1:3])), isinstance(way, dict)),
++                   ("Choose where each screen goes…", lambda: self.app.go("spread|" + "|".join(self.node.split("|")[1:3])), isinstance(way, dict), True),
+                    ("Arrange the screens of all VMs…", lambda: self.app.go("wall")),
+                    ("Choose the layout of the monitors…", self.app.place_monitors)] if self.desk else []
+         if not hasattr(self.pane, "show_only"):
+diff --git a/virtmenu/wall_pages.py b/virtmenu/wall_pages.py
+index 6ba6b34..d125b50 100644
+--- a/virtmenu/wall_pages.py
++++ b/virtmenu/wall_pages.py
+@@ -362,6 +362,17 @@ class WallPages:
+         self.place_first = True
+         self.go("wall")
+ 
++    show_first = False                          # whether the page puts everything on the monitors as soon as it is there
++
++    def set_screens(self):
++        """The button Set Screens: what Show on the page does, from anywhere. It goes by way of the page, because that one knows the monitors, and says what could not be shown or that nothing is
++        arranged yet. While everything shows already, it ends that."""
++        if self.wall.on:
++            self.wall.end(why="the button Set Screens")
++        else:
++            self.show_first = True
++        self.go("wall")
++
+     def page_wall(self, one=None):
+         """Everything on this page follows what happens outside of it: monitors, display settings, VMs and servers. one: (uri, uuid) for the full screen of this VM only."""
+         if not in_vm.SHOWN_IN:
+@@ -967,6 +978,7 @@ class WallPages:
+             trouble = self.wall.show(windows, loans)
+             tell(" ".join(trouble))
+             draw()
++            self.show_tab()                     # Set Screens, below the list of VMs, is lit now
+ 
+         def chosen(c):
+             if not state["filling"] and c.get_active_id() and desk.chosen:
+@@ -981,6 +993,10 @@ class WallPages:
+                             "SPICE and VNC show one screen, so they use one monitor of this computer."))
+         self.on_miniature = paint               # only one such page is there at a time
+         p.after_show = [lambda: draw() and tell()]
++        if self.show_first and not one:         # set_screens() opened it. The places of the monitors are not asked for first: those without one stay as they are
++            self.show_first = state["placing"] = False
++            state["asked"] = True
++            p.after_show.append(start)
+         self.every(0.5, draw)
+         return p
+ 
+diff --git a/virtmenu/wall_windows.py b/virtmenu/wall_windows.py
+index 871817b..f91d336 100644
+--- a/virtmenu/wall_windows.py
++++ b/virtmenu/wall_windows.py
+@@ -342,6 +342,8 @@ class Wall:
+         for loan in self.loans:
+             loan.stop()
+         self.loans, self.lent, self.hopes, self.given, self.trouble = [], {}, False, set(), []
++        if was and not self.app.closed:
++            self.app.show_tab()                 # Set Screens, below the list of VMs, is lit only while this shows
+         if was and not quiet:
+             log.info("Arranged screens: over, by %s", why)
+             if not self.app.closed:

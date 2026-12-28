@@ -1,0 +1,367 @@
+diff -ruN -x __pycache__ step1/README.md virtmenu/README.md
+--- step1/README.md	2026-12-25 01:25:04.866407753 +0000
++++ virtmenu/README.md	2026-12-25 01:25:05.129549478 +0000
+@@ -185,8 +185,9 @@
+ keep working, you see everything that is installed and removed first, and the same page brings PulseAudio back. Sound that already works through PipeWire is left alone.
+ Inside a VM, the page also offers a shorter delay: PipeWire waits about 64 thousandths of a second in a VM, and the two files Virt Menu writes make that about 16.
+ 
+-If a VM's PipeWire sound crackles, open its **Sound** page, keep PipeWire and press **Use this way**, then shut the VM down and start it again. Virt Menu up to 1.30.1
+-set PipeWire up in a way that could crackle, and this replaces it. The advice at the bottom tells you when a VM still has it. Virt Menu never changes a VM's sound by itself: you see the change and approve it first.
++Virt Menu looks at the sound settings of every VM on this computer, also of those that you import or that another program made. When they may crackle, or are meant
++for an account of another computer, it shows the change that corrects them and asks. If you choose **Leave it as it is**, the VM stays as it is and the question doesn't
++come again. You can still correct it later: open its **Sound** page, choose PipeWire and press **Use this way**. Virt Menu never changes a VM's sound by itself.
+ 
+ PipeWire and JACK play without an open window. The VM reaches only the sound of the account that chose it, and only while that account is signed in.
+ 
+diff -ruN -x __pycache__ step1/tests/test_sound.py virtmenu/tests/test_sound.py
+--- step1/tests/test_sound.py	2026-12-25 01:25:04.874049294 +0000
++++ virtmenu/tests/test_sound.py	2026-12-25 01:26:01.647686679 +0000
+@@ -1,3 +1,4 @@
++import types
+ import xml.etree.ElementTree as ET
+ 
+ import pytest
+@@ -27,16 +28,108 @@
+         assert f"./devices/audio/{way}/@mixingEngine=yes" in new and f"./devices/audio/{way}/@latency=46440" in new      # a new VM gets the same
+ 
+ 
+-def test_a_vm_with_the_old_reserve_is_found_and_repaired():
++def test_a_vm_with_the_old_reserve_is_found_and_repaired(monkeypatch):
++    monkeypatch.setattr(sound, "exists", lambda uid: uid == 1000)
+     root = sound.change(ET.fromstring(VM), "pipewire", 1000)
+-    assert not sound.crackles(root)
++    assert not sound.faults(root)
+     for way in ("input", "output"):
+         root.find(f"devices/audio/{way}").set("latency", "20000")
+     before = ET.tostring(root)
+-    assert sound.crackles(root) and ET.tostring(root) == before         # looking changes nothing
+-    assert sound.crackles(root) and not sound.crackles(sound.change(root, "pipewire", 1000))
++    assert sound.faults(root) == ["crackle"] and ET.tostring(root) == before         # looking changes nothing
++    assert sound.faults(root) and not sound.faults(sound.change(root, "pipewire", 1000))
+     by_hand = ET.fromstring('<domain><name>win11</name><devices><audio id="1" type="pipewire"/></devices></domain>')
+-    assert not sound.crackles(by_hand) and not sound.crackles(ET.fromstring(VM))     # QEMU's own reserve, and SPICE
++    assert not sound.faults(by_hand) and not sound.faults(ET.fromstring(VM))     # QEMU's own reserve, and SPICE
++
++
++def imported(audio, env=""):
++    """A VM that came from somewhere else."""
++    more = f'<q:commandline xmlns:q="http://libvirt.org/schemas/domain/qemu/1.0"><q:env name="PIPEWIRE_RUNTIME_DIR" value="{env}"/></q:commandline>' if env else ""
++    return ET.fromstring(f"<domain><name>theirs</name><devices>{audio}</devices>{more}</domain>")
++
++
++def test_a_vm_from_another_computer_gets_a_folder_that_is_here(monkeypatch):
++    monkeypatch.setattr(sound, "exists", lambda uid: uid in (1000, 1001))
++    folder = "/run/virtmenu/sound/1000"
++    theirs = imported('<audio id="1" type="pipewire" runtimeDir="/run/virtmenu/sound/1007"><output name="speaker" latency="60000"/></audio>')
++    assert sound.faults(theirs) == ["account"]
++    sound.mend(theirs, 1000)
++    out = theirs.find("devices/audio/output")
++    assert theirs.find("devices/audio").get("runtimeDir") == folder and (out.get("name"), out.get("latency")) == ("speaker", "60000")      # the rest stays
++    by_hand = imported('<audio id="1" type="pipewire"/>', "/run/user/1007")
++    assert sound.faults(by_hand) == ["account"] and sound.who_hears(ET.tostring(sound.mend(by_hand, 1000), encoding="unicode")) == 1000 and not sound.faults(by_hand)
++    twice = imported('<audio id="1" type="pipewire" runtimeDir="/run/user/1007"/>', "/run/user/1008")
++    assert not sound.faults(sound.mend(twice, 1000)) and "/1008" not in ET.tostring(twice, encoding="unicode")
++    pulse = imported('<audio id="1" type="pulseaudio" serverName="/run/user/1007/pulse/native"/>')
++    assert sound.faults(pulse) == ["account"] and sound.current(sound.mend(pulse, 1000)) == "pipewire" and not sound.faults(pulse)
++    session = sound.mend(imported('<audio id="1" type="pipewire" runtimeDir="/run/user/1007"/>'), 1000, system=False)
++    assert session.find("devices/audio").get("runtimeDir") == "/run/user/1000"
++
++
++def test_a_vm_of_somebody_else_here_is_left_alone(monkeypatch):
++    monkeypatch.setattr(sound, "exists", lambda uid: uid in (1000, 1001))
++    assert not sound.faults(imported('<audio id="1" type="pipewire" runtimeDir="/run/user/1001"/>'))
++    assert not sound.faults(imported('<audio id="1" type="spice"/>')) and not sound.faults(imported(""))
++
++
++def test_a_short_reserve_is_mended_and_nothing_else():
++    root = imported('<audio id="1" type="pipewire"><input name="mic"/><output name="speaker" latency="10000" mixingEngine="no"/></audio>')
++    sound.mend(root, 1000)
++    assert root.find("devices/audio/input").attrib == {"name": "mic"}
++    assert root.find("devices/audio/output").attrib == {"name": "speaker", "latency": "46440", "mixingEngine": "yes"}
++
++
++@pytest.fixture
++def asked(monkeypatch):
++    """The part of the window that asks, with one VM that crackles. asked.answer is what the person says, asked.questions what was shown."""
++    pages = pytest.importorskip("virtmenu.sound_pages")
++    host = types.SimpleNamespace(root=imported('<audio id="1" type="pipewire"><output latency="10000"/></audio>'), sound_faults={"u": ["crackle"]}, saved=[])
++    host.xml, host.define = lambda _u: host.root, host.saved.append
++    a = type("Window", (pages.SoundPages,), {})()
++    a.__dict__.update(hosts={"x": host}, host=host, cfg={}, jobs=0, full=None, editor=None, questions=[], answer=False, told=[])
++    a.vm, a.save, a.poll, a.message = lambda *_: {"name": "theirs"}, lambda: None, lambda: None, lambda *t: a.told.append(t)
++
++    def bg(fn, done=None, doing=None, failed=None):
++        try:
++            got = fn()
++        except Exception as e:
++            failed(e)
++        else:
++            done(got)
++    a.bg = bg
++    monkeypatch.setattr(pages.compare, "review", lambda _w, title, *_a, **_k: a.questions.append(title) or a.answer)
++    monkeypatch.setattr(pages.SoundPages, "busy_for_sound", lambda _s: a.jobs > 0)
++    return a
++
++
++def test_a_no_leaves_the_vm_alone_and_is_asked_once(asked):
++    for _ in range(3):
++        asked.ask_about_sound("x")
++    assert len(asked.questions) == 1 and not asked.host.saved and asked.cfg["sound_asked"] == {"u": ["crackle"]}
++    asked.host.sound_faults["u"] = ["account"]      # something else is wrong now
++    asked.host.root = imported('<audio id="1" type="pipewire" runtimeDir="/run/user/99999999"/>')
++    asked.ask_about_sound("x")
++    assert len(asked.questions) == 2
++
++
++def test_a_yes_saves_the_change(asked):
++    asked.answer = True
++    asked.ask_about_sound("x")
++    assert len(asked.host.saved) == 1 and not sound.faults(asked.host.saved[0]) and not asked.asking_sound
++
++
++def test_the_question_waits_and_never_writes_over_a_newer_change(asked, monkeypatch):
++    asked.jobs = 1
++    asked.ask_about_sound("x")
++    assert not asked.questions
++    asked.jobs, asked.answer = 0, True
++    from virtmenu import sound_pages
++
++    def meanwhile(*_a, **_k):
++        asked.host.root = ET.fromstring("<domain><name>theirs</name><title>new</title><devices/></domain>")
++        return True
++    monkeypatch.setattr(sound_pages.compare, "review", meanwhile)
++    asked.ask_about_sound("x")
++    assert not asked.host.saved and asked.told and not asked.asking_sound
+ 
+ 
+ def test_other_qemu_options_stay():
+diff -ruN -x __pycache__ step1/virtmenu/advice.py virtmenu/virtmenu/advice.py
+--- step1/virtmenu/advice.py	2026-12-25 01:25:04.892438308 +0000
++++ virtmenu/virtmenu/advice.py	2026-12-25 01:25:05.129102333 +0000
+@@ -100,11 +100,10 @@
+     trouble, _fix = sound.look(way)
+     if trouble:
+         out.append(tip("bad", f"Its sound is set to {sound.NAMES[way]}, but that does not work now, so the VM may not start. {trouble}", f"hw|{at}|sound", "Sound"))
+-    elif sound.crackles(root):                  # choosing PipeWire once more is the whole repair, and that page asks first
+-        out.append(tip("caution", "Its sound may crackle, because PipeWire has too small a reserve. If it does, open Sound, keep PipeWire and press Use this way. Nothing changes before you approve it. "
+-                       "Then shut the VM down and start it again.", f"hw|{at}|sound", "Sound"))
+     elif way == "spice" and sound.found.get("pipewire", (False,))[0]:
+         out.append(tip("tip", "Its sound goes through SPICE. PipeWire works on this computer and has less lag.", f"hw|{at}|sound", "Sound"))
++    for wrong in sound.faults(root):            # stays here for those who said no to the question of ask_about_sound()
++        out.append(tip("caution", sound.FAULTS[wrong] + " To correct it, open Sound, choose PipeWire and press Use this way. Nothing changes before you approve it.", f"hw|{at}|sound", "Sound"))
+     devs = gpu.scan()
+     cards = [devs[a] for a in now["cards"] if a in devs and devs[a].is_gpu]
+     for a in now["cards"]:
+diff -ruN -x __pycache__ step1/virtmenu/app.py virtmenu/virtmenu/app.py
+--- step1/virtmenu/app.py	2026-12-25 01:25:04.896254592 +0000
++++ virtmenu/virtmenu/app.py	2026-12-25 01:25:05.128096177 +0000
+@@ -474,6 +474,8 @@
+ 
+     def take(self, uri, result):
+         """New names and states of a connection: bring the menu and the page in line."""
++        if isinstance(result, dict):
++            GLib.idle_add(lambda: self.ask_about_sound(uri) and False)      # after the menu knows the new VMs
+         for v in result["vms"] if isinstance(result, dict) else ():
+             if v["uuid"] in self.launched:
+                 if v["state"] == "running" or time.monotonic() > self.launched[v["uuid"]]:
+diff -ruN -x __pycache__ step1/virtmenu/compare.py virtmenu/virtmenu/compare.py
+--- step1/virtmenu/compare.py	2026-12-25 01:25:04.884688995 +0000
++++ virtmenu/virtmenu/compare.py	2026-12-25 01:25:05.128534295 +0000
+@@ -430,10 +430,10 @@
+     return answer == Gtk.ResponseType.OK
+ 
+ 
+-def review(parent, title, intro, changes, approve, font="Monospace 10", notes=()):
+-    """Show the changes in a window. True if the person approved; the texts are in the changes."""
++def review(parent, title, intro, changes, approve, font="Monospace 10", notes=(), refuse="Cancel"):
++    """Show the changes in a window. True if the person approved; the texts are in the changes. refuse: what the button for no says."""
+     dlg, box = _window(parent, title)
+-    dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
++    dlg.add_button(refuse, Gtk.ResponseType.CANCEL)
+     yes = dlg.add_button(approve, Gtk.ResponseType.OK)
+     yes.get_style_context().add_class("suggested-action")
+     if intro:
+diff -ruN -x __pycache__ step1/virtmenu/core.py virtmenu/virtmenu/core.py
+--- step1/virtmenu/core.py	2026-12-25 01:25:04.887511760 +0000
++++ virtmenu/virtmenu/core.py	2026-12-25 01:25:05.127395409 +0000
+@@ -206,6 +206,7 @@
+     def __init__(self, uri):
+         self.uri, self.conn = uri, None
+         self.known_hw = {}                      # VM -> (when, its definition, its hardware list)
++        self.sound_faults = {}                  # VM -> what is wrong with its sound settings, for ask_about_sound()
+ 
+     @property
+     def label(self):
+@@ -244,7 +245,11 @@
+             return out
+         now = _try(lambda: d.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))
+         if now and now != text:
+-            out = _try(lambda: self.describe(ET.fromstring(now), self.local), ([], []))
++            root = ET.fromstring(now)
++            out = _try(lambda: self.describe(root, self.local), ([], []))
++            # Looked at whenever a definition is new or different, so a VM that was imported just now is noticed, whichever program did it. A VM that
++            # is gone once it is off has nothing that could be saved.
++            self.sound_faults[uuid] = sound.faults(root) if self.local and _try(d.isPersistent) else []
+         self.known_hw[uuid] = (time.monotonic(), now or text, out)
+         return out
+ 
+diff -ruN -x __pycache__ step1/virtmenu/sound.py virtmenu/virtmenu/sound.py
+--- step1/virtmenu/sound.py	2026-12-25 01:25:04.895965684 +0000
++++ virtmenu/virtmenu/sound.py	2026-12-25 01:26:01.647316898 +0000
+@@ -7,6 +7,7 @@
+ import glob
+ import logging
+ import os
++import pwd
+ import re
+ import stat
+ import subprocess
+@@ -85,13 +86,56 @@
+     return root
+ 
+ 
+-def crackles(root):
+-    """Whether a VM's PipeWire sound has so small a reserve that it may break up, as Virt Menu itself wrote it until 1.30.1. No value means QEMU's own, which is enough.
+-    This only looks. The VM is changed when its owner chooses PipeWire on the Sound page and approves the change, never by itself."""
+-    if current(root) != "pipewire":
++def accounts(root):
++    """Every place where a VM's sound names the folder of an account: [(number, part of the XML, its attribute)]."""
++    places = [(a, "runtimeDir") for a in root.findall("devices/audio")] + [(d, "serverName") for a in root.findall("devices/audio") for d in (a, *a)]
++    places += [(e, "value") for e in root.iter(QEMU + "env") if e.get("name") == "PIPEWIRE_RUNTIME_DIR"]
++    return [(int(m[1]), part, key) for part, key in places if (m := re.search(r"/run/(?:user|virtmenu/sound)/(\d{1,9})(?=/|\Z)", part.get(key, "")))]
++
++
++def exists(uid):
++    """Whether this computer has an account with this number."""
++    try:
++        return bool(pwd.getpwuid(uid))
++    except (KeyError, OverflowError):
+         return False
+-    given = [e.get("latency", "") for e in root.find("devices/audio") if e.tag in ("input", "output")]
+-    return any(x.isdigit() and int(x) < RESERVE for x in given)
++
++
++def short_reserves(root):
++    """The input and output parts of PipeWire sound whose reserve is below RESERVE. No value means QEMU's own, which is enough."""
++    return [e for a in root.findall("devices/audio[@type='pipewire']") for e in a if e.tag in ("input", "output") and e.get("latency", "").isdigit() and int(e.get("latency")) < RESERVE]
++
++
++# What faults() can find, in words for the person.
++FAULTS = {"crackle": "PipeWire has so small a reserve of sound that it may crackle.",
++          "account": "Its sound is meant for an account that this computer doesn't have, as in a VM from another computer. It may not start like this."}
++
++
++def faults(root):
++    """What is wrong with the sound settings of a VM, whoever made it: names from FAULTS. This only looks.
++
++    A folder of another account is left alone while that account exists here, because the VM may be that person's."""
++    out = ["crackle"] if short_reserves(root) else []
++    return out + (["account"] if any(not exists(n) for n, _part, _key in accounts(root)) else [])
++
++
++def mend(root, uid=None, system=True):
++    """Correct what faults() found and leave every other setting as it is. system: a VM of the system connection, whose way to PipeWire the hook opens
++    in FOLDER. Other VMs run as the person, who reaches PipeWire directly."""
++    uid = os.getuid() if uid is None else uid
++    folder = f"{FOLDER}/{uid}" if system else f"/run/user/{uid}"
++    for e in short_reserves(root):              # both values, because they cured a real VM together
++        e.set("mixingEngine", MIXER)
++        e.set("latency", str(RESERVE))
++    foreign = [(part, key) for n, part, key in accounts(root) if not exists(n)]
++    if any(key == "serverName" for _part, key in foreign):
++        # PulseAudio of another computer. Nothing opens a way to that here, but the hook opens one to PipeWire
++        change(root, "pipewire", uid)
++        root.find("devices/audio").set("runtimeDir", folder)
++        return root
++    for part, key in foreign:
++        part.set(key, folder)
++    return root
+ 
+ 
+ def install_options(kind, name, uid):
+diff -ruN -x __pycache__ step1/virtmenu/sound_pages.py virtmenu/virtmenu/sound_pages.py
+--- step1/virtmenu/sound_pages.py	2026-12-25 01:25:04.884029576 +0000
++++ virtmenu/virtmenu/sound_pages.py	2026-12-25 01:25:05.128781772 +0000
+@@ -1,13 +1,15 @@
+-"""The page that chooses how a VM's sound reaches this computer. sound.py does the work."""
++"""The page that chooses how a VM's sound reaches this computer, and the question about sound settings that don't fit. sound.py does the work."""
++import copy
+ import os
+ import subprocess
++import xml.etree.ElementTree as ET
+ 
+ from gi.repository import GLib, Gtk
+ 
+-from . import compare, debug, host_sound
++from . import compare, core, debug, host_sound, sound
+ from .gpu import URI
+ from .sound import LD_CONF, LD_TEXT, NAMES, change, current, found, least_lag, rows, survey
+-from .ui import Options, button, label, row
++from .ui import Options, button, label, pretty, row
+ 
+ 
+ class SoundPages:
+@@ -15,6 +17,63 @@
+     kept."""
+     surveying = False
+ 
++    asking_sound = False                        # the question is being prepared or shown
++
++    def ask_about_sound(self, uri):
++        """Ask about one VM of this computer whose sound settings crackle or belong to another computer, whether Virt Menu made it or not.
++
++        This is called at every look at the VMs, so the next VM gets its turn after this one. Nothing is changed without a yes. A no is remembered
++        with what was asked, so the same question never comes twice, and a different fault of the same VM can still be told."""
++        h = self.hosts.get(uri)
++        if h is None or self.asking_sound or self.busy_for_sound():
++            return
++        known = self.cfg.setdefault("sound_asked", {})
++        uuid = next((u for u, wrong in h.sound_faults.items() if set(wrong) - set(known.get(u, ())) and self.vm(uri, u)), None)
++        if uuid is None:
++            return
++        self.asking_sound = True
++
++        def work():
++            old = h.xml(uuid)
++            return old, sound.mend(copy.deepcopy(old), system=uri == URI), sound.faults(old)
++
++        def over(_r=None):
++            self.asking_sound = False
++
++        def show(got):
++            old, new, wrong = got
++            if not wrong or self.busy_for_sound():      # put right meanwhile, or the person began something else. Then the next look asks
++                over()
++                return
++            name = old.findtext("name")
++            before, after = (pretty(ET.tostring(x, encoding="unicode")) for x in (old, new))
++            change_ = compare.Change(name, before, after, compare.check_xml, "xml", "The VM's definition in libvirt.")
++            yes = compare.review(self, f"Change the sound settings of {name}?", " ".join(sound.FAULTS[w] for w in wrong) + " Virt Menu can correct that in this VM's settings. "
++                                 "A VM that runs now gets the change after it was shut down and started again. If you leave it, Virt Menu won't ask about this again.",
++                                 [change_], "Change it", refuse="Leave it as it is")
++            known[uuid] = sorted({*known.get(uuid, ()), *wrong})
++            self.save()
++            if not yes:
++                over()
++                return
++
++            def save():
++                if pretty(ET.tostring(h.xml(uuid), encoding="unicode")) != before:     # never write over what somebody else changed meanwhile
++                    raise core.HostError(f"The settings of {name} were changed by something else in the meantime, so nothing was saved. Its Sound page can still correct them.")
++                h.define(ET.fromstring(change_.text))
++
++            def failed(e):
++                over()
++                self.message(f"The sound settings of {name} were not changed.", str(e))
++            self.bg(save, lambda _r: (over(), self.poll()), f"Changing the sound settings of {name}", failed)
++        self.bg(work, show, failed=over)
++
++    def busy_for_sound(self):
++        """Whether a question would get in the way now: something is being done, another window waits for an answer, a VM fills the monitor, or an
++        editor holds changes that were not saved."""
++        windows = Gtk.Window.list_toplevels()
++        return bool(self.jobs or self.full or any(w.get_modal() and w.get_visible() for w in windows) or self.editor and self.editor.text != self.editor.original)
++
+     def survey_sound(self, then, again=False):
+         """Try every kind out in the background, once, and call then() when the results are there."""
+         if found and not again:

@@ -1,0 +1,1 @@
+Goes on top of same-name.patch. A deleted VM's square is removed from the grid. Until now it stayed, and when a new VM got the deleted one's number on the private network, the new VM's helper ended up in the old square, while its own waited for ever. Unit tests only.
