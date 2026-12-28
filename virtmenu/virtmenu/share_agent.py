@@ -16,6 +16,7 @@ from .debug import log  # noqa: E402
 from .distro import HOST  # noqa: E402
 from .scancodes import SCANCODES  # noqa: E402
 from .share import SILENT  # noqa: E402
+from .share_cover import Cover  # noqa: E402
 from .share_foreign import Others  # noqa: E402
 from .share_input import Capture, Direct  # noqa: E402
 
@@ -124,6 +125,7 @@ class Agent:
         self.clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD) if Gdk.Display.get_default() else None
         # Virt Menu's window leaves copy and paste to us while we run, since the helpers call only one port. See copying.py.
         self.copies = copying.Copies(self.guest_at, self.clipboard, self.texts)
+        self.cover = Cover()                    # hides our own pointer while another screen has the mouse
         self.told_at = 0.0                      # when the window said something last
         self.ear = None                         # main() opens it, once it is sure that we are the only one
         self.monitor = Gio.File.new_for_path(share.config_path()).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, None)
@@ -322,7 +324,12 @@ class Agent:
         self.changed()
 
     def changed(self):
-        """Watch the edges where a VM is, and tell Virt Menu's window what is going on."""
+        """Watch the edges where a VM is, and tell Virt Menu's window what is going on. Whoever gives the mouse to a screen or takes it back ends up
+        here, so this is also where our own pointer disappears and comes back. While the mouse only waits at the edge it is still ours, and in sight."""
+        if self.inside and self.capture:
+            self.cover.show(self.capture.hit, self.capture.zones)
+        else:
+            self.cover.hide()
         spots = self.spots()
         if self.inside and self.inside.uuid in self.on_desk():     # its square counts only for the way on from there. The edges here stay the same, or they would all be set up anew
             spots = {s: g for s, g in spots.items() if g is not self.inside}

@@ -1,0 +1,155 @@
+--- a/README.md	2026-12-28 15:18:31.000000000 +0000
++++ b/README.md	2026-12-28 21:12:17.689600420 +0000
+@@ -590,6 +590,7 @@
+   so is *all in one*. Two of them can be on two monitors at once.
+ - **Match its size**, beside the drawing when a VM's screen is chosen, asks the VM for the size of the monitor, so that no black bars are left. It works for a VM without a card of its
+   own that has a VNC screen. For others, choose the size inside the VM.
++- While the mouse is on another screen, this computer's own pointer is hidden. It comes back with the mouse, also when Virt Menu is stopped or fails.
+ - *Scroll Lock* keeps the mouse in the VM for games. *Super+Shift+Escape* always brings it back. A VM that hangs loses it after about three seconds.
+ - The grid shows this computer in the middle, the VMs, and computers with Deskflow or Barrier. The pointer goes from each screen straight to the next one in its
+   row or column. It passes over gaps and over whatever is off. There is always a free row and column around what is there, and more come while you hold a screen at
+--- a/tests/test_share.py	2026-12-26 19:49:41.000000000 +0000
++++ b/tests/test_share.py	2026-12-28 21:12:17.688685370 +0000
+@@ -227,7 +227,7 @@
+     class Capture:
+         keys, released, sides = None, None, None
+ 
+-        zones, desk, back = [(1920, 1080, 0, 0)], (), None
++        zones, desk, back, hit = [(1920, 1080, 0, 0)], (), None, None
+ 
+         def release(self, side=None, along=0.0, at=None):
+             self.released, self.back = (side, along), at
+@@ -755,3 +755,26 @@
+     now["place"] = None, 1910, 500, Gdk.ModifierType.LOCK_MASK
+     agent.on_entered("right", 0.5)
+     assert agent.inside.uuid == "a"
++
++
++def test_our_own_pointer_is_hidden_while_another_screen_has_the_mouse(agent):
++    """It would stay in sight at the edge where the mouse went out. It is back in whichever way the mouse comes back."""
++    shown = []
++    agent.cover = type("Cover", (), {"show": lambda _s, at, _zones: shown.append(at), "hide": lambda _s: shown.append(None)})()
++    agent.capture.hit = (1919, 500)
++    agent.on_entered("right", 0.5)
++    assert agent.inside and shown[-1] == (1919, 500)
++    agent.on_taken_back()
++    assert shown[-1] is None
++    agent.on_entered("right", 0.5)
++    agent.leave()
++    assert shown[-1] is None
++
++
++def test_where_the_window_that_hides_the_pointer_goes():
++    """The desktop can count in other pixels than our windows do, when a monitor is enlarged. Its corner need not be at 0, 0 either."""
++    from virtmenu.share_cover import middle
++    zones = [(1920, 1080, 0, 0), (1920, 1080, 0, 1080)]
++    assert middle((1919, 1500), zones, [(0, 0, 1920, 1080), (0, 1080, 1920, 1080)]) == (1919, 1500)
++    assert middle((960, 540), zones, [(0, 0, 3840, 2160), (0, 2160, 3840, 2160)]) == (1920, 1080)
++    assert middle((-100, 0), [(1000, 500, -1000, 0)], [(0, 0, 1000, 500)]) == (900, 0)
+--- a/virtmenu/share_agent.py	2026-12-27 18:59:36.000000000 +0000
++++ b/virtmenu/share_agent.py	2026-12-28 20:47:08.856992239 +0000
+@@ -16,6 +16,7 @@
+ from .distro import HOST  # noqa: E402
+ from .scancodes import SCANCODES  # noqa: E402
+ from .share import SILENT  # noqa: E402
++from .share_cover import Cover  # noqa: E402
+ from .share_foreign import Others  # noqa: E402
+ from .share_input import Capture, Direct  # noqa: E402
+ 
+@@ -124,6 +125,7 @@
+         self.clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD) if Gdk.Display.get_default() else None
+         # Virt Menu's window leaves copy and paste to us while we run, since the helpers call only one port. See copying.py.
+         self.copies = copying.Copies(self.guest_at, self.clipboard, self.texts)
++        self.cover = Cover()                    # hides our own pointer while another screen has the mouse
+         self.told_at = 0.0                      # when the window said something last
+         self.ear = None                         # main() opens it, once it is sure that we are the only one
+         self.monitor = Gio.File.new_for_path(share.config_path()).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, None)
+@@ -322,7 +324,12 @@
+         self.changed()
+ 
+     def changed(self):
+-        """Watch the edges where a VM is, and tell Virt Menu's window what is going on."""
++        """Watch the edges where a VM is, and tell Virt Menu's window what is going on. Whoever gives the mouse to a screen or takes it back ends up
++        here, so this is also where our own pointer disappears and comes back. While the mouse only waits at the edge it is still ours, and in sight."""
++        if self.inside and self.capture:
++            self.cover.show(self.capture.hit, self.capture.zones)
++        else:
++            self.cover.hide()
+         spots = self.spots()
+         if self.inside and self.inside.uuid in self.on_desk():     # its square counts only for the way on from there. The edges here stay the same, or they would all be set up anew
+             spots = {s: g for s, g in spots.items() if g is not self.inside}
+--- a/virtmenu/share_cover.py	1970-01-01 00:00:00.000000000 +0000
++++ b/virtmenu/share_cover.py	2026-12-28 20:47:08.833849082 +0000
+@@ -0,0 +1,72 @@
++"""Hides this computer's own pointer while the mouse is on another screen.
++
++The desktop hands us the mouse at an edge and leaves its pointer standing there, in plain sight at the left and barely at the right, because the
++arrow is drawn to the right of its tip. It has no order for hiding it. But a pointer looks the way the window under it wants, so a small window
++that nobody can see goes under it, and wants none. The window belongs to the program that shares the mouse: when that ends, however it ends, the
++window is gone and the pointer is back. That is why nothing is changed in the desktop's own settings, where a crash would leave no pointer at all."""
++import cairo
++import gi
++
++gi.require_version("Gdk", "3.0")
++gi.require_version("Gtk", "3.0")
++from gi.repository import Gdk, Gtk  # noqa: E402
++
++from .debug import log  # noqa: E402
++
++SIZE = 16                                       # a few pixels to each side, in case the place was rounded
++
++
++def middle(at, zones, monitors):
++    """Where a place on the desktop is for a window of ours. zones: [(width, height, x, y)] as the desktop counts, monitors: [(x, y, width,
++    height)] as our windows count. The two differ when a monitor is enlarged, but both cover the same whole."""
++    out = []
++    for n in (0, 1):
++        a, b = min(z[2 + n] for z in zones), max(z[2 + n] + z[n] for z in zones)
++        c, d = min(m[n] for m in monitors), max(m[n] + m[n + 2] for m in monitors)
++        out.append(round(c + (at[n] - a) / max(b - a, 1) * (d - c)))
++    return tuple(out)
++
++
++class Cover:
++    """The window. It is made anew each time, so that it always lies above the others, also above one in full screen."""
++
++    def __init__(self):
++        self.window = None
++
++    def show(self, at, zones):
++        """Hide the pointer that stands at this place."""
++        display = Gdk.Display.get_default()
++        # Only a window that goes through X can choose its place
++        if self.window or not at or not zones or not display or "X11" not in type(display).__name__:
++            return
++        areas = [display.get_monitor(i).get_geometry() for i in range(display.get_n_monitors())]
++        if not areas:
++            return
++        x, y = middle(at, zones, [(a.x, a.y, a.width, a.height) for a in areas])
++        w = Gtk.Window(type=Gtk.WindowType.POPUP, accept_focus=False, app_paintable=True)       # this kind has no frame and never gets the keyboard
++        visual = w.get_screen().get_rgba_visual()
++        if not visual:                          # it could be seen then, which is worse than a pointer
++            log.info("Sharing the mouse: this desktop has no windows that can be seen through, so the pointer stays in sight")
++            w.destroy()
++            return
++        w.set_visual(visual)
++        w.connect("draw", self.draw)
++        w.set_default_size(SIZE, SIZE)
++        w.move(x - SIZE // 2, y - SIZE // 2)
++        w.realize()
++        w.get_window().set_cursor(Gdk.Cursor.new_for_display(display, Gdk.CursorType.BLANK_CURSOR))
++        w.show()
++        self.window = w
++
++    @staticmethod
++    def draw(_window, cr):
++        """Nothing at all, not even the background."""
++        cr.set_operator(cairo.OPERATOR_CLEAR)
++        cr.paint()
++        return True
++
++    def hide(self):
++        """The pointer is back."""
++        if self.window:
++            self.window.destroy()
++            self.window = None

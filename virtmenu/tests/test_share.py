@@ -227,7 +227,7 @@ def agent(home, monkeypatch):
     class Capture:
         keys, released, sides = None, None, None
 
-        zones, desk, back = [(1920, 1080, 0, 0)], (), None
+        zones, desk, back, hit = [(1920, 1080, 0, 0)], (), None, None
 
         def release(self, side=None, along=0.0, at=None):
             self.released, self.back = (side, along), at
@@ -755,3 +755,26 @@ def test_what_is_dragged_on_this_computer_does_not_leave_it(agent, monkeypatch):
     now["place"] = None, 1910, 500, Gdk.ModifierType.LOCK_MASK
     agent.on_entered("right", 0.5)
     assert agent.inside.uuid == "a"
+
+
+def test_our_own_pointer_is_hidden_while_another_screen_has_the_mouse(agent):
+    """It would stay in sight at the edge where the mouse went out. It is back in whichever way the mouse comes back."""
+    shown = []
+    agent.cover = type("Cover", (), {"show": lambda _s, at, _zones: shown.append(at), "hide": lambda _s: shown.append(None)})()
+    agent.capture.hit = (1919, 500)
+    agent.on_entered("right", 0.5)
+    assert agent.inside and shown[-1] == (1919, 500)
+    agent.on_taken_back()
+    assert shown[-1] is None
+    agent.on_entered("right", 0.5)
+    agent.leave()
+    assert shown[-1] is None
+
+
+def test_where_the_window_that_hides_the_pointer_goes():
+    """The desktop can count in other pixels than our windows do, when a monitor is enlarged. Its corner need not be at 0, 0 either."""
+    from virtmenu.share_cover import middle
+    zones = [(1920, 1080, 0, 0), (1920, 1080, 0, 1080)]
+    assert middle((1919, 1500), zones, [(0, 0, 1920, 1080), (0, 1080, 1920, 1080)]) == (1919, 1500)
+    assert middle((960, 540), zones, [(0, 0, 3840, 2160), (0, 2160, 3840, 2160)]) == (1920, 1080)
+    assert middle((-100, 0), [(1000, 500, -1000, 0)], [(0, 0, 1000, 500)]) == (900, 0)
