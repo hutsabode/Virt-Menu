@@ -1148,13 +1148,13 @@ def remove_window(root, devices, plan, saved):
 
 
 def vm_advice(xml):
-    """What about this VM makes passthrough difficult. The chipset can only be chosen at its creation, the firmware later as well."""
+    """What about this VM makes passthrough difficult. The chipset is chosen at its creation, the firmware later as well."""
     root = ET.fromstring(xml)
     out = []
     machine = root.find("os/type").get("machine", "")
     if "q35" not in machine:
-        out.append("This VM uses the old i440FX chipset. GPUs work best with Q35, which can only "
-                   "be chosen when a VM is created.")
+        out.append("This VM uses the old i440FX chipset. GPUs work best with Q35. It is chosen when a VM "
+                   "is created, or comes together with a virtual IOMMU on the page VMs inside this VM.")
     osel = root.find("os")
     ldr = osel.find("loader")
     if osel.get("firmware") != "efi" and (ldr is None or ldr.get("type") != "pflash"):

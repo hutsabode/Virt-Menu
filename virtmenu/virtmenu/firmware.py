@@ -102,8 +102,8 @@ def change(root, want, tpm_wanted, system=True):
 def _firmware(root, now, want, system):
     osel, machine = root.find("os"), root.find("os/type").get("machine", "")
     if want == SECURE and "q35" not in machine and root.find("os/type").get("arch", "x86_64") == "x86_64":
-        raise CannotChange("Secure Boot works only with the Q35 chipset. This VM has the older i440FX, and the chipset can't be changed in a VM that exists. "
-                           "Make a new VM for it. Choose Windows 11 there, and it gets everything that Windows 11 needs.")
+        raise CannotChange("Secure Boot works only with the Q35 chipset. This VM has the older i440FX. "
+                           "The safe way is a new VM: choose Windows 11 there, and it gets everything that Windows 11 needs.")
     earlier = _earlier(root)
     # 1. Note what the VM has now. A BIOS has no settings to keep.
     kept = ET.Element("os", {"firmware": osel.get("firmware")} if osel.get("firmware") else {})
@@ -273,7 +273,7 @@ def notes(root, want, tpm_wanted, disks, windows, plan=None, direct=lambda _root
     if not new and tpm_wanted == had:
         return []
     if new and want == SECURE and "q35" not in root.find("os/type").get("machine", "") and root.find("os/type").get("arch", "x86_64") == "x86_64":
-        return [("bad", "This VM has the i440FX chipset, and Secure Boot works only with Q35. The chipset can't be changed in a VM that exists, so make a new one for it.")]
+        return [("bad", "This VM has the i440FX chipset, and Secure Boot works only with Q35. The safe way is a new VM. Virt Menu changes the chipset of this one only together with a virtual IOMMU, on the page VMs inside this VM.")]
     if disks is None:
         return [("note", "Looking at the VM's disks, to see what this change means for them…")]
     if disks["empty"]:
