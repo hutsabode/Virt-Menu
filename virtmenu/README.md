@@ -1,5 +1,10 @@
 # Virt Menu
 
+A shell like virt-manager that runs over top of kvm virtual machines that displays the screen directly from the passthru GPU so that there is very little lag. This shell can be closed and opened without affecting running virtual machines. It allows you assign a virtual machines to any one of your monitors and even works with meshcentral, so you may organize for est effect. It allows usb devices to be installed on the fly and in the creation process. It attempt to streamline the creation of Virtual machine, especially those with GPU passthru. It contains a small AI model that will attempt to point out anything you are doing wrong and displays warnings and notes about your hardware.
+
+The rest of the text below is a discription in detail of exactly what the program does written by Claude.
+
+
 A virtual machine manager for Ubuntu 26.04. The display area is below the back arrow and resizes
 with the window. Beside it is the hardware of the chosen VM, and at the far edge the list of your VMs (**Computer > Virt Menu itself > Layout** mirrors the window, for example for left-handed use).
 It opens with the list of your virtual machines.
