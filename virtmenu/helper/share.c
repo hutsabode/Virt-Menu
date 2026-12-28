@@ -35,6 +35,7 @@ enum { BEAT = 1, TO, BY, BUTTON, WHEEL, KEY, ENTER, LEAVE, TEXT, SCREEN };
 struct head { uint32_t kind; int32_t a, b; uint32_t size; };
 
 static sock line;
+static int32_t at_x = -1, at_y = -1;              /* where the pointer was put last, or -1 */
 
 static int put(const void *data, size_t n)
 {
@@ -72,10 +73,14 @@ static int follow(void)
     if (!get(&h, sizeof h) || h.size > (h.kind == TEXT ? MOST_TEXT : 0)) return 0;
     switch (h.kind) {
     case BEAT:
+        break;
     case ENTER:
+        pointer_away(0, 0, 0);
         break;
     case TO:
         play(&(struct pic_input){IN_MOVE_FAR, h.a, h.b, 0});
+        at_x = h.a;
+        at_y = h.b;
         break;
     case BY:
         play(&(struct pic_input){IN_MOVE_BY, h.a, h.b, 0});
@@ -91,6 +96,7 @@ static int follow(void)
         break;
     case LEAVE:
         let_go();
+        pointer_away(1, at_x, at_y);                /* after the buttons came up, or that would happen in the wrong window */
         if (h.a) {                                  /* bring along what was copied here */
             char *now = copied_text(MOST_TEXT);
             if (now && *now && (!text || strcmp(now, text))) {
@@ -120,6 +126,7 @@ static void serve(void)
 {
     int w = 0, h = 0;
     long long heard = now_ms(), looked = -10000, beat = 0;
+    at_x = at_y = -1;                               /* it may have been moved here since the last connection */
     if (!put("VMSHARE1", 8)) return;
     for (;;) {
         fd_set in;
@@ -174,6 +181,7 @@ int run_share(void)
         if (!start_playing()) nap(2000);
         else serve();
         let_go();
+        pointer_away(0, 0, 0);                      /* nobody shares a mouse any more, so the pointer must not stay hidden */
         closesocket(line);
         note("The connection for the mouse and keyboard ended.");
         nap(1000);

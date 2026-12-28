@@ -27,6 +27,7 @@
 #include <X11/extensions/Xrandr.h>
 #include <X11/Xcursor/Xcursor.h>
 #include "show.h"
+#include "share.h"
 
 uid_t person(void);                                 /* share_linux.c: who sits at the screen, or 0 */
 
@@ -35,7 +36,8 @@ uid_t person(void);                                 /* share_linux.c: who sits a
 #define X_ALL(F) F(XOpenDisplay) F(XCreateWindow) F(XMapRaised) F(XDestroyWindow) F(XSelectInput) F(XNextEvent) F(XPending) F(XFlush) F(XSync) \
     F(XInternAtom) F(XChangeProperty) F(XSendEvent) F(XSetWMNormalHints) F(XCreateGC) F(XFreeGC) F(XPutImage) F(XCreateImage) F(XDefineCursor) \
     F(XFreeCursor) F(XGrabKeyboard) F(XUngrabKeyboard) F(XSetErrorHandler) F(XLookupKeysym) F(XkbSetDetectableAutoRepeat) F(XSetInputFocus) \
-    F(XMoveResizeWindow) F(XStoreName) F(XGetInputFocus) F(XFree)
+    F(XMoveResizeWindow) F(XStoreName) F(XGetInputFocus) F(XFree) F(XQueryExtension) F(XMatchVisualInfo) \
+    F(XCreateColormap) F(XCreateBitmapFromData) F(XCreatePixmapCursor)
 #define EXT_ALL(F) F(XShmQueryExtension) F(XShmAttach) F(XShmDetach) F(XShmCreateImage) F(XShmPutImage)
 #define RANDR_ALL(F) F(XRRGetMonitors) F(XRRFreeMonitors) F(XRRGetOutputProperty) F(XGetAtomName)
 #define CURSOR_ALL(F) F(XcursorImageCreate) F(XcursorImageDestroy) F(XcursorImageLoadCursor)
@@ -461,6 +463,17 @@ static int find_desktop(uid_t uid, char display[64], char key[256])
     return *display != 0;
 }
 
+/* From now on this process is that person's, on that desktop. 0: it did not work, and it must not go on. */
+static int become(uid_t uid, const char *display, const char *key)
+{
+    struct passwd *who = getpwuid(uid);
+    if (!who || initgroups(who->pw_name, who->pw_gid) || setgid(who->pw_gid) || setuid(uid)) return 0;
+    setenv("DISPLAY", display, 1);
+    setenv("HOME", who->pw_dir, 1);
+    if (*key) setenv("XAUTHORITY", key, 1);
+    return 1;
+}
+
 /* The service is the system's, but a window belongs to a person's desktop. So the window's part runs as that person, with nothing but that
  * person's rights, for as long as they are signed in. */
 int run_show(void)
@@ -468,16 +481,12 @@ int run_show(void)
     char display[64], key[256];
     for (;; sleep(2)) {
         uid_t uid = person();
-        struct passwd *who = uid ? getpwuid(uid) : NULL;
-        if (!who || !my_address() || !find_desktop(uid, display, key)) continue;
+        if (!uid || !my_address() || !find_desktop(uid, display, key)) continue;
         pid_t parent = getpid(), child = fork();
         if (!child) {
             prctl(PR_SET_PDEATHSIG, SIGTERM);
-            if (getppid() != parent || initgroups(who->pw_name, who->pw_gid) || setgid(who->pw_gid) || setuid(uid)) _exit(1);
+            if (getppid() != parent || !become(uid, display, key)) _exit(1);
             prctl(PR_SET_PDEATHSIG, SIGTERM);       /* another account clears it */
-            setenv("DISPLAY", display, 1);
-            setenv("HOME", who->pw_dir, 1);
-            if (*key) setenv("XAUTHORITY", key, 1);
             _exit(run_windows());
         }
         while (child > 0 && !waitpid(child, NULL, WNOHANG)) {
@@ -485,4 +494,79 @@ int run_show(void)
             if (person() != uid) kill(child, SIGTERM);          /* somebody else sits there now */
         }
     }
+}
+
+/* ---- the pointer while the mouse is on another screen ----
+ *
+ * No desktop has an order for hiding it, but it looks the way the window under it wants. So a tiny window that cannot be seen goes under it, and
+ * wants none. It ends with its process, and the pointer is back then, whatever goes wrong. */
+
+/* As the person whose desktop it is. x, y: 0 to 65535 across the whole desktop. */
+static void cover_pointer(int x, int y)
+{
+    static const char nothing[1];
+    int a, b, c, known = 0, was_x = 0, was_y = 0;
+    if (!load() || !(dpy = pXOpenDisplay(NULL))) return;
+    pXSetErrorHandler(complain);
+    int screen = DefaultScreen(dpy), size = 9;
+    Window root = RootWindow(dpy, screen);
+    int px = (int)((long)x * DisplayWidth(dpy, screen) / 65536), py = (int)((long)y * DisplayHeight(dpy, screen) / 65536);
+    XSetWindowAttributes how = {.override_redirect = True, .event_mask = EnterWindowMask | LeaveWindowMask | PointerMotionMask | ButtonPressMask};
+    XVisualInfo clear;
+    Pixmap none = pXCreateBitmapFromData(dpy, root, nothing, 1, 1);
+    XColor black = {0};
+    how.cursor = pXCreatePixmapCursor(dpy, none, none, &black, &black, 0, 0);
+    Window w;
+    if (pXQueryExtension(dpy, "XWAYLAND", &a, &b, &c)) {   /* a desktop on Wayland takes only windows with a picture, so it is one of clear glass */
+        if (!pXMatchVisualInfo(dpy, screen, 32, TrueColor, &clear)) return;
+        how.colormap = pXCreateColormap(dpy, root, clear.visual, AllocNone);
+        w = pXCreateWindow(dpy, root, px - size / 2, py - size / 2, size, size, 0, 32, InputOutput, clear.visual,
+                           CWOverrideRedirect | CWEventMask | CWCursor | CWColormap | CWBackPixel | CWBorderPixel, &how);
+    } else                                          /* X11 has windows without a picture. Glass could turn out black there */
+        w = pXCreateWindow(dpy, root, px - size / 2, py - size / 2, size, size, 0, 0, InputOnly, CopyFromParent,
+                           CWOverrideRedirect | CWEventMask | CWCursor, &how);
+    pXMapRaised(dpy, w);
+    pXSync(dpy, False);
+    long long since = show_clock();
+    for (int nudged = 0;;) {
+        struct pollfd p = {.fd = ConnectionNumber(dpy), .events = POLLIN};
+        if (!pXPending(dpy)) poll(&p, 1, nudged < 2 ? 60 : -1);
+        if (p.revents & (POLLHUP | POLLERR)) return;
+        if (nudged < 2 && show_clock() - since > 60000 * (nudged + 1)) {
+            /* Some desktops look at what is under the pointer only when it moves. This is much less than a pixel, there and back. */
+            play(&(struct pic_input){IN_MOVE_FAR, nudged ? x : x ? x - 1 : 1, y, 0});
+            nudged++;
+        }
+        while (pXPending(dpy)) {
+            XEvent e;
+            pXNextEvent(dpy, &e);
+            int to_x = e.type == MotionNotify ? e.xmotion.x_root : e.xcrossing.x_root, to_y = e.type == MotionNotify ? e.xmotion.y_root : e.xcrossing.y_root;
+            if (e.type == EnterNotify || e.type == MotionNotify) {
+                if (!known++) { was_x = to_x; was_y = to_y; }
+                if (abs(to_x - was_x) > 1 || abs(to_y - was_y) > 1) return;     /* another mouse of this VM moved it */
+            } else if (e.type == LeaveNotify || e.type == ButtonPress)
+                return;
+        }
+    }
+}
+
+void pointer_away(int away, int x, int y)
+{
+    static pid_t cover;
+    if (cover > 0) {
+        kill(cover, SIGKILL);
+        waitpid(cover, NULL, 0);
+    }
+    cover = 0;
+    if (!away || x < 0) return;
+    pid_t parent = getpid();
+    if ((cover = fork())) return;                   /* looking for the desktop takes a moment, and the network does not wait */
+    char display[64], key[256];
+    uid_t uid = person();
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (uid && getppid() == parent && find_desktop(uid, display, key) && become(uid, display, key)) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);           /* another account clears it */
+        if (getppid() == parent) cover_pointer(x, y);
+    }
+    _exit(0);
 }

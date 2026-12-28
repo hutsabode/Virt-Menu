@@ -1,4 +1,4 @@
-/* Copied text in Linux, for share.c. It belongs to the desktop of whoever is signed in. */
+/* Copied text in Linux, for share.c. (The hidden pointer is in show_linux.c, with the other windows.) It belongs to the desktop of whoever is signed in. */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <grp.h>

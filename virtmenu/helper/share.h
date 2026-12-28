@@ -7,3 +7,6 @@ void let_go(void);                                  /* of all keys and buttons t
 void whole_desktop(int *w, int *h);                 /* of all monitors together, in pixels */
 char *copied_text(size_t most);                     /* UTF-8, to be freed, or NULL */
 void copy_text(const char *text);
+/* The mouse went to another screen, or came back: hide this VM's own pointer, or show it again. x, y: where it was put last, 0 to 65535 across the
+ * whole desktop, or -1 when that is not known. It also comes back by itself as soon as anything here moves it, such as a mouse of this VM's own. */
+void pointer_away(int away, int x, int y);

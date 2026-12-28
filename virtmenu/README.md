@@ -108,7 +108,7 @@ If the VM's system shows the same picture on several monitors, the arrow beside 
 
 ## Install
 
-    sudo apt install ./virtmenu-drivers_0.1.302_all.deb ./virtmenu_1.68.0_amd64.deb
+    sudo apt install ./virtmenu-drivers_0.1.302_all.deb ./virtmenu_1.69.0_amd64.deb
 
 The first file holds Fedora's drivers and the helper for VMs. You need it only once, later updates are just the second file.
 
@@ -116,7 +116,7 @@ This also updates older versions. Looking Glass is no longer used, and its packa
 
 On Fedora:
 
-    sudo dnf install ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.68.0-1.x86_64.rpm
+    sudo dnf install ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.69.0-1.x86_64.rpm
 
 Use `dnf`, not `rpm -i`: it fetches what Virt Menu needs from Fedora.
 
@@ -126,7 +126,7 @@ not needed, and updating turns it off again.
 
 On openSUSE Tumbleweed and Leap 16:
 
-    sudo zypper install --allow-unsigned-rpm ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.68.0-1.x86_64.rpm
+    sudo zypper install --allow-unsigned-rpm ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.69.0-1.x86_64.rpm
 
 These are the same files as for Fedora. They carry no signature, which is why zypper needs that option.
 
@@ -600,6 +600,7 @@ network, without a restart if it can. A small program (`virtmenu-share`) then ru
 - **Match its size**, beside the drawing when a VM's screen is chosen, asks the VM for the size of the monitor, so that no black bars are left. It works for a VM without a card of its
   own that has a VNC screen. For others, choose the size inside the VM.
 - While the mouse is on another screen, this computer's own pointer is hidden. It comes back with the mouse, also when Virt Menu is stopped or fails.
+  With helper 2.14.0, a VM's own pointer is hidden in the same way once the mouse has left it, and also comes back when a mouse of the VM's own moves. Deskflow and Barrier do this by themselves.
 - *Scroll Lock* keeps the mouse in the VM for games. *Super+Shift+Escape* always brings it back. A VM that hangs loses it after about three seconds.
 - The grid shows this computer in the middle, the VMs, and computers with Deskflow or Barrier. The pointer goes from each screen straight to the next one in its
   row or column. It passes over gaps and over whatever is off. There is always a free row and column around what is there, and more come while you hold a screen at

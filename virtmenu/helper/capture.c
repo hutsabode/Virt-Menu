@@ -604,8 +604,8 @@ static void copy_pointer(struct pic *pic, const struct spot *on, HCURSOR *had)
     LONG x = ci.ptScreenPos.x - on->x, y = ci.ptScreenPos.y - on->y;
     pic->cur_x = x;
     pic->cur_y = y;
-    STORE(pic->cur_visible, (ci.flags & CURSOR_SHOWING) && x >= 0 && y >= 0 && x < on->w && y < on->h);
-    if (!(ci.flags & CURSOR_SHOWING) || ci.hCursor == *had)
+    STORE(pic->cur_visible, (ci.flags & CURSOR_SHOWING) && ci.hCursor && x >= 0 && y >= 0 && x < on->w && y < on->h);
+    if (!(ci.flags & CURSOR_SHOWING) || !ci.hCursor || ci.hCursor == *had)      /* none: the window under it wants to have none */
         return;
     ICONINFO ii;
     if (!GetIconInfo(ci.hCursor, &ii))
