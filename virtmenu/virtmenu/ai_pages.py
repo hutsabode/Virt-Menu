@@ -33,7 +33,7 @@ def with_settings(facts, g, question):
     asks_bios = re.search(r"\bbios\b|\bsvm\b|\biommu\b|\bvt-?[dx]\b", question, re.I)
     if nested.ASK.search(question) or asks_bios and gpu.in_vm():
         text = (gpu.OUTSIDE if gpu.in_vm() else "") + nested.KNOWN
-        return dict(text="[1] " + text, records=[dict(n=1, title="VMs inside a VM", fit="any computer", sure="", sources=[])], nothing=False)
+        return dict(text="[1] " + text, records=[dict(n=1, title="Nested Virtualization", fit="any computer", sure="", sources=[])], nothing=False)
     if sound.ASK.search(question):
         return dict(text="[1] " + sound.KNOWN, records=[dict(n=1, title="Sound with little delay", fit="any computer", sure="", sources=[])], nothing=False)
     if not re.search(r"\bbios\b|\buefi\b|\bsettings?\b|\bsvm\b|\biommu\b|\bvt-?[dx]\b|\bturn on\b|\benable\b|\bmenu", question, re.I) or not g["settings"]:

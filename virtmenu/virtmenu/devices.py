@@ -44,7 +44,7 @@ ELSEWHERE = {
                                 "press Put in a CD below the VM's screen."),
     "USB device of this computer": ("screen|{at}", "Open the VM's screen", "All USB devices are in the list below the VM's screen. Choose one there and press Add."),
     "TPM": ("hw|{at}|firmware", "Open Firmware and TPM", "The TPM belongs to the firmware: Windows 11 asks for Secure Boot and a TPM 2.0 together, and both are chosen there."),
-    "Virtual IOMMU": ("inside|{at}", "Open VMs inside this VM", "With a virtual IOMMU, the VM can hand its graphics card on to a VM inside it. It is turned on and off there, "
+    "Virtual IOMMU": ("inside|{at}", "Open Nested Virtualization", "With a virtual IOMMU, the VM can hand its graphics card on to a VM inside it. It is turned on and off there, "
                       "together with the other settings that it needs."),
 }
 

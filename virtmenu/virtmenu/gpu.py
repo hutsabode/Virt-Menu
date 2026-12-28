@@ -426,8 +426,8 @@ def in_vm():
 
 
 OUTSIDE = "This computer is a VM itself, so there is nothing to change in a BIOS. "
-NO_SVM = (OUTSIDE + "The computer outside has to give it the real processor. In Virt Menu there, shut this VM down, select it and open VMs inside this VM.")
-NO_IOMMU = (OUTSIDE + "The computer outside has to give it a virtual IOMMU. In Virt Menu there, shut this VM down, select it and open VMs inside this VM.")
+NO_SVM = (OUTSIDE + "The computer outside has to give it the real processor. In Virt Menu there, shut this VM down, select it and open Nested Virtualization.")
+NO_IOMMU = (OUTSIDE + "The computer outside has to give it a virtual IOMMU. In Virt Menu there, shut this VM down, select it and open Nested Virtualization.")
 
 
 def intel_iommu():
@@ -1154,7 +1154,7 @@ def vm_advice(xml):
     machine = root.find("os/type").get("machine", "")
     if "q35" not in machine:
         out.append("This VM uses the old i440FX chipset. GPUs work best with Q35. It is chosen when a VM "
-                   "is created, or comes together with a virtual IOMMU on the page VMs inside this VM.")
+                   "is created, or comes together with a virtual IOMMU on the page Nested Virtualization.")
     osel = root.find("os")
     ldr = osel.find("loader")
     if osel.get("firmware") != "efi" and (ldr is None or ldr.get("type") != "pflash"):

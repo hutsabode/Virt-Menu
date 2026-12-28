@@ -22,7 +22,7 @@ JOBS = {
     "share": ("use this computer's mouse and keyboard on the VM's own monitor, or the pointer does not go there", "share|{at}",
               "This page sets up the mouse and keyboard for the VM. Open the grid from there to say where its screen stands.", True),
     "in-vm": ("show another VM or Virt Menu itself on a monitor that is plugged into this running VM, or give such a monitor back", "invm|{at}", "Here you choose what this VM's monitors show. Read the warning first.", True),
-    "inside": ("run Virt Menu or other VMs inside this VM", "inside|{at}", "This page prepares the VM for running VMs of its own, and says what it still lacks.", True),
+    "inside": ("nested virtualization: run Virt Menu, Hyper-V, VirtualBox, QEMU/KVM or other VMs inside this VM", "inside|{at}", "This page prepares the VM for running VMs of its own, and says what it still lacks.", True),
     "cards": ("give the VM a graphics card or other real hardware inside this computer, or take it away", "gpu|{at}", "Here you choose the real hardware that the VM gets.", True),
     "usb": ("give the VM a USB device that is plugged into this computer, such as a webcam or headset, or take it away", "screen|{at}",
             "Choose the device in the list below the VM's screen, then press Add or Remove.", True),

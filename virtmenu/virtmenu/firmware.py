@@ -273,7 +273,7 @@ def notes(root, want, tpm_wanted, disks, windows, plan=None, direct=lambda _root
     if not new and tpm_wanted == had:
         return []
     if new and want == SECURE and "q35" not in root.find("os/type").get("machine", "") and root.find("os/type").get("arch", "x86_64") == "x86_64":
-        return [("bad", "This VM has the i440FX chipset, and Secure Boot works only with Q35. The safe way is a new VM. Virt Menu changes the chipset of this one only together with a virtual IOMMU, on the page VMs inside this VM.")]
+        return [("bad", "This VM has the i440FX chipset, and Secure Boot works only with Q35. The safe way is a new VM. Virt Menu changes the chipset of this one only together with a virtual IOMMU, on the page Nested Virtualization.")]
     if disks is None:
         return [("note", "Looking at the VM's disks, to see what this change means for them…")]
     if disks["empty"]:

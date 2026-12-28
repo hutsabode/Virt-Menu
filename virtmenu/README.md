@@ -413,16 +413,26 @@ at such a card waits up to a minute. Virt Menu itself no longer wakes cards when
 **A monitor that stays dark:** shut the VM down, open **Display**, *Turn on or off, set up*, and press **Reset** below "The card's own monitor stays dark". It resets the
 card together with its connection to this computer, and refuses when a VM or Ubuntu uses the card or when the card no longer answers. In a terminal: `sudo virtmenu-gpu card-reset 0000:01:00.0`.
 
-## VMs inside a VM
+## Nested Virtualization
 
-A VM can run Virt Menu itself and hand its graphics card on to a VM inside it. On the real computer, select the VM and open **VMs inside this VM**, or **Add hardware**, *Virtual IOMMU*.
+A VM can run Virt Menu itself and hand its graphics card on to a VM inside it. On the real computer, select the VM and open **Nested Virtualization**, or **Add hardware**, *Virtual IOMMU*.
 Every VM has the same choice there: the virtual IOMMU **On** or **Off**. *Show the changes* shows them before anything is saved. For a VM that runs, they count after it is fully shut down and started again.
 
 - **On** adds a virtual IOMMU of the Intel kind (also on AMD processors, because QEMU 10.2.1 has a fault in the AMD kind) and, if the VM lacks it, the real processor. The card's HDMI sound
   leaves the VM when it shares a group with the picture. The file `/etc/modprobe.d/virtmenu-inside.conf` lets the card's memory be cut into more pieces.
 - **Off** takes the virtual IOMMU out and undoes all of that. One that Virt Menu did not add can be taken out, too. The other settings then stay as they are.
-- **Disks and CD drives on SATA** can move to VirtIO or stay. QEMU 10.2.1's simulated SATA controller crashes a VM that has a virtual IOMMU. Windows starts from VirtIO only when it has the driver, so put that in first, under *Windows drivers*.
+- **Disks and CD drives on SATA** can move to VirtIO or stay. QEMU 10.2.1's simulated SATA controller crashes a VM that has a virtual IOMMU. Windows starts from VirtIO only when it has used the driver before, and it gains nothing from a virtual IOMMU.
 - **The old chipset i440FX** changes to Q35, because QEMU has a virtual IOMMU only there. Linux mostly takes that well, but its network card can get another name. Windows may stop with a blue screen. Virt Menu warns, and *Off* puts the old chipset back.
+
+**The programs that fit:** Hyper-V, and possibly VirtualBox, in a Windows VM, and QEMU/KVM in a Linux VM. VirtualBox in a Windows VM needs only the real processor. It was not tried yet, and it is slower when Hyper-V is on in Windows too.
+
+**Windows VMs:** the page looks which Windows is in the VM, and says when a release has no Hyper-V, such as a Home edition or Windows 7. The edition comes from the guest agent
+while the VM runs, or from the last look into its disk under *Windows drivers*. For all others there is the choice **Hyper-V in Windows**:
+
+- **On** gives the VM the real processor, and hides from Windows that it is virtual. Hyper-V then starts as on a real computer. Neither the virtual IOMMU nor the disks have to change for that. **Off** puts it back.
+- Turn it on here first, then turn on Hyper-V in Windows. **Make a backup before that.** With some processors, Windows no longer starts once Hyper-V is on. On an AMD EPYC 7302P, Windows hung with a hidden hypervisor even without Hyper-V, since the updates of January 2026. On a Ryzen 7700 it ran. Each is a single report, and we have not tried it with a real Windows yet.
+- If Windows no longer starts, shut the VM down and choose **Off**. If it still fails, open *Troubleshoot*, *Advanced options*, *Command Prompt* on its repair screen, and type `bcdedit /set {default} hypervisorlaunchtype off`. Don't reset Windows.
+- Hyper-V in Windows 10 and 11 can't hand a graphics card on to a VM inside. Microsoft offers that only in Windows Server. Use a Linux VM for it.
 
 The virtual IOMMU is a part of the VM's hardware, so it is added from outside. No program in the VM can do that, not even the helper. Ubuntu 26.04 inside the VM uses it by itself. Other Linux systems can need the kernel option `intel_iommu=on`. Virt Menu inside the VM says so under *Check this computer*, and adds the option when you set up passthrough there.
 

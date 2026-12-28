@@ -1,9 +1,10 @@
 """The page that lets a VM run VMs of its own."""
 from gi.repository import Gtk
 
-from . import compare, gpu, nested
+from . import compare, drivers, gpu, guest, nested
 from .ui import Options, Page, button, clear, label, row
 
+SAVED = "This VM was saved while it ran. It goes on without the change until it is shut down fully, or until you discard the saved state on its page Power."
 ON, OFF, MOVE, STAY = "on", "off", "virtio", "sata"
 # level: (the mark before a line, its style), as on the page of the firmware
 MARKS = {"good": ("✓  ", "good"), "caution": ("!  ", "caution"), "bad": ("✗  ", "bad"), "note": ("", "dim-label")}
@@ -15,11 +16,39 @@ class InsidePages:
         """Let a VM run VMs of its own, and hand its card on."""
         h, v = self.hosts[uri], self.vm(uri, uuid)
         root = h.xml(uuid)
-        p = Page(f"VMs inside {v['name']}", "This VM can run VMs of its own. With a virtual IOMMU it can also hand its graphics card on to one of them, for example to try Virt Menu in it.")
+        p = Page("Nested Virtualization", f"VMs inside {v['name']}. Here you prepare this VM for VMs of its own. With a virtual IOMMU it can also hand its graphics card on to one of them, for example to try Virt Menu in it.")
         if uri != gpu.URI:
             p.add_row(label("This works only for VMs on this computer."))
             return p
         self.next_start_note(p, uri, uuid)
+        # For a Windows VM: what it needs for VMs inside it, or that its release can't have any. Nothing on the page is locked because of that.
+        about = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
+        known = self.cfg.setdefault("systems", {})
+
+        def found():
+            """The Windows in the VM, as far as it is known: from the guest agent, now or earlier, else from the last look into the VM's disk (see the page
+            Windows drivers), else from the VM's definition."""
+            return nested.release(root, known.get(uuid) or nested.from_disk(root, drivers.seen().get(uuid)))
+
+        def tell_system():
+            """Show what fits the system in the VM."""
+            clear(about)
+            for level, text in nested.windows_note(found()):
+                about.pack_start(label(MARKS[level][0] + text, MARKS[level][1]), False, False, 0)
+            about.show_all()
+
+        def heard(says):
+            """The agent has answered. Its answer is kept, because the edition can't be asked for while the VM is off."""
+            says = {k: says[k] for k in ("id", "pretty-name", "version-id", "variant-id", "machine") if says.get(k)}
+            if says and known.get(uuid) != says:
+                known[uuid] = says
+                self.save()
+            if says and about.get_parent():     # the person may be on another page by now
+                tell_system()
+                hv_show()
+        tell_system()
+        if v["state"] == "running":             # without an agent there is no answer, and then the definition has to do
+            self.bg(lambda: guest.Agent(h.dom(uuid)).call("guest-get-osinfo", 5), heard, failed=lambda _e: None)
         for level, text in nested.look(root):
             p.add_row(label(MARKS[level][0] + text, MARKS[level][1]))
         cards = [d.name for d in self.vm_gpus(uri, uuid)]
@@ -37,12 +66,44 @@ class InsidePages:
                 else:
                     self.go(f"inside|{uri}|{uuid}")
             return then
+        # Before the virtual IOMMU, because it is all that Windows needs, and changes much less.
+        p.heading("Hyper-V in Windows")
+        hv_now = ON if nested.hyperv(root) else OFF
+        hv = p.add_row(Options([(ON, "On", "for Hyper-V in a Windows VM", False), (OFF, "Off", "for VirtualBox, for QEMU/KVM in a Linux VM, and for all other VMs", False)], hv_now))
+        hv_box = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
+
+        def hv_show():
+            """The notes about the present choice, and the next steps in Windows once it is on."""
+            clear(hv_box)
+            lines = nested.hyperv_warnings(root, hv.value == ON, found())
+            if hv.value == hv_now == ON:
+                lines.append(("note", "1.  Start the VM, and see that Windows works. If it hangs, shut it down and choose Off.\n2.  In Windows, open Turn Windows features on or off, tick Hyper-V, and restart.\n"
+                              "3.  Open Hyper-V Manager, and create a VM.\n" + nested.RESCUE))
+            for level, text in lines if hv.value != hv_now or hv_now == ON else ():
+                hv_box.pack_start(label(MARKS[level][0] + text, MARKS[level][1]), False, False, 0)
+            hv_box.show_all()
+
+        def hv_save():
+            on = hv.value == ON
+            if on == (hv_now == ON):
+                self.say("Nothing was changed.")
+                return
+            risks = [text for level, text in nested.hyperv_warnings(root, on, found()) if level != "note"]
+            if h.dom(uuid).hasManagedSaveImage(0):
+                risks.append(SAVED)
+            if risks and not self.ask("Change it all the same?", "\n\n".join(risks), "Change it", danger=True):
+                return
+            self.approve_settings(uri, uuid, "Hyper-V in Windows", nested.hyperv_on if on else nested.hyperv_off)
+        hv.picked = hv_show
+        hv_show()
+        p.add_row(row(button("Show the changes for Hyper-V", hv_save, "suggested-action"), button("Backups…", lambda: self.go(f"backups|{uri}|{uuid}"))))
         # The same choice for every VM, and never locked. What is special about this VM shows only after On or Off was picked, and what could keep it
         # from starting is asked about before anything is saved.
         p.heading("Virtual IOMMU")
         now = ON if nested.iommu(root) else OFF
         want = p.add_row(Options([(ON, "On", "the VM can hand its graphics card on", False), (OFF, "Off", "as in most VMs", False)], now))
-        disks = Options([(MOVE, "Move to VirtIO", "needed with a virtual IOMMU", True), (STAY, "Stay on SATA", "the VM can crash", False)])
+        disks = Options([(MOVE, "Move to VirtIO", "Windows starts only if it has used the driver before" if nested.is_windows(root) else "needed with a virtual IOMMU",
+                           not nested.is_windows(root)), (STAY, "Stay on SATA", "the VM can crash", False)])
         # The box is filled by show(). It holds the question about the disks, for a VM that has some on SATA, and the notes.
         box = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
         notes = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -77,20 +138,20 @@ class InsidePages:
             risks = [text for level, text in said() if level == "bad"]
             if h.dom(uuid).hasManagedSaveImage(0):
                 # libvirt goes on with the hardware of the saved state, so the change would seem to do nothing
-                risks.append("This VM was saved while it ran. It goes on without the change until it is shut down fully, or until you discard the saved state on its page Power.")
+                risks.append(SAVED)
             if risks and not self.ask("Change it all the same?", "\n\n".join(risks), "Change it", danger=True):
                 return
             # Linux's limit is one for all VMs. It goes back only when no other VM here needs it any more.
             others = [x for x in (self.data.get(uri) or {}).get("vms", ()) if x["uuid"] != uuid and nested.iommu(h.xml(x["uuid"]))]
             then = limits(on) if on or not others else lambda _r: self.go(f"inside|{uri}|{uuid}")
-            self.approve_settings(uri, uuid, "VMs inside this VM", lambda r: nested.change(r, gpu.scan(), on, move), then)
+            self.approve_settings(uri, uuid, "Nested Virtualization", lambda r: nested.change(r, gpu.scan(), on, move), then)
         want.picked, disks.picked = show, tell
         if now == ON and nested.sata(root):     # the warnings lead here for that, so the way out shows at once
             show()
-        p.add_row(row(button("Show the changes", save, "suggested-action")))
+        p.add_row(row(button("Show the changes for the IOMMU", save, "suggested-action")))
         p.add_row(label("You see every change to the VM before it is saved. Off also puts back what On had changed. The virtual IOMMU is a part of the VM's hardware, like its processor. "
                         "So it is added here, and no program inside the VM can add it, not even Virt Menu's helper.", "dim-label"))
-        p.heading("Afterwards")
+        p.heading("Afterwards, in a Linux VM")
         p.add_row(label("1.  Start the VM and install Virt Menu inside it.\n2.  There, open Check this computer. The line IOMMU says On.\n"
                         "3.  Create a VM in it and give it the card, as on a real computer."))
         p.heading("Good to know")
