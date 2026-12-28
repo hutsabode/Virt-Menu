@@ -370,10 +370,12 @@ class AdvicePages:
         return ("vm", *node.split("|")[1:3]) if node.startswith("vm|") else ("computer",)
 
     def place_warnings(self):
-        """The button Warnings is in the row below a VM's screen. Where that row is not, such as below a page, a terminal or a remote desktop, a line in
-        the same place has it. Full screen, the page of the AI and the warnings themselves need none."""
+        """The button Warnings is in the row below every screen. Where that row is not, such as below a page or a terminal, a line in the same place has it. Full screen, the page of
+        the AI and the warnings themselves need none. The USB devices of this computer are below its own screen only."""
         desk = self.stack.get_visible_child()
-        has_row = getattr(desk, "note", None) is not None and desk.note.get_visible()
+        has_row = getattr(desk, "note", None) is not None and desk.note.get_visible() or getattr(desk, "warns", False)
+        if self.here_usb:
+            self.here_usb.set_visible(desk is self.panes.get("desk") and not self.full)
         self.warn_line.set_visible(not self.full and not has_row and desk not in (self.ai_room, self.advice))
 
     def open_warnings(self):

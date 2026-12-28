@@ -4,8 +4,11 @@ It gets the same things as a VM as far as they make sense. Its hardware and sett
 leads there and nothing is there twice. What a VM has and a real computer cannot have, such as clone and delete, is left out.
 
 Its power buttons reach the real computer. Everything on it stops with it, the VMs and Virt Menu included, so each says so and asks first."""
+from gi.repository import GLib
+
 from . import core, desk_pane, gpu, in_vm
 from .here import HERE, computer
+from .usb_panel import HostUsbPanel
 from .ui import Page, button, label, make_menu, open_menu, row
 
 # What systemctl is asked for: (the words on the button, what the question says besides the VMs). Suspend stops nothing for good, but VMs with a
@@ -23,6 +26,8 @@ def names(vms):
 
 class HerePages:
     """This computer's part of the main window beside its turn in Next VM, which here.Here has."""
+
+    here_usb = None                             # the list of USB devices below this computer's screen, once that was open
 
     def here_host(self):
         """The connection in whose list this computer stands. Two connections can lead to it, the system's and the person's own, and it is there only once."""
@@ -55,6 +60,12 @@ class HerePages:
             p.add_row(row(button(text, lambda at=page: self.go(at))))
         return p
 
+    @staticmethod
+    def shows_here():
+        """Whether this computer's screen can show in the window, in place of the information about it. Not on the monitors of a VM, see page_desk(). What else can be in the
+        way, such as a missing package or a no to the desktop's question, is said in the place of the picture."""
+        return not in_vm.SHOWN_IN
+
     def page_desk(self):
         """This computer's own screen, as a picture in the window."""
         if in_vm.SHOWN_IN:                      # the desktop's permission is one for the person who sits there
@@ -69,9 +80,20 @@ class HerePages:
             """Without the word, the desktop asks anew."""
             keep("")
             view.start()
-        view = self.show_view("desk", computer(), lambda on_end, mode: desk_pane.DeskPane(on_end, mode, self.cfg["desk_word"], keep), [("Go to the desktop", self.to_desktop)])
+        def make(on_end, mode):
+            """The picture. Without one, the reason stands there, and where else to look."""
+            return desk_pane.DeskPane(lambda why="": on_end("\n\n".join(filter(None, (why, "The button This VM shows the information about this computer.")))), mode, self.cfg["desk_word"], keep)
+        view = self.show_view("desk", computer(), make, [("Go to the desktop", self.to_desktop)])
         view.pane_items = [None, ("Choose again which monitors Virt Menu may show…", again)]
         view.dress()
+        if self.here_usb is None:               # below it, as below the screen of every VM. There is always a connection, or this computer would not be in the list
+            self.here_usb = HostUsbPanel(self, self.here_host())
+            self.here_usb.show_all()
+            self.here_usb.set_margin_top(4)
+            self.here_usb.set_no_show_all(True)
+            self.notes.pack_start(self.here_usb, False, True, 0)
+        GLib.idle_add(lambda: self.here_usb.look() and False)       # once the page is there. Then again and again, because devices come and go
+        self.every(3, self.here_usb.look)
         return None
 
     def here_menu(self, event=None, widget=None, rect=None):

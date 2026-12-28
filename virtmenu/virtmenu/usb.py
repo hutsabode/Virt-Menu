@@ -190,6 +190,70 @@ def look(host, uuid):
     return table(plugged() if host.local else plugged_there(host), uuid, vms) if uuid in vms else []
 
 
+# -- the same for this computer itself ---------------------------------------
+
+HERE = "this computer"                          # stands for it among the VMs, in place of a uuid. Not "", which is what a device has that nobody uses
+
+
+def look_here(host):
+    """(the rows for this computer, the devices, the VMs). A row is one of table() as a VM would have it that has nothing: the devices that no VM has are all this computer's."""
+    there, vms = plugged() if host.local else plugged_there(host), all_vms(host)
+    return table(there, HERE, {**vms, HERE: dict(name="", on=True, now=[], then=[], disks=set())}), there, vms
+
+
+def state_here(r):
+    """Who has it, for the list of this computer."""
+    if user(r) or not r["also"]:
+        return state(r)
+    return f"goes to {listed(r['also'])}"         # at its next start. Short, or it would leave no room for the name of the device
+
+
+def can_come(r):
+    """Whether this computer can have it back: a VM has it, or gets it at its next start."""
+    return bool(user(r) or r["also"])
+
+
+def can_go(r):
+    """Whether this computer has it, so that it can go to a VM."""
+    return not user(r)
+
+
+def counted_here(rows):
+    """The list in a few words, for its heading."""
+    out = sum(bool(user(r)) for r in rows)
+    return (f"{len(rows)} plugged in" if rows else "none plugged in") + (f", {out} in VMs" if out else "")
+
+
+def advice_here(rows):
+    """The words below the list for the devices that are chosen."""
+    if len(rows) == 1:
+        r = rows[0]
+        if user(r):
+            return f"It is in use by {user(r)} now. Add brings it back to this computer."
+        gets = f"{listed(r['also'])} {'gets' if len(r['also']) == 1 else 'get'} it at the next start. Add keeps it here." if r["also"] else ""
+        return stays(r) or " ".join(filter(None, ("Remove gives it to a VM that you choose.", gets, loses(r))))
+    back, out = [r["name"] for r in rows if can_come(r)], [r["name"] for r in rows if can_go(r)]
+    return "\n".join(([f"Add brings {listed(back)} back to this computer."] if back else []) + ([f"Remove gives {listed(out)} to a VM that you choose."] if out else []) +
+                     [f"{r['name']}: {why}" for r in rows if can_go(r) and (why := stays(r) or loses(r))])
+
+
+def bring_back(host, _uuid, wanted):
+    """This computer gets a device back, and keeps it: it also goes out of the settings of every VM that would take it again at its next start. Returns what else the person should
+    know, or "". Made of what the lists of the VMs do for Add and Remove, so the driver comes back in the same way."""
+    r = next((x for x in look_here(host)[0] if key(x) == key(wanted)), None)
+    if r is None:
+        raise UsbError("It is not plugged in any more.")
+    if user(r) and user(r) != user(wanted):
+        raise UsbError(f"{user(r)} began to use it in the meantime. Try again to take it from there.")
+    if r["disk"] and not r["other"]:            # its drive is a disk of a running VM. The disk stays in that VM's settings, because Virt Menu did not put it there as a USB device
+        take_from_vm(host, r)
+        disk = f"It is still a disk in the settings of {r['disk']}, which uses it again at its next start."
+    else:
+        disk = ""
+    said = [disk] + [remove(host, uuid, r) for uuid, v in all_vms(host).items() if any(fits(e, r) for e in (*v["now"], *v["then"]))]
+    return " ".join(dict.fromkeys(filter(None, said)))
+
+
 def key(r):
     """What tells one row from the others, also after the list was read again."""
     return r["vendor"], r["product"], r["port"]
@@ -517,7 +581,7 @@ def add(host, uuid, wanted, force=False, whole=False):
         raise UsbError(why)
     said = ""
     if r["on"] and user(r) and user(r) != user(wanted):
-        raise UsbError(f"{user(r)} began to use it in the meantime. Press Add again to take it from there.")
+        raise UsbError(f"{user(r)} began to use it in the meantime. Try again to take it from there.")
     if r["on"]:                                 # a VM that is off gets it later: see before_start()
         let_go(host, r, force)
         clear_shells(host, uuid, r)

@@ -473,10 +473,12 @@ class Menu:
 
     def main_page(self):
         """The page that Virt Menu starts with, and that Close leads to: the screen of the VM that has the cursor, or with This VM pressed the
-        information about it. What has the cursor and is no VM, such as this computer, has no screen here, so it is the information, too."""
+        information about it. This computer has a screen like a VM. What else has the cursor and is no VM has none here, so it is the information, too."""
         at = self.chosen() or ""
         if self.listing == "mesh":              # a screen of MeshCentral opens only with Launch, because the person who sits there may be told
             return self.first_page() if self.hosts else "meshes"
+        if at == "here" and self.live and self.shows_here():
+            return "desk"
         # The line All VMs has a page about all of them. Without any cursor, as at the start, it is the first VM.
         vm = self.cursor_vm() if self.live and (at.startswith("vm|") or not at and self.pointed not in self.nodes) else None
         return f"screen|{'|'.join(vm)}" if vm else self.first_page()
@@ -490,7 +492,7 @@ class Menu:
         """Open the main page because the cursor or the list has changed. The keyboard stays in the list, so that the arrow keys go on there and
         nothing that is typed gets into a VM by accident. From one VM to the next is no step for the back arrow, but leaving another page is, and
         so is letting This VM go. node: the page, when it is a VM's screen that has to show even though This VM is pressed."""
-        step = (self.current or "").split("|")[0] not in ("vms", "screen") or node is not None and not self.live
+        step = (self.current or "").split("|")[0] not in ("vms", "screen", "desk") or node is not None and not self.live
         self.moving += not step
         self.following = True                           # go() takes this over
         try:
@@ -585,6 +587,8 @@ class Menu:
         if vm and self.vm(*vm):
             self.vm_now = vm
             self.live = self.live or node.startswith("screen|")     # whoever opens a screen, such as with Launch, has let This VM go
+        if kind == "desk":                      # the same for this computer
+            self.live = True
         self.last[self.lit_area()] = node
 
     @staticmethod
@@ -1157,15 +1161,15 @@ class Menu:
         self.start_title(uri, self.vm(uri, uuid), (self.tree, self.nodes[node].get_path(), col, col.get_cells()[0]))
 
     def _activated(self, tree, path, _col):
-        """A double click on a VM edits its title, and Enter opens its screen. Both open the page of any other computer. On a branch, both fold and
-        unfold it. A server or a group of MeshCentral opens in place of the list."""
+        """A double click on a VM edits its title, and Enter opens its screen. On this computer both open its screen, and on any other computer its page.
+        On a branch, both fold and unfold it. A server or a group of MeshCentral opens in place of the list."""
         node = tree.get_model()[path][0]
         if node.startswith("vm|") and by_mouse():
             self.edit_in_menu(node)
         elif node.split("|")[0] == "meshin":
             GLib.idle_add(self.mesh_enter, node)
         elif tree is self.tree and node.split("|")[0] in COMPUTERS:
-            GLib.idle_add(lambda: self.go(node) and False)
+            GLib.idle_add(lambda: self.go("desk" if node == "here" and self.shows_here() else node) and False)
         elif tree.row_expanded(path):
             if time.monotonic() - self._opened_at > 0.6:            # the first click of a double click has just opened it
                 tree.collapse_row(path)

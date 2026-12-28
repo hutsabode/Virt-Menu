@@ -3,6 +3,7 @@ from gi.repository import GLib, Gtk
 
 from . import core, notebook
 from .graphs import vm_sampler
+from .here import HERE
 from .vm_pages import memory_held
 from .ui import Page, Scroll, button, clear, label, row
 
@@ -30,7 +31,7 @@ class OverviewPages:
     overview = None                             # the places that change, while the information shows
     looking = 0                                 # counts, so that a slow answer about a VM is dropped when the cursor has moved on
     soon = 0                                    # the timer of follow_cursor()
-    clicked_line = ""                       # the line of a running VM that was just clicked, see clicked_vm()
+    clicked_line = ""                       # the line of a running VM or of this computer that was just clicked, see clicked_vm()
 
     def page_vms(self, uri):
         """The page itself. Its first part is about the computer that has the cursor, and changes in place. The VMs with their state and the boxes for the start with the computer are only in the list, see Menu.rows_run()."""
@@ -105,7 +106,7 @@ class OverviewPages:
             self.soon = 0
             line, self.clicked_line = self.clicked_line, ""
             if line and line == self.chosen():          # else the arrow keys have moved on since the click
-                screen = f"screen|{'|'.join(self.vm_of(line))}"
+                screen = "desk" if line == HERE else f"screen|{'|'.join(self.vm_of(line))}"
                 if self.current != screen:
                     self.show_main(screen)
                     return False
@@ -120,12 +121,12 @@ class OverviewPages:
         self.soon = GLib.timeout_add(300 if self.clicked_line or self.follows() else 120, now)
 
     def clicked_vm(self, node):
-        """A line of the list was clicked with the left button. When it is a VM that runs, its screen comes up in place of whatever is open: the AI,
+        """A line of the list was clicked with the left button. When it is a VM that runs, or this computer, its screen comes up in place of whatever is open: the AI,
         Networking, a new VM, the information or another page of the same VM. A page with something unsaved asks first. The arrow keys, and a click
         on a VM that is off, leave such pages open. node: the line's id, or "" beside the lines."""
         at = self.vm_of(node) if node.startswith("vm|") else None
         v = self.vm(*at) if at else None
-        self.clicked_line = node if v and v["state"] in ("running", "paused") else ""
+        self.clicked_line = node if v and v["state"] in ("running", "paused") or node == HERE and self.shows_here() else ""
         if self.clicked_line:
             self.follow_cursor()                # opens it after the moment in which a second click would make this a double click
 

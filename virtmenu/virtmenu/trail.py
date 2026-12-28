@@ -4,6 +4,7 @@ from collections import namedtuple
 from gi.repository import Gdk, Gtk
 
 from . import builder
+from .here import computer
 from .menu import VM_NODES
 from .names import WARNINGS
 from .ui import Page
@@ -55,6 +56,8 @@ class Trail:
             return "MeshCentral" if self.listing == "mesh" else "All VMs" if self.live else "This VM"     # as the button that is lit there
         if kind == "ask":
             return "AI"
+        if kind == "desk":                      # a picture, which has no title that could be read
+            return f"{computer()}: its screen"
         if kind == "warnings":
             return WARNINGS
         v = self.vm(*args[:2]) if kind in VM_NODES else None

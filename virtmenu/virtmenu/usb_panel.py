@@ -1,13 +1,13 @@
 """The list of USB devices below a VM's screen, with one button to add and one to remove what is chosen in it.
 
-It is the same for every VM and in the same place. Everything that is to be said comes below the list and its buttons, never in a window of
+It is the same for every VM and for this computer, and in the same place. Everything that is to be said comes below the list and its buttons, never in a window of
 its own: what is special about a device while it is chosen, a question before a running VM loses it, and what came of it.
 """
-from gi.repository import GLib, Gtk, Pango
+from gi.repository import Gdk, GLib, Gtk, Pango
 
 from . import usb
 from .distro import HOST
-from .ui import Scroll, Sunken, add_line, beside, button, label
+from .ui import Scroll, Sunken, add_line, beside, button, label, make_menu
 
 HINT = "Click a device to choose it. Hold Ctrl to choose several."
 LEAST = 1.5                                     # so many lines show at least in a small window, so that the messages under the list, which may ask something, stay in sight
@@ -15,6 +15,9 @@ LEAST = 1.5                                     # so many lines show at least in
 
 class UsbPanel(Gtk.Box):
     """The list for one VM. It reads the devices again every few seconds while it can be seen."""
+    # What the list says about a device and what the buttons take. HostUsbPanel has others.
+    state, counted, advice, can_add, can_remove = map(staticmethod, (usb.state, usb.counted, usb.advice, usb.can_add, usb.can_remove))
+    tips = "Give the chosen devices to this VM", f"Take the chosen devices out of this VM and give them back to {HOST}"
 
     def __init__(self, app, uri, uuid):
         """app: the main window. uri, uuid: the connection and the VM that Add and Remove work for."""
@@ -51,8 +54,8 @@ class UsbPanel(Gtk.Box):
         # height on to everything around the list, and drops it by itself while the list is folded away.
         self.scroll = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, vexpand=True)
         self.scroll.add(self.list)
-        self.add_it = button("Add", self.add_chosen, tip="Give the chosen devices to this VM")
-        self.remove_it = button("Remove", self.remove_chosen, tip=f"Take the chosen devices out of this VM and give them back to {HOST}")
+        self.add_it = button("Add", self.add_chosen, tip=self.tips[0])
+        self.remove_it = button("Remove", self.remove_chosen, tip=self.tips[1])
         self.body.pack_start(beside(Sunken(self.scroll), self.add_it, self.remove_it), False, True, 0)
         self.words = label("")
         self.body.pack_start(self.words, False, False, 0)
@@ -102,8 +105,12 @@ class UsbPanel(Gtk.Box):
             def failed(_e):                     # libvirt is away for the moment. The next look comes by itself
                 self.looking = False
             host = self.app.hosts[self.uri]
-            self.app.bg(lambda: usb.look(host, self.uuid), got, failed=failed)
+            self.app.bg(lambda: self.read(host), got, failed=failed)
         return True
+
+    def read(self, host):
+        """The devices now. Runs in the background."""
+        return usb.look(host, self.uuid)
 
     def fill(self, rows):
         """Draw the devices, if anything about them changed. The chosen ones stay chosen, also when others come and go."""
@@ -111,7 +118,7 @@ class UsbPanel(Gtk.Box):
         for r in rows:
             r["name"] = r["name"] or names.get(f"{r['vendor']}:{r['product']}") or f"USB device {r['vendor']}:{r['product']}"
         rows = usb.order(rows)
-        drawn = [(usb.key(r), r["name"], r["kinds"], usb.state(r)) for r in rows]
+        drawn = [(usb.key(r), r["name"], r["kinds"], self.state(r)) for r in rows]
         if drawn != self.drawn:
             before = {usb.key(r) for r in self.chosen()}
             places = [c.get_index() for c in self.list.get_selected_rows()]
@@ -156,7 +163,7 @@ class UsbPanel(Gtk.Box):
         what.get_style_context().add_class("dim-label")
         box.pack_start(name, False, True, 0)
         box.pack_start(what, False, False, 0)
-        box.pack_end(Gtk.Label(label=usb.state(r), xalign=1), False, False, 0)
+        box.pack_end(Gtk.Label(label=self.state(r), xalign=1), False, False, 0)
         row = add_line(self.list, box, opens=True)
         row.set_tooltip_text(f"{r['name']}\n{r['vendor']}:{r['product']}" + (f", port {r['port']}" if r["port"] else ""))
         row.device = usb.key(r)
@@ -175,12 +182,12 @@ class UsbPanel(Gtk.Box):
 
     def dress(self):
         """Bring the heading, the buttons and the words below the list in line with the devices and with what is chosen."""
-        self.head.set_markup("<b>USB devices</b>" + (f":  {GLib.markup_escape_text(usb.counted(self.rows))}" if self.drawn is not None else ""))
+        self.head.set_markup("<b>USB devices</b>" + (f":  {GLib.markup_escape_text(self.counted(self.rows))}" if self.drawn is not None else ""))
         rows, asks = self.chosen(), self.asked
         free = not self.working and not asks
-        self.add_it.set_sensitive(free and any(map(usb.can_add, rows)))
-        self.remove_it.set_sensitive(free and any(map(usb.can_remove, rows)))
-        self.words.set_text("\n".join(filter(None, (self.result, asks["text"]))) if asks else self.result or usb.advice(rows) or HINT)
+        self.add_it.set_sensitive(free and any(map(self.can_add, rows)))
+        self.remove_it.set_sensitive(free and any(map(self.can_remove, rows)))
+        self.words.set_text("\n".join(filter(None, (self.result, asks["text"]))) if asks else self.result or self.advice(rows) or HINT)
         if asks:
             self.yes.set_label(asks["yes"])
             self.no.set_label(asks["no"])
@@ -190,23 +197,23 @@ class UsbPanel(Gtk.Box):
 
     def add_chosen(self):
         """Add was pressed. When a running VM uses a device, that is said first, and nothing happens without a yes. Everything else is taken at once."""
-        rows = [r for r in self.chosen() if usb.can_add(r)]
+        rows = [r for r in self.chosen() if self.can_add(r)]
         self.result, self.asked = "", None
         if asks := usb.question(rows):
             self.ask(rows, *asks)
         elif rows:
             self.give(rows)
 
-    def ask(self, rows, text, yes, no="Cancel", **more):
-        """Put a question below the list. rows: what goes to the VM after a yes. more: for usb.add() then."""
-        self.asked = dict(rows=rows, text=text, yes=yes, no=no, more=more)
+    def ask(self, rows, text, yes, no="Cancel", act=None, **more):
+        """Put a question below the list. rows: what goes to the VM after a yes. more: for usb.add() then. act: what a yes does in place of that."""
+        self.asked = dict(rows=rows, text=text, yes=yes, no=no, act=act or self.give, more=more)
         self.dress()
 
     def agreed(self):
         """The button under the question. What was asked about goes to the VM, exactly as it was then: see usb.add()."""
         asks, self.asked = self.asked, None
         if asks:
-            self.give(asks["rows"], **asks["more"])
+            asks["act"](asks["rows"], **asks["more"])
 
     def never_mind(self):
         """The other button. After "Does Bluetooth work" it means yes, and then nobody has to answer that again for this adapter."""
@@ -218,14 +225,18 @@ class UsbPanel(Gtk.Box):
         self.dress()
 
     def give(self, rows, **more):
-        """Add these devices, and remember their names for the times when they are not plugged in."""
+        """Add these devices."""
+        self.remember(rows)
+        self.work("Adding", "added", usb.add, rows, **more)
+
+    def remember(self, rows):
+        """Keep the names of these devices for the times when they are not plugged in."""
         self.app.cfg.setdefault("usb_names", {}).update({f"{r['vendor']}:{r['product']}": r["name"] for r in rows})
         self.app.save()
-        self.work("Adding", "added", usb.add, rows, **more)
 
     def remove_chosen(self):
         """Remove was pressed. No question: the devices go back to Ubuntu, and Add undoes it."""
-        rows = [r for r in self.chosen() if usb.can_remove(r)]
+        rows = [r for r in self.chosen() if self.can_remove(r)]
         if rows:
             self.work("Removing", "removed", usb.remove, rows)
 
@@ -245,3 +256,65 @@ class UsbPanel(Gtk.Box):
             self.look()
             self.app.poll()                     # the VM's hardware is listed beside the screen, too
         self.app.bg(lambda: usb.each(fn, host, self.uuid, rows, **more), lambda got: over(usb.outcome(done, *got), got[2], got[0]), failed=lambda e: over(str(e)))
+
+
+class HostUsbPanel(UsbPanel):
+    """The same list below this computer's own screen. Add and Remove mean the same as below a VM's: the device comes to the computer whose screen shows, or it leaves it.
+
+    So Add brings a device back from the VM that has it, and Remove gives it to a VM, which the person chooses."""
+    state, counted, advice, can_add, can_remove = map(staticmethod, (usb.state_here, usb.counted_here, usb.advice_here, usb.can_come, usb.can_go))
+    tips = "Bring the chosen devices back to this computer from the VMs that have them", "Give the chosen devices to a VM"
+    there, vms = (), {}                         # what the last look found, for the rows of the VM that is chosen
+
+    def __init__(self, app, uri):
+        super().__init__(app, uri, "")
+
+    def read(self, host):
+        rows, there, vms = usb.look_here(host)
+        GLib.idle_add(lambda: (setattr(self, "there", there), setattr(self, "vms", vms)) and False)
+        return rows
+
+    def add_chosen(self):
+        """Back to this computer. A running VM that uses a device is named first, and nothing happens without a yes."""
+        rows = [r for r in self.chosen() if self.can_add(r)]
+        self.result, self.asked = "", None
+        if asks := usb.question(rows):
+            self.ask(rows, *asks, act=self.take)
+        elif rows:
+            self.take(rows)
+
+    def take(self, rows):
+        self.work("Bringing back", "brought back", usb.bring_back, rows)
+
+    def remove_chosen(self):
+        """A menu with the VMs opens at the button. One that is off gets the device when it starts."""
+        rows = {usb.key(r) for r in self.chosen() if self.can_remove(r)}
+        vms = sorted(self.vms.items(), key=lambda x: (not x[1]["on"], x[1]["name"].casefold()))
+        if not rows:
+            return
+        if not vms:
+            self.result = "There is no VM yet that could get it."
+            self.dress()
+            return
+        self.menu = make_menu([(v["name"] + ("" if v["on"] else "  (off, gets it when it starts)"), lambda u=uuid: self.give_to(u, rows)) for uuid, v in vms], self.remove_it)
+        self.menu.popup_at_widget(self.remove_it, Gdk.Gravity.SOUTH_EAST, Gdk.Gravity.NORTH_EAST, None)
+
+    def give_to(self, uuid, keys):
+        """The VM was chosen. From here on it is the same as Add below the screen of that VM, with its rows."""
+        self.uuid, self.result = uuid, ""
+        rows = [r for r in usb.table(self.there, uuid, self.vms) if usb.key(r) in keys] if uuid in self.vms else []
+        names = {usb.key(r): r["name"] for r in self.rows}
+        for r in rows:
+            r["name"] = names.get(usb.key(r)) or r["name"]
+        if rows:
+            self.give(rows)
+
+    def give(self, rows, **more):
+        """Also for the questions that can follow, about a drive with open files and about Bluetooth. self.uuid is still the same VM then."""
+        self.remember(rows)
+        vm = self.vms.get(self.uuid, dict(name="the VM", on=True))
+        self.work("Giving away", f"given to {vm['name']}" + ("" if vm["on"] else ", which gets it when it starts"), usb.add, rows, **more)
+
+    def ask(self, rows, text, *answers, **more):
+        """The questions about a VM's devices speak of the button Add. Here a device goes to a VM with Remove."""
+        super().ask(rows, text if more.get("act") else text.replace("press Add again", "press Remove again"), *answers, **more)

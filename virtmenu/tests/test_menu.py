@@ -215,9 +215,20 @@ def test_this_vm_is_a_switch():
     assert m.follows()
     m.show_main()
     assert m.current == "screen|qemu:///system|w"
-    m.pointed = "here"                              # it has no screen here
+    m.pointed = "here"                              # this computer has a screen, too, but not in a window on a VM's monitor
+    m.shows_here = lambda: False
     assert m.follows() and m.main_page() == "vms|qemu:///system"
+    m.shows_here = lambda: True
+    assert m.follows() and m.main_page() == "desk"
     m.show_main()
+    assert m.current == "desk" and m.on_main() and not m.follows() and m.chosen() == "here"
+    m.open_area("vm")
+    assert m.current == "vms|qemu:///system" and not m.live and m.chosen() == "here", "the information about it"
+    m.open_area("vm")
+    assert m.current == "desk" and m.live
+    m.open_area("vm")
+    go("desk")                                      # Launch
+    assert m.live
     assert m.lit_area() == "run" and m.live
     for page in ("ask", "prefs", "nets|qemu:///system", "create|qemu:///system"):
         go(page)

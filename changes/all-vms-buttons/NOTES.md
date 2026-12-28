@@ -43,3 +43,10 @@ Tested in the real window under Xvfb with five VMs, light and dark. Not tested: 
 `warnings-button.patch` goes on top of 1.64.0: the Advice panel is gone. `WarningsPage` in advice.py is a page of the left window. Its buttons (`door()`) are in each VM's row and in `warn_line` below other pages, see `place_warnings()`.
 
 `send-key.patch` goes on top of the 1.65.0 source of 2026-12-28 11:16 UTC: Key is now Send Key, in the row below the screen. The words in that row can be cut short, so it no longer keeps the window wide.
+
+`this-computer-screen.patch` goes on top of the 1.65.1 source of 2026-12-28 14:55 UTC: the line of this computer behaves like that of a running VM. `main_page()` is "desk" for it, see `shows_here()`. This VM shows the information.
+
+this-computer-screen.patch, second part: the USB devices below this computer's own screen (`HostUsbPanel` in usb_panel.py, `look_here()` and `bring_back()` in usb.py).
+Add brings a device back from every VM that has it, also from the settings. Remove opens a menu with the VMs and then is Add of that VM (`usb.add`), with its questions.
+The button Warnings is now also in the row below this computer's screen and below remote desktops (`ScreenView.warns`), in place of the line at the bottom.
+Tested with real clicks on made-up USB devices, light and dark, 1600 and 1162 wide. Not tested: real USB devices, the desktop's question about monitors.

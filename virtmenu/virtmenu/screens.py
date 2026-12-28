@@ -219,6 +219,8 @@ class ScreenView(Gtk.Box):
             low = Gtk.Box(spacing=8, margin=6)
             for text, fn in extra:
                 low.pack_start(button(text, fn), False, False, 0)
+            low.pack_start(app.advice.door(), False, False, 0)      # in the same order as below a VM's screen
+            self.warns = True
             low.pack_start(self.top.keys, False, False, 0)
             low.pack_end(self.more, False, False, 0)
             self.rows = [self.top, low]

@@ -1,0 +1,580 @@
+diff --git a/README.md b/README.md
+index 63f190c..39c0d9c 100644
+--- a/README.md
++++ b/README.md
+@@ -295,7 +295,7 @@ PipeWire and JACK play without an open window. The VM reaches only the sound of
+ 
+ **All VMs** has a tick box for each VM that says whether it starts with the computer: under **Boot**, before the name. A right click on the VM has the same for one. Virt Menu says when two of them need the same disk or graphics card, because those can't run together.
+ 
+-**This computer** stands below the VMs in the same list. Its page leads to its own screen, its hardware, storage and settings. It can also be suspended, restarted or shut down there. Virt Menu asks first and names the VMs that would stop with it.
++**This computer** stands below the VMs in the same list. A click on it shows its own screen in the left window, like that of a VM, and **This VM** shows the information about it instead. With several monitors it is one that Virt Menu is not on. The desktop asks once which monitors Virt Menu may show. **USB devices** below it lists every device and who has it: **Add** brings one back from a VM, and **Remove** gives one to a VM that you choose. Its page, the first line in the column beside the list, leads to its hardware, storage and settings. It can also be suspended, restarted or shut down there. Virt Menu asks first and names the VMs that would stop with it.
+ 
+ ## Backups
+ 
+diff --git a/tests/test_menu.py b/tests/test_menu.py
+index 7d62099..97f5a51 100644
+--- a/tests/test_menu.py
++++ b/tests/test_menu.py
+@@ -215,9 +215,20 @@ def test_this_vm_is_a_switch():
+     assert m.follows()
+     m.show_main()
+     assert m.current == "screen|qemu:///system|w"
+-    m.pointed = "here"                              # it has no screen here
++    m.pointed = "here"                              # this computer has a screen, too, but not in a window on a VM's monitor
++    m.shows_here = lambda: False
+     assert m.follows() and m.main_page() == "vms|qemu:///system"
++    m.shows_here = lambda: True
++    assert m.follows() and m.main_page() == "desk"
+     m.show_main()
++    assert m.current == "desk" and m.on_main() and not m.follows() and m.chosen() == "here"
++    m.open_area("vm")
++    assert m.current == "vms|qemu:///system" and not m.live and m.chosen() == "here", "the information about it"
++    m.open_area("vm")
++    assert m.current == "desk" and m.live
++    m.open_area("vm")
++    go("desk")                                      # Launch
++    assert m.live
+     assert m.lit_area() == "run" and m.live
+     for page in ("ask", "prefs", "nets|qemu:///system", "create|qemu:///system"):
+         go(page)
+diff --git a/tests/test_usb.py b/tests/test_usb.py
+index 04ae4ce..973ad88 100644
+--- a/tests/test_usb.py
++++ b/tests/test_usb.py
+@@ -221,3 +221,30 @@ def test_a_device_that_was_removed_stays_out_of_a_later_setup():
+                                        ("operation failed: Multiple USB devices for 627:1, use <address> to specify one", "same model"), ("no memory", "")])
+ def test_why_a_vm_did_not_start(text, has):
+     assert has in usb.why_not_started(text) and bool(has) == bool(usb.why_not_started(text))
++
++
++def test_the_list_of_this_computer(monkeypatch):
++    """It says which VM has each device or gets it. Add is for what is or goes elsewhere, Remove for what no running VM has."""
++    class Host:
++        local = True
++    there = [dict(D, product=str(n) * 4, port=f"1-{n}", dev=n) for n in range(1, 4)]
++    both = dict(me=dict(name="me", on=True, now=[("84ef", "1111", 1, 1, None)], then=[], disks=set()), other=dict(name="win11", on=False, now=[], then=[("84ef", "2222", 0, 0, None)], disks=set()))
++    monkeypatch.setattr(usb, "plugged", lambda: there)
++    monkeypatch.setattr(usb, "all_vms", lambda _host: both)
++    rows = usb.look_here(Host)[0]
++    assert [(usb.state_here(r), usb.can_come(r), usb.can_go(r)) for r in rows] == [("me has it", True, False), ("goes to win11", True, True), ("free", False, True)]
++    assert usb.counted_here(rows) == "3 plugged in, 1 in VMs"
++
++
++def test_a_device_that_comes_back_leaves_every_vm(monkeypatch):
++    """Or a VM would take it again at its next start. Nothing happens when another VM has begun to use it since the person looked."""
++    gone, all_ = [], vms(now=[LIVE], then=[SAVED])
++    all_["other"]["then"] = [SAVED]
++    monkeypatch.setattr(usb, "plugged", lambda: [D])
++    monkeypatch.setattr(usb, "all_vms", lambda _host: all_)
++    monkeypatch.setattr(usb, "remove", lambda _host, uuid, _r: gone.append(uuid) or "")
++    host = type("Host", (), dict(local=True))
++    row = usb.look_here(host)[0][0]
++    with pytest.raises(usb.UsbError, match="began to use it"):
++        usb.bring_back(host, "", dict(row, other=""))
++    assert not gone and usb.bring_back(host, "", row) == "" and gone == ["me", "other"]
+diff --git a/virtmenu/advice.py b/virtmenu/advice.py
+index 97ee143..453808b 100644
+--- a/virtmenu/advice.py
++++ b/virtmenu/advice.py
+@@ -370,10 +370,12 @@ class AdvicePages:
+         return ("vm", *node.split("|")[1:3]) if node.startswith("vm|") else ("computer",)
+ 
+     def place_warnings(self):
+-        """The button Warnings is in the row below a VM's screen. Where that row is not, such as below a page, a terminal or a remote desktop, a line in
+-        the same place has it. Full screen, the page of the AI and the warnings themselves need none."""
++        """The button Warnings is in the row below every screen. Where that row is not, such as below a page or a terminal, a line in the same place has it. Full screen, the page of
++        the AI and the warnings themselves need none. The USB devices of this computer are below its own screen only."""
+         desk = self.stack.get_visible_child()
+-        has_row = getattr(desk, "note", None) is not None and desk.note.get_visible()
++        has_row = getattr(desk, "note", None) is not None and desk.note.get_visible() or getattr(desk, "warns", False)
++        if self.here_usb:
++            self.here_usb.set_visible(desk is self.panes.get("desk") and not self.full)
+         self.warn_line.set_visible(not self.full and not has_row and desk not in (self.ai_room, self.advice))
+ 
+     def open_warnings(self):
+diff --git a/virtmenu/here_pages.py b/virtmenu/here_pages.py
+index 2185fad..51cbef2 100644
+--- a/virtmenu/here_pages.py
++++ b/virtmenu/here_pages.py
+@@ -4,8 +4,11 @@ It gets the same things as a VM as far as they make sense. Its hardware and sett
+ leads there and nothing is there twice. What a VM has and a real computer cannot have, such as clone and delete, is left out.
+ 
+ Its power buttons reach the real computer. Everything on it stops with it, the VMs and Virt Menu included, so each says so and asks first."""
++from gi.repository import GLib
++
+ from . import core, desk_pane, gpu, in_vm
+ from .here import HERE, computer
++from .usb_panel import HostUsbPanel
+ from .ui import Page, button, label, make_menu, open_menu, row
+ 
+ # What systemctl is asked for: (the words on the button, what the question says besides the VMs). Suspend stops nothing for good, but VMs with a
+@@ -24,6 +27,8 @@ def names(vms):
+ class HerePages:
+     """This computer's part of the main window beside its turn in Next VM, which here.Here has."""
+ 
++    here_usb = None                             # the list of USB devices below this computer's screen, once that was open
++
+     def here_host(self):
+         """The connection in whose list this computer stands. Two connections can lead to it, the system's and the person's own, and it is there only once."""
+         return gpu.URI if gpu.URI in self.hosts else next((uri for uri, h in self.hosts.items() if h.local), None)
+@@ -55,6 +60,12 @@ class HerePages:
+             p.add_row(row(button(text, lambda at=page: self.go(at))))
+         return p
+ 
++    @staticmethod
++    def shows_here():
++        """Whether this computer's screen can show in the window, in place of the information about it. Not on the monitors of a VM, see page_desk(). What else can be in the
++        way, such as a missing package or a no to the desktop's question, is said in the place of the picture."""
++        return not in_vm.SHOWN_IN
++
+     def page_desk(self):
+         """This computer's own screen, as a picture in the window."""
+         if in_vm.SHOWN_IN:                      # the desktop's permission is one for the person who sits there
+@@ -69,9 +80,20 @@ class HerePages:
+             """Without the word, the desktop asks anew."""
+             keep("")
+             view.start()
+-        view = self.show_view("desk", computer(), lambda on_end, mode: desk_pane.DeskPane(on_end, mode, self.cfg["desk_word"], keep), [("Go to the desktop", self.to_desktop)])
++        def make(on_end, mode):
++            """The picture. Without one, the reason stands there, and where else to look."""
++            return desk_pane.DeskPane(lambda why="": on_end("\n\n".join(filter(None, (why, "The button This VM shows the information about this computer.")))), mode, self.cfg["desk_word"], keep)
++        view = self.show_view("desk", computer(), make, [("Go to the desktop", self.to_desktop)])
+         view.pane_items = [None, ("Choose again which monitors Virt Menu may show…", again)]
+         view.dress()
++        if self.here_usb is None:               # below it, as below the screen of every VM. There is always a connection, or this computer would not be in the list
++            self.here_usb = HostUsbPanel(self, self.here_host())
++            self.here_usb.show_all()
++            self.here_usb.set_margin_top(4)
++            self.here_usb.set_no_show_all(True)
++            self.notes.pack_start(self.here_usb, False, True, 0)
++        GLib.idle_add(lambda: self.here_usb.look() and False)       # once the page is there. Then again and again, because devices come and go
++        self.every(3, self.here_usb.look)
+         return None
+ 
+     def here_menu(self, event=None, widget=None, rect=None):
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index 7c77935..e4044dc 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -473,10 +473,12 @@ class Menu:
+ 
+     def main_page(self):
+         """The page that Virt Menu starts with, and that Close leads to: the screen of the VM that has the cursor, or with This VM pressed the
+-        information about it. What has the cursor and is no VM, such as this computer, has no screen here, so it is the information, too."""
++        information about it. This computer has a screen like a VM. What else has the cursor and is no VM has none here, so it is the information, too."""
+         at = self.chosen() or ""
+         if self.listing == "mesh":              # a screen of MeshCentral opens only with Launch, because the person who sits there may be told
+             return self.first_page() if self.hosts else "meshes"
++        if at == "here" and self.live and self.shows_here():
++            return "desk"
+         # The line All VMs has a page about all of them. Without any cursor, as at the start, it is the first VM.
+         vm = self.cursor_vm() if self.live and (at.startswith("vm|") or not at and self.pointed not in self.nodes) else None
+         return f"screen|{'|'.join(vm)}" if vm else self.first_page()
+@@ -490,7 +492,7 @@ class Menu:
+         """Open the main page because the cursor or the list has changed. The keyboard stays in the list, so that the arrow keys go on there and
+         nothing that is typed gets into a VM by accident. From one VM to the next is no step for the back arrow, but leaving another page is, and
+         so is letting This VM go. node: the page, when it is a VM's screen that has to show even though This VM is pressed."""
+-        step = (self.current or "").split("|")[0] not in ("vms", "screen") or node is not None and not self.live
++        step = (self.current or "").split("|")[0] not in ("vms", "screen", "desk") or node is not None and not self.live
+         self.moving += not step
+         self.following = True                           # go() takes this over
+         try:
+@@ -585,6 +587,8 @@ class Menu:
+         if vm and self.vm(*vm):
+             self.vm_now = vm
+             self.live = self.live or node.startswith("screen|")     # whoever opens a screen, such as with Launch, has let This VM go
++        if kind == "desk":                      # the same for this computer
++            self.live = True
+         self.last[self.lit_area()] = node
+ 
+     @staticmethod
+@@ -1157,15 +1161,15 @@ class Menu:
+         self.start_title(uri, self.vm(uri, uuid), (self.tree, self.nodes[node].get_path(), col, col.get_cells()[0]))
+ 
+     def _activated(self, tree, path, _col):
+-        """A double click on a VM edits its title, and Enter opens its screen. Both open the page of any other computer. On a branch, both fold and
+-        unfold it. A server or a group of MeshCentral opens in place of the list."""
++        """A double click on a VM edits its title, and Enter opens its screen. On this computer both open its screen, and on any other computer its page.
++        On a branch, both fold and unfold it. A server or a group of MeshCentral opens in place of the list."""
+         node = tree.get_model()[path][0]
+         if node.startswith("vm|") and by_mouse():
+             self.edit_in_menu(node)
+         elif node.split("|")[0] == "meshin":
+             GLib.idle_add(self.mesh_enter, node)
+         elif tree is self.tree and node.split("|")[0] in COMPUTERS:
+-            GLib.idle_add(lambda: self.go(node) and False)
++            GLib.idle_add(lambda: self.go("desk" if node == "here" and self.shows_here() else node) and False)
+         elif tree.row_expanded(path):
+             if time.monotonic() - self._opened_at > 0.6:            # the first click of a double click has just opened it
+                 tree.collapse_row(path)
+diff --git a/virtmenu/overview.py b/virtmenu/overview.py
+index 352dde7..25448f7 100644
+--- a/virtmenu/overview.py
++++ b/virtmenu/overview.py
+@@ -3,6 +3,7 @@ from gi.repository import GLib, Gtk
+ 
+ from . import core, notebook
+ from .graphs import vm_sampler
++from .here import HERE
+ from .vm_pages import memory_held
+ from .ui import Page, Scroll, button, clear, label, row
+ 
+@@ -30,7 +31,7 @@ class OverviewPages:
+     overview = None                             # the places that change, while the information shows
+     looking = 0                                 # counts, so that a slow answer about a VM is dropped when the cursor has moved on
+     soon = 0                                    # the timer of follow_cursor()
+-    clicked_line = ""                       # the line of a running VM that was just clicked, see clicked_vm()
++    clicked_line = ""                       # the line of a running VM or of this computer that was just clicked, see clicked_vm()
+ 
+     def page_vms(self, uri):
+         """The page itself. Its first part is about the computer that has the cursor, and changes in place. The VMs with their state and the boxes for the start with the computer are only in the list, see Menu.rows_run()."""
+@@ -105,7 +106,7 @@ class OverviewPages:
+             self.soon = 0
+             line, self.clicked_line = self.clicked_line, ""
+             if line and line == self.chosen():          # else the arrow keys have moved on since the click
+-                screen = f"screen|{'|'.join(self.vm_of(line))}"
++                screen = "desk" if line == HERE else f"screen|{'|'.join(self.vm_of(line))}"
+                 if self.current != screen:
+                     self.show_main(screen)
+                     return False
+@@ -120,12 +121,12 @@ class OverviewPages:
+         self.soon = GLib.timeout_add(300 if self.clicked_line or self.follows() else 120, now)
+ 
+     def clicked_vm(self, node):
+-        """A line of the list was clicked with the left button. When it is a VM that runs, its screen comes up in place of whatever is open: the AI,
++        """A line of the list was clicked with the left button. When it is a VM that runs, or this computer, its screen comes up in place of whatever is open: the AI,
+         Networking, a new VM, the information or another page of the same VM. A page with something unsaved asks first. The arrow keys, and a click
+         on a VM that is off, leave such pages open. node: the line's id, or "" beside the lines."""
+         at = self.vm_of(node) if node.startswith("vm|") else None
+         v = self.vm(*at) if at else None
+-        self.clicked_line = node if v and v["state"] in ("running", "paused") else ""
++        self.clicked_line = node if v and v["state"] in ("running", "paused") or node == HERE and self.shows_here() else ""
+         if self.clicked_line:
+             self.follow_cursor()                # opens it after the moment in which a second click would make this a double click
+ 
+diff --git a/virtmenu/screens.py b/virtmenu/screens.py
+index 2e02f50..adeca3b 100644
+--- a/virtmenu/screens.py
++++ b/virtmenu/screens.py
+@@ -219,6 +219,8 @@ class ScreenView(Gtk.Box):
+             low = Gtk.Box(spacing=8, margin=6)
+             for text, fn in extra:
+                 low.pack_start(button(text, fn), False, False, 0)
++            low.pack_start(app.advice.door(), False, False, 0)      # in the same order as below a VM's screen
++            self.warns = True
+             low.pack_start(self.top.keys, False, False, 0)
+             low.pack_end(self.more, False, False, 0)
+             self.rows = [self.top, low]
+diff --git a/virtmenu/trail.py b/virtmenu/trail.py
+index 129b72a..e0a19fa 100644
+--- a/virtmenu/trail.py
++++ b/virtmenu/trail.py
+@@ -4,6 +4,7 @@ from collections import namedtuple
+ from gi.repository import Gdk, Gtk
+ 
+ from . import builder
++from .here import computer
+ from .menu import VM_NODES
+ from .names import WARNINGS
+ from .ui import Page
+@@ -55,6 +56,8 @@ class Trail:
+             return "MeshCentral" if self.listing == "mesh" else "All VMs" if self.live else "This VM"     # as the button that is lit there
+         if kind == "ask":
+             return "AI"
++        if kind == "desk":                      # a picture, which has no title that could be read
++            return f"{computer()}: its screen"
+         if kind == "warnings":
+             return WARNINGS
+         v = self.vm(*args[:2]) if kind in VM_NODES else None
+diff --git a/virtmenu/usb.py b/virtmenu/usb.py
+index 15c80e0..195d1c7 100644
+--- a/virtmenu/usb.py
++++ b/virtmenu/usb.py
+@@ -190,6 +190,70 @@ def look(host, uuid):
+     return table(plugged() if host.local else plugged_there(host), uuid, vms) if uuid in vms else []
+ 
+ 
++# -- the same for this computer itself ---------------------------------------
++
++HERE = "this computer"                          # stands for it among the VMs, in place of a uuid. Not "", which is what a device has that nobody uses
++
++
++def look_here(host):
++    """(the rows for this computer, the devices, the VMs). A row is one of table() as a VM would have it that has nothing: the devices that no VM has are all this computer's."""
++    there, vms = plugged() if host.local else plugged_there(host), all_vms(host)
++    return table(there, HERE, {**vms, HERE: dict(name="", on=True, now=[], then=[], disks=set())}), there, vms
++
++
++def state_here(r):
++    """Who has it, for the list of this computer."""
++    if user(r) or not r["also"]:
++        return state(r)
++    return f"goes to {listed(r['also'])}"         # at its next start. Short, or it would leave no room for the name of the device
++
++
++def can_come(r):
++    """Whether this computer can have it back: a VM has it, or gets it at its next start."""
++    return bool(user(r) or r["also"])
++
++
++def can_go(r):
++    """Whether this computer has it, so that it can go to a VM."""
++    return not user(r)
++
++
++def counted_here(rows):
++    """The list in a few words, for its heading."""
++    out = sum(bool(user(r)) for r in rows)
++    return (f"{len(rows)} plugged in" if rows else "none plugged in") + (f", {out} in VMs" if out else "")
++
++
++def advice_here(rows):
++    """The words below the list for the devices that are chosen."""
++    if len(rows) == 1:
++        r = rows[0]
++        if user(r):
++            return f"It is in use by {user(r)} now. Add brings it back to this computer."
++        gets = f"{listed(r['also'])} {'gets' if len(r['also']) == 1 else 'get'} it at the next start. Add keeps it here." if r["also"] else ""
++        return stays(r) or " ".join(filter(None, ("Remove gives it to a VM that you choose.", gets, loses(r))))
++    back, out = [r["name"] for r in rows if can_come(r)], [r["name"] for r in rows if can_go(r)]
++    return "\n".join(([f"Add brings {listed(back)} back to this computer."] if back else []) + ([f"Remove gives {listed(out)} to a VM that you choose."] if out else []) +
++                     [f"{r['name']}: {why}" for r in rows if can_go(r) and (why := stays(r) or loses(r))])
++
++
++def bring_back(host, _uuid, wanted):
++    """This computer gets a device back, and keeps it: it also goes out of the settings of every VM that would take it again at its next start. Returns what else the person should
++    know, or "". Made of what the lists of the VMs do for Add and Remove, so the driver comes back in the same way."""
++    r = next((x for x in look_here(host)[0] if key(x) == key(wanted)), None)
++    if r is None:
++        raise UsbError("It is not plugged in any more.")
++    if user(r) and user(r) != user(wanted):
++        raise UsbError(f"{user(r)} began to use it in the meantime. Try again to take it from there.")
++    if r["disk"] and not r["other"]:            # its drive is a disk of a running VM. The disk stays in that VM's settings, because Virt Menu did not put it there as a USB device
++        take_from_vm(host, r)
++        disk = f"It is still a disk in the settings of {r['disk']}, which uses it again at its next start."
++    else:
++        disk = ""
++    said = [disk] + [remove(host, uuid, r) for uuid, v in all_vms(host).items() if any(fits(e, r) for e in (*v["now"], *v["then"]))]
++    return " ".join(dict.fromkeys(filter(None, said)))
++
++
+ def key(r):
+     """What tells one row from the others, also after the list was read again."""
+     return r["vendor"], r["product"], r["port"]
+@@ -517,7 +581,7 @@ def add(host, uuid, wanted, force=False, whole=False):
+         raise UsbError(why)
+     said = ""
+     if r["on"] and user(r) and user(r) != user(wanted):
+-        raise UsbError(f"{user(r)} began to use it in the meantime. Press Add again to take it from there.")
++        raise UsbError(f"{user(r)} began to use it in the meantime. Try again to take it from there.")
+     if r["on"]:                                 # a VM that is off gets it later: see before_start()
+         let_go(host, r, force)
+         clear_shells(host, uuid, r)
+diff --git a/virtmenu/usb_panel.py b/virtmenu/usb_panel.py
+index 8791c3d..dbe5132 100644
+--- a/virtmenu/usb_panel.py
++++ b/virtmenu/usb_panel.py
+@@ -1,13 +1,13 @@
+ """The list of USB devices below a VM's screen, with one button to add and one to remove what is chosen in it.
+ 
+-It is the same for every VM and in the same place. Everything that is to be said comes below the list and its buttons, never in a window of
++It is the same for every VM and for this computer, and in the same place. Everything that is to be said comes below the list and its buttons, never in a window of
+ its own: what is special about a device while it is chosen, a question before a running VM loses it, and what came of it.
+ """
+-from gi.repository import GLib, Gtk, Pango
++from gi.repository import Gdk, GLib, Gtk, Pango
+ 
+ from . import usb
+ from .distro import HOST
+-from .ui import Scroll, Sunken, add_line, beside, button, label
++from .ui import Scroll, Sunken, add_line, beside, button, label, make_menu
+ 
+ HINT = "Click a device to choose it. Hold Ctrl to choose several."
+ LEAST = 1.5                                     # so many lines show at least in a small window, so that the messages under the list, which may ask something, stay in sight
+@@ -15,6 +15,9 @@ LEAST = 1.5                                     # so many lines show at least in
+ 
+ class UsbPanel(Gtk.Box):
+     """The list for one VM. It reads the devices again every few seconds while it can be seen."""
++    # What the list says about a device and what the buttons take. HostUsbPanel has others.
++    state, counted, advice, can_add, can_remove = map(staticmethod, (usb.state, usb.counted, usb.advice, usb.can_add, usb.can_remove))
++    tips = "Give the chosen devices to this VM", f"Take the chosen devices out of this VM and give them back to {HOST}"
+ 
+     def __init__(self, app, uri, uuid):
+         """app: the main window. uri, uuid: the connection and the VM that Add and Remove work for."""
+@@ -51,8 +54,8 @@ class UsbPanel(Gtk.Box):
+         # height on to everything around the list, and drops it by itself while the list is folded away.
+         self.scroll = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, vexpand=True)
+         self.scroll.add(self.list)
+-        self.add_it = button("Add", self.add_chosen, tip="Give the chosen devices to this VM")
+-        self.remove_it = button("Remove", self.remove_chosen, tip=f"Take the chosen devices out of this VM and give them back to {HOST}")
++        self.add_it = button("Add", self.add_chosen, tip=self.tips[0])
++        self.remove_it = button("Remove", self.remove_chosen, tip=self.tips[1])
+         self.body.pack_start(beside(Sunken(self.scroll), self.add_it, self.remove_it), False, True, 0)
+         self.words = label("")
+         self.body.pack_start(self.words, False, False, 0)
+@@ -102,16 +105,20 @@ class UsbPanel(Gtk.Box):
+             def failed(_e):                     # libvirt is away for the moment. The next look comes by itself
+                 self.looking = False
+             host = self.app.hosts[self.uri]
+-            self.app.bg(lambda: usb.look(host, self.uuid), got, failed=failed)
++            self.app.bg(lambda: self.read(host), got, failed=failed)
+         return True
+ 
++    def read(self, host):
++        """The devices now. Runs in the background."""
++        return usb.look(host, self.uuid)
++
+     def fill(self, rows):
+         """Draw the devices, if anything about them changed. The chosen ones stay chosen, also when others come and go."""
+         names = self.app.cfg.setdefault("usb_names", {})        # for those that a VM should get but that are not plugged in now
+         for r in rows:
+             r["name"] = r["name"] or names.get(f"{r['vendor']}:{r['product']}") or f"USB device {r['vendor']}:{r['product']}"
+         rows = usb.order(rows)
+-        drawn = [(usb.key(r), r["name"], r["kinds"], usb.state(r)) for r in rows]
++        drawn = [(usb.key(r), r["name"], r["kinds"], self.state(r)) for r in rows]
+         if drawn != self.drawn:
+             before = {usb.key(r) for r in self.chosen()}
+             places = [c.get_index() for c in self.list.get_selected_rows()]
+@@ -156,7 +163,7 @@ class UsbPanel(Gtk.Box):
+         what.get_style_context().add_class("dim-label")
+         box.pack_start(name, False, True, 0)
+         box.pack_start(what, False, False, 0)
+-        box.pack_end(Gtk.Label(label=usb.state(r), xalign=1), False, False, 0)
++        box.pack_end(Gtk.Label(label=self.state(r), xalign=1), False, False, 0)
+         row = add_line(self.list, box, opens=True)
+         row.set_tooltip_text(f"{r['name']}\n{r['vendor']}:{r['product']}" + (f", port {r['port']}" if r["port"] else ""))
+         row.device = usb.key(r)
+@@ -175,12 +182,12 @@ class UsbPanel(Gtk.Box):
+ 
+     def dress(self):
+         """Bring the heading, the buttons and the words below the list in line with the devices and with what is chosen."""
+-        self.head.set_markup("<b>USB devices</b>" + (f":  {GLib.markup_escape_text(usb.counted(self.rows))}" if self.drawn is not None else ""))
++        self.head.set_markup("<b>USB devices</b>" + (f":  {GLib.markup_escape_text(self.counted(self.rows))}" if self.drawn is not None else ""))
+         rows, asks = self.chosen(), self.asked
+         free = not self.working and not asks
+-        self.add_it.set_sensitive(free and any(map(usb.can_add, rows)))
+-        self.remove_it.set_sensitive(free and any(map(usb.can_remove, rows)))
+-        self.words.set_text("\n".join(filter(None, (self.result, asks["text"]))) if asks else self.result or usb.advice(rows) or HINT)
++        self.add_it.set_sensitive(free and any(map(self.can_add, rows)))
++        self.remove_it.set_sensitive(free and any(map(self.can_remove, rows)))
++        self.words.set_text("\n".join(filter(None, (self.result, asks["text"]))) if asks else self.result or self.advice(rows) or HINT)
+         if asks:
+             self.yes.set_label(asks["yes"])
+             self.no.set_label(asks["no"])
+@@ -190,23 +197,23 @@ class UsbPanel(Gtk.Box):
+ 
+     def add_chosen(self):
+         """Add was pressed. When a running VM uses a device, that is said first, and nothing happens without a yes. Everything else is taken at once."""
+-        rows = [r for r in self.chosen() if usb.can_add(r)]
++        rows = [r for r in self.chosen() if self.can_add(r)]
+         self.result, self.asked = "", None
+         if asks := usb.question(rows):
+             self.ask(rows, *asks)
+         elif rows:
+             self.give(rows)
+ 
+-    def ask(self, rows, text, yes, no="Cancel", **more):
+-        """Put a question below the list. rows: what goes to the VM after a yes. more: for usb.add() then."""
+-        self.asked = dict(rows=rows, text=text, yes=yes, no=no, more=more)
++    def ask(self, rows, text, yes, no="Cancel", act=None, **more):
++        """Put a question below the list. rows: what goes to the VM after a yes. more: for usb.add() then. act: what a yes does in place of that."""
++        self.asked = dict(rows=rows, text=text, yes=yes, no=no, act=act or self.give, more=more)
+         self.dress()
+ 
+     def agreed(self):
+         """The button under the question. What was asked about goes to the VM, exactly as it was then: see usb.add()."""
+         asks, self.asked = self.asked, None
+         if asks:
+-            self.give(asks["rows"], **asks["more"])
++            asks["act"](asks["rows"], **asks["more"])
+ 
+     def never_mind(self):
+         """The other button. After "Does Bluetooth work" it means yes, and then nobody has to answer that again for this adapter."""
+@@ -218,14 +225,18 @@ class UsbPanel(Gtk.Box):
+         self.dress()
+ 
+     def give(self, rows, **more):
+-        """Add these devices, and remember their names for the times when they are not plugged in."""
++        """Add these devices."""
++        self.remember(rows)
++        self.work("Adding", "added", usb.add, rows, **more)
++
++    def remember(self, rows):
++        """Keep the names of these devices for the times when they are not plugged in."""
+         self.app.cfg.setdefault("usb_names", {}).update({f"{r['vendor']}:{r['product']}": r["name"] for r in rows})
+         self.app.save()
+-        self.work("Adding", "added", usb.add, rows, **more)
+ 
+     def remove_chosen(self):
+         """Remove was pressed. No question: the devices go back to Ubuntu, and Add undoes it."""
+-        rows = [r for r in self.chosen() if usb.can_remove(r)]
++        rows = [r for r in self.chosen() if self.can_remove(r)]
+         if rows:
+             self.work("Removing", "removed", usb.remove, rows)
+ 
+@@ -245,3 +256,65 @@ class UsbPanel(Gtk.Box):
+             self.look()
+             self.app.poll()                     # the VM's hardware is listed beside the screen, too
+         self.app.bg(lambda: usb.each(fn, host, self.uuid, rows, **more), lambda got: over(usb.outcome(done, *got), got[2], got[0]), failed=lambda e: over(str(e)))
++
++
++class HostUsbPanel(UsbPanel):
++    """The same list below this computer's own screen. Add and Remove mean the same as below a VM's: the device comes to the computer whose screen shows, or it leaves it.
++
++    So Add brings a device back from the VM that has it, and Remove gives it to a VM, which the person chooses."""
++    state, counted, advice, can_add, can_remove = map(staticmethod, (usb.state_here, usb.counted_here, usb.advice_here, usb.can_come, usb.can_go))
++    tips = "Bring the chosen devices back to this computer from the VMs that have them", "Give the chosen devices to a VM"
++    there, vms = (), {}                         # what the last look found, for the rows of the VM that is chosen
++
++    def __init__(self, app, uri):
++        super().__init__(app, uri, "")
++
++    def read(self, host):
++        rows, there, vms = usb.look_here(host)
++        GLib.idle_add(lambda: (setattr(self, "there", there), setattr(self, "vms", vms)) and False)
++        return rows
++
++    def add_chosen(self):
++        """Back to this computer. A running VM that uses a device is named first, and nothing happens without a yes."""
++        rows = [r for r in self.chosen() if self.can_add(r)]
++        self.result, self.asked = "", None
++        if asks := usb.question(rows):
++            self.ask(rows, *asks, act=self.take)
++        elif rows:
++            self.take(rows)
++
++    def take(self, rows):
++        self.work("Bringing back", "brought back", usb.bring_back, rows)
++
++    def remove_chosen(self):
++        """A menu with the VMs opens at the button. One that is off gets the device when it starts."""
++        rows = {usb.key(r) for r in self.chosen() if self.can_remove(r)}
++        vms = sorted(self.vms.items(), key=lambda x: (not x[1]["on"], x[1]["name"].casefold()))
++        if not rows:
++            return
++        if not vms:
++            self.result = "There is no VM yet that could get it."
++            self.dress()
++            return
++        self.menu = make_menu([(v["name"] + ("" if v["on"] else "  (off, gets it when it starts)"), lambda u=uuid: self.give_to(u, rows)) for uuid, v in vms], self.remove_it)
++        self.menu.popup_at_widget(self.remove_it, Gdk.Gravity.SOUTH_EAST, Gdk.Gravity.NORTH_EAST, None)
++
++    def give_to(self, uuid, keys):
++        """The VM was chosen. From here on it is the same as Add below the screen of that VM, with its rows."""
++        self.uuid, self.result = uuid, ""
++        rows = [r for r in usb.table(self.there, uuid, self.vms) if usb.key(r) in keys] if uuid in self.vms else []
++        names = {usb.key(r): r["name"] for r in self.rows}
++        for r in rows:
++            r["name"] = names.get(usb.key(r)) or r["name"]
++        if rows:
++            self.give(rows)
++
++    def give(self, rows, **more):
++        """Also for the questions that can follow, about a drive with open files and about Bluetooth. self.uuid is still the same VM then."""
++        self.remember(rows)
++        vm = self.vms.get(self.uuid, dict(name="the VM", on=True))
++        self.work("Giving away", f"given to {vm['name']}" + ("" if vm["on"] else ", which gets it when it starts"), usb.add, rows, **more)
++
++    def ask(self, rows, text, *answers, **more):
++        """The questions about a VM's devices speak of the button Add. Here a device goes to a VM with Remove."""
++        super().ask(rows, text if more.get("act") else text.replace("press Add again", "press Remove again"), *answers, **more)

@@ -221,3 +221,30 @@ def test_a_device_that_was_removed_stays_out_of_a_later_setup():
                                        ("operation failed: Multiple USB devices for 627:1, use <address> to specify one", "same model"), ("no memory", "")])
 def test_why_a_vm_did_not_start(text, has):
     assert has in usb.why_not_started(text) and bool(has) == bool(usb.why_not_started(text))
+
+
+def test_the_list_of_this_computer(monkeypatch):
+    """It says which VM has each device or gets it. Add is for what is or goes elsewhere, Remove for what no running VM has."""
+    class Host:
+        local = True
+    there = [dict(D, product=str(n) * 4, port=f"1-{n}", dev=n) for n in range(1, 4)]
+    both = dict(me=dict(name="me", on=True, now=[("84ef", "1111", 1, 1, None)], then=[], disks=set()), other=dict(name="win11", on=False, now=[], then=[("84ef", "2222", 0, 0, None)], disks=set()))
+    monkeypatch.setattr(usb, "plugged", lambda: there)
+    monkeypatch.setattr(usb, "all_vms", lambda _host: both)
+    rows = usb.look_here(Host)[0]
+    assert [(usb.state_here(r), usb.can_come(r), usb.can_go(r)) for r in rows] == [("me has it", True, False), ("goes to win11", True, True), ("free", False, True)]
+    assert usb.counted_here(rows) == "3 plugged in, 1 in VMs"
+
+
+def test_a_device_that_comes_back_leaves_every_vm(monkeypatch):
+    """Or a VM would take it again at its next start. Nothing happens when another VM has begun to use it since the person looked."""
+    gone, all_ = [], vms(now=[LIVE], then=[SAVED])
+    all_["other"]["then"] = [SAVED]
+    monkeypatch.setattr(usb, "plugged", lambda: [D])
+    monkeypatch.setattr(usb, "all_vms", lambda _host: all_)
+    monkeypatch.setattr(usb, "remove", lambda _host, uuid, _r: gone.append(uuid) or "")
+    host = type("Host", (), dict(local=True))
+    row = usb.look_here(host)[0][0]
+    with pytest.raises(usb.UsbError, match="began to use it"):
+        usb.bring_back(host, "", dict(row, other=""))
+    assert not gone and usb.bring_back(host, "", row) == "" and gone == ["me", "other"]
