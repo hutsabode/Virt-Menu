@@ -20,7 +20,6 @@ import json
 import os
 import re
 import secrets
-import select
 import shutil
 import socket
 import struct
@@ -29,6 +28,7 @@ import sys
 import threading
 import time
 
+from . import x_screen
 from .debug import log
 from .lend import CAN_ICON
 from .names import ADD_HELPER
@@ -263,15 +263,6 @@ def folder(uuid):
     return path
 
 
-def permit(path):
-    """Write the file that lets a program onto this screen, in the format of the X server. Without it every user of this computer could use the screen."""
-    key = secrets.token_bytes(16)
-    with open(path, "wb", opener=lambda p, f: os.open(p, f, 0o600)) as f:
-        # The same key twice: for any computer, which GTK understands, and for this one by its name, which python3-xlib insists on
-        for family, name in ((0xffff, b""), (256, socket.gethostname().encode())):
-            f.write(struct.pack(">H", family) + b"".join(struct.pack(">H", len(x)) + x for x in (name, b"", b"MIT-MAGIC-COOKIE-1", key)))
-
-
 class Session:
     """The screen of one VM with its Virt Menu. It starts when somebody opens the page the first time, and then stays, so that closing the browser does not
     end what was begun there, such as the installation of a VM. Several browser windows of the VM show the same screen, on as many monitors as one likes."""
@@ -309,7 +300,7 @@ class Session:
         for old in (self.at, key):
             if os.path.lexists(old):
                 os.unlink(old)
-        permit(key)
+        x_screen.permit(key)
         number, tell = os.pipe()
         try:
             # It picks a free screen number itself and tells it. No network port: only the file in the person's own folder leads in.
@@ -321,7 +312,7 @@ class Session:
             os.close(tell)
             tell = None
             threading.Thread(target=self._words, args=(self.server,), daemon=True, name="in vm words").start()
-            screen = self._number(number)
+            screen = x_screen.number(number, SERVER)
         except BaseException:
             self._end()
             raise
@@ -338,20 +329,6 @@ class Session:
         self.line = mine
         threading.Thread(target=self._listen, args=(mine,), daemon=True, name="in vm line").start()
         log.info("Virt Menu in a VM: started for %s on screen %s", self.uuid, screen)
-
-    @staticmethod
-    def _number(fd):
-        """The number of the screen, as soon as it is ready. Nothing comes when it could not start."""
-        got = b""
-        until = time.monotonic() + 15
-        while not got.endswith(b"\n"):
-            if not select.select([fd], [], [], max(0, until - time.monotonic()))[0]:
-                raise RuntimeError(f"{SERVER} did not answer")
-            part = os.read(fd, 32)
-            if not part:
-                raise RuntimeError(f"{SERVER} ended at once")
-            got += part
-        return int(got)
 
     @staticmethod
     def _words(server):

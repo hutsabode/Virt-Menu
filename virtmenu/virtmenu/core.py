@@ -122,6 +122,7 @@ DEFAULTS = dict(connections=["qemu:///system"], remotes=[], firmware="uefi", scr
                 desk_word="",                    # the desktop's word for the permission to show this computer's own screen, see desk_cast.py
                 mesh=[],                         # the MeshCentral servers, see mesh_pages.py
                 lend_ok={},                      # by uuid: what the person agreed to show on this VM's monitors, see lend_pages.py
+                dosbox="",                       # where DOSBox is, as the person said. Without it, nothing about DOSBox shows, see dos_pages.py
                 in_vms={})                       # the VMs that may show a Virt Menu of their own, by uuid: the code and whether it opens by itself, see in_vm.py
 
 

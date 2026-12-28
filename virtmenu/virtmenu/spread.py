@@ -346,7 +346,7 @@ class Spread:
     def place_of(self, who):
         """The same for (connection, VM) or (server, computer)."""
         kept = self.app.cfg["wall"]
-        if len(who) < 2 or who[0] == "remote":
+        if len(who) < 2 or who[0] in ("remote", "dos"):
             return None
         found = self.app.wall_pieces()
         key = next((k for k, s in wall.shown(kept, found).items() if wall.parsed(s)[1:3] == who and kept.get("auto") != [k, s]), None)
@@ -633,11 +633,11 @@ class Spread:
     @staticmethod
     def single(view):
         """Whether this display can't be shown a second time, because its connection serves one window. Then the display itself goes to the other monitor, see ScreenView.lend()."""
-        return view.node.startswith(("remote|", "spiceview|", "desk")) or hasattr(view.pane, "spread_over") or isinstance(view.pane, SpicePane)
+        return view.node.startswith(("remote|", "spiceview|", "desk", "dos|")) or hasattr(view.pane, "spread_over") or isinstance(view.pane, SpicePane)
 
     @staticmethod
     def who(view):
-        """(connection, VM), (server, computer), ("remote", its number) for a saved remote desktop, or ("desk", "") for this computer's own screen."""
+        """(connection, VM), (server, computer), ("remote", its number) for a saved remote desktop, ("dos", its uuid) for a DOSBox machine, or ("desk", "") for this computer's own screen."""
         parts = view.node.split("|")
         return tuple(parts[1:3]) if len(parts) > 2 else (parts[0], *(parts[1:] or [""]))
 

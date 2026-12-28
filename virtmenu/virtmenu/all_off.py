@@ -99,7 +99,14 @@ class AllOff:
         # A frozen VM can't hear the question, so it would always be forced off and lose what it had open, although it was meant to go on later
         vms = {(uri, v["uuid"]): v["name"] for uri, v in every if v["state"] not in (*OFF, *FROZEN)}
         paused = [v["name"] for _uri, v in every if v["state"] in FROZEN]
+        dos = {m["uuid"]: m["name"] for m, on in self.dos if on}
         if not vms:
+            if dos:                             # nothing to wait for, so no countdown either
+                if self.ask(f"Shut down {named(dos.values())}?", "DOS has no shutting down of its own, so DOSBox closes at once. Unsaved work in it is lost.", "Shut down", danger=True):
+                    log.info("Kill All: %d DOSBox machines", len(dos))
+                    for uuid in dos:
+                        self.dos_stop(uuid, ask=False)
+                return
             self.say("No VM is running" + (f". Suspended or asleep, and left alone: {named(paused)}" if paused else ""))
             return
         said = self.ask(f"Shut down {'all ' + str(len(vms)) + ' running VMs' if len(vms) > 1 else named(vms.values())}?",
@@ -107,6 +114,7 @@ class AllOff:
                         "Each one is asked to shut down. Whatever still runs after 5 minutes is forced off, as if you pulled the plug. Unsaved work in it is then lost, and a system that is "
                         "installing updates can be damaged.\n\nThe button Kill All shows the time that is left. Click it again to stop the countdown."
                         + (f"\n\nVMs that are suspended or asleep can't shut down, so they stay as they are: {named(paused)}." if paused else "")
+                        + (f"\n\nDOS can't be asked, so with “Shut down” these DOSBox machines close at once: {named(dos.values())}." if dos else "")
                         + ("\n\nThe window that you are looking at is on a monitor of one of these VMs, and goes away with it." if any(uuid == in_vm.SHOWN_IN for _uri, uuid in vms) else ""),
                         "Shut down all" if len(vms) > 1 else "Shut down", danger=True, other="Ask them, but force nothing")
         if not said or self.killing:
@@ -123,6 +131,8 @@ class AllOff:
             self.bg(lambda host=self.hosts[uri], uuid=uuid: ask_to_leave(host, uuid), asked, failed=lambda e, name=name: log.info("Kill All: %s: %s", name, e))
         self.say(f"Asked to shut down: {named(vms.values())}")
         if said != "other":
+            for uuid in dos:
+                self.dos_stop(uuid, ask=False)
             self.killing = count
             GLib.timeout_add_seconds(1, self.kill_look, count)
             self.kill_shows()

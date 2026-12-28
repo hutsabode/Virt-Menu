@@ -153,7 +153,7 @@ def test_what_has_a_button_below_the_list_is_not_in_it():
     """The list of All VMs has computers only. Each button opens a page of that same screen, or it would vanish under the pointer."""
     m = menu.Menu()
     m.hosts, m.data = {"qemu:///system": None}, {"qemu:///system": dict(vms=[dict(uuid="u", name="v", state="running")])}
-    m.cfg, m.here_row, m.drafts_kept = {"remotes": [dict(name="pc", host="h", type="rdp")]}, lambda _u: [], lambda _u: []
+    m.cfg, m.here_row, m.drafts_kept, m.dos_rows = {"remotes": [dict(name="pc", host="h", type="rdp")]}, lambda _u: [], lambda _u: [], lambda _u: []
     assert [r[0] for r in m.rows_run()] == ["vms|qemu:///system", f"vm|{AT}"]
     assert [text for _key, text, _tip in menu.TOOLS] == ["Create", "Input", "RemoteDesktop", "RDP/VNC/SPICE", "AI", "Arrange", "Set Screens", "Kill All", "Clear Screens"]
     assert {menu.area_of(key) for key, *_x in menu.TOOLS} | {menu.area_of(page) for page in menu.TOOL_PAGES} == {"run"}

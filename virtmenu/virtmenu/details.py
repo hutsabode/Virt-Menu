@@ -13,7 +13,7 @@ from .gpu_pages import usb_devices
 from .here import HERE
 from .ui import Facts, Page, XmlEditor, XmlPage, button, label, make_menu, open_menu, pretty, row
 
-COMPUTERS = ("vm", "here", "mesh", "later")     # rows of the list of all VMs that a click only chooses, see Menu.point()
+COMPUTERS = ("vm", "here", "mesh", "later", "dos")     # rows of the list of all VMs that a click only chooses, see Menu.point()
 
 ICONS = dict(disk="drive-harddisk-symbolic", interface="network-wired-symbolic", graphics="video-display-symbolic", video="video-x-generic-symbolic",
              sound="audio-card-symbolic", audio="audio-card-symbolic", input="input-keyboard-symbolic", hostdev="video-display-symbolic",
@@ -360,7 +360,7 @@ class DetailPages:
             return False
         self.typed = False
         ed, self.editor = self.editor, None
-        if ed is None or ed.text == ed.original or self.ask("Leave without saving?", "Your changes to the XML are lost.", "Leave"):
+        if ed is None or ed.text == ed.original or self.ask("Leave without saving?", f"Your changes to {getattr(ed, 'what', 'the XML')} are lost.", "Leave"):
             return True
         self.editor = ed
         return False
@@ -488,6 +488,9 @@ class DetailPages:
         if node.startswith("later|"):
             self.kept_menu(node.split("|")[1], ev, tree)
             return True
+        if node.startswith("dos|"):
+            self.dos_menu(node.split("|")[1], ev, tree)
+            return True
         if node == HERE:                        # this computer, which has a menu of its own
             self.here_menu(event=ev, widget=tree)
             return True
@@ -505,6 +508,9 @@ class DetailPages:
         model, it = tree.get_selection().get_selected()
         if it and model[it][0] == HERE:
             self.here_menu(widget=tree, rect=tree.get_cell_area(model.get_path(it), tree.names))
+            return True
+        if it and model[it][0].startswith("dos|"):
+            self.dos_menu(model[it][0].split("|")[1], widget=tree, rect=tree.get_cell_area(model.get_path(it), tree.names))
             return True
         found = self.tree_vm(model.get_path(it)) if it else None
         if not found:

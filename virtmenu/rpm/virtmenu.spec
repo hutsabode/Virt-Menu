@@ -32,6 +32,8 @@ Requires:       (gtksourceview4 or typelib-1_0-GtkSource-4)
 Requires:       (NetworkManager-libnm or typelib-1_0-NM-1_0)
 Requires:       (libsecret or typelib-1_0-Secret-1)
 Requires:       freerdp
+Recommends:     xorg-x11-server-Xvfb
+Suggests:       (dosbox-staging or dosbox)
 Recommends:     (gstreamer1 or typelib-1_0-Gst-1_0)
 Recommends:     (gstreamer1-plugins-base or gstreamer-plugins-base)
 Recommends:     (pipewire-gstreamer or gstreamer-plugin-pipewire)

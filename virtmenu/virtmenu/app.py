@@ -24,6 +24,7 @@ from .build_pages import BuildPages  # noqa: E402
 from .cards import Card, CardPlace, yes_or_cancel  # noqa: E402
 from .details import DetailPages  # noqa: E402
 from .disk_pages import DiskPages  # noqa: E402
+from .dos_pages import DosPages  # noqa: E402
 from .draft import DraftPages  # noqa: E402
 from .driver_pages import DriverPages  # noqa: E402
 from .firmware_pages import FirmwarePages  # noqa: E402
@@ -109,7 +110,7 @@ def f11_counts(now, did, seen, left, full):
     return full or now - left > 1
 
 
-class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages, VmPages, AddPciPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, BackupPages, DiskPages, SpreadPages, WallPages, Rounds, MoreScreens, AllOff, Screens):
+class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages, VmPages, AddPciPages, HostPages, NetworkPages, GpuPages, DriverPages, AiPages, BootPages, BuildPages, ProblemPages, DetailPages, DraftPages, MediaPages, VirtualScreenPages, TerminalPages, SoundPages, DiagnosePages, LaterPages, InsidePages, Trail, FirmwarePages, SharePages, ShareOthersPages, ShareOptionsPages, LayoutPages, Identify, Look, Flip, InVmPages, LendPages, MeshPages, Here, HerePages, BackupPages, DiskPages, SpreadPages, WallPages, Rounds, MoreScreens, AllOff, DosPages, Screens):
     """The main window. The pages come from the classes that it is made of, one for each subject. This one has the frame, the changes from page to
     page, and the work in the background."""
     def __init__(self):
@@ -158,6 +159,7 @@ class App(Gtk.Window, CardPlace, Menu, NotebookPages, AdvicePages, OverviewPages
         self.watch_logs()
         self.watch_boots()
         self.start_mesh()
+        self.dos_begin()
         self.copying, self.typist = copying.Doorkeeper(self), typist.Typist(self)
         self.start_in_vm()
         self.desk_begin()                       # the mouse goes to the monitors at VMs' cards as they stand on the desk

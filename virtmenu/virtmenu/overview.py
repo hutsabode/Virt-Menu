@@ -106,7 +106,7 @@ class OverviewPages:
             self.soon = 0
             line, self.clicked_line = self.clicked_line, ""
             if line and line == self.chosen():          # else the arrow keys have moved on since the click
-                screen = "desk" if line == HERE else f"screen|{'|'.join(self.vm_of(line))}"
+                screen = "desk" if line == HERE else line if line.startswith("dos|") else f"screen|{'|'.join(self.vm_of(line))}"
                 if self.current != screen:
                     self.show_main(screen)
                     return False
@@ -126,7 +126,8 @@ class OverviewPages:
         on a VM that is off, leave such pages open. node: the line's id, or "" beside the lines."""
         at = self.vm_of(node) if node.startswith("vm|") else None
         v = self.vm(*at) if at else None
-        self.clicked_line = node if v and v["state"] in ("running", "paused") or node == HERE and self.shows_here() else ""
+        dos = node.startswith("dos|") and self.dos_machine(node.split("|")[1])[1]
+        self.clicked_line = node if v and v["state"] in ("running", "paused") or dos or node == HERE and self.shows_here() else ""
         if self.clicked_line:
             self.follow_cursor()                # opens it after the moment in which a second click would make this a double click
 
@@ -145,6 +146,9 @@ class OverviewPages:
         elif kind == "later":                   # what there is to know about it is on its own page
             o["title"].set_text(self.store[self.nodes[node].get_path()][1])
             o["sample"], read = None, lambda: []
+        elif kind == "dos":
+            o["title"].set_text(self.store[self.nodes[node].get_path()][1])
+            o["sample"], read = None, lambda lines=self.dos_facts(*args): lines
         elif self.listing == "mesh":            # one of MeshCentral's computers, or all of them while none is chosen
             o["title"].set_text(self.store[self.nodes[node].get_path()][1] if node else "MeshCentral computers")
             o["sample"], read = None, lambda lines=self.mesh_lines(node): lines
@@ -158,7 +162,7 @@ class OverviewPages:
             clear(o["about"])
             if lines:
                 o["about"].pack_start(in_pairs(lines), False, False, 0)
-            if kind in ("mesh", "later"):
+            if kind in ("mesh", "later", "dos"):
                 o["about"].pack_start(label("Launch opens it."), False, False, 0)
             o["now"] = label("")
             o["now"].set_no_show_all(True)      # until it is measured, and for as long as the VM is off

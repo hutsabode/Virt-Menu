@@ -42,7 +42,7 @@ LIST_NODES = ("vm", "screen", "view", "clone", "move", "made", "manage")        
 SHOW_NODES = (*LIST_NODES, "virtual", "picture", "share", "terminal", "bootlog", "power", "performance", "vmrdp", "invm")
 SET_NODES = ("facts", "hw", "group", "more", "add", "gpu", "inside", "vmdrivers", "snapshots", "backups", "notes", "wrong", "vmdebug", *IN_LIST)
 VM_NODES = (*SHOW_NODES, *SET_NODES, "own")
-PC_NODES = ("home", "host", "drivers", "pools", "pool", "newpool", "poolxml", "problems", "connections", "prefs", "layout", "debug", "sources", "program", "awake", "images", "next")
+PC_NODES = ("home", "host", "drivers", "dosbox", "pools", "pool", "newpool", "poolxml", "problems", "connections", "prefs", "layout", "debug", "sources", "program", "awake", "images", "next")
 BASIC = ("overview", "cpu", "memory", "firmware", "boot")
 GPU_MENU = [("gpu-auto", "Automatic setup"), ("gpu-single", "Single GPU"), ("gpu-multi", "Multiple GPUs"), ("gpu-custom", "Choose hardware"),
             ("gpu-groups", "Devices and IOMMU groups"), ("gpu-board", "Your motherboard"), ("gpu-status", "Check this computer"), ("gpu-files", "Driver settings"),
@@ -107,7 +107,7 @@ def lean_tree(store, headed=False, tick=None, small=None):
     else:
         def running(row):
             """Whether the VM in this line runs. None for a line that is not one of a list of VMs."""
-            return row[2] == STATE_ICONS["running"] if row[0].split("|")[0] in ("vm", "own", "mesh", "here") else None
+            return row[2] == STATE_ICONS["running"] if row[0].split("|")[0] in ("vm", "own", "mesh", "here", "dos") else None
 
         def show(_col, cell, model, it, _data):
             vm_look(tree, cell, model[it][3 if apart() else 1], tree.get_selection().iter_is_selected(it), running(model[it]))
@@ -324,6 +324,8 @@ class Menu:
             self.say("Click a VM in the list first. Then Launch starts it and opens its screen." if self.listing == "vms" else "Click a computer in the list first. Then Launch opens its screen.")
         elif node.startswith("vm|"):
             self.launch_vm(*self.vm_of(node))
+        elif node.startswith("dos|"):
+            self.dos_start(node.split("|")[1])          # one that runs already is only shown
         elif node == "here":
             self.go("desk")                             # it runs already, so there is only its screen to open
         else:                                           # this computer, one of MeshCentral, or a VM that is not built yet: its page has what fits it
@@ -338,6 +340,8 @@ class Menu:
             self.here_power("poweroff")                 # this asks first and names the VMs that would stop, too
         elif not node:
             self.say(f"Click a {'VM' if self.listing == 'vms' else 'computer'} in the list first. Then Shut down asks its system to shut down.")
+        elif kind == "dos":
+            self.dos_stop(*args)
         elif kind == "mesh":
             c = self.mesh_computer(*args)
             if c and c.on:
@@ -374,7 +378,7 @@ class Menu:
     def computer_of(self, node):
         """The row in the list of all VMs for the computer that a page is about, or None."""
         vm, kind = self.vm_of(node), node.split("|")[0]
-        node = {"herenotes": "here", "desk": "here", "meshnotes": node.replace("meshnotes|", "mesh|", 1)}.get(kind, node)      # the notes on a computer are about that one
+        node = {"herenotes": "here", "desk": "here", "meshnotes": node.replace("meshnotes|", "mesh|", 1), **{k: node.replace(f"{k}|", "dos|", 1) for k in ("dosset", "dosconf")}}.get(kind, node)      # the notes on a computer are about that one
         return f"vm|{'|'.join(vm)}" if vm and self.vm(*vm) else node if node.split("|")[0] in COMPUTERS and node in self.nodes else None
 
     def point(self, node):
@@ -479,6 +483,8 @@ class Menu:
             return self.first_page() if self.hosts else "meshes"
         if at == "here" and self.live and self.shows_here():
             return "desk"
+        if at.startswith("dos|") and self.live:
+            return at
         # The line All VMs has a page about all of them. Without any cursor, as at the start, it is the first VM.
         vm = self.cursor_vm() if self.live and (at.startswith("vm|") or not at and self.pointed not in self.nodes) else None
         return f"screen|{'|'.join(vm)}" if vm else self.first_page()
@@ -492,7 +498,7 @@ class Menu:
         """Open the main page because the cursor or the list has changed. The keyboard stays in the list, so that the arrow keys go on there and
         nothing that is typed gets into a VM by accident. From one VM to the next is no step for the back arrow, but leaving another page is, and
         so is letting This VM go. node: the page, when it is a VM's screen that has to show even though This VM is pressed."""
-        step = (self.current or "").split("|")[0] not in ("vms", "screen", "desk") or node is not None and not self.live
+        step = (self.current or "").split("|")[0] not in ("vms", "screen", "desk", "dos") or node is not None and not self.live
         self.moving += not step
         self.following = True                           # go() takes this over
         try:
@@ -587,7 +593,7 @@ class Menu:
         if vm and self.vm(*vm):
             self.vm_now = vm
             self.live = self.live or node.startswith("screen|")     # whoever opens a screen, such as with Launch, has let This VM go
-        if kind == "desk":                      # the same for this computer
+        if kind in ("desk", "dos"):             # the same for this computer and for DOSBox
             self.live = True
         self.last[self.lit_area()] = node
 
@@ -638,6 +644,8 @@ class Menu:
             for v in d["vms"]:
                 at = f"{uri}|{v['uuid']}"
                 yield f"vm|{at}", top, f"{v['name']}  ({core.shown(v['state'])})", STATE_ICONS.get(v["state"], OFF_ICON)
+            for i, text, state in self.dos_rows(uri):
+                yield i, top, text, STATE_ICONS.get(state, OFF_ICON)
             for i, text, state in self.here_row(uri):                   # after the VMs, as in Next VM
                 yield i, top, text, STATE_ICONS[state]
             for s in self.drafts_kept(uri):
@@ -705,6 +713,9 @@ class Menu:
         yield node, self.store[self.nodes[node].get_path()][1], "computer-symbolic"
         if kind == "here":
             for text, page in self.here_links():
+                yield page, text, ""
+        elif kind == "dos":
+            for page, text in self.dos_links(*args):
                 yield page, text, ""
         elif kind == "mesh":
             yield f"meshnotes|{'|'.join(args)}", "Notes", ""
@@ -775,6 +786,7 @@ class Menu:
             yield "drivers", None, "Windows drivers", "application-x-firmware-symbolic"
             yield "problems", None, "Problems found" + (f"  ({len(self.problems)})" if self.problems else ""), "dialog-warning-symbolic"
             yield "allbackups", None, "Backups", "drive-harddisk-symbolic"
+            yield "dosbox", None, "DOSBox", "applications-games-symbolic"
         yield "work", None, "Work done", "accessories-text-editor-symbolic"
         yield "wall", None, "Arrange", "video-display-symbolic"
         yield "program", None, "Virt Menu itself", "help-about-symbolic"
@@ -948,7 +960,7 @@ class Menu:
 
     def shows_display(self):
         """Whether the open page is the display of a VM or a remote desktop."""
-        return (self.current or "").split("|")[0] in ("screen", "view", "terminal", "remote", "mesh", "desk")
+        return (self.current or "").split("|")[0] in ("screen", "view", "terminal", "remote", "mesh", "desk", "dos")
 
     def fit_side(self, *_):
         """Give the menu its width. It depends on the text and on the person's wish only, not on the window or on the VM that is shown. So
@@ -1070,7 +1082,7 @@ class Menu:
             return v["name"], core.shown(v["state"]), "1" if v.get("boot") else "0"
         if kind == "here":                      # its bracket says which computer it is and not how it is
             return text, core.shown("running"), ""
-        name, state = split_state(text) if kind in ("mesh", "later", "meshin") else (text, "")
+        name, state = split_state(text) if kind in ("mesh", "later", "meshin", "dos") else (text, "")
         if kind == "meshin":                    # "50 of 75 on". The heading State says it well enough, and the names get the room
             state = state.removesuffix(" on")
         # One that is not built yet also says since when. That is far longer than any other state, and would take the names' room from the whole list,
@@ -1088,7 +1100,7 @@ class Menu:
         kind, *args = (node or "home").split("|")
         at = "|".join(args[:2])
         near = [node, {"picture": f"virtual|{at}", "net": f"nets|{args[0]}" if args else None, "newnet": f"nets|{args[0]}" if args else None, "netxml": f"net|{at}", "poolxml": f"pool|{at}", "awake": "gpu-status",
-                       "images": "gpu-status", "inbackup": "allbackups", "herenotes": "here", "desk": "here", "meshnotes": f"mesh|{at}"}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
+                       "images": "gpu-status", "inbackup": "allbackups", "herenotes": "here", "desk": "here", "meshnotes": f"mesh|{at}", "dosset": f"dos|{args[0]}" if args else None, "dosconf": f"dos|{args[0]}" if args else None}.get(kind), f"more|{at}" if kind == "hw" else None, f"vm|{at}", f"screen|{at}" if kind in SHOW_NODES else None, f"vm|{gpu.URI}|{at}" if kind == "building" else None]
         return next((nodes[n] for n in near if n in nodes), None)
 
     def row_text(self, node):

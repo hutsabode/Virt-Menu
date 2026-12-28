@@ -60,6 +60,8 @@ class Trail:
             return f"{computer()}: its screen"
         if kind == "warnings":
             return WARNINGS
+        if kind == "dos":                       # the same
+            return (self.dos_machine(args[0])[0] or {"name": "DOSBox"})["name"]
         v = self.vm(*args[:2]) if kind in VM_NODES else None
         if kind == "facts":
             text = "Details"
@@ -88,6 +90,10 @@ class Trail:
             return args[0] in self.builds or any(s["uuid"] == args[0] for s in builder.unfinished())
         if kind == "later":
             return any(s["uuid"] == args[0] for s in self.drafts_kept())
+        if kind in ("dos", "dosset", "dosconf"):
+            return bool(self.dos_machine(args[0])[0])
+        if kind == "newdos":                    # without DOSBox nothing about it shows any more
+            return self.dos_on()
         if kind == "remote":
             return int(args[0]) < len(self.cfg["remotes"])
         if kind in ("mesh", "meshnotes", "meshserver", "meshgroup"):

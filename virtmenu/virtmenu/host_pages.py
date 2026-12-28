@@ -75,7 +75,7 @@ class HostPages:
         """Use these computers from now on. The displays of the ones that went are closed first, because they still use their connections. The
         computers that stay keep theirs, so that open displays go on."""
         for n, pane in list(self.panes.items()):
-            if n.split("|")[1] not in uris and not n.startswith(("remote|", "mesh|")):
+            if n.split("|")[1] not in uris and not n.startswith(("remote|", "mesh|", "dos|")):
                 pane.shut()
         for n, desk in list(self.desks.items()):
             if n.split("|")[0] not in uris:

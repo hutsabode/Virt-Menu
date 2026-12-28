@@ -12,7 +12,7 @@ here = pytest.importorskip("virtmenu.here")
 def window(on=True, extra=()):
     """Just enough of the main window: two VMs of one connection, of which the second is off, and one connection that does not answer."""
     vms = [{"uuid": "a", "name": "A", "state": "running"}, {"uuid": "b", "name": "B", "state": "shut off"}]
-    w = types.SimpleNamespace(hosts={"x": 1, "y": 1}, data={"x": {"vms": vms}, "y": "no answer"}, cfg={"next_here": on}, mesh_servers={}, group_stops=lambda place: list(extra))
+    w = types.SimpleNamespace(hosts={"x": 1, "y": 1}, data={"x": {"vms": vms}, "y": "no answer"}, cfg={"next_here": on}, mesh_servers={}, dos=(), group_stops=lambda place: list(extra))
     w.vm = lambda uri, uuid: uri == "x" and next((v for v in vms if v["uuid"] == uuid), None)
     return w
 

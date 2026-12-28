@@ -235,6 +235,7 @@ class Here:
         this computer. One that is off is passed by, but it keeps its place, so that the way can begin at its page. MeshCentral computers have a round of their own, see stops_from()."""
         vms = [(f"screen|{uri}|{v['uuid']}", v["name"], v["state"] == "running") for uri in self.hosts if isinstance(self.data.get(uri), dict) for v in self.data[uri]["vms"]
                if v["uuid"] != in_vm.SHOWN_IN or self.own_shown]          # not the VM that shows this very window
+        vms += [(f"dos|{m['uuid']}", m["name"], on) for m, on in self.dos]       # as they stand in the list
         return [*vms, *([(HERE, computer(), True)] if self.cfg["next_here"] else [])]
 
     def stops_from(self, page):
@@ -254,7 +255,7 @@ class Here:
     def marked_stop(self):
         """The stop that is highlighted in the list on the right, or None."""
         node = self.chosen()                    # without a click in the list, it is the computer that the open page is about
-        return node.replace("vm|", "screen|", 1) if node and node.split("|")[0] in ("vm", "mesh", HERE) else None
+        return node.replace("vm|", "screen|", 1) if node and node.split("|")[0] in ("vm", "mesh", "dos", HERE) else None
 
     def mark_stop(self, page):
         """The highlight goes along with the key, so that the list always says where the next press goes on from. The page beside the list stays as it is, because what the key

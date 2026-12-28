@@ -15,6 +15,7 @@ from .advice import better, from_records, tip
 from .cards import ask_card, yes_or_cancel
 from .details import device_keys, kind_of, mib, put_mib, put_part, system_of, take_part, thread_count
 from .distro import HOST
+from .dos_pages import SYSTEM as DOSBOX
 from .draft import OVERVIEW, Draft, driver_tick
 from .gpu_pages import UsbPicker
 from .graphs import VM_GRAPHS, Graphs, vm_sampler
@@ -276,6 +277,8 @@ class VmPages:
         rows = [(k, ai.SYSTEMS[k][0], why.get(k, own), k == order[0]) for k in order]
         if here:
             rows += [(k, t, "from your own files", False) for k, t in MACS]
+        if here and self.dos_on():
+            rows.append((DOSBOX, "DOSBox", "DOS programs and games, and the import of disk images, folders and DOSBox setups", False))
         rows.append(("other", "Another system", own, False))
         system = p.add_row(Options(rows))
         state = dict(auto="")
@@ -293,7 +296,11 @@ class VmPages:
         def go_on(*_):
             wrong.set_text(self.name_problem(name.get_text().strip(), names))
             wrong.set_visible(bool(wrong.get_text()))
-            if not wrong.get_text():
+            if wrong.get_text():
+                return
+            if system.value == DOSBOX:          # no VM, so nothing that follows here is about it
+                self.go("newdos" if name.get_text() == state["auto"] else f"newdos|{name.get_text().strip()}")      # a name that nobody typed gives way to that of the import
+            else:
                 self.new_vm(uri, system.value, name.get_text().strip())
         system.picked = fill
         name.connect("activate", go_on)

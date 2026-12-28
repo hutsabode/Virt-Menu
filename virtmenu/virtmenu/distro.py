@@ -62,6 +62,8 @@ PACKAGES = {
     "gstreamer1.0-plugins-base": ("gstreamer1-plugins-base", "gstreamer-plugins-base"),
     "gstreamer1.0-pipewire": ("pipewire-gstreamer", "gstreamer-plugin-pipewire"),
     "python3-websocket": ("python3-websocket-client", "python3-websocket-client"),
+    "dosbox": ("dosbox-staging", "dosbox"),
+    "xvfb": ("xorg-x11-server-Xvfb", "xorg-x11-server-Xvfb"),
     "pipewire-jack": ("pipewire-jack-audio-connection-kit", "pipewire-libjack-0_3"),
 }
 

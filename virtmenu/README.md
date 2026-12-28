@@ -210,6 +210,21 @@ it is kept by itself. Passwords and product keys are never written down, so you 
 Recommendations look at what the running VMs leave free: memory, processor threads and room on the disk. Cards and USB devices that another
 VM has now are marked.
 
+## DOSBox
+
+DOSBox runs old DOS programs and games. It is optional, and Virt Menu does not install it. Until you say where it is, one line under **Computer** is all that shows of it.
+
+- **Computer > DOSBox** asks where DOSBox is, such as `/usr/bin/dosbox`. A DOSBox that is installed already is offered there, and you confirm it. DOSBox, DOSBox-X and DOSBox Staging all work.
+  After that, DOSBox stands among the systems of **Create**, and its machines stand in the list of VMs. **Stop using DOSBox** takes all of it out of the menus again and deletes nothing.
+- **Import** takes a disk image (a floppy, a hard disk or a CD), a folder with DOS programs, or the `.conf` file of a DOSBox setup. You say what it is. Virt Menu only suggests it from the name and size.
+  Images and folders are copied, unless you switch that off, so your original stays as it is. DOSBox reads plain (raw) disk images. Virt Menu tells you when one is of another kind.
+- A machine starts with DOSBox's own DOS, or from the floppy or hard disk image when that has a system on it.
+- The screen shows where a VM's screen shows, with full screen, Send Key and Next VM. A machine goes on when Virt Menu closes.
+- **Mouse:** normally it goes in and out of the picture freely. For games that turn the view with it, choose *A click holds it* in the settings. Ctrl+Alt lets it go.
+- **Settings** has the drives, the program to start, the graphics card, memory, speed, sound card and keyboard. **Whole settings file** has everything else that DOSBox knows.
+- DOS has no shutting down, so **Shut down** closes DOSBox at once. Save your work in the DOS program first.
+- The picture comes through Xvfb, a small program that the package recommends. Without it Virt Menu says how to install it.
+
 ## Warnings
 
 The page behind the button **Warnings** is about the VM that has the cursor in the list, about this computer, or about the new VM that you are putting together. It lists what still needs you,
