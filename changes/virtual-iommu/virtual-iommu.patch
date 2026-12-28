@@ -1,0 +1,535 @@
+diff --git a/README.md b/README.md
+index 8ec4136..d8a3585 100644
+--- a/README.md
++++ b/README.md
+@@ -412,12 +412,18 @@ card together with its connection to this computer, and refuses when a VM or Ubu
+ 
+ ## VMs inside a VM
+ 
+-A VM can run Virt Menu itself and hand its graphics card on to a VM inside it. On the real computer, shut the VM down, select it and open **VMs inside this VM**. After your approval
+-it gets a virtual IOMMU of the Intel kind (also on AMD processors, because QEMU 10.2.1 has a fault in the AMD kind) and, if it lacks it, the real processor. The card's HDMI sound
+-leaves the VM when it shares a group with the picture. The file `/etc/modprobe.d/virtmenu-inside.conf` lets the card's memory be cut into more pieces. *Put the VM back as it was* undoes all of it.
+-Disks and CD drives on SATA move to VirtIO, because QEMU 10.2.1's simulated SATA controller crashes a VM that has a virtual IOMMU. Windows VMs keep SATA until Windows has its VirtIO driver,
+-so they can't get the virtual IOMMU before that.
+-The VM needs the chipset Q35. A VM with a virtual screen and several cards of its own keeps the one with the monitor for its desktop, and Virt Menu ticks only the others. In a VM, Virt Menu never sends you to a BIOS; it says what the computer outside has to change. This worked with a real Radeon card (Ryzen 9 7900X, Ubuntu 26.04, QEMU 10.2.1). It was not tried with an NVIDIA card yet.
++A VM can run Virt Menu itself and hand its graphics card on to a VM inside it. On the real computer, select the VM and open **VMs inside this VM**, or **Add hardware**, *Virtual IOMMU*.
++Every VM has the same choice there: the virtual IOMMU **On** or **Off**. *Show the changes* shows them before anything is saved. For a VM that runs, they count after it is fully shut down and started again.
++
++- **On** adds a virtual IOMMU of the Intel kind (also on AMD processors, because QEMU 10.2.1 has a fault in the AMD kind) and, if the VM lacks it, the real processor. The card's HDMI sound
++  leaves the VM when it shares a group with the picture. The file `/etc/modprobe.d/virtmenu-inside.conf` lets the card's memory be cut into more pieces.
++- **Off** takes the virtual IOMMU out and undoes all of that. One that Virt Menu did not add can be taken out, too. The other settings then stay as they are.
++- **Disks and CD drives on SATA** can move to VirtIO or stay. QEMU 10.2.1's simulated SATA controller crashes a VM that has a virtual IOMMU. Windows starts from VirtIO only when it has the driver, so put that in first, under *Windows drivers*.
++- **The old chipset i440FX** changes to Q35, because QEMU has a virtual IOMMU only there. Linux mostly takes that well, but its network card can get another name. Windows may stop with a blue screen. Virt Menu warns, and *Off* puts the old chipset back.
++
++The virtual IOMMU is a part of the VM's hardware, so it is added from outside. No program in the VM can do that, not even the helper. Ubuntu 26.04 inside the VM uses it by itself. Other Linux systems can need the kernel option `intel_iommu=on`. Virt Menu inside the VM says so under *Check this computer*, and adds the option when you set up passthrough there.
++
++A VM with a virtual screen and several cards of its own keeps the one with the monitor for its desktop, and Virt Menu ticks only the others. In a VM, Virt Menu never sends you to a BIOS; it says what the computer outside has to change. This worked with a real Radeon card (Ryzen 9 7900X, Ubuntu 26.04, QEMU 10.2.1). It was not tried with an NVIDIA card yet.
+ 
+ ## Direct Access: the card's picture in the window
+ 
+diff --git a/tests/test_nested.py b/tests/test_nested.py
+index a0be081..0d4296e 100644
+--- a/tests/test_nested.py
++++ b/tests/test_nested.py
+@@ -32,7 +32,7 @@ def test_there_and_back(pc):  # noqa: F811
+     for extra in ("", "<features><acpi/></features>", '<features><ioapic driver="kvm"/></features><cpu mode="custom"><model>EPYC</model><topology sockets="1" cores="4" threads="2"/></cpu>'):
+         root = ET.fromstring(VM.format(extra))
+         before = copy.deepcopy(root)
+-        assert nested.look(root)[1] and not nested.iommu(root)
++        assert not nested.iommu(root)
+         nested.turn_on(root, gpu.scan())
+         assert nested.iommu(root) and root.find("features/ioapic").get("driver") == "qemu" and root.find("cpu").get("mode") == "host-passthrough"
+         assert [gpu._hostdev_addr(h) for h in root.findall("devices/hostdev")] == ["0000:04:00.0"]         # the card stays, its sound goes
+@@ -54,9 +54,76 @@ def test_a_setup_after_it_respects_the_groups(pc):  # noqa: F811
+     assert len(ET.fromstring(xml).findall("devices/hostdev")) == 1
+ 
+ 
+-def test_the_old_chipset_cannot(pc):  # noqa: F811
+-    said, can = nested.look(ET.fromstring(VM.format("").replace("pc-q35-10.0", "pc-i440fx-10.0")))
+-    assert not can and any("Q35" in t for _l, t in said)
++OLD = """<domain type="kvm"><name>u</name><uuid>1</uuid>%s<os><type arch="x86_64" machine="pc-i440fx-10.0">hvm</type></os><features><acpi/></features><devices>
++<disk type="file" device="disk"><source file="/a.qcow2"/><target dev="hda" bus="ide"/><boot order="1"/><address type="drive" controller="0" bus="0" target="0" unit="0"/></disk>
++<disk type="file" device="cdrom"><target dev="hdb" bus="ide"/><address type="drive" controller="0" bus="0" target="0" unit="1"/></disk>
++<disk type="file" device="disk"><source file="/b.qcow2"/><target dev="vda" bus="virtio"/><address type="pci" domain="0x0000" bus="0x00" slot="0x07" function="0x0"/></disk>
++<controller type="usb" index="0" model="piix3-uhci"><address type="pci" domain="0x0000" bus="0x00" slot="0x01" function="0x2"/></controller>
++<controller type="pci" index="0" model="pci-root"/><controller type="ide" index="0"><address type="pci" domain="0x0000" bus="0x00" slot="0x01" function="0x1"/></controller>%s
++<interface type="network"><source network="default"/><address type="pci" domain="0x0000" bus="0x00" slot="0x03" function="0x0"/></interface>
++<interface type="network"><source network="default"/><address type="pci" domain="0x0000" bus="0x00" slot="0x04" function="0x0"/></interface>""" + HOST.format(0).replace(
++    "</hostdev>", '<address type="pci" domain="0x0000" bus="0x00" slot="0x05" function="0x0"/></hostdev>') + "</devices></domain>"
++WINDOWS = '<metadata><l:libosinfo xmlns:l="http://libosinfo.org/xmlns/libvirt/domain/1.0"><l:os id="http://microsoft.com/win/10"/></l:libosinfo></metadata>'
++
++
++def devices_of(root):
++    """The devices without their order, which means nothing to libvirt."""
++    return sorted(ET.canonicalize(ET.tostring(d, encoding="unicode"), strip_text=True) for d in root.find("devices"))
++
++
++def test_the_old_chipset_changes_and_comes_back(pc):  # noqa: F811
++    """A VM with i440FX had no button at all on the page."""
++    groups(pc, 15, 16)
++    sata = '<controller type="sata" index="0"><address type="pci" domain="0x0000" bus="0x00" slot="0x08" function="0x0"/></controller>'
++    for own, move in (("", True), ("", False), (sata, True)):
++        root = ET.fromstring(OLD % ("", own))
++        before = copy.deepcopy(root)
++        nested.change(root, gpu.scan(), True, move)
++        assert root.find("os/type").get("machine") == "q35" and nested.iommu(root)
++        assert root.find("devices/controller[@type='pci']") is None and root.find("devices/controller[@type='ide']") is None
++        assert [d.find("target").get("bus") for d in root.findall("devices/disk")] == (["scsi", "scsi", "virtio"] if move else ["sata", "sata", "virtio"])
++        assert root.find("devices/disk/boot") is not None
++        assert all(d.find("address") is None or d.find("address").get("type") != "pci" for d in root.find("devices"))
++        assert root.find("devices/hostdev/source/address").get("bus") == "0x04"         # the real card's address stays
++        # what libvirt adds when it saves the definition
++        for kind in ("pci", "sata") if not own else ("pci",):
++            ET.SubElement(root.find("devices"), "controller", type=kind, index="0")
++        ET.SubElement(root.find("devices"), "watchdog", model="itco", action="reset")
++        for d, slot in zip(root.findall("devices/interface"), ("0x01", "0x02")):
++            ET.SubElement(d, "address", type="pci", domain="0x0000", bus=slot, slot="0x00", function="0x0")
++        nested.change(root, gpu.scan(), False)
++        assert root.find("os/type").get("machine") == "pc-i440fx-10.0" and devices_of(root) == devices_of(before)
++        assert nested.kept(root) is None and not nested.iommu(root)
++
++
++def test_nobody_is_kept_from_it_but_warned(pc):  # noqa: F811
++    """What can keep the VM from starting is said as "bad", which the page asks about. The rest only informs."""
++    def bad(root, on, move=True):
++        return " ".join(t for level, t in nested.warnings(ET.fromstring(root), on, move) if level == "bad")
++    assert not bad(VM.format(""), True) and not bad(VM.format(""), False)
++    linux = VM.format("").replace("<devices>", "<devices>" + SATA)
++    assert not bad(linux, True) and "crashes" in bad(linux, True, False)
++    windows = VM.format(WINDOWS).replace("<devices>", "<devices>" + SATA)
++    assert "INACCESSIBLE BOOT DEVICE" in bad(windows, True) and "crashes" in bad(windows, True, False)
++    assert "motherboard" in bad(OLD % ("", ""), True) and "blue screen" in bad(OLD % (WINDOWS, ""), True)
++    assert not bad(windows, False)
++
++
++def test_disks_can_stay_and_move_later(pc):  # noqa: F811
++    groups(pc, 15, 15)
++    root = ET.fromstring(VM.format("").replace("<devices>", "<devices>" + SATA))
++    before = copy.deepcopy(root)
++    nested.change(root, gpu.scan(), True, move=False)
++    assert nested.iommu(root) and len(nested.sata(root)) == 2
++    nested.change(root, gpu.scan(), True)
++    assert not nested.sata(root)
++    assert same(nested.change(root, gpu.scan(), False), before)
++
++
++def test_an_iommu_of_somebody_else_can_go(pc):  # noqa: F811
++    for kind in ('<iommu model="intel"><driver intremap="on" caching_mode="on"/></iommu>', '<iommu model="virtio"/>'):
++        root = ET.fromstring(VM.format("").replace("<devices>", "<devices>" + kind))
++        assert same(nested.change(root, gpu.scan(), False), ET.fromstring(VM.format("")))
+ 
+ 
+ def inside(pc, flags="hypervisor svm"):  # noqa: F811
+@@ -133,11 +200,6 @@ def test_a_vm_that_already_has_the_iommu_is_told(pc):  # noqa: F811
+     assert nested.advice(root, "x", []) == [] and nested.iommu(root) and nested.kept(root) is None
+ 
+ 
+-def test_windows_keeps_its_disk(pc):  # noqa: F811
+-    root = ET.fromstring(VM.format("<features><hyperv/></features>").replace("<devices>", "<devices>" + SATA))
+-    assert not nested.look(root)[1]
+-
+-
+ def test_the_crash_in_the_log_is_known():
+     for line in ("qemu-system-x86_64: ahci: PRDT length for NCQ command (0x0) is smaller than the requested size (0x102000)",
+                  "qemu-system-x86_64: hw/ide/core.c:934: ide_dma_cb: Assertion `prep_size >= 0 && prep_size <= n * 512' failed."):
+diff --git a/virtmenu/devices.py b/virtmenu/devices.py
+index b61dfad..e51809b 100644
+--- a/virtmenu/devices.py
++++ b/virtmenu/devices.py
+@@ -44,6 +44,8 @@ ELSEWHERE = {
+                                 "press Put in a CD below the VM's screen."),
+     "USB device of this computer": ("screen|{at}", "Open the VM's screen", "All USB devices are in the list below the VM's screen. Choose one there and press Add."),
+     "TPM": ("hw|{at}|firmware", "Open Firmware and TPM", "The TPM belongs to the firmware: Windows 11 asks for Secure Boot and a TPM 2.0 together, and both are chosen there."),
++    "Virtual IOMMU": ("inside|{at}", "Open VMs inside this VM", "With a virtual IOMMU, the VM can hand its graphics card on to a VM inside it. It is turned on and off there, "
++                      "together with the other settings that it needs."),
+ }
+ 
+ # label: (virt-xml option, [(key, label, choices or default)], hint)
+diff --git a/virtmenu/firmware.py b/virtmenu/firmware.py
+index dd4f7a0..5ed8ac2 100644
+--- a/virtmenu/firmware.py
++++ b/virtmenu/firmware.py
+@@ -102,8 +102,8 @@ def change(root, want, tpm_wanted, system=True):
+ def _firmware(root, now, want, system):
+     osel, machine = root.find("os"), root.find("os/type").get("machine", "")
+     if want == SECURE and "q35" not in machine and root.find("os/type").get("arch", "x86_64") == "x86_64":
+-        raise CannotChange("Secure Boot works only with the Q35 chipset. This VM has the older i440FX, and the chipset can't be changed in a VM that exists. "
+-                           "Make a new VM for it. Choose Windows 11 there, and it gets everything that Windows 11 needs.")
++        raise CannotChange("Secure Boot works only with the Q35 chipset. This VM has the older i440FX. "
++                           "The safe way is a new VM: choose Windows 11 there, and it gets everything that Windows 11 needs.")
+     earlier = _earlier(root)
+     # 1. Note what the VM has now. A BIOS has no settings to keep.
+     kept = ET.Element("os", {"firmware": osel.get("firmware")} if osel.get("firmware") else {})
+@@ -273,7 +273,7 @@ def notes(root, want, tpm_wanted, disks, windows, plan=None, direct=lambda _root
+     if not new and tpm_wanted == had:
+         return []
+     if new and want == SECURE and "q35" not in root.find("os/type").get("machine", "") and root.find("os/type").get("arch", "x86_64") == "x86_64":
+-        return [("bad", "This VM has the i440FX chipset, and Secure Boot works only with Q35. The chipset can't be changed in a VM that exists, so make a new one for it.")]
++        return [("bad", "This VM has the i440FX chipset, and Secure Boot works only with Q35. The safe way is a new VM. Virt Menu changes the chipset of this one only together with a virtual IOMMU, on the page VMs inside this VM.")]
+     if disks is None:
+         return [("note", "Looking at the VM's disks, to see what this change means for them…")]
+     if disks["empty"]:
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index 6c6161d..88eaf89 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -1148,13 +1148,13 @@ def remove_window(root, devices, plan, saved):
+ 
+ 
+ def vm_advice(xml):
+-    """What about this VM makes passthrough difficult. The chipset can only be chosen at its creation, the firmware later as well."""
++    """What about this VM makes passthrough difficult. The chipset is chosen at its creation, the firmware later as well."""
+     root = ET.fromstring(xml)
+     out = []
+     machine = root.find("os/type").get("machine", "")
+     if "q35" not in machine:
+-        out.append("This VM uses the old i440FX chipset. GPUs work best with Q35, which can only "
+-                   "be chosen when a VM is created.")
++        out.append("This VM uses the old i440FX chipset. GPUs work best with Q35. It is chosen when a VM "
++                   "is created, or comes together with a virtual IOMMU on the page VMs inside this VM.")
+     osel = root.find("os")
+     ldr = osel.find("loader")
+     if osel.get("firmware") != "efi" and (ldr is None or ldr.get("type") != "pflash"):
+diff --git a/virtmenu/nested.py b/virtmenu/nested.py
+index cb70864..f7c3bb0 100644
+--- a/virtmenu/nested.py
++++ b/virtmenu/nested.py
+@@ -1,4 +1,5 @@
+ """VMs inside a VM: what a VM needs so that it can run VMs of its own and hand its graphics card on to one of them."""
++import copy
+ import json
+ import os
+ import re
+@@ -18,8 +19,8 @@ options vfio_iommu_type1 dma_entry_limit={PIECES}
+ """
+ ASK = re.compile(r"\bnest|(vm|machine)s?\b[^?.]{0,40}\b(in|inside|within)\b[^?.]{0,20}\b(vm|machine)|guest[^?.]{0,20}guest", re.I)
+ KNOWN = ("A VM can run VMs of its own and hand its passed-through graphics card on to one of them. On the real computer, in Virt Menu, shut the VM down, select it and open "
+-         "VMs inside this VM. There it gets a virtual IOMMU. Then start it, install Virt Menu inside it and set up passthrough there as usual. The VM needs the chipset Q35 and the "
+-         "processor setting host-passthrough. The card's HDMI sound stays behind, because devices of one group cannot share a virtual IOMMU. Only one VM at a time can use the card. "
++         "VMs inside this VM. There, turn the virtual IOMMU on. It is a part of the VM's hardware, so nothing inside the VM can add it, not even Virt Menu's helper. Then start the VM, "
++         "install Virt Menu inside it and set up passthrough there as usual. The VM needs the chipset Q35 and the processor setting host-passthrough, and gets them with the same step. The card's HDMI sound stays behind, because devices of one group cannot share a virtual IOMMU. Only one VM at a time can use the card. "
+          "This worked with a real Radeon card on a Ryzen 9 7900X with Ubuntu 26.04 and QEMU 10.2.1. It was not tried with an NVIDIA card yet.")
+ 
+ 
+@@ -40,6 +41,11 @@ def sata(root):
+     return [d for d in root.findall("devices/disk") if d.find("target").get("bus") == "sata"]
+ 
+ 
++def old_chipset(root):
++    """Whether the VM has the i440FX. libvirt and QEMU offer an IOMMU only with Q35, so this one has to change first."""
++    return "q35" not in root.find("os/type").get("machine", "")
++
++
+ def is_windows(root):
+     """As far as the definition says. Without a named system, Hyper-V's helpers are a sign; Linux VMs can have them too, to hide KVM from a driver."""
+     named = [e.get("id") or "" for e in root.iter() if e.tag.endswith("}os")]
+@@ -76,9 +82,83 @@ def to_virtio(root):
+     return root
+ 
+ 
++def key(device):
++    """A device's definition without its place, to find the same device again later."""
++    bare = copy.deepcopy(device)
++    for a in bare.findall("address"):
++        bare.remove(a)
++    return ET.canonicalize(ET.tostring(bare, encoding="unicode"), strip_text=True)
++
++
++def strip_places(devices):
++    """Take the PCI places from all devices, because each chipset has slots of its own. libvirt gives out new ones. Returns [[key, place]].
++    Only the place in the VM is meant: the address of a real card, in <source>, is a different element and stays."""
++    out = []
++    for d in devices:
++        a = d.find("address")
++        if a is not None and a.get("type") == "pci":
++            out.append([key(d), ET.tostring(a, encoding="unicode").strip()])
++            d.remove(a)
++    return out
++
++
++def to_q35(root):
++    """Change the chipset from i440FX to Q35. Returns all that from_q35() needs to undo it.
++
++    The disks keep their names and the boot order. Q35 has no IDE, so what is on IDE goes to SATA, from where to_virtio() can move it on.
++    The name "q35" lets libvirt take the newest version, because not every old version of i440FX has a Q35 with the same number."""
++    kind, devices = root.find("os/type"), root.find("devices")
++    old = dict(machine=kind.get("machine", ""), ide={}, controllers=[], had_sata=devices.find("controller[@type='sata']") is not None)
++    kind.set("machine", "q35")
++    # The PCI and IDE controllers are parts of the old chipset. libvirt adds those of the new one by itself.
++    for c in devices.findall("controller"):
++        if c.get("type") in ("pci", "ide"):
++            old["controllers"].append(ET.tostring(c, encoding="unicode").strip())
++            devices.remove(c)
++    for d in devices.findall("disk"):
++        if d.find("target").get("bus") == "ide":
++            place = d.find("address")
++            old["ide"][d.find("target").get("dev")] = ET.tostring(place, encoding="unicode").strip() if place is not None else ""
++            if place is not None:
++                d.remove(place)
++            d.find("target").set("bus", "sata")
++    old["places"] = strip_places(devices)
++    return old
++
++
++def from_q35(root, old):
++    """Go back to the i440FX, see to_q35(). A device that was added or edited since then gets its place from libvirt."""
++    devices = root.find("devices")
++    root.find("os/type").set("machine", old["machine"])
++    for c in devices.findall("controller"):
++        # libvirt adds a SATA controller together with Q35. It goes, too, unless somebody has put a disk on it since then.
++        idle = all(d.find("target").get("bus") != "sata" or d.find("target").get("dev") in old["ide"] for d in devices.findall("disk"))
++        if c.get("type") == "pci" or c.get("type") == "sata" and idle and not old["had_sata"]:
++            devices.remove(c)
++    for w in devices.findall("watchdog[@model='itco']"):       # a part of Q35, which libvirt adds as well. With i440FX it refuses the whole definition
++        devices.remove(w)
++    strip_places(devices)
++    devices.extend(ET.fromstring(c) for c in old["controllers"])
++    for d in devices.findall("disk"):
++        t = d.find("target")
++        if t.get("dev") in old["ide"] and t.get("bus") == "sata":
++            if d.find("address") is not None:
++                d.remove(d.find("address"))
++            t.set("bus", "ide")
++            if old["ide"][t.get("dev")]:
++                d.append(ET.fromstring(old["ide"][t.get("dev")]))
++    places = [list(x) for x in old["places"]]
++    for d in devices:
++        # Two devices can look the same without their places. Each place is given only once.
++        mine = next((x for x in places if x[0] == key(d)), None)
++        if mine and d.find("address") is None:
++            places.remove(mine)
++            d.append(ET.fromstring(mine[1]))
++
++
+ def look(root):
+-    """What the VM has and lacks: [(level, text)], and whether turn_on() can do the rest."""
+-    out, can = [], True
++    """What the VM has and lacks: [(level, text)]. Nothing here keeps anybody from turning the virtual IOMMU on: see warnings()."""
++    out = []
+     if allowed() is False:
+         out.append(("bad", f"{HOST}'s KVM does not allow VMs inside VMs. Its option \"nested\" is off."))
+     cpu = root.find("cpu")
+@@ -86,23 +166,65 @@ def look(root):
+         out.append(("good", "The VM has the real processor with its help for VMs."))
+     else:
+         out.append(("caution", "The VM has a simulated processor, so VMs inside it would be very slow. It gets the real one."))
+-    if "q35" not in root.find("os/type").get("machine", ""):
+-        can = False
+-        out.append(("bad", "The VM has the old chipset i440FX. A virtual IOMMU needs Q35, which can only be chosen when a VM is created."))
+-    if sata(root):
+-        if is_windows(root):
+-            can = False
+-            out.append(("bad", "Its disk or disc drive is on SATA. With a virtual IOMMU, QEMU's SATA controller crashes the VM. Windows needs its VirtIO driver before the disk can move: "
+-                        "see Windows drivers, then choose SCSI as the connection of the disks."))
+-        elif iommu(root):
+-            out.append(("bad", "Its disk or disc drive is on SATA. Together with the virtual IOMMU that crashes the VM while it starts. It has to move to VirtIO."))
+-        else:
+-            out.append(("caution", "Its disk or disc drive is on SATA, which crashes a VM with a virtual IOMMU. It moves to VirtIO, which is also faster."))
++    out.append(("caution", "It has the old chipset i440FX. A virtual IOMMU needs Q35.") if old_chipset(root) else ("good", "It has the chipset Q35."))
+     if iommu(root):
+         out.append(("good", "It has a virtual IOMMU, so it can hand its card on."))
+-    elif can:
++        if sata(root):
++            out.append(("bad", "Its disk or disc drive is on SATA. Together with the virtual IOMMU that crashes the VM while it starts. Choose On and Move to VirtIO below."))
++    elif root.find("devices/iommu") is not None:
++        out.append(("caution", "It has a virtual IOMMU of another kind, which can't hand a card on here. On replaces it."))
++    else:
+         out.append(("caution", "It has no virtual IOMMU yet, so it can't hand a card on to a VM inside it."))
+-    return out, can
++    return out
++
++
++def on_sata(root):
++    """Whether the VM has disks or drives that are on SATA once the virtual IOMMU is there. What is on IDE now goes there with the new chipset."""
++    return bool(sata(root)) or old_chipset(root) and any(d.find("target").get("bus") == "ide" for d in root.findall("devices/disk"))
++
++
++def warnings(root, on, move):
++    """[(level, text)] about what is chosen on the page: on, whether the VM gets the virtual IOMMU, and move, whether its disks leave SATA.
++    What is "bad" can keep the VM from starting. The person is asked about that, and decides."""
++    out = []
++    if not on:
++        if root.find("devices/iommu") is not None:
++            out.append(("note", "The VM loses its virtual IOMMU. A VM inside it that has the card won't start any more." +
++                        ("" if kept(root) is not None else " Virt Menu did not add this one, so only the IOMMU goes. The other settings stay as they are.")))
++        return out
++    windows = is_windows(root)
++    if old_chipset(root):
++        out.append(("bad", "The chipset changes from i440FX to Q35, which is like a new motherboard. " +
++                    ("Windows may stop with a blue screen, find its devices anew and ask to be activated again." if windows else
++                     "Linux mostly starts as before. Its network card can get another name, and then a fixed network setting in the VM no longer fits.") +
++                    " Make a backup first. Off puts the old chipset back."))
++    if on_sata(root):
++        if move and windows:
++            out.append(("bad", "Windows can only start from VirtIO when it has the driver for it. Otherwise it stops with a blue screen that says INACCESSIBLE BOOT DEVICE. "
++                        "Put the driver in first, under Windows drivers. Nothing on the disk is lost: Off puts the disk back where it was."))
++        elif move:
++            out.append(("note", "The disks and disc drives move to VirtIO, which is also faster."))
++        else:
++            out.append(("bad", "With QEMU 10.2.1, a disk on SATA crashes a VM that has a virtual IOMMU, mostly while the system starts. A crash can damage files on the disk."))
++    if kept(root) is None and not iommu(root):
++        out.append(("note", "The card's HDMI sound leaves the VM if it shares a group with the picture. Off brings it back."))
++    return out
++
++
++def change(root, devs, on, move=True):
++    """What the page does after the approval. on: with a virtual IOMMU or without. move: take the disks off SATA."""
++    if not on:
++        return turn_off(root) if kept(root) is not None else remove(root)
++    if iommu(root):                             # also one that somebody else added: only the disks can be missing
++        return to_virtio(root) if move else root
++    return turn_on(root, devs, move)
++
++
++def remove(root):
++    """Take out a virtual IOMMU that Virt Menu did not add. What the VM had before it is not known, so nothing else changes."""
++    for i in root.findall("devices/iommu"):
++        root.find("devices").remove(i)
++    return root
+ 
+ 
+ def one_of_each_group(root, devs):
+@@ -129,10 +251,12 @@ def kept(root):
+         return None
+ 
+ 
+-def turn_on(root, devs):
+-    """Give the VM what it needs, and keep what was there in the definition."""
++def turn_on(root, devs, move=True):
++    """Give the VM what it needs, and keep what was there in the definition. move=False leaves disks on SATA, see warnings()."""
+     before = kept(root)
+     old = before or dict(cpu=None, ioapic=None, had_features=root.find("features") is not None, iommu=[], hostdev=[])
++    if old_chipset(root):                       # first, because it takes the places from all devices
++        old["chipset"] = to_q35(root)
+     cpu = root.find("cpu")
+     if cpu is None or cpu.get("mode") not in ("host-passthrough", "maximum", "host-model"):
+         old["cpu"] = ET.tostring(cpu, encoding="unicode") if cpu is not None else ""
+@@ -167,7 +291,7 @@ def turn_on(root, devs):
+     for el in meta.findall(KEPT):
+         meta.remove(el)
+     ET.SubElement(meta, KEPT).text = json.dumps(old)
+-    return to_virtio(root)
++    return to_virtio(root) if move else root
+ 
+ 
+ def turn_off(root):
+@@ -210,6 +334,8 @@ def turn_off(root):
+             root.remove(c)
+             if old["cpu"]:
+                 root.insert(at, ET.fromstring(old["cpu"]))
++    if old.get("chipset"):                      # last, when all devices are there again
++        from_q35(root, old["chipset"])
+     meta = root.find("metadata")
+     meta.remove(meta.find(KEPT))
+     if not len(meta):
+diff --git a/virtmenu/nested_pages.py b/virtmenu/nested_pages.py
+index 6165a08..2f8b78d 100644
+--- a/virtmenu/nested_pages.py
++++ b/virtmenu/nested_pages.py
+@@ -1,6 +1,12 @@
+ """The page that lets a VM run VMs of its own."""
++from gi.repository import Gtk
++
+ from . import compare, gpu, nested
+-from .ui import Page, button, label, row
++from .ui import Options, Page, button, clear, label, row
++
++ON, OFF, MOVE, STAY = "on", "off", "virtio", "sata"
++# level: (the mark before a line, its style), as on the page of the firmware
++MARKS = {"good": ("✓  ", "good"), "caution": ("!  ", "caution"), "bad": ("✗  ", "bad"), "note": ("", "dim-label")}
+ 
+ 
+ class InsidePages:
+@@ -8,17 +14,16 @@ class InsidePages:
+     def page_inside(self, uri, uuid):
+         """Let a VM run VMs of its own, and hand its card on."""
+         h, v = self.hosts[uri], self.vm(uri, uuid)
+-        root, off = h.xml(uuid), v["state"] == "shut off"
++        root = h.xml(uuid)
+         p = Page(f"VMs inside {v['name']}", "This VM can run VMs of its own. With a virtual IOMMU it can also hand its graphics card on to one of them, for example to try Virt Menu in it.")
+         if uri != gpu.URI:
+             p.add_row(label("This works only for VMs on this computer."))
+             return p
+-        said, can = nested.look(root)
+-        for level, text in said:
+-            p.add_row(label({"good": "✓  ", "caution": "!  ", "bad": "✗  "}[level] + text, level))
++        self.next_start_note(p, uri, uuid)
++        for level, text in nested.look(root):
++            p.add_row(label(MARKS[level][0] + text, MARKS[level][1]))
+         cards = [d.name for d in self.vm_gpus(uri, uuid)]
+         p.add_row(label("The card that it can hand on: " + ", ".join(cards) if cards else "It has no graphics card of its own yet. You find that under Hardware passthrough."))
+-        ready = nested.iommu(root) and not nested.sata(root)
+ 
+         def limits(on):
+             def then(_r):
+@@ -32,17 +37,59 @@ class InsidePages:
+                 else:
+                     self.go(f"inside|{uri}|{uuid}")
+             return then
+-        if not off and (can and not ready or nested.kept(root) is not None):
+-            p.add_row(label(f"Shut {v['name']} down first. The change needs a VM that is off.", "caution"))
+-        elif can and not ready:
+-            p.add_row(row(button("Show the changes", lambda: self.approve_settings(uri, uuid, "VMs inside this VM", lambda r: nested.to_virtio(r) if nested.iommu(r) else nested.turn_on(r, gpu.scan()),
+-                                                                                     limits(True)), "suggested-action")))
+-        if nested.kept(root) is not None and off:
+-            others = [x for x in (self.data.get(uri) or {}).get("vms", ()) if x["uuid"] != uuid and nested.kept(h.xml(x["uuid"])) is not None]
+-            p.add_row(row(button("Put the VM back as it was…", lambda: self.approve_settings(uri, uuid, "VMs inside this VM", nested.turn_off,
+-                                                                                         (lambda _r: self.go(f"inside|{uri}|{uuid}")) if others else limits(False)))))
+-        if nested.iommu(root) and nested.kept(root) is None:
+-            p.add_row(label("Virt Menu did not add this virtual IOMMU. If vm-in-vm.py did, that program also takes it out again, with the word back.", "dim-label"))
++        # The same choice for every VM, and never locked. What is special about this VM shows only after On or Off was picked, and what could keep it
++        # from starting is asked about before anything is saved.
++        p.heading("Virtual IOMMU")
++        now = ON if nested.iommu(root) else OFF
++        want = p.add_row(Options([(ON, "On", "the VM can hand its graphics card on", False), (OFF, "Off", "as in most VMs", False)], now))
++        disks = Options([(MOVE, "Move to VirtIO", "needed with a virtual IOMMU", True), (STAY, "Stay on SATA", "the VM can crash", False)])
++        # The box is filled by show(). It holds the question about the disks, for a VM that has some on SATA, and the notes.
++        box = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
++        notes = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
++
++        def said():
++            """What there is to know about the present choice."""
++            return nested.warnings(root, want.value == ON, disks.value == MOVE)
++
++        def tell():
++            clear(notes)
++            for level, text in said():
++                notes.pack_start(label(MARKS[level][0] + text, MARKS[level][1]), False, False, 0)
++            notes.show_all()
++
++        def show():
++            for old in box.get_children():      # only taken out, because both come back with the next choice
++                box.remove(old)
++            if want.value == ON and nested.on_sata(root):
++                box.pack_start(label("Its disks and disc drives"), False, False, 0)
++                box.pack_start(disks, False, False, 0)
++            box.pack_start(notes, False, False, 0)
++            tell()
++            box.show_all()
++
++        def save():
++            on, move = want.value == ON, disks.value == MOVE
++            # Already on: then only the disks can be left to do. Already off: then only something can be left over, an IOMMU of another kind or old settings.
++            left = move and nested.sata(root) if on else root.find("devices/iommu") is not None or nested.kept(root) is not None
++            if on == (now == ON) and not left:
++                self.say("Nothing was changed.")
++                return
++            risks = [text for level, text in said() if level == "bad"]
++            if h.dom(uuid).hasManagedSaveImage(0):
++                # libvirt goes on with the hardware of the saved state, so the change would seem to do nothing
++                risks.append("This VM was saved while it ran. It goes on without the change until it is shut down fully, or until you discard the saved state on its page Power.")
++            if risks and not self.ask("Change it all the same?", "\n\n".join(risks), "Change it", danger=True):
++                return
++            # Linux's limit is one for all VMs. It goes back only when no other VM here needs it any more.
++            others = [x for x in (self.data.get(uri) or {}).get("vms", ()) if x["uuid"] != uuid and nested.iommu(h.xml(x["uuid"]))]
++            then = limits(on) if on or not others else lambda _r: self.go(f"inside|{uri}|{uuid}")
++            self.approve_settings(uri, uuid, "VMs inside this VM", lambda r: nested.change(r, gpu.scan(), on, move), then)
++        want.picked, disks.picked = show, tell
++        if now == ON and nested.sata(root):     # the warnings lead here for that, so the way out shows at once
++            show()
++        p.add_row(row(button("Show the changes", save, "suggested-action")))
++        p.add_row(label("You see every change to the VM before it is saved. Off also puts back what On had changed. The virtual IOMMU is a part of the VM's hardware, like its processor. "
++                        "So it is added here, and no program inside the VM can add it, not even Virt Menu's helper.", "dim-label"))
+         p.heading("Afterwards")
+         p.add_row(label("1.  Start the VM and install Virt Menu inside it.\n2.  There, open Check this computer. The line IOMMU says On.\n"
+                         "3.  Create a VM in it and give it the card, as on a real computer."))

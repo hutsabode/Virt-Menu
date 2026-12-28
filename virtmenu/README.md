@@ -108,7 +108,7 @@ If the VM's system shows the same picture on several monitors, the arrow beside 
 
 ## Install
 
-    sudo apt install ./virtmenu-drivers_0.1.302_all.deb ./virtmenu_1.66.0_amd64.deb
+    sudo apt install ./virtmenu-drivers_0.1.302_all.deb ./virtmenu_1.67.0_amd64.deb
 
 The first file holds Fedora's drivers and the helper for VMs. You need it only once, later updates are just the second file.
 
@@ -116,7 +116,7 @@ This also updates older versions. Looking Glass is no longer used, and its packa
 
 On Fedora:
 
-    sudo dnf install ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.66.0-1.x86_64.rpm
+    sudo dnf install ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.67.0-1.x86_64.rpm
 
 Use `dnf`, not `rpm -i`: it fetches what Virt Menu needs from Fedora.
 
@@ -126,7 +126,7 @@ not needed, and updating turns it off again.
 
 On openSUSE Tumbleweed and Leap 16:
 
-    sudo zypper install --allow-unsigned-rpm ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.66.0-1.x86_64.rpm
+    sudo zypper install --allow-unsigned-rpm ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.67.0-1.x86_64.rpm
 
 These are the same files as for Fedora. They carry no signature, which is why zypper needs that option.
 
