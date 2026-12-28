@@ -1,4 +1,5 @@
 """VMs inside a VM: what a VM needs so that it can run VMs of its own and hand its graphics card on to one of them."""
+import copy
 import json
 import os
 import re
@@ -18,8 +19,8 @@ options vfio_iommu_type1 dma_entry_limit={PIECES}
 """
 ASK = re.compile(r"\bnest|(vm|machine)s?\b[^?.]{0,40}\b(in|inside|within)\b[^?.]{0,20}\b(vm|machine)|guest[^?.]{0,20}guest", re.I)
 KNOWN = ("A VM can run VMs of its own and hand its passed-through graphics card on to one of them. On the real computer, in Virt Menu, shut the VM down, select it and open "
-         "VMs inside this VM. There it gets a virtual IOMMU. Then start it, install Virt Menu inside it and set up passthrough there as usual. The VM needs the chipset Q35 and the "
-         "processor setting host-passthrough. The card's HDMI sound stays behind, because devices of one group cannot share a virtual IOMMU. Only one VM at a time can use the card. "
+         "VMs inside this VM. There, turn the virtual IOMMU on. It is a part of the VM's hardware, so nothing inside the VM can add it, not even Virt Menu's helper. Then start the VM, "
+         "install Virt Menu inside it and set up passthrough there as usual. The VM needs the chipset Q35 and the processor setting host-passthrough, and gets them with the same step. The card's HDMI sound stays behind, because devices of one group cannot share a virtual IOMMU. Only one VM at a time can use the card. "
          "This worked with a real Radeon card on a Ryzen 9 7900X with Ubuntu 26.04 and QEMU 10.2.1. It was not tried with an NVIDIA card yet.")
 
 
@@ -38,6 +39,11 @@ def iommu(root):
 def sata(root):
     """The disks and discs on SATA. QEMU's simulated SATA controller crashes the VM when it has a virtual IOMMU."""
     return [d for d in root.findall("devices/disk") if d.find("target").get("bus") == "sata"]
+
+
+def old_chipset(root):
+    """Whether the VM has the i440FX. libvirt and QEMU offer an IOMMU only with Q35, so this one has to change first."""
+    return "q35" not in root.find("os/type").get("machine", "")
 
 
 def is_windows(root):
@@ -76,9 +82,83 @@ def to_virtio(root):
     return root
 
 
+def key(device):
+    """A device's definition without its place, to find the same device again later."""
+    bare = copy.deepcopy(device)
+    for a in bare.findall("address"):
+        bare.remove(a)
+    return ET.canonicalize(ET.tostring(bare, encoding="unicode"), strip_text=True)
+
+
+def strip_places(devices):
+    """Take the PCI places from all devices, because each chipset has slots of its own. libvirt gives out new ones. Returns [[key, place]].
+    Only the place in the VM is meant: the address of a real card, in <source>, is a different element and stays."""
+    out = []
+    for d in devices:
+        a = d.find("address")
+        if a is not None and a.get("type") == "pci":
+            out.append([key(d), ET.tostring(a, encoding="unicode").strip()])
+            d.remove(a)
+    return out
+
+
+def to_q35(root):
+    """Change the chipset from i440FX to Q35. Returns all that from_q35() needs to undo it.
+
+    The disks keep their names and the boot order. Q35 has no IDE, so what is on IDE goes to SATA, from where to_virtio() can move it on.
+    The name "q35" lets libvirt take the newest version, because not every old version of i440FX has a Q35 with the same number."""
+    kind, devices = root.find("os/type"), root.find("devices")
+    old = dict(machine=kind.get("machine", ""), ide={}, controllers=[], had_sata=devices.find("controller[@type='sata']") is not None)
+    kind.set("machine", "q35")
+    # The PCI and IDE controllers are parts of the old chipset. libvirt adds those of the new one by itself.
+    for c in devices.findall("controller"):
+        if c.get("type") in ("pci", "ide"):
+            old["controllers"].append(ET.tostring(c, encoding="unicode").strip())
+            devices.remove(c)
+    for d in devices.findall("disk"):
+        if d.find("target").get("bus") == "ide":
+            place = d.find("address")
+            old["ide"][d.find("target").get("dev")] = ET.tostring(place, encoding="unicode").strip() if place is not None else ""
+            if place is not None:
+                d.remove(place)
+            d.find("target").set("bus", "sata")
+    old["places"] = strip_places(devices)
+    return old
+
+
+def from_q35(root, old):
+    """Go back to the i440FX, see to_q35(). A device that was added or edited since then gets its place from libvirt."""
+    devices = root.find("devices")
+    root.find("os/type").set("machine", old["machine"])
+    for c in devices.findall("controller"):
+        # libvirt adds a SATA controller together with Q35. It goes, too, unless somebody has put a disk on it since then.
+        idle = all(d.find("target").get("bus") != "sata" or d.find("target").get("dev") in old["ide"] for d in devices.findall("disk"))
+        if c.get("type") == "pci" or c.get("type") == "sata" and idle and not old["had_sata"]:
+            devices.remove(c)
+    for w in devices.findall("watchdog[@model='itco']"):       # a part of Q35, which libvirt adds as well. With i440FX it refuses the whole definition
+        devices.remove(w)
+    strip_places(devices)
+    devices.extend(ET.fromstring(c) for c in old["controllers"])
+    for d in devices.findall("disk"):
+        t = d.find("target")
+        if t.get("dev") in old["ide"] and t.get("bus") == "sata":
+            if d.find("address") is not None:
+                d.remove(d.find("address"))
+            t.set("bus", "ide")
+            if old["ide"][t.get("dev")]:
+                d.append(ET.fromstring(old["ide"][t.get("dev")]))
+    places = [list(x) for x in old["places"]]
+    for d in devices:
+        # Two devices can look the same without their places. Each place is given only once.
+        mine = next((x for x in places if x[0] == key(d)), None)
+        if mine and d.find("address") is None:
+            places.remove(mine)
+            d.append(ET.fromstring(mine[1]))
+
+
 def look(root):
-    """What the VM has and lacks: [(level, text)], and whether turn_on() can do the rest."""
-    out, can = [], True
+    """What the VM has and lacks: [(level, text)]. Nothing here keeps anybody from turning the virtual IOMMU on: see warnings()."""
+    out = []
     if allowed() is False:
         out.append(("bad", f"{HOST}'s KVM does not allow VMs inside VMs. Its option \"nested\" is off."))
     cpu = root.find("cpu")
@@ -86,23 +166,65 @@ def look(root):
         out.append(("good", "The VM has the real processor with its help for VMs."))
     else:
         out.append(("caution", "The VM has a simulated processor, so VMs inside it would be very slow. It gets the real one."))
-    if "q35" not in root.find("os/type").get("machine", ""):
-        can = False
-        out.append(("bad", "The VM has the old chipset i440FX. A virtual IOMMU needs Q35, which can only be chosen when a VM is created."))
-    if sata(root):
-        if is_windows(root):
-            can = False
-            out.append(("bad", "Its disk or disc drive is on SATA. With a virtual IOMMU, QEMU's SATA controller crashes the VM. Windows needs its VirtIO driver before the disk can move: "
-                        "see Windows drivers, then choose SCSI as the connection of the disks."))
-        elif iommu(root):
-            out.append(("bad", "Its disk or disc drive is on SATA. Together with the virtual IOMMU that crashes the VM while it starts. It has to move to VirtIO."))
-        else:
-            out.append(("caution", "Its disk or disc drive is on SATA, which crashes a VM with a virtual IOMMU. It moves to VirtIO, which is also faster."))
+    out.append(("caution", "It has the old chipset i440FX. A virtual IOMMU needs Q35.") if old_chipset(root) else ("good", "It has the chipset Q35."))
     if iommu(root):
         out.append(("good", "It has a virtual IOMMU, so it can hand its card on."))
-    elif can:
+        if sata(root):
+            out.append(("bad", "Its disk or disc drive is on SATA. Together with the virtual IOMMU that crashes the VM while it starts. Choose On and Move to VirtIO below."))
+    elif root.find("devices/iommu") is not None:
+        out.append(("caution", "It has a virtual IOMMU of another kind, which can't hand a card on here. On replaces it."))
+    else:
         out.append(("caution", "It has no virtual IOMMU yet, so it can't hand a card on to a VM inside it."))
-    return out, can
+    return out
+
+
+def on_sata(root):
+    """Whether the VM has disks or drives that are on SATA once the virtual IOMMU is there. What is on IDE now goes there with the new chipset."""
+    return bool(sata(root)) or old_chipset(root) and any(d.find("target").get("bus") == "ide" for d in root.findall("devices/disk"))
+
+
+def warnings(root, on, move):
+    """[(level, text)] about what is chosen on the page: on, whether the VM gets the virtual IOMMU, and move, whether its disks leave SATA.
+    What is "bad" can keep the VM from starting. The person is asked about that, and decides."""
+    out = []
+    if not on:
+        if root.find("devices/iommu") is not None:
+            out.append(("note", "The VM loses its virtual IOMMU. A VM inside it that has the card won't start any more." +
+                        ("" if kept(root) is not None else " Virt Menu did not add this one, so only the IOMMU goes. The other settings stay as they are.")))
+        return out
+    windows = is_windows(root)
+    if old_chipset(root):
+        out.append(("bad", "The chipset changes from i440FX to Q35, which is like a new motherboard. " +
+                    ("Windows may stop with a blue screen, find its devices anew and ask to be activated again." if windows else
+                     "Linux mostly starts as before. Its network card can get another name, and then a fixed network setting in the VM no longer fits.") +
+                    " Make a backup first. Off puts the old chipset back."))
+    if on_sata(root):
+        if move and windows:
+            out.append(("bad", "Windows can only start from VirtIO when it has the driver for it. Otherwise it stops with a blue screen that says INACCESSIBLE BOOT DEVICE. "
+                        "Put the driver in first, under Windows drivers. Nothing on the disk is lost: Off puts the disk back where it was."))
+        elif move:
+            out.append(("note", "The disks and disc drives move to VirtIO, which is also faster."))
+        else:
+            out.append(("bad", "With QEMU 10.2.1, a disk on SATA crashes a VM that has a virtual IOMMU, mostly while the system starts. A crash can damage files on the disk."))
+    if kept(root) is None and not iommu(root):
+        out.append(("note", "The card's HDMI sound leaves the VM if it shares a group with the picture. Off brings it back."))
+    return out
+
+
+def change(root, devs, on, move=True):
+    """What the page does after the approval. on: with a virtual IOMMU or without. move: take the disks off SATA."""
+    if not on:
+        return turn_off(root) if kept(root) is not None else remove(root)
+    if iommu(root):                             # also one that somebody else added: only the disks can be missing
+        return to_virtio(root) if move else root
+    return turn_on(root, devs, move)
+
+
+def remove(root):
+    """Take out a virtual IOMMU that Virt Menu did not add. What the VM had before it is not known, so nothing else changes."""
+    for i in root.findall("devices/iommu"):
+        root.find("devices").remove(i)
+    return root
 
 
 def one_of_each_group(root, devs):
@@ -129,10 +251,12 @@ def kept(root):
         return None
 
 
-def turn_on(root, devs):
-    """Give the VM what it needs, and keep what was there in the definition."""
+def turn_on(root, devs, move=True):
+    """Give the VM what it needs, and keep what was there in the definition. move=False leaves disks on SATA, see warnings()."""
     before = kept(root)
     old = before or dict(cpu=None, ioapic=None, had_features=root.find("features") is not None, iommu=[], hostdev=[])
+    if old_chipset(root):                       # first, because it takes the places from all devices
+        old["chipset"] = to_q35(root)
     cpu = root.find("cpu")
     if cpu is None or cpu.get("mode") not in ("host-passthrough", "maximum", "host-model"):
         old["cpu"] = ET.tostring(cpu, encoding="unicode") if cpu is not None else ""
@@ -167,7 +291,7 @@ def turn_on(root, devs):
     for el in meta.findall(KEPT):
         meta.remove(el)
     ET.SubElement(meta, KEPT).text = json.dumps(old)
-    return to_virtio(root)
+    return to_virtio(root) if move else root
 
 
 def turn_off(root):
@@ -210,6 +334,8 @@ def turn_off(root):
             root.remove(c)
             if old["cpu"]:
                 root.insert(at, ET.fromstring(old["cpu"]))
+    if old.get("chipset"):                      # last, when all devices are there again
+        from_q35(root, old["chipset"])
     meta = root.find("metadata")
     meta.remove(meta.find(KEPT))
     if not len(meta):

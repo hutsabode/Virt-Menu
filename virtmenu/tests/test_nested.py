@@ -32,7 +32,7 @@ def test_there_and_back(pc):  # noqa: F811
     for extra in ("", "<features><acpi/></features>", '<features><ioapic driver="kvm"/></features><cpu mode="custom"><model>EPYC</model><topology sockets="1" cores="4" threads="2"/></cpu>'):
         root = ET.fromstring(VM.format(extra))
         before = copy.deepcopy(root)
-        assert nested.look(root)[1] and not nested.iommu(root)
+        assert not nested.iommu(root)
         nested.turn_on(root, gpu.scan())
         assert nested.iommu(root) and root.find("features/ioapic").get("driver") == "qemu" and root.find("cpu").get("mode") == "host-passthrough"
         assert [gpu._hostdev_addr(h) for h in root.findall("devices/hostdev")] == ["0000:04:00.0"]         # the card stays, its sound goes
@@ -54,9 +54,76 @@ def test_a_setup_after_it_respects_the_groups(pc):  # noqa: F811
     assert len(ET.fromstring(xml).findall("devices/hostdev")) == 1
 
 
-def test_the_old_chipset_cannot(pc):  # noqa: F811
-    said, can = nested.look(ET.fromstring(VM.format("").replace("pc-q35-10.0", "pc-i440fx-10.0")))
-    assert not can and any("Q35" in t for _l, t in said)
+OLD = """<domain type="kvm"><name>u</name><uuid>1</uuid>%s<os><type arch="x86_64" machine="pc-i440fx-10.0">hvm</type></os><features><acpi/></features><devices>
+<disk type="file" device="disk"><source file="/a.qcow2"/><target dev="hda" bus="ide"/><boot order="1"/><address type="drive" controller="0" bus="0" target="0" unit="0"/></disk>
+<disk type="file" device="cdrom"><target dev="hdb" bus="ide"/><address type="drive" controller="0" bus="0" target="0" unit="1"/></disk>
+<disk type="file" device="disk"><source file="/b.qcow2"/><target dev="vda" bus="virtio"/><address type="pci" domain="0x0000" bus="0x00" slot="0x07" function="0x0"/></disk>
+<controller type="usb" index="0" model="piix3-uhci"><address type="pci" domain="0x0000" bus="0x00" slot="0x01" function="0x2"/></controller>
+<controller type="pci" index="0" model="pci-root"/><controller type="ide" index="0"><address type="pci" domain="0x0000" bus="0x00" slot="0x01" function="0x1"/></controller>%s
+<interface type="network"><source network="default"/><address type="pci" domain="0x0000" bus="0x00" slot="0x03" function="0x0"/></interface>
+<interface type="network"><source network="default"/><address type="pci" domain="0x0000" bus="0x00" slot="0x04" function="0x0"/></interface>""" + HOST.format(0).replace(
+    "</hostdev>", '<address type="pci" domain="0x0000" bus="0x00" slot="0x05" function="0x0"/></hostdev>') + "</devices></domain>"
+WINDOWS = '<metadata><l:libosinfo xmlns:l="http://libosinfo.org/xmlns/libvirt/domain/1.0"><l:os id="http://microsoft.com/win/10"/></l:libosinfo></metadata>'
+
+
+def devices_of(root):
+    """The devices without their order, which means nothing to libvirt."""
+    return sorted(ET.canonicalize(ET.tostring(d, encoding="unicode"), strip_text=True) for d in root.find("devices"))
+
+
+def test_the_old_chipset_changes_and_comes_back(pc):  # noqa: F811
+    """A VM with i440FX had no button at all on the page."""
+    groups(pc, 15, 16)
+    sata = '<controller type="sata" index="0"><address type="pci" domain="0x0000" bus="0x00" slot="0x08" function="0x0"/></controller>'
+    for own, move in (("", True), ("", False), (sata, True)):
+        root = ET.fromstring(OLD % ("", own))
+        before = copy.deepcopy(root)
+        nested.change(root, gpu.scan(), True, move)
+        assert root.find("os/type").get("machine") == "q35" and nested.iommu(root)
+        assert root.find("devices/controller[@type='pci']") is None and root.find("devices/controller[@type='ide']") is None
+        assert [d.find("target").get("bus") for d in root.findall("devices/disk")] == (["scsi", "scsi", "virtio"] if move else ["sata", "sata", "virtio"])
+        assert root.find("devices/disk/boot") is not None
+        assert all(d.find("address") is None or d.find("address").get("type") != "pci" for d in root.find("devices"))
+        assert root.find("devices/hostdev/source/address").get("bus") == "0x04"         # the real card's address stays
+        # what libvirt adds when it saves the definition
+        for kind in ("pci", "sata") if not own else ("pci",):
+            ET.SubElement(root.find("devices"), "controller", type=kind, index="0")
+        ET.SubElement(root.find("devices"), "watchdog", model="itco", action="reset")
+        for d, slot in zip(root.findall("devices/interface"), ("0x01", "0x02")):
+            ET.SubElement(d, "address", type="pci", domain="0x0000", bus=slot, slot="0x00", function="0x0")
+        nested.change(root, gpu.scan(), False)
+        assert root.find("os/type").get("machine") == "pc-i440fx-10.0" and devices_of(root) == devices_of(before)
+        assert nested.kept(root) is None and not nested.iommu(root)
+
+
+def test_nobody_is_kept_from_it_but_warned(pc):  # noqa: F811
+    """What can keep the VM from starting is said as "bad", which the page asks about. The rest only informs."""
+    def bad(root, on, move=True):
+        return " ".join(t for level, t in nested.warnings(ET.fromstring(root), on, move) if level == "bad")
+    assert not bad(VM.format(""), True) and not bad(VM.format(""), False)
+    linux = VM.format("").replace("<devices>", "<devices>" + SATA)
+    assert not bad(linux, True) and "crashes" in bad(linux, True, False)
+    windows = VM.format(WINDOWS).replace("<devices>", "<devices>" + SATA)
+    assert "INACCESSIBLE BOOT DEVICE" in bad(windows, True) and "crashes" in bad(windows, True, False)
+    assert "motherboard" in bad(OLD % ("", ""), True) and "blue screen" in bad(OLD % (WINDOWS, ""), True)
+    assert not bad(windows, False)
+
+
+def test_disks_can_stay_and_move_later(pc):  # noqa: F811
+    groups(pc, 15, 15)
+    root = ET.fromstring(VM.format("").replace("<devices>", "<devices>" + SATA))
+    before = copy.deepcopy(root)
+    nested.change(root, gpu.scan(), True, move=False)
+    assert nested.iommu(root) and len(nested.sata(root)) == 2
+    nested.change(root, gpu.scan(), True)
+    assert not nested.sata(root)
+    assert same(nested.change(root, gpu.scan(), False), before)
+
+
+def test_an_iommu_of_somebody_else_can_go(pc):  # noqa: F811
+    for kind in ('<iommu model="intel"><driver intremap="on" caching_mode="on"/></iommu>', '<iommu model="virtio"/>'):
+        root = ET.fromstring(VM.format("").replace("<devices>", "<devices>" + kind))
+        assert same(nested.change(root, gpu.scan(), False), ET.fromstring(VM.format("")))
 
 
 def inside(pc, flags="hypervisor svm"):  # noqa: F811
@@ -131,11 +198,6 @@ def test_a_vm_that_already_has_the_iommu_is_told(pc):  # noqa: F811
     assert level == "bad" and "SATA" in text and page == "inside|x"
     nested.to_virtio(root)
     assert nested.advice(root, "x", []) == [] and nested.iommu(root) and nested.kept(root) is None
-
-
-def test_windows_keeps_its_disk(pc):  # noqa: F811
-    root = ET.fromstring(VM.format("<features><hyperv/></features>").replace("<devices>", "<devices>" + SATA))
-    assert not nested.look(root)[1]
 
 
 def test_the_crash_in_the_log_is_known():

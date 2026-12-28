@@ -415,12 +415,18 @@ card together with its connection to this computer, and refuses when a VM or Ubu
 
 ## VMs inside a VM
 
-A VM can run Virt Menu itself and hand its graphics card on to a VM inside it. On the real computer, shut the VM down, select it and open **VMs inside this VM**. After your approval
-it gets a virtual IOMMU of the Intel kind (also on AMD processors, because QEMU 10.2.1 has a fault in the AMD kind) and, if it lacks it, the real processor. The card's HDMI sound
-leaves the VM when it shares a group with the picture. The file `/etc/modprobe.d/virtmenu-inside.conf` lets the card's memory be cut into more pieces. *Put the VM back as it was* undoes all of it.
-Disks and CD drives on SATA move to VirtIO, because QEMU 10.2.1's simulated SATA controller crashes a VM that has a virtual IOMMU. Windows VMs keep SATA until Windows has its VirtIO driver,
-so they can't get the virtual IOMMU before that.
-The VM needs the chipset Q35. A VM with a virtual screen and several cards of its own keeps the one with the monitor for its desktop, and Virt Menu ticks only the others. In a VM, Virt Menu never sends you to a BIOS; it says what the computer outside has to change. This worked with a real Radeon card (Ryzen 9 7900X, Ubuntu 26.04, QEMU 10.2.1). It was not tried with an NVIDIA card yet.
+A VM can run Virt Menu itself and hand its graphics card on to a VM inside it. On the real computer, select the VM and open **VMs inside this VM**, or **Add hardware**, *Virtual IOMMU*.
+Every VM has the same choice there: the virtual IOMMU **On** or **Off**. *Show the changes* shows them before anything is saved. For a VM that runs, they count after it is fully shut down and started again.
+
+- **On** adds a virtual IOMMU of the Intel kind (also on AMD processors, because QEMU 10.2.1 has a fault in the AMD kind) and, if the VM lacks it, the real processor. The card's HDMI sound
+  leaves the VM when it shares a group with the picture. The file `/etc/modprobe.d/virtmenu-inside.conf` lets the card's memory be cut into more pieces.
+- **Off** takes the virtual IOMMU out and undoes all of that. One that Virt Menu did not add can be taken out, too. The other settings then stay as they are.
+- **Disks and CD drives on SATA** can move to VirtIO or stay. QEMU 10.2.1's simulated SATA controller crashes a VM that has a virtual IOMMU. Windows starts from VirtIO only when it has the driver, so put that in first, under *Windows drivers*.
+- **The old chipset i440FX** changes to Q35, because QEMU has a virtual IOMMU only there. Linux mostly takes that well, but its network card can get another name. Windows may stop with a blue screen. Virt Menu warns, and *Off* puts the old chipset back.
+
+The virtual IOMMU is a part of the VM's hardware, so it is added from outside. No program in the VM can do that, not even the helper. Ubuntu 26.04 inside the VM uses it by itself. Other Linux systems can need the kernel option `intel_iommu=on`. Virt Menu inside the VM says so under *Check this computer*, and adds the option when you set up passthrough there.
+
+A VM with a virtual screen and several cards of its own keeps the one with the monitor for its desktop, and Virt Menu ticks only the others. In a VM, Virt Menu never sends you to a BIOS; it says what the computer outside has to change. This worked with a real Radeon card (Ryzen 9 7900X, Ubuntu 26.04, QEMU 10.2.1). It was not tried with an NVIDIA card yet.
 
 ## Direct Access: the card's picture in the window
 
