@@ -133,6 +133,19 @@ def helper_files(system):
     return {WIN_EXE: f"{HELPERS}/windows/{WIN_EXE}"}
 
 
+REG = r"C:\Windows\System32\reg.exe"
+CURRENT = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+
+
+def version_of(build, patch, waits=False):
+    """{"build", "patch", "restart", "read"} from what the registry has. 26200 and 9711 (or 0x25ef) mean version 26200.9711, and the second number grows
+    with each update. restart: whether an update waits for one. {} when it is not a version."""
+    try:
+        return {"build": int(build), "patch": int(str(patch), 0), "restart": waits, "read": time.strftime("%Y-%m-%d")}
+    except ValueError:
+        return {}
+
+
 # ------------------------------------------------ a running VM, through its agent
 
 class Agent:
@@ -186,6 +199,25 @@ class Agent:
             time.sleep(0.5)
         raise GpuError("The VM did not finish in time.")
 
+
+    def windows_version(self):
+        """The exact version of Windows, see version_of(). The agent's own answer has only its first part, so Windows' registry is asked.
+        {} when that fails, for example because the agent may not run programs."""
+        def value(name):
+            code, out = self.run(REG, "query", "HKLM\\" + CURRENT, "/v", name, wait=20)
+            found = re.search(rf"{name}\s+REG_\w+\s+(\S+)", out)
+            return found[1] if found and not code else ""
+
+        def there(key):
+            return self.run(REG, "query", "HKLM\\" + key, wait=20)[0] == 0
+        try:
+            # Windows writes these keys when an update has been installed and is only finished by the next start
+            waits = any(there(k) for k in (r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
+                                           r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"))
+            return version_of(value("CurrentBuildNumber"), value("UBR"), waits)
+        except Exception as e:                  # libvirt's errors and the agent's own; the version is only a help, and never stops anything
+            log(f"The version of Windows could not be read: {e}")
+            return {}
 
     def driver_releases(self):
         """{driver: release} that Windows uses now."""
@@ -391,6 +423,27 @@ class Disk:
     def win(self, path):
         return self.g.case_sensitive_path(path)
 
+    def windows_version(self):
+        """The same as Agent.windows_version(), from the disk of a VM that is off. Whether an update waits for a restart can't be seen there: Windows
+        keeps that only in its memory."""
+        g = self.g
+        try:
+            g.hivex_open(self.win(g.inspect_get_windows_systemroot(self.root) + "/System32/config/SOFTWARE"))
+        except RuntimeError as e:
+            log(f"The version of Windows could not be read: {e}")
+            return {}
+        try:
+            node = g.hivex_root()
+            for name in CURRENT.split("\\")[1:]:       # the file itself is SOFTWARE
+                node = g.hivex_node_get_child(node, name)
+            patch = g.hivex_value_value(g.hivex_node_get_value(node, "UBR"))
+            return version_of(g.hivex_value_utf8(g.hivex_node_get_value(node, "CurrentBuildNumber")), int.from_bytes(patch[:4], "little"))
+        except RuntimeError as e:
+            log(f"The version of Windows could not be read: {e}")
+            return {}
+        finally:
+            g.hivex_close()
+
     def services(self, change):
         """Open the list of services, run change(hive, services node), and save it."""
         g = self.g
@@ -579,16 +632,18 @@ def look(dom):
                            "Shut it down and try again.")
         system, name = found
         have = agent.driver_releases() if system == "windows" else {}
+        version = agent.windows_version() if system == "windows" else {}
     else:
         log(f"Looking at the disk of {dom.name()} without changing it. This takes a moment.")
         d = Disk(dom)
         try:
             system, name = d.system, d.name
             have = d.driver_releases() if system == "windows" else {}
+            version = d.windows_version() if system == "windows" else {}
         finally:
             d.close()
     known = drivers.seen().get(dom.UUIDString(), {})
-    drivers.remember(dom.UUIDString(), system=system, name=name, have=have,
+    drivers.remember(dom.UUIDString(), system=system, name=name, have=have, version=version,
                      put="" if known.get("put") in have.values() else known.get("put", ""))
     log(f"{dom.name()} runs {name}. " + (f"It has virtio drivers of version {drivers.main_release(have)}." if have else
                                         "It has none of Fedora's virtio drivers." if system == "windows" else "It brings its own virtio drivers."))

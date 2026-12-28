@@ -1,7 +1,7 @@
 """The page that lets a VM run VMs of its own."""
 from gi.repository import Gtk
 
-from . import compare, drivers, gpu, guest, nested
+from . import compare, drivers, gpu, guest, hyperv_updates, nested
 from .ui import Options, Page, button, clear, label, row
 
 SAVED = "This VM was saved while it ran. It goes on without the change until it is shut down fully, or until you discard the saved state on its page Power."
@@ -30,6 +30,17 @@ class InsidePages:
             Windows drivers), else from the VM's definition."""
             return nested.release(root, known.get(uuid) or nested.from_disk(root, drivers.seen().get(uuid)))
 
+        versions = self.cfg.setdefault("windows_versions", {})
+
+        def version():
+            """The exact version of that Windows, from the agent or from its disk, whichever was read later. {} when nobody has read it."""
+            return max(versions.get(uuid) or {}, drivers.seen().get(uuid, {}).get("version") or {}, key=lambda x: x.get("read", ""))
+
+        def updates():
+            """What the list of Windows updates that broke Hyper-V says about this VM. Nothing for other systems, and for a Windows without Hyper-V."""
+            now = found()
+            return hyperv_updates.lines(hyperv_updates.load(), version(), "Server" in now[0], root) if now and now[1] is not False else []
+
         def tell_system():
             """Show what fits the system in the VM."""
             clear(about)
@@ -46,6 +57,17 @@ class InsidePages:
             if says and about.get_parent():     # the person may be on another page by now
                 tell_system()
                 hv_show()
+            if says.get("id") == "mswindows":
+                self.bg(lambda: guest.Agent(h.dom(uuid)).windows_version(), version_read, failed=lambda _e: None)
+
+        def version_read(got):
+            """Keep the version, for the time when the VM is off. An empty answer never replaces one that was read before."""
+            if got and versions.get(uuid) != got:
+                versions[uuid] = got
+                self.save()
+            if about.get_parent():
+                hv_show()
+            return bool(got)
         tell_system()
         if v["state"] == "running":             # without an agent there is no answer, and then the definition has to do
             self.bg(lambda: guest.Agent(h.dom(uuid)).call("guest-get-osinfo", 5), heard, failed=lambda _e: None)
@@ -75,7 +97,7 @@ class InsidePages:
         def hv_show():
             """The notes about the present choice, and the next steps in Windows once it is on."""
             clear(hv_box)
-            lines = nested.hyperv_warnings(root, hv.value == ON, found())
+            lines = nested.hyperv_warnings(root, hv.value == ON, found()) + (updates() if hv.value == ON else [])
             if hv.value == hv_now == ON:
                 lines.append(("note", "1.  Start the VM, and see that Windows works. If it hangs, shut it down and choose Off.\n2.  In Windows, open Turn Windows features on or off, tick Hyper-V, and restart.\n"
                               "3.  Open Hyper-V Manager, and create a VM.\n" + nested.RESCUE))
@@ -88,15 +110,32 @@ class InsidePages:
             if on == (hv_now == ON):
                 self.say("Nothing was changed.")
                 return
-            risks = [text for level, text in nested.hyperv_warnings(root, on, found()) if level != "note"]
+            risks = [text for level, text in nested.hyperv_warnings(root, on, found()) + (updates() if on else []) if level != "note"]
             if h.dom(uuid).hasManagedSaveImage(0):
                 risks.append(SAVED)
             if risks and not self.ask("Change it all the same?", "\n\n".join(risks), "Change it", danger=True):
                 return
             self.approve_settings(uri, uuid, "Hyper-V in Windows", nested.hyperv_on if on else nested.hyperv_off)
+
+        def read_version():
+            """Ask the VM's guest agent, or look into the disk of a VM that is off. Only root may read the disk, so that goes the same way as under Windows drivers."""
+            if v["state"] == "running":
+                self.bg(lambda: guest.Agent(h.dom(uuid)).windows_version(),
+                        lambda got: self.say("The version was read." if version_read(got) else "The guest agent did not say which version of Windows this is."),
+                        "Reading the Windows version", failed=lambda e: self.say(f"The guest agent in the VM does not answer: {e}"))
+            else:
+                self.root_steps(f"Looking into {v['name']}", [(["drivers-look", uuid], None)], lambda _o: self.go(f"inside|{uri}|{uuid}"))
+
+        def get_list():
+            def got(newer):
+                self.say("A newer list is here." if newer else "The list that is here is the newest one.")
+                if about.get_parent():
+                    hv_show()
+            self.bg(hyperv_updates.get, got, "Getting the list of Windows updates", failed=lambda e: self.say(str(e)))
         hv.picked = hv_show
         hv_show()
         p.add_row(row(button("Show the changes for Hyper-V", hv_save, "suggested-action"), button("Backups…", lambda: self.go(f"backups|{uri}|{uuid}"))))
+        p.add_row(row(button("Read the Windows version", read_version), button("Get the newest list", get_list)))
         # The same choice for every VM, and never locked. What is special about this VM shows only after On or Off was picked, and what could keep it
         # from starting is asked about before anything is saved.
         p.heading("Virtual IOMMU")
