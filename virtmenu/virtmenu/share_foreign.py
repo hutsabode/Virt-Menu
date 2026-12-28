@@ -293,7 +293,9 @@ class Foreign(share.Line):
                 self.write(message(b"EICV", "hh", 1, 6))
                 raise ValueError(f"it only speaks version {major}.{minor}")
             name = re.sub(r"[^\w .()-]", "?", body[15:15 + size].decode("utf-8", "replace"))[:64].strip() or self.address
-            proof = self.tls.get_peer_certificate(as_cryptography=False) if self.tls else None
+            # Without an argument, because pyOpenSSL knows as_cryptography only from 24.3 on. An older one, as in Ubuntu 24.04, would turn every such
+            # computer away. False is its default, so newer ones do the same as before.
+            proof = self.tls.get_peer_certificate() if self.tls else None
             if proof is not None:
                 from OpenSSL import crypto
                 mark = fingerprint(crypto.dump_certificate(crypto.FILETYPE_ASN1, proof))

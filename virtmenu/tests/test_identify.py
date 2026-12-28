@@ -215,10 +215,12 @@ def test_a_label_can_stand_in_the_upper_left_corner():
         assert lab.follow()
         assert went == [(round(100 + (800 - lab.size[0]) / 2), round(200 + (600 - lab.size[1]) / 2)) if corner is None else (240, 262)]
         lab.destroy()
-    for wide, high, corner, at in ((800, 600, 90, (140, 102)), (100, 600, 0, (12, 62))):    # a taller bar of ours, and a screen with little room
+    for wide, high, corner, at in ((800, 600, 90, 102), (100, 600, 0, 62)):    # a taller bar of ours, and a screen with little room
         lab = identify.Label(w, "vm", ["1 of 4"], lambda wide=wide, high=high: (0, 0, wide, high), corner)
         went = []
         lab.move = lambda *to, went=went: went.append(to)
-        assert lab.follow() and went == [at]
+        # How wide the text is depends on the fonts of the computer that runs this. So the place on the narrow screen is worked out from its real width.
+        aside = max(lab.AWAY, min(lab.ASIDE, wide - lab.size[0] - lab.AWAY))
+        assert lab.follow() and went == [(aside, at)]
         lab.destroy()
     w.destroy()
