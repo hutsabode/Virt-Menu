@@ -30,7 +30,7 @@ def folder(tmp_path, monkeypatch):
 
 def spec(system="ubuntu26.04", password="a <b>& 'c\" ü", **more):
     s = dict(name="my-vm", memory=4096, vcpus=2, size=40, format="qcow2")
-    return dict(builder.new_spec(s, system, "hollis", password, **{k: v for k, v in more.items() if k in ("card", "picture", "desktop")}),
+    return dict(builder.new_spec(s, system, "someone", password, **{k: v for k, v in more.items() if k in ("card", "picture", "desktop")}),
                 **{k: v for k, v in more.items() if k not in ("card", "picture", "desktop")})
 
 

@@ -103,7 +103,7 @@ def test_only_running_vms_with_the_same_hardware_are_in_the_way():
 
 @pytest.mark.parametrize("mode", ["boot", "switch"])
 def test_a_running_vm_can_be_set_up_for_its_next_start(pc, mode, capsys):
-    """Hollis's case: Windows is being installed in one VM, and two others that are off had its card reserved by an older version."""
+    """A real case: Windows is being installed in one VM, and two others that are off had its card reserved by an older version."""
     store(pc, given(UUID2, "studio", "boot", CARD, SOUND), given(UUID3, "win11-2", "boot", SMALL, CARD, SOUND))
     conn = Conn()
     conn.dom.on = True
