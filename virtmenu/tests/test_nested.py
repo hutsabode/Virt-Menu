@@ -138,7 +138,7 @@ def test_nobody_is_sent_to_the_bios_of_a_vm(pc):  # noqa: F811
     for flags in ("hypervisor svm", "hypervisor"):
         inside(pc, flags)
         said = " ".join(d for _l, t, d in gpu.checks() if t in ("Processor virtualization", "IOMMU"))
-        assert "BIOS setup" not in said and "VMs inside this VM" in said and "nothing to change in a BIOS" in said
+        assert "BIOS setup" not in said and "Nested Virtualization" in said and "nothing to change in a BIOS" in said
     (p,) = watch.match("error: unsupported configuration: host doesn't support passthrough of host PCI devices")
     assert "nothing to change in a BIOS" in p["why"] and p["fixes"][0]["go"] == "gpu-status"
     inside(pc, "svm")
@@ -262,3 +262,82 @@ def test_the_desktops_own_card_is_not_handed_on(pc):
     assert gpu.recommend(single)[0] == ["0000:05:00.0"]      # the virtual screen carries the desktop then, as before
     pc.put("proc/cpuinfo", "vendor_id : AuthenticAMD\nflags : svm")
     assert gpu.desktop_cards(both) == []
+
+
+def test_which_windows_can_have_vms(pc):  # noqa: F811
+    """The person asked for two messages: not supported now, and a Windows release that can't do it at all."""
+    linux = ET.fromstring(VM.format(""))
+
+    def says(name, version, variant="client", machine="x86_64"):
+        return {"id": "mswindows", "pretty-name": name, "version-id": version, "variant-id": variant, "machine": machine}
+    for answer, has in ((says("Windows 10 Home", "11"), False), (says("Windows 10 Home Single Language", "10"), False), (says("Windows 10 Pro", "11"), True),
+                        (says("Windows 10 Pro N", "10"), True), (says("Windows 10 Education", "10"), True), (says("Windows 10 IoT Enterprise LTSC", "10"), True),
+                        (says("Windows 10 Pro", "10", machine="x86"), False), (says("Windows 8.1", "8.1"), False), (says("Windows 8.1 Pro", "8.1"), True),
+                        (says("Windows 7 Professional", "7"), False), (says("Windows 10 S", "10"), None), (says("Windows Server 2025 Standard", "2025", "server"), True),
+                        (says("Windows Server 2003", "2003", "server"), False)):
+        assert nested.release(linux, answer)[1] is has, answer
+    assert nested.release(linux, says("Windows 10 Home", "11"))[0] == "Windows 11 Home"
+
+    def by_id(short, arch="x86_64"):
+        root = ET.fromstring(VM.format(WINDOWS.replace("win/10", "win/" + short)))
+        root.find("os/type").set("arch", arch)
+        return nested.release(root)
+    assert by_id("11") == ("Windows 11", None) and by_id("7") == ("Windows 7", False) and by_id("xp") == ("Windows XP", False) and by_id("2k") == ("Windows 2000", False)
+    assert by_id("2k3r2") == ("Windows Server 2003 R2", False) and by_id("2k22") == ("Windows Server 2022", True) and by_id("10", "i686")[1] is False
+    assert nested.release(linux) is None and "QEMU/KVM" in nested.windows_note(None)[0][1]
+    # what the VM itself says counts more than its definition
+    assert nested.release(ET.fromstring(VM.format(WINDOWS)), {"id": "ubuntu"}) is None
+    ((level, text),) = nested.windows_note(("Windows 11 Home", False))
+    assert level == "bad" and "Windows 11 Home does not support Hyper-V" in text and "VirtualBox may work" in text
+    assert "VirtualBox" not in nested.windows_note(("Windows 7", False))[0][1]      # today's VirtualBox does not run there
+    ((level, text),) = nested.windows_note(("Windows 11 Pro", True))
+    assert level == "caution" and "Hyper-V in Windows" in text and "Home" not in text and "only in Windows Server" in text
+    assert "Home edition" in nested.windows_note(("Windows 11", None))[0][1] and "only in Windows Server" not in nested.windows_note(("Windows Server 2025", True))[0][1]
+    # the last look into the disk knows the edition while the VM is off, but calls Windows 11 "Windows 10"
+    eleven = ET.fromstring(VM.format(WINDOWS.replace("win/10", "win/11")))
+    assert nested.release(eleven, nested.from_disk(eleven, {"system": "windows", "name": "Windows 10 Home"})) == ("Windows 11 Home", False)
+    assert nested.release(linux, nested.from_disk(linux, {"system": "windows", "name": "Windows Server 2022 Standard"}))[1] is True
+    assert nested.release(eleven, nested.from_disk(eleven, {"system": "linux", "name": "Ubuntu 26.04"})) is None and nested.from_disk(eleven, {}) is None
+
+
+WIN_FEATURES = ('<features><acpi/><hyperv mode="custom"><relaxed state="on"/><vapic state="on"/><spinlocks state="on" retries="8191"/><vpindex state="on"/><synic state="on"/>'
+                '<stimer state="on"><direct state="on"/></stimer><tlbflush state="on"><direct state="on"/></tlbflush><ipi state="on"/><evmcs state="on"/></hyperv>%s</features>')
+
+
+def test_hyperv_in_windows_there_and_back(pc):  # noqa: F811
+    for kvm in ("", '<kvm><hidden state="off"/><poll-control state="on"/></kvm>'):
+        for cpu in ("", '<cpu mode="host-passthrough" check="none"/>', '<cpu mode="host-passthrough"><feature policy="disable" name="svm"/></cpu>',
+                    '<cpu mode="custom"><model>EPYC</model><topology sockets="1" cores="4" threads="2"/></cpu>'):
+            root = ET.fromstring(VM.format(WIN_FEATURES % kvm + cpu).replace("<devices>", "<devices>" + SATA))
+            before = copy.deepcopy(root)
+            assert not nested.hyperv(root)
+            nested.hyperv_on(nested.hyperv_on(root))                        # twice does no harm
+            assert nested.hyperv(root) and root.find("features/kvm/hidden").get("state") == "on"
+            assert [e.tag for e in root.find("features/hyperv") if e.get("state") == "off"] == ["relaxed", "vapic", "tlbflush", "ipi", "evmcs"]
+            assert not any(f.get("name") == "svm" and f.get("policy") == "disable" for f in root.findall("cpu/feature"))
+            assert root.find("devices/iommu") is None and len(nested.sata(root)) == 2           # Windows keeps its disk where it is
+            assert same(nested.hyperv_off(root), before)
+
+
+def test_hyperv_and_the_iommu_do_not_disturb_each_other(pc):  # noqa: F811
+    groups(pc, 15, 15)
+    before = ET.fromstring(VM.format(WIN_FEATURES % "" + '<cpu mode="custom"><model>EPYC</model></cpu>'))
+    iommu_on, iommu_off = (lambda r: nested.change(r, gpu.scan(), True)), (lambda r: nested.change(r, gpu.scan(), False))
+    for steps in ((iommu_on, nested.hyperv_on, iommu_off, nested.hyperv_off), (nested.hyperv_on, iommu_on, nested.hyperv_off, iommu_off),
+                  (iommu_on, nested.hyperv_on, nested.hyperv_off, iommu_off), (nested.hyperv_on, iommu_on, iommu_off, nested.hyperv_off)):
+        root = copy.deepcopy(before)
+        for i, step in enumerate(steps):
+            step(root)
+            if i == 2 and steps[3] is nested.hyperv_off:
+                assert nested.hyperv(root)                                  # still there after the IOMMU went
+        assert same(root, before), steps
+
+
+def test_hyperv_warns_and_says_the_way_back(pc):  # noqa: F811
+    root = ET.fromstring(VM.format(WIN_FEATURES % ""))
+    said = " ".join(t for level, t in nested.hyperv_warnings(root, True, ("Windows 11 Pro", True)) if level == "bad")
+    assert "backup" in said and "choose Off here" in said and "January 2026" in said and "bcdedit /set {default} hypervisorlaunchtype off" in said
+    assert "has no Hyper-V" in nested.hyperv_warnings(root, True, ("Windows 11 Home", False))[0][1]
+    assert nested.hyperv_warnings(root, False, None) == []
+    nested.hyperv_on(root)
+    assert "bcdedit" in nested.hyperv_warnings(root, False, None)[0][1]

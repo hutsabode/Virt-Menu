@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 
 from gi.repository import GLib, Gtk
 
-from . import compare, core, card_reset, display, gpu, guest, identify, in_vm, keep_secret, patient, qemu_line, rdp_inside, tools_disc
+from . import compare, core, card_reset, display, gpu, guest, identify, in_vm, keep_secret, notes, patient, qemu_line, rdp_inside, tools_disc
 from .debug import log
 from .details import system_of
 from .distro import HOST
@@ -20,9 +20,6 @@ from .picture_memory import VIRTUAL
 from .screens import ADD_SCREEN, EVERY_VIRTUAL, NAMES, SERVERS, STRAIGHT, no_picture
 from .ui import Lines, Options, Page, button, label, pretty, row
 
-NS = "https://virtmenu.invalid/screen"
-KEPT = f"{{{NS}}}screen"
-ET.register_namespace("virtmenu", NS)
 ON, SOUND, OFF = "on", "sound", "off"
 DRAWS = (2, 13, 0)                              # the first helper that draws the card's picture on the virtual screen when Windows doesn't duplicate it
 AGENT = "org.qemu.guest_agent.0"
@@ -51,24 +48,16 @@ def vnc_port(root):
 
 def kept(root):
     """The devices that were taken out of this VM and are kept in its XML. Nothing when that part is damaged."""
-    el = root.find(f"metadata/{KEPT}")
+    text = notes.read(root, notes.SCREEN)
     try:
-        return [ET.fromstring(x) for x in json.loads(el.text)] if el is not None else []
+        return [ET.fromstring(x) for x in json.loads(text)] if text is not None else []
     except (ValueError, TypeError, ET.ParseError):
         return []
 
 
 def _keep(root, items):
     """Keep these devices in the VM's own XML, so that they also go along when the VM is moved. An empty list removes the note."""
-    meta = root.find("metadata")
-    el = meta.find(KEPT) if meta is not None else None
-    if el is not None:
-        meta.remove(el)
-    if items:
-        if meta is None:
-            meta = ET.Element("metadata")
-            root.insert(0, meta)
-        ET.SubElement(meta, KEPT).text = json.dumps([ET.tostring(x, encoding="unicode").strip() for x in items])
+    notes.write(root, notes.SCREEN, json.dumps([ET.tostring(x, encoding="unicode").strip() for x in items]) if items else None)
 
 
 def change(root, want, before=()):

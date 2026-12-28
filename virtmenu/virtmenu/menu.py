@@ -741,7 +741,7 @@ class Menu:
             yield from branch(key, title, icon, [x[:3] for x in hw if x[3] not in BASIC and kind_of(x[3]) == key])
         yield f"more|{at}", None, "More hardware", "view-more-symbolic"             # too many for a branch: its page lists them
         yield from branch("pass", "Passthrough", "applications-engineering-symbolic",
-                          ([(f"gpu|{at}", "Hardware passthrough", "video-display-symbolic"), (f"inside|{at}", "VMs inside this VM", "computer-symbolic")] if local else []) +
+                          ([(f"gpu|{at}", "Hardware passthrough", "video-display-symbolic"), (f"inside|{at}", "Nested Virtualization", "computer-symbolic")] if local else []) +
                           [(f"vmdrivers|{at}", "Windows drivers", "application-x-firmware-symbolic")])
         yield from branch("tools", "Tools", "applications-utilities-symbolic",
                           [(f"notes|{at}", "Notes", "accessories-text-editor-symbolic"), (f"backups|{at}", "Backups", "drive-harddisk-symbolic"), (f"snapshots|{at}", "Snapshots", "document-open-recent-symbolic"),
