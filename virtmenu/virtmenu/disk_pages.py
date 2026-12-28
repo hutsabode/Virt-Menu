@@ -6,8 +6,10 @@ import os
 
 from gi.repository import Gtk
 
-from . import core, debug, disk_use, gpu, in_vm, usb
-from .cards import ask_card
+from . import core, debug, disk_use, gpu, host_drives, in_vm, usb
+from .cards import ask_card, yes_or_cancel
+from .distro import HOST
+from .pick_drive import DrivePicker
 from .ui import button, label, row
 
 GO, COPY, ANYWAY, ALWAYS, WHO, AGAIN, UNMOUNT, BARE = range(1, 9)     # the answers of the question before a start
@@ -135,6 +137,69 @@ class DiskPages:
             self.bg(lambda: disk_use.sharers(h, uuid, path), ask, failed=lambda _e: go())       # what is wrong with the path is said by what comes next
         else:
             go()
+
+    def ask_drive(self, path, name, go, fills=False):
+        """Before a new VM gets a real drive of this computer: say what is on it and what can happen to it, then go(whether the VM may start right away). For an image file, and for
+        anything else that is no drive of this computer, go(True) comes at once. fills: the drive is written over for sure, because the system is installed by itself.
+        go() then gets what the build has to know: the name that survives the erasing, and the mark of the very drive that was approved."""
+        if not host_drives.is_drive(path):
+            go({} if fills else True)
+            return
+
+        def ask(places):
+            # Looked at again now: since the list was filled, the drive may have been mounted, or sda may have become another one
+            p = host_drives.at(places, path)
+            if p is None and fills:             # never erase what can't be named in the question
+                self.message("Nothing was started.", f"{path} is not among the hard drives of this computer. Choose the drive again.")
+                return
+            if p is None:                       # an LVM volume or a RAID that was typed in. What comes next says it when it isn't there
+                go(True)
+                return
+            sure = dict(disk_path=host_drives.lasting(p, path), drive_mark=host_drives.mark(p.path)) if fills else True
+            what = f"{p.short}, {p.drive}, {core.human(p.size)}" if p.whole else f"the partition {p.short} on {p.drive}, {core.human(p.size)}"
+            has = host_drives.inside(p)
+            text = f"{name} gets {what}.\n\nOn it now: {has or 'nothing that ' + HOST + ' knows'}.\n\n"
+            text += "All of it is erased, and can't be brought back." if fills else "The VM can change and erase all of it, and an installer usually does. What it erases can't be brought back."
+            if fills and sure["disk_path"] != path:
+                text += f" That goes for its UUID and label, too, so the VM gets it as {os.path.basename(sure['disk_path'])}."
+            if not p.used:
+                if self.ask(f"Erase {p.short} and install {name} on it?" if fills else f"Give {name} the real drive {p.short}?", text, f"Erase {p.short}" if fills else "Give it the drive", danger=True):
+                    go(sure)
+                return
+            text += f"\n\n{HOST} itself uses it now, as {p.used_as}. As long as that is so, no VM can start with it, because two systems that write to one drive destroy what is on it."
+            if not fills:                       # a VM may have it in its settings all the same. Its start then offers to unmount it, where that is possible
+                if self.ask(f"Give {name} a drive that {HOST} uses?", text + f" {name} is created, but not started.", "Create it without starting", danger=True):
+                    go(False)
+            elif disk_use.can_unmount(disk_use.Use(path, "hard disk", "host", drives=p.use)):
+                if self.ask(f"Unmount {p.short}, erase it and install {name} on it?", text, "Unmount and erase", danger=True):
+                    self.bg(lambda: usb.eject(p.use), lambda _r: self.bg(host_drives.find, lambda places: still(places, sure), failed=lost), f"Unmounting {p.used_as}")
+            else:
+                self.message(f"{HOST} can't let go of {p.short}.", text + "\n\nChoose another drive, or choose “I click through the installer” under System. The VM can then be created without "
+                             "starting it.")
+
+        def still(places, sure):
+            """After the unmounting: go on only if it worked."""
+            p = host_drives.at(places, path)
+            if p is not None and p.used:
+                self.message(f"{HOST} still uses {p.short}, as {p.used_as}.", "A program may have files open there. Close it, then try again. Nothing was erased.")
+            else:
+                go(sure)
+
+        def lost(e):
+            self.message("The drives can't be looked at, so nothing was done.", str(e))
+        self.bg(host_drives.find, ask, "Looking at the drive", lost)
+
+    def pick_drive(self, take):
+        """The list of hard drives as a card, for a field that takes the path of a disk image or a drive. take(path) gets the choice."""
+        dlg = ask_card("Hard drives of this computer", self)
+        yes = yes_or_cancel(dlg, "Use this one")
+        picker = DrivePicker(self, changed=lambda: yes.set_sensitive(bool(picker.get())))
+        yes.set_sensitive(False)
+        dlg.get_content_area().add(picker)
+        path = picker.get() if dlg.run() == Gtk.ResponseType.OK else ""
+        dlg.destroy()
+        if path:
+            take(path)
 
     def shared_note(self, uri, uuid, path):
         """For a hard disk among the VM's hardware: a line that says who else has it, with the way to a copy. Empty and without height for any other disk."""

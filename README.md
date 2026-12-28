@@ -9,7 +9,7 @@ Everything the program does is described in [virtmenu/README.md](virtmenu/README
 
 | Folder | What it holds |
 | --- | --- |
-| [virtmenu](virtmenu) | The source of Virt Menu, with its tests and the scripts that build the DEB and RPM files. The source here is version 1.70.0. |
+| [virtmenu](virtmenu) | The source of Virt Menu, with its tests and the scripts that build the DEB and RPM files. The source here is version 1.71.0. |
 | [allshot](allshot) | The source of All Shot, which puts every monitor and VM into one picture. |
 | [meshcentral-installer](meshcentral-installer) | Sets up a MeshCentral server behind nginx. MeshCentral is a separate open source program, which the installer downloads. |
 | [find-slowdown](find-slowdown) | Watches a computer for a few minutes and writes down what slows it. |

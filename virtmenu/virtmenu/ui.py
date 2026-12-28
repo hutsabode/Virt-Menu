@@ -329,6 +329,14 @@ class Form(Gtk.Grid):
         box.entry = e
         return self._add(key, text, box, hint)
 
+    def drive(self, key, text, picker):
+        """The list of this computer's hard drives, see pick_drive.DrivePicker."""
+        self.fields[key] = picker.get
+        self._add(key, text, picker, "")
+        self.rows[key][0].set_yalign(0)         # beside the first line, because the list can be long
+        self.rows[key][0].set_margin_top(8)
+        return picker
+
     def show_rows(self, visible, *keys):
         for k in keys:
             for w in self.rows.get(k, ()):

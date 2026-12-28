@@ -19,6 +19,7 @@ from .draft import OVERVIEW, Draft, driver_tick
 from .gpu_pages import UsbPicker
 from .graphs import VM_GRAPHS, Graphs, vm_sampler
 from .host_pages import MACS, isos
+from .pick_drive import DrivePicker
 from .pick_hardware import HardwarePicker
 from .ui import Facts, Form, Lines, Options, Page, Scroll, Sunken, Table, XmlEditor, XmlPage, add_line, beside, button, clear, edit_title, label, menu_button, row
 
@@ -425,7 +426,7 @@ class VmPages:
         self.bg(h.os_list, lambda found: d.alive and [osbox.append(n, n) for n in found], failed=lambda e: None)
         inst = part("disc", "media-optical-symbolic", "Install from", "Where does the system come from?")
         inst.options("method", "Install from", [("iso", "A disc, floppy or USB stick image", "", True), ("url", "An internet address", "for Linux installers", False),
-                                                ("import", "A disk image that has a system on it", "", False), ("pxe", "The network (PXE)", "", False),
+                                                ("import", "A disk image or hard drive that has a system on it", "", False), ("pxe", "The network (PXE)", "", False),
                                                 ("manual", "Nothing yet", "saves the VM now, you add an installer later", False)])
         source = inst.path("source", "Disc file", given.get("source", ""), browse=h.local)
         found = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -435,6 +436,8 @@ class VmPages:
         if h.local and not given.get("source"):
             self.discs_for(given.get("system", "other"), d, found, lambda p, asked: (asked or not source.entry.get_text()) and source.entry.set_text(p))
         inst.entry("kernel_args", "Installer options", "", "Optional kernel arguments.")
+        drives = row(button("Hard drives of this computer…", lambda: self.pick_drive(source.entry.set_text)))        # shown for a system that is there already
+        inst.attach(drives, 1, 41, 1, 1)
         found.pack_start(label("A disc, a floppy or an image for a USB stick. Virt Menu sees which one it is.", "dim-label"), False, False, 0)
         ram = part("memory", "media-flash-symbolic", "Memory", "How much memory should the VM get while it runs?" + (
             f" This computer has {memory} GiB." if h.local else "")).options("memory", "Memory", (), given.get("memory"), "GiB", 1024, 1, memory if h.local else 4096)
@@ -442,7 +445,9 @@ class VmPages:
             f" This computer has {threads} threads." if h.local else "")).options("vcpus", "Threads", (), given.get("vcpus"), "threads", 1, 1, threads if h.local else 512)
         disk = part("disk", "drive-harddisk-symbolic", "Disk", "Where does the VM keep its files?")
         disk.options("disk", "Disk", [("new", "Create a new disk", "it starts small and grows when it is used", True), ("existing", "Use a disk image that is here already", "", False),
-                                      ("none", "No disk", "", False)])
+                                      *([("drive", "Use a hard drive of this computer", "the drive or partition itself, not a file on it. No snapshots", False)] if h.local else []),
+                                      ("none", "No disk", "", False)], given.get("disk"))
+        picker = disk.drive("drive", "Hard drive", DrivePicker(self, given.get("drive", ""), lambda: refresh(True))) if h.local else None
         bus = disk.options("bus", "Disk type", (), given.get("bus"))
         disc_tick = driver_tick(disk, given)
         size = disk.options("size", "Size", (), given.get("size"), "GiB", 1, 1, 65536)
@@ -505,6 +510,8 @@ class VmPages:
             for f in forms.values():
                 a.update(f.answers())
             a["tpm"] = a["tpm"] and a["hardware"] == "current"
+            if a["disk"] == "drive":            # from here on, a drive is a path like that of a disk image
+                a["disk_path"] = a["drive"]
             a.update(cpu=self.cfg["cpu"], format=self.cfg["disk_format"], virt="auto", uuid=state["uuid"], customize=custom.get_active(),
                      cards=hardware.cards() if hardware else [], devices=hardware.others() if hardware else [], usb=usb.chosen() if usb else [],
                      extra_iso=[a["drivers"]] if a["drivers"] else [],
@@ -526,6 +533,8 @@ class VmPages:
             out += [("extras", f"{a[k]} is not there.") for k in ("drivers", "floppy", "stick") if a[k] and h.local and not os.path.exists(a[k])]
             if a["method"] != "import" and a["disk"] == "existing" and a["disk_path"] and h.local and not os.path.exists(a["disk_path"]):
                 out.append(("disk", "This disk image is not there."))
+            if a["method"] != "import" and a["disk"] == "drive" and not (a["disk_path"] and os.path.exists(a["disk_path"])):
+                out.append(("disk", "This hard drive is not there." if a["disk_path"] else "Choose the hard drive."))
             if a["method"] != "import" and a["disk"] == "existing" and not a["disk_path"]:
                 out.append(("disk", "Choose the disk image."))
             return out
@@ -559,6 +568,9 @@ class VmPages:
             disk.show_rows(m != "import" and a["disk"] == "new", "size")
             disk.show_rows(m != "import" and a["disk"] == "new" and len(pools) > 1, "pool")
             disk.show_rows(m != "import" and a["disk"] == "existing", "disk_path")
+            disk.show_rows(m != "import" and a["disk"] == "drive", "drive")
+            drives.set_no_show_all(True)
+            drives.set_visible(m == "import" and h.local)
             disk.show_rows(m == "import" or a["disk"] != "none", "bus")
             disk.show_rows(h.local, "driver_disc")
             wrong = problems(a)
@@ -568,7 +580,7 @@ class VmPages:
             d.set("disc", {"iso": os.path.basename(a["source"]), "url": a["source"], "import": os.path.basename(a["source"]), "pxe": "the network", "manual": "nothing yet"}[m])
             d.set("memory", f"{a['memory'] / 1024:.4g} GiB" if a["memory"] >= 1024 else f"{a['memory']} MB")
             d.set("cpu", thread_count(a["vcpus"]))
-            d.set("disk", os.path.basename(a["source"]) if m == "import" else {"new": f"{a['size']} GiB, {made.BUSES[a['bus']]}", "existing": os.path.basename(a["disk_path"]), "none": "none"}[a["disk"]])
+            d.set("disk", os.path.basename(a["source"]) if m == "import" else {"new": f"{a['size']} GiB, {made.BUSES[a['bus']]}", "existing": os.path.basename(a["disk_path"]), "drive": picker.about() if picker else "", "none": "none"}[a["disk"]])
             d.set("network", dict(nets).get(a["network"], a["network"]).split(": ")[-1])
             d.set("display", {"both": "SPICE and VNC", "spice": "SPICE", "vnc": "VNC"}.get(a["graphics"], "none"))
             d.set("sound", sound.NAMES[a["sound"]])
@@ -581,6 +593,8 @@ class VmPages:
                 d.set(k, (d.parts[k]["value"] + ", XML edited").lstrip(", "))
             tips = [t for w, what in ((vcpus, "Processor threads"), (ram, "Memory"), (size, "Disk")) for t in better(w, what)]
             tips += self.tight(uri, a["memory"] / 1024, a["cards"] + a["devices"], devs)
+            if m != "import" and a["disk"] == "drive":
+                tips += picker.tips(f"part|{uri}|disk")
             if h.local and not os.path.exists("/dev/kvm"):
                 tips.append(tip("bad", "Hardware virtualization is off, so VMs will be very slow. " + (gpu.NO_SVM if gpu.in_vm() else "Turn on VT-x or SVM in the BIOS setup.")))
             starts = state.get("starts") if m == "iso" else None
@@ -627,11 +641,19 @@ class VmPages:
                 self.wanted[new] = dict(a, cards=a["cards"] + a["devices"])
                 self.go(f"made|{uri}|{new}")
 
-            def begin():
+            main = a["source"] if a["method"] == "import" else a["disk_path"] if a["disk"] in ("existing", "drive") else ""      # the disk, where it is there already
+
+            def begin(may_start):
+                a["customize"] = a["customize"] or not may_start        # this computer still uses its drive, so its first start would be refused
                 go.set_sensitive(False)
                 self.bg(work, done, f"Creating {a['name']}", failed)
-            self.with_access(uri, [a["source"] if a["method"] in ("iso", "import") else "", a["disk_path"], a["drivers"], a["floppy"], a["stick"]],
-                             lambda: self.ask_second(uri, "", a["source"] if a["method"] == "import" else a["disk_path"] if a["disk"] == "existing" else "", begin))
+
+            def ask():
+                if h.local:
+                    self.ask_drive(main, a["name"], begin)
+                else:
+                    begin(True)
+            self.with_access(uri, [a["source"] if a["method"] in ("iso", "import") else "", a["disk_path"], a["drivers"], a["floppy"], a["stick"]], lambda: self.ask_second(uri, "", main, ask))
         d.answers, d.refresh, d.forms, d.edits, d.custom = answers, refresh, forms, state["xml"], custom
         d.uuid, d.uri, d.given = state["uuid"], uri, given
         d.say(said)
@@ -642,7 +664,7 @@ class VmPages:
     @staticmethod
     def as_settings(system, a):
         """What was chosen for a system with its own installer, for the build that does the installation."""
-        return dict({k: a[k] for k in ("name", "memory", "vcpus", "size", "network", "pool", "cards", "devices", "usb", "uuid", "bus", "driver_disc")}, system=system,
+        return dict({k: a[k] for k in ("name", "memory", "vcpus", "size", "network", "pool", "cards", "devices", "usb", "uuid", "bus", "driver_disc", "disk", "drive") if k in a}, system=system,
                     source=a["source"] if a["method"] == "iso" else "")
 
     def with_xml(self, d, key, page, state, answers, whole):
@@ -1113,10 +1135,13 @@ class VmPages:
             slot.pack_start(f, False, False, 0)
             if flag == "disk":
                 dev = f.combo("device", "Kind", [("disk", "Disk"), ("lun", "Physical disk (LUN)")])
-                src = f.combo("source", "Storage", [("new", "Create a new disk"), ("path", "Use an existing image or device")])
+                src = f.combo("source", "Storage", [("new", "Create a new disk"), ("path", "Use an existing image or device"),
+                                                       *([("drive", "Use a hard drive of this computer")] if h.local else [])])
                 f.combo("pool", "Pool", [q["name"] for q in self.data[uri]["pools"] if q["active"]] or [("", "Default")])
                 f.spin("size", "Size (GiB)", 20, 1, 65536)
                 f.path("path", "Path", "", browse=h.local)
+                if h.local:
+                    f.drive("drive", "Hard drive", DrivePicker(self))
                 f.combo("bus", "Connection", [(b, made.BUSES[b] + (", the fastest that this VM is known to have a driver for" if b == best else ""))
                                               for b in dict.fromkeys([best, *(("ide", "virtio") if best == "ide" else ("virtio", "sata", "scsi", "usb"))])],
                         hint="" if best == "virtio" else "VirtIO is faster, but only for a system that has its driver. Windows gets it from the driver disc.")
@@ -1126,7 +1151,8 @@ class VmPages:
                     f.show_rows(real, "source")
                     new = real and f["source"] == "new"
                     f.show_rows(new, "pool", "size")
-                    f.show_rows(not new, "path")
+                    f.show_rows(real and f["source"] == "drive", "drive")
+                    f.show_rows(not real or f["source"] == "path", "path")
                 dev.connect("changed", lambda *_: (f.rows["bus"][1].set_active_id("scsi" if f["device"] == "lun" else best), swap()))
                 src.connect("changed", swap)
                 state["after"] = swap
@@ -1162,6 +1188,8 @@ class VmPages:
                 state["pci"]()
                 return
             a = state["form"].answers()         # read here, because GTK belongs to this thread
+            if flag == "disk" and a["device"] == "disk" and a["source"] == "drive":
+                a["path"] = a["drive"]          # from here on it is a path like any other
 
             def work():
                 made = None
