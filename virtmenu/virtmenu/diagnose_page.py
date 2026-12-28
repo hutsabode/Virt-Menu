@@ -3,13 +3,13 @@ import time
 
 from gi.repository import Gtk
 
-from . import diagnose, gpu, listen
+from . import diagnose, gpu, listen, sound_test
 from .details import system_of
 from .ui import Form, Page, button, clear, label, row
 
 
 class DiagnosePages:
-    # VM -> what listen.told() said last, when it was bad. It goes to the AI with the comparison, and is forgotten when the program closes
+    # VM -> what the listening or the test sound said last, when it was bad. It goes to the AI with the comparison, and is forgotten when the program closes
     heard = {}
 
     def page_wrong(self, uri, uuid, area="sound"):
@@ -23,6 +23,7 @@ class DiagnosePages:
         # Another problem means other settings to compare and maybe nothing to listen to, so the page is built again
         kind.connect("changed", lambda _w: f["area"] != area and self.go(f"wrong|{uri}|{uuid}|{f['area']}"))
         if area == "sound":
+            self.test_rows(p, uri, uuid)
             self.listen_rows(p, uri, uuid)
         p.heading("Compare")
         result = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -54,10 +55,61 @@ class DiagnosePages:
         best = diagnose.closest(h.xml(uuid), [r for _u, r in roots], area)
         return [next(u for u, r in roots if r is b) for b in best]
 
+    def test_rows(self, p, uri, uuid):
+        """The test sound. One button plays it on this computer and then in the VM, so the person starts nothing by hand. The other two play it on one side only.
+        They are the same for every VM, and what stands in the way of one is said when it is pressed."""
+        p.heading("Test the sound")
+        p.add_row(label("Virt Menu plays a short test sound by itself, first on this computer and then inside the VM: left, right, then both. While the VM plays, Virt Menu listens to "
+                        "this VM only, checks whether the sound arrives whole, and deletes the recording right away.", "dim-label"))
+        results = {"here": label(""), "vm": label("")}
+
+        def start(*sides):
+            for b in buttons:                   # two test sounds at once would tell nothing
+                b.set_sensitive(False)
+            for w in results.values():
+                w.set_text("")
+            step(list(sides))
+
+        def step(left):
+            """Test the next side, and come back for the one after it."""
+            if not buttons[0].get_parent():     # the person left the page, so nothing more is played
+                return
+            if not left:
+                for b in buttons:
+                    b.set_sensitive(True)
+                return
+            side = left.pop(0)
+            where = "This computer" if side == "here" else "The VM"
+
+            def over(text):
+                if results[side].get_parent():
+                    results[side].set_text(f"{where}: {text}")
+                step(left)
+
+            def done(result):
+                text, wrong = result
+                if side == "vm":                # the AI hears of it when the person compares
+                    self.heard = {**self.heard, uuid: text if wrong else ""}
+                over(text)
+            results[side].set_text(f"{where}: the test sound is playing…")
+            self.bg(work[side], done, f"Testing the sound of {'this computer' if side == 'here' else 'the VM'}", lambda e: over(str(e)))
+
+        def vm():
+            v = self.vm(uri, uuid)
+            if v["state"] != "running":
+                return "It is not running, so it can't play anything. Start it, then test again.", False
+            return sound_test.in_vm(self.hosts[uri].dom(uuid), v["real"], uri == gpu.URI)
+        work = {"here": sound_test.here, "vm": vm}
+        buttons = [button("Test the sound", lambda: start("here", "vm"), "suggested-action"), button("Only this computer", lambda: start("here")),
+                   button("Only the VM", lambda: start("vm"))]
+        p.add_row(row(*buttons))
+        for w in results.values():
+            p.add_row(w)
+
     def listen_rows(self, p, uri, uuid):
         """The part that listens to the VM. It never starts by itself, because recording sound is something the person has to want."""
         p.heading("Listen")
-        p.add_row(label("Play music in the VM, then let Virt Menu listen for 5 seconds. It hears only this VM, counts how often the sound breaks off, and deletes the recording right away.", "dim-label"))
+        p.add_row(label("For a sound of your own: play it in the VM, then let Virt Menu listen for 5 seconds. It hears only this VM, counts how often the sound breaks off, and deletes the recording right away.", "dim-label"))
         said = label("")
 
         def start():

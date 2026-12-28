@@ -268,6 +268,9 @@ The conversations are kept until you close Virt Menu. Everything else works with
 Every VM has **Find what's wrong** under Tools. It is for problems that Virt Menu has no fixed answer for. Say what is wrong: the sound, the speed, the start, the picture or the network. Or type
 "the sound is crackly" on the Ask line, which opens the same page.
 
+- **Test the sound** plays a short sample by itself, first on this computer and then inside the VM: left, right, then both. You don't have to start anything in the VM. Virt Menu says whether the
+  VM's sound arrives here, whether it breaks off, and whether something is muted on the way. **Only this computer** and **Only the VM** play it on one side. The VM has to be running with the
+  guest agent in it, and in Windows somebody has to be signed in. Virt Menu can hear the VM when its sound goes to PipeWire. With SPICE, JACK or a sound output of the VM's own, listen yourself.
 - **Listen** hears what the VM plays for 5 seconds and counts how often the sound breaks off. It hears only this VM, starts only when you press it, and deletes the recording at once.
 - **Compare** lists the settings that differ from a VM that works well. The AI ticks the ones that may cause the problem. That is a guess, and it is marked as one. Without the AI you get the plain list.
 - **Show the change…** copies what you ticked. You see the change before it is saved. If it did not help, **No, put them back…** on the same page undoes it.

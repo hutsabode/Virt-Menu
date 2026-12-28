@@ -13,7 +13,7 @@ QEMU = "{http://libvirt.org/schemas/domain/qemu/1.0}"
 # area: (its name, what is asked, the parts that belong to it, other parts that can cause it)
 TIMING = ("clock", "features/hyperv", "cpu", "cputune", "vcpu", "iothreads")
 AREAS = {
-    "sound": ("Sound", "The sound crackles, rattles, stutters or lags", ("devices/audio", "devices/sound", QEMU + "commandline"), TIMING),
+    "sound": ("Sound", "The sound is missing, crackles or lags", ("devices/audio", "devices/sound", QEMU + "commandline"), TIMING),
     "speed": ("Speed", "The VM is slow or stutters", (*TIMING, "memoryBacking", "features", "devices/disk"), ("devices/interface", "devices/memballoon")),
     "start": ("Start", "The VM does not start, crashes or hangs", ("os", "features", "cpu", "devices/iommu", "devices/tpm", "devices/disk", "on_crash"), ("clock", "devices/controller", "memoryBacking")),
     "picture": ("Picture", "The picture is missing, wrong or jerky", ("devices/graphics", "devices/video", "devices/shmem"), ("features", "cpu", "clock")),

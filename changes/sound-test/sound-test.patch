@@ -1,0 +1,735 @@
+diff --git a/README.md b/README.md
+index 8ec4136..19f48ab 100644
+--- a/README.md
++++ b/README.md
+@@ -268,6 +268,9 @@ The conversations are kept until you close Virt Menu. Everything else works with
+ Every VM has **Find what's wrong** under Tools. It is for problems that Virt Menu has no fixed answer for. Say what is wrong: the sound, the speed, the start, the picture or the network. Or type
+ "the sound is crackly" on the Ask line, which opens the same page.
+ 
++- **Test the sound** plays a short sample by itself, first on this computer and then inside the VM: left, right, then both. You don't have to start anything in the VM. Virt Menu says whether the
++  VM's sound arrives here, whether it breaks off, and whether something is muted on the way. **Only this computer** and **Only the VM** play it on one side. The VM has to be running with the
++  guest agent in it, and in Windows somebody has to be signed in. Virt Menu can hear the VM when its sound goes to PipeWire. With SPICE, JACK or a sound output of the VM's own, listen yourself.
+ - **Listen** hears what the VM plays for 5 seconds and counts how often the sound breaks off. It hears only this VM, starts only when you press it, and deletes the recording at once.
+ - **Compare** lists the settings that differ from a VM that works well. The AI ticks the ones that may cause the problem. That is a guess, and it is marked as one. Without the AI you get the plain list.
+ - **Show the change…** copies what you ticked. You see the change before it is saved. If it did not help, **No, put them back…** on the same page undoes it.
+diff --git a/tests/test_sound_test.py b/tests/test_sound_test.py
+new file mode 100644
+index 0000000..a64aee3
+--- /dev/null
++++ b/tests/test_sound_test.py
+@@ -0,0 +1,167 @@
++"""The test sound of “Find what's wrong”: what it is made of, how it gets into a VM, and what is said about what arrives. A real VM and PipeWire are not needed."""
++import base64
++import io
++import re
++import threading
++import wave
++import xml.etree.ElementTree as ET
++from array import array
++
++import pytest
++
++from virtmenu import guest, listen, sound_test
++from virtmenu.gpu import GpuError
++
++GOOD = {"rate": 0.0, "seconds": 5.9, "sides": (True, True), "level": (1.0, False)}
++VM = "<domain><devices><sound model='ich9'/>%s</devices></domain>"
++PIPEWIRE = "<audio id='1' type='pipewire'/>"
++
++
++@pytest.fixture(scope="module")
++def made():
++    return sound_test.made()
++
++
++def test_the_sound_is_whole_and_uses_both_sides(made):
++    """A pause of its own would count as a fault of the VM."""
++    with wave.open(io.BytesIO(made)) as w:
++        assert (w.getnchannels(), w.getframerate(), w.getnframes()) == (2, 48000, sound_test.SECONDS * 48000)
++        s = array("h", w.readframes(w.getnframes()))
++    assert listen.breaks(s) == (0.0, sound_test.SECONDS)
++    second = lambda n, side: max(map(abs, s[n * 96000 + side:(n + 1) * 96000:2]))
++    assert second(1, 0) > 5000 and second(1, 1) < 10 and second(3, 1) > 5000 and second(3, 0) < 10       # left alone, then right alone
++    assert second(5, 0) > 5000 and second(5, 1) > 5000
++
++
++class Agent:
++    """Stands in for the guest agent. says: what the player's script prints."""
++
++    def __init__(self, says="PLAYED", breaks_down=False):
++        self.says, self.breaks_down, self.files, self.ran = says, breaks_down, {}, []
++
++    def run(self, *args, wait=0):
++        self.ran.append(args)
++        if args[0].endswith("mktemp"):
++            return 0, "/tmp/virtmenu-sound.abc123"
++        if args[1:2] == ("-c",) or "-EncodedCommand" in args:
++            if self.breaks_down:
++                raise GpuError("The VM did not finish in time.")
++            return 0, self.says
++        return 0, ""
++
++    def write(self, data, path):
++        self.files[path] = data
++
++
++@pytest.mark.parametrize("system", ["linux", "windows"])
++@pytest.mark.parametrize("fails", [False, True])
++def test_nothing_stays_in_the_vm(system, fails, made):
++    a = Agent(breaks_down=fails)
++    if fails:
++        with pytest.raises(GpuError):
++            sound_test.play_inside(a, system)
++    else:
++        assert sound_test.play_inside(a, system)[0] == "PLAYED"
++    (path, data), = a.files.items()
++    assert data == made and any(path.startswith(x) for x in a.ran[-1][1:]) and ("del" in a.ran[-1] or a.ran[-1][0] == "/bin/rm")
++
++
++def test_windows_gets_a_script_that_plays_the_file_and_leaves_no_task():
++    text = sound_test.windows_script("virtmenu-sound-1", r"C:\ProgramData\x.wav")
++    play = base64.b64decode(re.search(r"-EncodedCommand (\S+)'", text)[1]).decode("utf-16-le")
++    assert r"'C:\ProgramData\x.wav'" in play and "PlaySync" in play
++    assert "@" not in re.sub(r"@\{", "", text) and "Unregister-ScheduledTask" in text.split("finally")[1]
++
++
++@pytest.fixture
++def vm(monkeypatch):
++    """in_vm() with a VM that says and sounds like the test wants it. Returns what the person reads, and whether it is a fault."""
++    def ask(says="PLAYED", result=GOOD, audio=PIPEWIRE, ours=True, system=("linux", "Ubuntu")):
++        heard = []
++
++        def until(_name, over):
++            assert over.wait(5)                 # it has to be told when the VM is done
++            heard.append(1)
++            return result
++        monkeypatch.setattr(guest, "Agent", lambda _dom: Agent(says))
++        monkeypatch.setattr(guest, "patient_system", lambda _dom: system)
++        monkeypatch.setattr(listen, "listen_until", until)
++        dom = type("Dom", (), {"XMLDesc": lambda _s, _f: VM % audio})()
++        text, wrong = sound_test.in_vm(dom, "a", ours)
++        return text, wrong, bool(heard)
++    return ask
++
++
++def test_a_whole_sound_is_good(vm):
++    text, wrong, heard = vm()
++    assert heard and not wrong and "whole" in text and "quiet" not in text
++    assert "quiet" in vm(result={**GOOD, "level": (0.2, False)})[0]
++
++
++@pytest.mark.parametrize("says, result, words", [
++    ("PLAYED", None, "nothing arrived"),                                                        # it never showed up in PipeWire
++    ("OUTPUT HDMI 1\nVolume: 0.80\nPLAYED", None, "it goes to HDMI 1"),                         # the VM's own card plays it
++    ("Volume: 0.80 [MUTED]\nPLAYED", {**GOOD, "seconds": 0, "level": (0, True)}, "its own volume is muted"),
++    ("PLAYED", {**GOOD, "seconds": 0, "level": (0.5, True)}, "muted or turned down"),
++    ("PLAYED", {**GOOD, "rate": 80}, "broke off 80 times a second"),
++    ("PLAYED", {**GOOD, "rate": 0.2}, "once or twice"),
++    ("PLAYED", {**GOOD, "seconds": 4, "sides": (True, False)}, "Only the left side"),
++    ("PLAYED", {**GOOD, "seconds": 2}, "Only 2 of the 6 seconds"),
++    ("NOCARD", None, "no sound card"), ("NOPLAYER", None, "no program"), ("NOBODY", None, "signed in to Windows"), ("SHORT", None, "played nothing"),
++    ("aplay: broken\nFAILED", None, "aplay: broken"), ("", None, "could not play")])
++def test_each_fault_has_its_own_words(vm, says, result, words):
++    text, wrong, _heard = vm(says, result)
++    assert wrong and words in text
++
++
++def test_what_cannot_be_heard_here_is_said_and_not_called_a_fault(vm):
++    for audio, word in (("<audio id='1' type='spice'/>", "SPICE"), ("<audio id='1' type='jack'/>", "JACK"), ("<audio id='1' type='none'/>", "isn't played")):
++        text, wrong, heard = vm(audio=audio)
++        assert word in text and not wrong and not heard
++    text, wrong, heard = vm(ours=False)
++    assert "the computer that the VM runs on" in text and not wrong and not heard
++    text, wrong, heard = vm(system=None)
++    assert text == sound_test.NO_AGENT and not wrong and not heard
++
++
++def test_a_quiet_vm_is_not_taken_for_a_silent_one(monkeypatch, made):
++    """At a volume of 20% in PipeWire, less than a hundredth of the sound is left."""
++    with wave.open(io.BytesIO(made)) as w:
++        s = array("h", (int(v * 0.008) for v in array("h", w.readframes(w.getnframes()))))
++    monkeypatch.setattr(listen, "objects", list)
++    monkeypatch.setattr(listen, "stream", lambda _found, _name: 7)
++    monkeypatch.setattr(listen, "record", lambda _vm, _wait: s)
++    monkeypatch.setattr(sound_test, "volume", lambda _what: (0.2, False))
++    got = listen.listen_until("a", threading.Event())
++    assert got["seconds"] > 5.5 and not got["rate"] and got["sides"] == (True, True)
++
++
++def test_a_vm_that_never_plays_ends_the_listening(monkeypatch):
++    over = threading.Event()
++    monkeypatch.setattr(listen, "objects", lambda: over.set() or [])
++    assert listen.listen_until("a", over) is None
++
++
++def test_this_computer(monkeypatch):
++    node = lambda name, words: {"id": 5, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": name, "node.description": words}}}
++    default = lambda name: {"id": 1, "type": "PipeWire:Interface:Metadata", "metadata": [{"subject": 0, "key": "default.audio.sink", "value": {"name": name}}]}
++    played = []
++    monkeypatch.setattr(sound_test.subprocess, "run", lambda args, **_k: played.append(args) or type("R", (), {"returncode": 0, "stderr": ""})())
++    monkeypatch.setattr(sound_test, "volume", lambda _what: level)
++    level = (0.4, False)
++    for found in ([], [node("auto_null", "Dummy Output"), default("auto_null")]):
++        monkeypatch.setattr(listen, "objects", lambda f=found: f)
++        assert sound_test.here()[1] and not played
++    monkeypatch.setattr(listen, "objects", lambda: [node("x", "Speakers"), default("x")])
++    text, wrong = sound_test.here()
++    assert played[0][0] == "pw-play" and "Speakers at 40% volume" in text and not wrong
++    level = (0.4, True)
++    assert "muted" in sound_test.here()[0] and sound_test.here()[1]
++    level = None                                # WirePlumber's tool is not there
++    assert not sound_test.here()[1]
++
++
++def test_volume_reads_wireplumbers_words(monkeypatch):
++    for said, want in (("Volume: 0.40\n", (0.4, False)), ("Volume: 1.00 [MUTED]\n", (1.0, True)), ("", None)):
++        monkeypatch.setattr(listen, "pw", lambda *_a, s=said, **_k: s)
++        assert sound_test.volume(3) == want
+diff --git a/virtmenu/diagnose.py b/virtmenu/diagnose.py
+index cd457b3..1b97e4b 100644
+--- a/virtmenu/diagnose.py
++++ b/virtmenu/diagnose.py
+@@ -13,7 +13,7 @@ QEMU = "{http://libvirt.org/schemas/domain/qemu/1.0}"
+ # area: (its name, what is asked, the parts that belong to it, other parts that can cause it)
+ TIMING = ("clock", "features/hyperv", "cpu", "cputune", "vcpu", "iothreads")
+ AREAS = {
+-    "sound": ("Sound", "The sound crackles, rattles, stutters or lags", ("devices/audio", "devices/sound", QEMU + "commandline"), TIMING),
++    "sound": ("Sound", "The sound is missing, crackles or lags", ("devices/audio", "devices/sound", QEMU + "commandline"), TIMING),
+     "speed": ("Speed", "The VM is slow or stutters", (*TIMING, "memoryBacking", "features", "devices/disk"), ("devices/interface", "devices/memballoon")),
+     "start": ("Start", "The VM does not start, crashes or hangs", ("os", "features", "cpu", "devices/iommu", "devices/tpm", "devices/disk", "on_crash"), ("clock", "devices/controller", "memoryBacking")),
+     "picture": ("Picture", "The picture is missing, wrong or jerky", ("devices/graphics", "devices/video", "devices/shmem"), ("features", "cpu", "clock")),
+diff --git a/virtmenu/diagnose_page.py b/virtmenu/diagnose_page.py
+index 4b9cf86..7ba6e4c 100644
+--- a/virtmenu/diagnose_page.py
++++ b/virtmenu/diagnose_page.py
+@@ -3,13 +3,13 @@ import time
+ 
+ from gi.repository import Gtk
+ 
+-from . import diagnose, gpu, listen
++from . import diagnose, gpu, listen, sound_test
+ from .details import system_of
+ from .ui import Form, Page, button, clear, label, row
+ 
+ 
+ class DiagnosePages:
+-    # VM -> what listen.told() said last, when it was bad. It goes to the AI with the comparison, and is forgotten when the program closes
++    # VM -> what the listening or the test sound said last, when it was bad. It goes to the AI with the comparison, and is forgotten when the program closes
+     heard = {}
+ 
+     def page_wrong(self, uri, uuid, area="sound"):
+@@ -23,6 +23,7 @@ class DiagnosePages:
+         # Another problem means other settings to compare and maybe nothing to listen to, so the page is built again
+         kind.connect("changed", lambda _w: f["area"] != area and self.go(f"wrong|{uri}|{uuid}|{f['area']}"))
+         if area == "sound":
++            self.test_rows(p, uri, uuid)
+             self.listen_rows(p, uri, uuid)
+         p.heading("Compare")
+         result = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+@@ -54,10 +55,61 @@ class DiagnosePages:
+         best = diagnose.closest(h.xml(uuid), [r for _u, r in roots], area)
+         return [next(u for u, r in roots if r is b) for b in best]
+ 
++    def test_rows(self, p, uri, uuid):
++        """The test sound. One button plays it on this computer and then in the VM, so the person starts nothing by hand. The other two play it on one side only.
++        They are the same for every VM, and what stands in the way of one is said when it is pressed."""
++        p.heading("Test the sound")
++        p.add_row(label("Virt Menu plays a short test sound by itself, first on this computer and then inside the VM: left, right, then both. While the VM plays, Virt Menu listens to "
++                        "this VM only, checks whether the sound arrives whole, and deletes the recording right away.", "dim-label"))
++        results = {"here": label(""), "vm": label("")}
++
++        def start(*sides):
++            for b in buttons:                   # two test sounds at once would tell nothing
++                b.set_sensitive(False)
++            for w in results.values():
++                w.set_text("")
++            step(list(sides))
++
++        def step(left):
++            """Test the next side, and come back for the one after it."""
++            if not buttons[0].get_parent():     # the person left the page, so nothing more is played
++                return
++            if not left:
++                for b in buttons:
++                    b.set_sensitive(True)
++                return
++            side = left.pop(0)
++            where = "This computer" if side == "here" else "The VM"
++
++            def over(text):
++                if results[side].get_parent():
++                    results[side].set_text(f"{where}: {text}")
++                step(left)
++
++            def done(result):
++                text, wrong = result
++                if side == "vm":                # the AI hears of it when the person compares
++                    self.heard = {**self.heard, uuid: text if wrong else ""}
++                over(text)
++            results[side].set_text(f"{where}: the test sound is playing…")
++            self.bg(work[side], done, f"Testing the sound of {'this computer' if side == 'here' else 'the VM'}", lambda e: over(str(e)))
++
++        def vm():
++            v = self.vm(uri, uuid)
++            if v["state"] != "running":
++                return "It is not running, so it can't play anything. Start it, then test again.", False
++            return sound_test.in_vm(self.hosts[uri].dom(uuid), v["real"], uri == gpu.URI)
++        work = {"here": sound_test.here, "vm": vm}
++        buttons = [button("Test the sound", lambda: start("here", "vm"), "suggested-action"), button("Only this computer", lambda: start("here")),
++                   button("Only the VM", lambda: start("vm"))]
++        p.add_row(row(*buttons))
++        for w in results.values():
++            p.add_row(w)
++
+     def listen_rows(self, p, uri, uuid):
+         """The part that listens to the VM. It never starts by itself, because recording sound is something the person has to want."""
+         p.heading("Listen")
+-        p.add_row(label("Play music in the VM, then let Virt Menu listen for 5 seconds. It hears only this VM, counts how often the sound breaks off, and deletes the recording right away.", "dim-label"))
++        p.add_row(label("For a sound of your own: play it in the VM, then let Virt Menu listen for 5 seconds. It hears only this VM, counts how often the sound breaks off, and deletes the recording right away.", "dim-label"))
+         said = label("")
+ 
+         def start():
+diff --git a/virtmenu/jobs.py b/virtmenu/jobs.py
+index 3d06a4d..d02ae0d 100644
+--- a/virtmenu/jobs.py
++++ b/virtmenu/jobs.py
+@@ -27,8 +27,8 @@ JOBS = {
+     "usb": ("give the VM a USB device that is plugged into this computer, such as a webcam or headset, or take it away", "screen|{at}",
+             "Choose the device in the list below the VM's screen, then press Add or Remove.", True),
+     "bad-sound": ("the VM makes sound, but it sounds bad or strange in any way: it crackles, rattles, stutters, is distorted or lags", "wrong|{at}|sound",
+-                  "Let Virt Menu listen while the VM plays something. Then choose a VM whose sound is good, and press Compare.", False),
+-    "sound": ("the VM has no sound at all, or choose how its sound is played", "group|{at}|look", "The VM's sound is on this page, with the way it reaches you.", False),
++                  "Press Test the sound: Virt Menu plays a sample here and in the VM, and says where it goes wrong. Then choose a VM whose sound is good, and press Compare.", False),
++    "sound": ("the VM has no sound at all, or choose how its sound is played", "group|{at}|look", "The VM's sound is on this page, with the way it reaches you. Find what's wrong, under Tools, plays a test sound and says where it gets lost.", False),
+     "disks": ("the VM's disks, their type or size", "group|{at}|disks", "These are the VM's disks.", False),
+     "discs": ("put in or take out a CD, ISO file, floppy or USB stick", "group|{at}|disks", "Here you put discs, floppies and sticks in and take them out. For a CD, the button Put in a CD below the VM's screen is quicker.", False),
+     "network": ("the VM's network card, or it has no internet", "group|{at}|network", "This is the VM's network card, with the network it is plugged into.", False),
+diff --git a/virtmenu/listen.py b/virtmenu/listen.py
+index 9fd16f4..c5c26bc 100644
+--- a/virtmenu/listen.py
++++ b/virtmenu/listen.py
+@@ -1,7 +1,7 @@
+ """Listens to what a VM plays, for a few seconds, and counts how often it breaks off.
+ 
+ PipeWire's own counter of errors (pw-top) stays at 0 when a VM's sound crackles, because QEMU fills the gaps with silence in time. So the sound itself has
+-to be looked at. This happens only when the person asks for it. The recording lies in the person's own folder in memory and is deleted at once.
++to be looked at. This happens only when the person asks for it, by pressing Listen or testing the sound. The recording lies in the person's own folder in memory and is deleted at once.
+ """
+ import json
+ import os
+@@ -20,6 +20,8 @@ NODE = "virtmenu-listen"
+ RATE = 48000                                    # what PipeWire runs at by default, so nothing is converted, which could blur a break
+ GAP = 16                                        # that many samples of nothing in a row, a third of a millisecond. Music does not do that
+ LOUD = 200                                      # of 32767: below this it counts as quiet
++FAULTY = 0.3                                    # breaks in a second. One in 5 seconds can be the music itself. The real fault made 88 a second
++LONGEST = 100                                   # seconds that listen_until() goes on for at most, whatever happens in the VM
+ 
+ 
+ def pw(*args, timeout=10):
+@@ -75,8 +77,8 @@ def ports(found, node, way):
+     return [o["id"] for o in sorted(mine, key=lambda o: props(o).get("port.id", 0))]
+ 
+ 
+-def breaks(samples, channels=2):
+-    """(breaks in a second, seconds with sound). A break is silence that begins and ends in the middle of sound."""
++def breaks(samples, channels=2, loud=LOUD):
++    """(breaks in a second, seconds with sound). A break is silence that begins and ends in the middle of sound. loud: below this it counts as quiet."""
+     frames = len(samples) // channels
+     loudest = [0] * (frames // 480 + 1)         # in every hundredth of a second
+     runs, since = [], None
+@@ -93,11 +95,11 @@ def breaks(samples, channels=2):
+         elif since is None:
+             since = i
+     # A pause between two songs, or the start and end of the recording, is not a fault. So only silence with sound on both sides counts.
+-    sounding = sum(v > LOUD for v in loudest)
++    sounding = sum(v > loud for v in loudest)
+     count = 0
+     for a, b in runs:
+         before, after = loudest[max(0, a // 480 - 1):a // 480 + 1], loudest[b // 480:b // 480 + 2]
+-        if a and b < frames and b - a < RATE // 4 and max(before) > LOUD and max(after) > LOUD:      # a pause in music is longer
++        if a and b < frames and b - a < RATE // 4 and max(before) > loud and max(after) > loud:      # a pause in music is longer
+             count += 1
+     seconds = sounding / 100
+     return (round(count / seconds, 1) if seconds else 0.0), seconds
+@@ -105,10 +107,38 @@ def breaks(samples, channels=2):
+ 
+ def listen(name, seconds=5):
+     """What a VM plays now: (breaks in a second, seconds with sound)."""
+-    found = objects()
+-    vm = stream(found, name)
++    vm = stream(objects(), name)
+     if vm is None:
+         raise HostError(f"PipeWire has no sound of {name} now. The VM has to run with its sound set to PipeWire, and play something.")
++    return breaks(record(vm, lambda: time.sleep(seconds)))
++
++
++def listen_until(name, over):
++    """What a VM plays until the event over is set. For the test sound, see sound_test.py. Returns None if the VM never appeared in PipeWire, otherwise
++    {"rate": breaks in a second, "seconds": with sound, "sides": (left was heard, right was heard), "level": the VM's volume here}."""
++    # QEMU may show up in PipeWire only when the VM opens its sound card, which can be after the sound has begun. So look for it again and again
++    vm = stream(objects(), name)
++    while vm is None and not over.wait(0.1):
++        vm = stream(objects(), name)
++    if vm is None:
++        return None
++
++    def wait():
++        over.wait(LONGEST)
++        time.sleep(0.7)                         # what the VM played last is still on its way
++    samples = record(vm, wait)
++    from .sound_test import volume              # here, because that file needs this one
++    # What is recorded gets quieter with the VM's volume, and a volume of 25% leaves less than LOUD of the test sound. It is known to be even, so go by its own
++    # loudest place. Below 8 the numbers are so coarse that a quiet wave looks like silence
++    peak = max(map(abs, samples), default=0)
++    loud = max(8, peak // 20)
++    rate, seconds = breaks(samples, loud=loud)
++    # One sample in ten is enough to tell whether a side has sound at all
++    return {"rate": rate, "seconds": seconds, "sides": tuple(max(map(abs, samples[c::20]), default=0) > loud for c in (0, 1)), "level": volume(vm)}
++
++
++def record(vm, wait):
++    """The samples of what a node of PipeWire plays, left and right in turn, for as long as the function wait takes."""
+     fd, path = tempfile.mkstemp(".wav", NODE, os.environ.get("XDG_RUNTIME_DIR") or None)
+     os.close(fd)
+     rec = None
+@@ -128,7 +158,7 @@ def listen(name, seconds=5):
+         # A VM with one channel is recorded on both sides
+         for i, port in enumerate(into):
+             pw("pw-link", str(out[min(i, len(out) - 1)]), str(port))
+-        time.sleep(seconds)
++        wait()
+         # SIGINT lets pw-record finish the file properly. After a kill, its header would say that it is empty
+         rec.send_signal(signal.SIGINT)
+         rec.wait(5)
+@@ -141,7 +171,7 @@ def listen(name, seconds=5):
+             rec.kill()
+             rec.wait()
+         os.unlink(path)
+-    return breaks(samples)
++    return samples
+ 
+ 
+ def told(result):
+@@ -149,6 +179,6 @@ def told(result):
+     rate, seconds = result
+     if seconds < 1:                             # silence has no breaks, and must not pass for good sound
+         return "The VM played almost nothing, so nothing can be said. Play music in it, then listen again.", False
+-    if rate < 0.3:                              # one in 5 seconds can be the music itself. The real fault made 88 a second
++    if rate < FAULTY:
+         return f"The sound was whole for {seconds:.0f} seconds. If it still sounds bad to you, the cause is after PipeWire or inside the VM.", False
+     return f"The sound broke off {rate:g} times a second. That is what you hear as crackling or rattling, and it happens before the sound reaches your speakers.", True
+diff --git a/virtmenu/sound_test.py b/virtmenu/sound_test.py
+new file mode 100644
+index 0000000..ceb1117
+--- /dev/null
++++ b/virtmenu/sound_test.py
+@@ -0,0 +1,309 @@
++"""The test sound of “Find what's wrong”: played on this computer and inside a VM, without anybody having to start something there.
++
++The two together tell where sound gets lost. What this computer plays by itself only needs its own speakers. What the VM plays takes the whole way, and
++listen.py hears it at the point where it arrives here. The sound is made here instead of being a file of somebody else's, and it never pauses, so every
++silence in the middle of what arrives is a fault on the way and not a part of the music.
++"""
++import base64
++import math
++import os
++import re
++import secrets
++import subprocess
++import tempfile
++import threading
++import wave
++from array import array
++
++from . import guest, listen, sound
++from .bootlog import POWERSHELL
++from .core import HostError, libvirt
++from .distro import HOST
++from .gpu import GpuError
++
++RATE = listen.RATE
++NOTE = 0.5                                      # seconds for each note
++# What each part of the sound plays: the notes, and how loud the left and the right side are. One side after the other also shows a side that is missing.
++C, E, G, HIGH = 523.25, 659.26, 783.99, 1046.5
++PARTS = (((C, E, G, E), 1, 0), ((C, E, G, E), 0, 1), ((C, E, G, HIGH), 1, 1))
++SECONDS = sum(len(notes) for notes, _l, _r in PARTS) * NOTE
++ENOUGH = SECONDS - 2                            # the recorder can miss the beginning, because some VMs only appear in PipeWire once they play
++LOUDEST = 9000                                  # of 32767. Clear to hear, and nobody gets a fright
++
++
++def samples():
++    """The test sound, left and right in turn. The wave goes on without a jump from note to note, or each change would click like the fault that is looked for."""
++    out, turn = array("h"), 0.0
++    left = right = 0.0
++    for notes, to_left, to_right in PARTS:
++        for tone in notes:
++            for _i in range(int(RATE * NOTE)):
++                turn += 2 * math.pi * tone / RATE
++                v = LOUDEST * (math.sin(turn) + 0.25 * math.sin(2 * turn)) / 1.25       # a little of the octave sounds less like a hearing test
++                # A side comes and goes within some hundredths of a second, and one is there before the other has gone
++                left += (to_left - left) / 480
++                right += (to_right - right) / 480
++                out.extend((int(v * left), int(v * right)))
++    return out
++
++
++def store(path):
++    """Write the test sound as a WAV file, which every system can play."""
++    with wave.open(path, "wb") as w:
++        w.setnchannels(2)
++        w.setsampwidth(2)
++        w.setframerate(RATE)
++        w.writeframes(samples().tobytes())
++
++
++def made():
++    """The WAV file as bytes, to send it into a VM."""
++    fd, path = tempfile.mkstemp(".wav", "virtmenu-test")
++    os.close(fd)
++    try:
++        store(path)
++        with open(path, "rb") as f:
++            return f.read()
++    finally:
++        os.unlink(path)
++
++
++# ------------------------------------------------------------- this computer
++
++def volume(what):
++    """(how loud from 0 to 1, muted) of something in PipeWire, or None when it cannot be found out. what: a node's id, or "@DEFAULT_AUDIO_SINK@"."""
++    try:
++        said = listen.pw("wpctl", "get-volume", str(what))
++    except HostError:                           # another session manager than WirePlumber. The test works without this
++        return None
++    m = re.search(r"Volume: ([\d.]+)( \[MUTED\])?", said)
++    return (float(m[1]), bool(m[2])) if m else None
++
++
++def quiet(level):
++    """Whether nobody can hear something at this volume(). An unknown volume counts as loud enough, because a wrong warning would lead astray."""
++    return bool(level) and (level[1] or level[0] < 0.02)
++
++
++def output(found):
++    """(name, what people call it) of the output that this computer plays through now, or None. found: listen.objects()."""
++    name = ""
++    for o in found:
++        if o.get("type", "").endswith(":Metadata"):
++            for m in o.get("metadata") or ():
++                if m.get("key") == "default.audio.sink" and isinstance(m.get("value"), dict):
++                    name = m["value"].get("name", "")
++    for o in found:
++        p = listen.props(o)
++        if name and p.get("node.name") == name:
++            return name, p.get("node.description") or name
++    return None
++
++
++def here():
++    """Play the test sound on this computer. Returns (what to tell the person, whether something is wrong)."""
++    out = output(listen.objects())
++    if out is None or out[0] == "auto_null":    # that is what PipeWire puts there when a computer has no output at all
++        return f"{HOST} has no sound output now, so this computer can't play anything. Look in {HOST}'s sound settings. A sound card that was given to a VM is missing here.", True
++    fd, path = tempfile.mkstemp(".wav", "virtmenu-test", os.environ.get("XDG_RUNTIME_DIR") or None)
++    os.close(fd)
++    try:
++        store(path)
++        r = subprocess.run(["pw-play", path], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=SECONDS + 10)
++    except subprocess.TimeoutExpired:
++        return f"PipeWire took the test sound but never finished playing it through {out[1]}. That output hangs. Choose another one in {HOST}'s sound settings.", True
++    except OSError as e:
++        raise HostError(f"The test sound could not be played: {e}") from e
++    finally:
++        os.unlink(path)
++    if r.returncode:
++        return f"PipeWire did not play the test sound. {r.stderr.strip()[-300:]}", True
++    level = volume("@DEFAULT_AUDIO_SINK@")
++    if quiet(level):
++        return f"The test sound went to {out[1]}, but that is {'muted' if level[1] else 'turned down to nothing'}. Turn it up in {HOST}'s sound settings.", True
++    loud = f" at {level[0]:.0%} volume" if level else ""
++    return f"The test sound was played through {out[1]}{loud}: first left, then right, then both. If you didn't hear it, the trouble is this computer's output or speakers, not the VM.", False
++
++
++# ------------------------------------------------------------- inside the VM
++
++# The guest agent runs as root, but the sound belongs to the person who is signed in on the VM's screen, so the player has to run as that person.
++# When nobody is, as on a server, ALSA plays it directly. $1: the file. It prints one word about how it went, and before that what the VM plays through.
++LINUX = r"""
++f=$1; id=
++[ -n "$(ls -A /sys/class/sound 2>/dev/null | grep '^card')" ] || { echo NOCARD; exit 0; }
++for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
++    [ "$(loginctl show-session "$s" -p Class --value)" = user ] && [ -n "$(loginctl show-session "$s" -p Seat --value)" ] || continue
++    who=$(loginctl show-session "$s" -p Name --value); id=$(id -u "$who"); break
++done
++as() { runuser -u "$who" -- env XDG_RUNTIME_DIR=/run/user/$id DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$id/bus "$@"; }
++any=
++if [ -n "$id" ]; then
++    as wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.description = "\(.*\)"/OUTPUT \1/p'
++    as wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null
++    for p in pw-play paplay aplay; do
++        command -v $p >/dev/null || continue
++        any=1; as timeout 20 $p "$f" 2>&1 && { echo PLAYED; exit 0; }
++    done
++elif command -v aplay >/dev/null; then
++    any=1; timeout 20 aplay -q "$f" 2>&1 && { echo PLAYED; exit 0; }
++fi
++[ -n "$any" ] && echo FAILED || echo NOPLAYER
++"""
++# In Windows the guest agent is a service, which has no part in the sound of the person at the screen. A task that belongs to everybody who is signed in
++# (S-1-5-4, the same in every language of Windows) runs on that person's desktop. It is taken away again at once.
++# Windows plays nothing and gives no error when it has no output, so the player tells by the time it took: 3 means that it was over too soon.
++WINDOWS_PLAY = r"""
++$t = Get-Date
++(New-Object System.Media.SoundPlayer '@FILE@').PlaySync()
++if (((Get-Date) - $t).TotalSeconds -lt 3) { exit 3 }
++exit 0
++"""
++WINDOWS = r"""
++$ErrorActionPreference = 'Stop'
++$ProgressPreference = 'SilentlyContinue'
++if (-not (Get-CimInstance Win32_SoundDevice)) { 'NOCARD'; exit 0 }
++$name = '@NAME@'
++try {
++    $act = New-ScheduledTaskAction -Execute '@SHELL@' -Argument '-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand @PLAY@'
++    $who = New-ScheduledTaskPrincipal -GroupId 'S-1-5-4'
++    $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
++    Register-ScheduledTask -TaskName $name -Action $act -Principal $who -Settings $set | Out-Null
++    Start-ScheduledTask -TaskName $name
++    # 267011 means that it has not run yet, and 267009 that it runs now
++    $said = 267011
++    for ($i = 0; $i -lt 80; $i++) {
++        Start-Sleep -Milliseconds 500
++        $said = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
++        if ($said -ne 267009 -and $said -ne 267011) { break }
++        if ($said -eq 267011 -and $i -gt 20) { break }
++    }
++    if ($said -eq 0) { 'PLAYED' } elseif ($said -eq 3) { 'SHORT' } elseif ($said -eq 267011 -or $said -eq 2147946720) { 'NOBODY' } else { "Result $said"; 'FAILED' }
++} finally {
++    Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
++}
++"""
++# What each word of the scripts means for the person. PLAYED is not here, because then the listening decides.
++WORDS = {
++    "NOCARD": "The VM's system sees no sound card. Look under Display and sound whether the VM has one. If it does, its system lacks the driver.",
++    "NOPLAYER": "The VM's Linux has no program that can play the test sound. Install pipewire-bin or alsa-utils in it, then test again.",
++    "NOBODY": "Nobody is signed in to Windows, and only then does it play sound. Sign in on the VM's screen, then test again.",
++    "SHORT": "Windows took the test sound but played nothing. Usually it has no sound output then. Look in its sound settings.",
++    "FAILED": "The VM could not play the test sound."}
++NO_AGENT = ("Virt Menu can't play the test sound in this VM, because no guest agent answers there. The page Terminal of this VM installs it. "
++            "Until then, play something in the VM yourself and press Listen.")
++
++
++def windows_script(name, path):
++    """The script for Windows. The player inside it goes in PowerShell's own coding, so that no quotation mark can be misunderstood on the way."""
++    play = base64.b64encode(WINDOWS_PLAY.replace("@FILE@", path).encode("utf-16-le")).decode()
++    return WINDOWS.replace("@NAME@", name).replace("@SHELL@", POWERSHELL).replace("@PLAY@", play)
++
++
++def play_inside(agent, system):
++    """Bring the test sound into a running VM and play it there. system: "linux" or "windows". Returns (word, what else the script said). Takes until the sound is
++    over, and leaves nothing behind in the VM."""
++    # The name can't be guessed, so no program in the VM can put a link of its own in the way of what the agent writes with full rights
++    name = f"virtmenu-sound-{secrets.token_hex(8)}"
++    if system == "windows":
++        path = rf"C:\ProgramData\{name}.wav"    # everybody may read there, and the player runs as whoever is signed in
++    else:
++        code, folder = agent.run("/bin/mktemp", "-d", "/tmp/virtmenu-sound.XXXXXX")
++        if code or not folder.startswith("/tmp/"):
++            raise GpuError("The VM did not take the test sound. " + folder[-300:])
++        path = f"{folder}/test.wav"
++    try:
++        agent.write(made(), path)
++        if system == "windows":
++            script = base64.b64encode(windows_script(name, path).encode("utf-16-le")).decode()
++            _code, out = agent.run(POWERSHELL, "-NoProfile", "-NonInteractive", "-EncodedCommand", script, wait=90)
++        else:
++            agent.run("/bin/chmod", "-R", "a+rX", folder)       # the folder is root's, and the person has to read the file
++            _code, out = agent.run("/bin/sh", "-c", LINUX, "sh", path, wait=90)
++    finally:
++        try:
++            agent.run(*((r"C:\Windows\System32\cmd.exe", "/c", "del", path) if system == "windows" else ("/bin/rm", "-rf", folder)), wait=20)
++        except (libvirt.libvirtError, GpuError):
++            pass                                # the VM went off meanwhile, and what was wrong before that matters more
++    words = re.findall(rf"^(PLAYED|{'|'.join(WORDS)})\s*$", out, re.M)
++    return (words[-1] if words else "FAILED"), out
++
++
++def way(root, ours):
++    """How far the VM's sound can be followed: "" when Virt Menu can hear it, otherwise what to tell the person. ours: whether it is a VM of this computer that
++    listen.py can hear."""
++    if not ours:
++        return "It comes out at the computer that the VM runs on, and Virt Menu can't hear it there."
++    kind = sound.current(root)
++    if kind == "pipewire":
++        return ""
++    return {"spice": "This VM's sound goes through SPICE, so you hear it only while Virt Menu shows the VM's screen over SPICE.",
++            "jack": "This VM's sound goes to JACK, so you hear it where its JACK client is connected.",
++            "none": "This VM's sound isn't played on this computer at all. Its Sound page changes that. Sound from a card or headset of the VM's own is not affected.",
++            }.get(kind, "This VM's sound goes a way that Virt Menu can't listen to.")
++
++
++def in_vm(dom, name, ours):
++    """Play the test sound in a running VM and listen to what arrives here. name: libvirt's name of the VM. Returns (what to tell the person, whether something
++    is wrong)."""
++    import xml.etree.ElementTree as ET
++    root = ET.fromstring(dom.XMLDesc(0))        # as it runs now, not as it will after its next start
++    agent = guest.Agent(dom)
++    system = guest.patient_system(dom)
++    if not system:
++        return NO_AGENT, False
++    unheard, over, heard = way(root, ours), threading.Event(), {}
++
++    def hear():
++        """Listens on the side while the VM plays."""
++        try:
++            heard["result"] = listen.listen_until(name, over)
++        except HostError as e:
++            heard["trouble"] = str(e)
++    ear = None
++    if not unheard:
++        ear = threading.Thread(target=hear, daemon=True, name="sound test")
++        ear.start()
++    try:
++        word, out = play_inside(agent, system[0])
++    finally:
++        over.set()                              # also after an error, or the recorder would go on
++        if ear:
++            ear.join(20)
++    if word != "PLAYED":
++        more = "" if word != "FAILED" else " " + out.replace("FAILED", "").strip()[-300:]
++        return WORDS[word] + more, True
++    if unheard:
++        return f"The VM played the test sound. {unheard}", False
++    if "trouble" in heard:
++        return f"The VM played the test sound, but Virt Menu could not listen. {heard['trouble']}", True
++    return verdict(heard.get("result"), out)
++
++
++def verdict(result, out):
++    """The words for what arrived here while the VM played. result: what listen_until() heard. out: what the script in the VM printed."""
++    through = re.search(r"^OUTPUT (.+?)\s*$", out, re.M)
++    inside = f" In the VM, it goes to {through[1]}." if through else ""
++    muted = re.search(r"^Volume: ([\d.]+)( \[MUTED\])?", out, re.M)
++    if not result or result["seconds"] < 0.5:
++        if muted and (muted[2] or float(muted[1]) < 0.02):
++            return f"The VM played the test sound, but its own volume is {'muted' if muted[2] else 'turned down to nothing'}. Turn it up in the VM.", True
++        if result and quiet(result["level"]):
++            # Both places end up in the same number, because QEMU hands the volume that the VM's system sets on its sound card over to PipeWire
++            return ("The VM played the test sound, but it is muted or turned down to nothing. That can be the volume inside the VM, or the VM's own volume in "
++                    f"{HOST}'s sound settings."), True
++        return (f"The VM played the test sound, but nothing arrived on this computer.{inside} The VM may be muted, or it plays through another output, such as a monitor on its graphics "
++                "card or its own headset. Look in the VM's sound settings which output is chosen."), True
++    rate, seconds, sides = result["rate"], result["seconds"], result["sides"]
++    if rate >= listen.FAULTY:
++        return f"The VM's test sound arrived here, but it broke off {rate:g} times a second. That is what you hear as crackling or rattling, and it happens before the sound reaches your speakers.", True
++    if rate:                                    # the test sound has no pauses, so even one is a fault. But one alone can come from a busy moment
++        return "The VM's test sound arrived here, but it broke off once or twice. That can be chance, when the computer was busy. Test again: if it happens each time, compare the settings below.", True
++    if not all(sides):
++        return f"Only the {'left' if sides[0] else 'right'} side of the VM's test sound arrived here. Look at the balance in the VM's sound settings.", True
++    if seconds < ENOUGH:
++        return f"Only {seconds:.0f} of the {SECONDS:.0f} seconds that the VM played arrived here.", True
++    level = result["level"]
++    low = f" It is very quiet, though, at {level[0]:.0%} volume." if level and level[0] < 0.3 else ""
++    return f"The VM's test sound arrived here whole, on both sides.{low} If you didn't hear it now, but heard the one from this computer, look at the volume and the output of this VM in {HOST}'s " \
++           "sound settings.", False

@@ -1,7 +1,7 @@
 """Listens to what a VM plays, for a few seconds, and counts how often it breaks off.
 
 PipeWire's own counter of errors (pw-top) stays at 0 when a VM's sound crackles, because QEMU fills the gaps with silence in time. So the sound itself has
-to be looked at. This happens only when the person asks for it. The recording lies in the person's own folder in memory and is deleted at once.
+to be looked at. This happens only when the person asks for it, by pressing Listen or testing the sound. The recording lies in the person's own folder in memory and is deleted at once.
 """
 import json
 import os
@@ -20,6 +20,8 @@ NODE = "virtmenu-listen"
 RATE = 48000                                    # what PipeWire runs at by default, so nothing is converted, which could blur a break
 GAP = 16                                        # that many samples of nothing in a row, a third of a millisecond. Music does not do that
 LOUD = 200                                      # of 32767: below this it counts as quiet
+FAULTY = 0.3                                    # breaks in a second. One in 5 seconds can be the music itself. The real fault made 88 a second
+LONGEST = 100                                   # seconds that listen_until() goes on for at most, whatever happens in the VM
 
 
 def pw(*args, timeout=10):
@@ -75,8 +77,8 @@ def ports(found, node, way):
     return [o["id"] for o in sorted(mine, key=lambda o: props(o).get("port.id", 0))]
 
 
-def breaks(samples, channels=2):
-    """(breaks in a second, seconds with sound). A break is silence that begins and ends in the middle of sound."""
+def breaks(samples, channels=2, loud=LOUD):
+    """(breaks in a second, seconds with sound). A break is silence that begins and ends in the middle of sound. loud: below this it counts as quiet."""
     frames = len(samples) // channels
     loudest = [0] * (frames // 480 + 1)         # in every hundredth of a second
     runs, since = [], None
@@ -93,11 +95,11 @@ def breaks(samples, channels=2):
         elif since is None:
             since = i
     # A pause between two songs, or the start and end of the recording, is not a fault. So only silence with sound on both sides counts.
-    sounding = sum(v > LOUD for v in loudest)
+    sounding = sum(v > loud for v in loudest)
     count = 0
     for a, b in runs:
         before, after = loudest[max(0, a // 480 - 1):a // 480 + 1], loudest[b // 480:b // 480 + 2]
-        if a and b < frames and b - a < RATE // 4 and max(before) > LOUD and max(after) > LOUD:      # a pause in music is longer
+        if a and b < frames and b - a < RATE // 4 and max(before) > loud and max(after) > loud:      # a pause in music is longer
             count += 1
     seconds = sounding / 100
     return (round(count / seconds, 1) if seconds else 0.0), seconds
@@ -105,10 +107,38 @@ def breaks(samples, channels=2):
 
 def listen(name, seconds=5):
     """What a VM plays now: (breaks in a second, seconds with sound)."""
-    found = objects()
-    vm = stream(found, name)
+    vm = stream(objects(), name)
     if vm is None:
         raise HostError(f"PipeWire has no sound of {name} now. The VM has to run with its sound set to PipeWire, and play something.")
+    return breaks(record(vm, lambda: time.sleep(seconds)))
+
+
+def listen_until(name, over):
+    """What a VM plays until the event over is set. For the test sound, see sound_test.py. Returns None if the VM never appeared in PipeWire, otherwise
+    {"rate": breaks in a second, "seconds": with sound, "sides": (left was heard, right was heard), "level": the VM's volume here}."""
+    # QEMU may show up in PipeWire only when the VM opens its sound card, which can be after the sound has begun. So look for it again and again
+    vm = stream(objects(), name)
+    while vm is None and not over.wait(0.1):
+        vm = stream(objects(), name)
+    if vm is None:
+        return None
+
+    def wait():
+        over.wait(LONGEST)
+        time.sleep(0.7)                         # what the VM played last is still on its way
+    samples = record(vm, wait)
+    from .sound_test import volume              # here, because that file needs this one
+    # What is recorded gets quieter with the VM's volume, and a volume of 25% leaves less than LOUD of the test sound. It is known to be even, so go by its own
+    # loudest place. Below 8 the numbers are so coarse that a quiet wave looks like silence
+    peak = max(map(abs, samples), default=0)
+    loud = max(8, peak // 20)
+    rate, seconds = breaks(samples, loud=loud)
+    # One sample in ten is enough to tell whether a side has sound at all
+    return {"rate": rate, "seconds": seconds, "sides": tuple(max(map(abs, samples[c::20]), default=0) > loud for c in (0, 1)), "level": volume(vm)}
+
+
+def record(vm, wait):
+    """The samples of what a node of PipeWire plays, left and right in turn, for as long as the function wait takes."""
     fd, path = tempfile.mkstemp(".wav", NODE, os.environ.get("XDG_RUNTIME_DIR") or None)
     os.close(fd)
     rec = None
@@ -128,7 +158,7 @@ def listen(name, seconds=5):
         # A VM with one channel is recorded on both sides
         for i, port in enumerate(into):
             pw("pw-link", str(out[min(i, len(out) - 1)]), str(port))
-        time.sleep(seconds)
+        wait()
         # SIGINT lets pw-record finish the file properly. After a kill, its header would say that it is empty
         rec.send_signal(signal.SIGINT)
         rec.wait(5)
@@ -141,7 +171,7 @@ def listen(name, seconds=5):
             rec.kill()
             rec.wait()
         os.unlink(path)
-    return breaks(samples)
+    return samples
 
 
 def told(result):
@@ -149,6 +179,6 @@ def told(result):
     rate, seconds = result
     if seconds < 1:                             # silence has no breaks, and must not pass for good sound
         return "The VM played almost nothing, so nothing can be said. Play music in it, then listen again.", False
-    if rate < 0.3:                              # one in 5 seconds can be the music itself. The real fault made 88 a second
+    if rate < FAULTY:
         return f"The sound was whole for {seconds:.0f} seconds. If it still sounds bad to you, the cause is after PipeWire or inside the VM.", False
     return f"The sound broke off {rate:g} times a second. That is what you hear as crackling or rattling, and it happens before the sound reaches your speakers.", True
