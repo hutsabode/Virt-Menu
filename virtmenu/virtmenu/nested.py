@@ -5,15 +5,11 @@ import os
 import re
 import xml.etree.ElementTree as ET
 
-from . import gpu
+from . import gpu, notes
 from .distro import HOST
 
-NS = "https://virtmenu.invalid/screen"               # as in virtual_screen.py
-KEPT = f"{{{NS}}}inside"
-HYPERV = f"{{{NS}}}hyperv"
 # KVM's shortcuts for Windows that get in the way of Hyper-V in the VM. evmcs and emsr_bitmap build on vapic, so they go with it.
 SHORTCUTS = ("relaxed", "vapic", "tlbflush", "ipi", "evmcs", "emsr_bitmap")
-ET.register_namespace("virtmenu", NS)
 # Linux allows 65535 pieces of memory for each card, and a VM with a virtual IOMMU can need more
 LIMIT, PIECES = "/sys/module/vfio_iommu_type1/parameters/dma_entry_limit", 4000000
 CONF = "/etc/modprobe.d/virtmenu-inside.conf"
@@ -136,25 +132,16 @@ def hyperv(root):
 
 def hyperv_kept(root):
     """What the VM had before hyperv_on() changed it, or None. In the definition, for the same reason as kept()."""
-    el = root.find(f"metadata/{HYPERV}")
+    text = notes.read(root, notes.HYPERV)
     try:
-        return json.loads(el.text) if el is not None else None
+        return json.loads(text) if text is not None else None
     except (ValueError, TypeError):
         return None
 
 
 def _keep_hyperv(root, old):
     """Write what hyperv_off() needs into the definition. None takes it out."""
-    meta = root.find("metadata")
-    if meta is None:
-        meta = ET.Element("metadata")
-        root.insert(0, meta)
-    for el in meta.findall(HYPERV):
-        meta.remove(el)
-    if old is not None:
-        ET.SubElement(meta, HYPERV).text = json.dumps(old)
-    elif not len(meta):
-        root.remove(meta)
+    notes.write(root, notes.HYPERV, None if old is None else json.dumps(old))
 
 
 def hyperv_on(root):
@@ -311,7 +298,7 @@ def to_virtio(root):
         d.find("target").set("bus", "scsi")
         ET.SubElement(d, "address", type="drive", controller=index, bus="0", target="0", unit=unit)
     if old is not None:
-        root.find(f"metadata/{KEPT}").text = json.dumps(old)
+        notes.write(root, notes.INSIDE, json.dumps(old))
     return root
 
 
@@ -482,9 +469,9 @@ def one_of_each_group(root, devs):
 def kept(root):
     """What the VM had before turn_on() changed it, or None when it is not turned on. It is in the VM's own definition, so that it goes along when
     the VM is cloned or moved."""
-    el = root.find(f"metadata/{KEPT}")
+    text = notes.read(root, notes.INSIDE)
     try:
-        return json.loads(el.text) if el is not None else None
+        return json.loads(text) if text is not None else None
     except (ValueError, TypeError):
         return None
 
@@ -522,13 +509,7 @@ def turn_on(root, devs, move=True):
         # the Intel kind also for AMD processors: QEMU 10.2.1 has a fault in the AMD kind
         ET.SubElement(ET.SubElement(devices, "iommu", model="intel"), "driver", intremap="on", caching_mode="on")
     old["hostdev"] += [ET.tostring(h, encoding="unicode").strip() for h in one_of_each_group(root, devs)]
-    meta = root.find("metadata")
-    if meta is None:
-        meta = ET.Element("metadata")
-        root.insert(0, meta)
-    for el in meta.findall(KEPT):
-        meta.remove(el)
-    ET.SubElement(meta, KEPT).text = json.dumps(old)
+    notes.write(root, notes.INSIDE, json.dumps(old))
     return to_virtio(root) if move else root
 
 
@@ -580,10 +561,7 @@ def turn_off(root):
                 root.insert(at, ET.fromstring(old["cpu"]))
     if old.get("chipset"):                      # last, when all devices are there again
         from_q35(root, old["chipset"])
-    meta = root.find("metadata")
-    meta.remove(meta.find(KEPT))
-    if not len(meta):
-        root.remove(meta)
+    notes.write(root, notes.INSIDE, None)
     return root
 
 

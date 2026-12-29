@@ -16,6 +16,7 @@ from .draft import OVERVIEW, Draft, driver_tick
 from .gpu_pages import UsbPicker, as_root
 from .host_pages import MACS
 from .later import put
+from .pick_drive import DrivePicker
 from .pick_hardware import HardwarePicker
 from .ui import Form, Page, button, label, pretty, row
 from .vm_pages import CUTS, with_edits
@@ -107,10 +108,15 @@ class BuildPages:
         vcpus = part("cpu", "application-x-firmware-symbolic", "Processor").options("vcpus", "Processor threads", (), given.get("vcpus"), "threads", 1, 1, threads)
         ram = part("memory", "media-flash-symbolic", "Memory").options("memory", "Memory", (), given.get("memory"), "GiB", 1024, 1, max(memory, 2))
         disk = part("disk", "drive-harddisk-symbolic", "Disk")
+        disk.options("disk", "Disk", [("new", "Create a new disk", "it starts small and grows when it is used", True),
+                                      ("drive", "Use a hard drive of this computer", "the drive or partition itself, not a file on it. No snapshots", False)],
+                     given.get("disk") if given.get("disk") in ("new", "drive") else None)
+        picker = disk.drive("drive", "Hard drive", DrivePicker(self, given.get("drive", ""), lambda: refresh(True)))
         bus = disk.options("bus", "Disk type", (), given.get("bus"))
         disc_tick = driver_tick(disk, given)
         size = disk.options("size", "Size", (), given.get("size"), "GiB", 1, 10, 65536)
-        disk.attach(label(f"It starts small and grows when it is used. {free} GiB are free now.", "dim-label"), 1, 40, 1, 1)
+        room = label(f"{free} GiB are free now.", "dim-label")
+        disk.attach(room, 1, 40, 1, 1)
         disk.combo("pool", "Kept in", [("" if n == "default" else n, f"{n}, {room} GiB free") for n, _where, room in places], given.get("pool", ""))
         network = part("network", "network-wired-symbolic", "Network").options("network", "Network", (), given.get("network"))
         d.networks = networks.add_to(forms["network"], self, URI, network, nets, lambda: refresh(True))
@@ -136,6 +142,9 @@ class BuildPages:
                 a.update({k: f[k] for k in f.fields if k != "size"})
             a["cards"], a["devices"] = hardware.cards(), hardware.others()
             a["usb"] = usb.chosen()
+            if a["system"].startswith("macos"):         # its disks are chosen under System
+                a["disk"] = "new"
+            a["disk_path"] = a["drive"] if a["disk"] == "drive" else ""
             return dict(a, memory=a["memory"] // 1024, size=disk["size"], picture_size=card["size"], card=(a["cards"] or [""])[0])
 
         def possibilities():
@@ -213,6 +222,8 @@ class BuildPages:
                     out.append(("account", wrong))
                 elif a["password"] != a["again"]:
                     out.append(("account", "Type the same password twice."))
+            if a["disk"] == "drive" and not (a["disk_path"] and os.path.exists(a["disk_path"])):
+                out.append(("disk", "This hard drive is not there." if a["disk_path"] else "Choose the hard drive."))
             if a["memory"] > memory and (not mac or files):
                 out.append(("memory", f"This computer has {memory} GiB. Give the VM less than that."))
             if a["network"] == "none" and not mac and not win:
@@ -274,23 +285,31 @@ class BuildPages:
             sysf.show_rows(mac, "mac_from")
             sysf.show_rows(mac and not files, "mac_vm", "mac_xml")
             sysf.show_rows(files, "mac_boot", "mac_install", "mac_disk")
-            disk.show_rows(len(places) > 1, "pool")
-            disk.show_rows(not mac, "bus", "driver_disc")
+            real = a["disk"] == "drive"
+            disk.show_rows(len(places) > 1, "pool")     # also with a real drive: the small disc for the installation is kept there meanwhile
+            disk.show_rows(not mac, "bus", "driver_disc", "disk")
+            disk.show_rows(real, "drive")
+            disk.show_rows(not real, "size")
+            room.set_no_show_all(real)
+            room.set_visible(not real)
             for k in ("account", "cpu", "memory", "disk", "network", "usb", "firmware"):
                 d.parts[k]["visible"] = (files and k != "account") or not mac
             d.parts["usb"]["visible"] = not mac
             chosen, more = [devs[c] for c in a["cards"]], a["devices"]
-            whole, parts = compat.check(a["system"] if a["system"] in compat.load()["systems"] else "ubuntu26.04", chosen, memory, threads, free)
+            # What counts as room for the system: that of the drive that it goes on, or what is free for a new disk
+            spare = picker.place().size >> 30 if real and picker.place() else free
+            whole, parts = compat.check(a["system"] if a["system"] in compat.load()["systems"] else "ubuntu26.04", chosen, memory, threads, spare)
             title = dict(systems)[a["system"]]
             words = {compat.YES: f"{title} runs on this computer.", compat.LIMITED: f"{title} runs on this computer, with limits.",
                      compat.NO: f"{title} does not run on this computer.", compat.UNKNOWN: f"{title} probably runs on this computer, but not every part is on the list."}
-            tips = [tip(MARKS[whole], words[whole]), *from_check(parts, ("Free disk",) if a["size"] > free else ())]
+            tips = [tip(MARKS[whole], words[whole]), *from_check(parts, ("Free disk",) if a["size"] > free and not real else ())]
             if mac:
                 tips.append(tip("caution", "Apple's licence allows macOS in a VM only on Apple computers. Virt Menu does not include or download macOS, a boot image, or "
                                 "Apple's key that macOS asks for, so those have to come from you."))
             else:
-                for w, what in ((vcpus, "Processor threads"), (ram, "Memory"), (size, "Disk")):
+                for w, what in ((vcpus, "Processor threads"), (ram, "Memory"), *([] if real else [(size, "Disk")])):
                     tips += better(w, what)
+                tips += picker.tips("part|ai|disk") if real else []
             if win and (a["edition"] == "0" or state["hole"]):
                 tips.append(tip("caution", "This disc image looks damaged or not completely downloaded, so Windows probably does not start or install from it. "
                                            "Choose another one under System, or download it again.") if state["hole"] else
@@ -315,7 +334,7 @@ class BuildPages:
             if memory - 2 < a["memory"] <= memory:
                 tips.append(tip("caution", f"This computer has {memory} GiB, and {HOST} needs some of it as well. With so much for the VM, {HOST} can become very slow or stop "
                                 "programs.", "part|ai|memory", "Memory"))
-            if not mac and a["size"] > free:
+            if not mac and not real and a["size"] > free:
                 tips.append(tip("caution", f"The disk can grow to {a['size']} GiB, but only {free} GiB are free now.", "part|ai|disk", "Disk"))
             wrong = problems(a) + [("card", t) for t in blocked]
             ready = not wrong
@@ -326,7 +345,7 @@ class BuildPages:
             d.set("account", a["user"])
             d.set("cpu", thread_count(a["vcpus"]))
             d.set("memory", f"{a['memory']} GiB")
-            d.set("disk", f"{a['size']} GiB, {made.BUSES[a['bus']]}" + (", driver disc" if a["driver_disc"] else ""))
+            d.set("disk", (picker.about() if real else f"{a['size']} GiB") + f", {made.BUSES[a['bus']]}" + (", driver disc" if a["driver_disc"] else ""))
             d.set("network", dict(nets).get(a["network"], a["network"]).split(": ")[-1])
             d.set("sound", "" if mac else sound.NAMES[a["sound"]])
             d.set("card", hardware.names())
@@ -343,7 +362,9 @@ class BuildPages:
             if a["system"].startswith("macos"):
                 self.build_mac(a)
                 return
-            self.with_access(URI, [a["iso"] if a["system"] == "windows11" else ""], lambda: plan(a))
+            # A real drive is erased by this build, so that has a question of its own before the plan is even worked out
+            self.with_access(URI, [a["iso"] if a["system"] == "windows11" else ""], lambda: self.ask_second(
+                URI, "", a["disk_path"], lambda: self.ask_drive(a["disk_path"], a["name"], lambda sure: plan({**a, **sure}), fills=True)))
 
         def plan(a):
             # The build takes many minutes and would end in an error of Windows that does not name the disc. So this is asked before it starts.
@@ -383,7 +404,7 @@ class BuildPages:
         """(the definition of the VM while its system is installed, its settings). Nothing is made."""
         win, h = a["system"] == "windows11", self.hosts[URI]
         s = dict(name=a["name"], memory=a["memory"] * 1024, vcpus=a["vcpus"], size=a["size"], format="qcow2", machine="q35", tpm=win,
-                 firmware="secure" if win else "uefi", network=a["network"], pool=a["pool"], graphics="both", virt="auto", cpu=self.cfg["cpu"], os="", bus=a["bus"],
+                 firmware="secure" if win else "uefi", network=a["network"], pool=a["pool"], disk=a["disk"], disk_path=a["disk_path"], drive_mark=a.get("drive_mark"), graphics="both", virt="auto", cpu=self.cfg["cpu"], os="", bus=a["bus"],
                  sound=a["sound"], sound_uid=os.getuid(),
                  driver_disc=bool(drivers.disc()) and (a["driver_disc"] or win and a["bus"] == "virtio"))
         prefix = {"windows11": "win11"}.get(a["system"], a["system"])
@@ -470,7 +491,7 @@ class BuildPages:
         def work():
             root = None
             try:
-                if "card" in left and spec.get("plan"):
+                if "card" in left and spec.get("plan") or "disk" in left and builder.needs_root_at_disk(spec):
                     job["text"] = "Waiting for your password"
                     root = builder.RootHelp(spec, spec.get("edits") or {}, as_root())
                 job["build"] = b = builder.Build(spec, self.hosts[URI], root, lambda t: job.update(text=t))
@@ -526,7 +547,7 @@ class BuildPages:
         stop = button("Stop", lambda: job and job.get("build") and setattr(job["build"], "stop", True))
         away = button("Give up and delete it", lambda: self.drop_build(spec), "destructive-action")
         p.add_row(row(screen, on, restart, stop, away))
-        p.add_row(label(f"{s['vcpus']} processor threads, {s['memory'] // 1024} GiB memory, {s['size']} GiB disk" +
+        p.add_row(label(f"{s['vcpus']} processor threads, {s['memory'] // 1024} GiB memory, " + (f"the drive {builder.real_drive(spec)}" if builder.real_drive(spec) else f"{s['size']} GiB disk") +
                         (", with its own graphics card" if spec.get("card") else "") + ". You can use other pages meanwhile. Keep Virt Menu open.", "dim-label"))
 
         def look():
@@ -574,7 +595,8 @@ class BuildPages:
     def drop_build(self, spec):
         """Give a build up. Only what this build made is deleted: its VM, its disc with the answers, and its disk if that is its own."""
         name, uuid = spec["settings"]["name"], spec["uuid"]
-        if not self.ask(f"Delete {name}?", "The unfinished VM and its new disk are deleted. Other VMs and your installation discs stay.", "Delete", danger=True):
+        if not self.ask(f"Delete {name}?", ("The unfinished VM is deleted. What was written to the hard drive stays there." if builder.real_drive(spec) else
+                                                  "The unfinished VM and its new disk are deleted.") + " Other VMs and your installation discs stay.", "Delete", danger=True):
             return
         h = self.hosts[URI]
 

@@ -79,6 +79,8 @@ def put(form, key, value):
         w.set_text(str(value))
     elif hasattr(w, "entry"):
         w.entry.set_text(str(value))
+    elif hasattr(w, "choose"):                  # the list of hard drives
+        w.choose(value)
 
 
 class LaterPages:

@@ -255,8 +255,9 @@ def let_through(folders, user=""):
 
 
 def opts(d):
-    """{'path': '/a,b', 'bus': ''} -> 'path=/a,,b' for virt-install options."""
-    return ",".join(f"{k}={str(v).replace(',', ',,')}" for k, v in d.items() if v not in ("", None))
+    """{'path': '/a,b', 'bus': ''} -> 'path=/a,,b' for virt-install options. It drops single backslashes, and the name of a drive's label can have some: My\\x20Games."""
+    bare = lambda v: str(v).replace("\\", "\\\\").replace(",", ",,")
+    return ",".join(f"{k}={bare(v)}" for k, v in d.items() if v not in ("", None))
 
 
 class Host:
@@ -959,11 +960,12 @@ class Host:
         return None
 
     def draft_vm(self, a, uuid, discs):
-        """The definition of a VM that does not exist yet: a new disk, then the given discs. Nothing is made."""
+        """The definition of a VM that does not exist yet: a new disk or a real drive, then the given discs. Nothing is made."""
         pool = ET.fromstring(self.pool_for_new_disks(a.get("pool")).XMLDesc(0)).findtext("target/path")
         name = a["name"].strip()
         xml = self.virt("virt-install", *self._settings(a), "--uuid", uuid, *(bootlog.options(uuid) if self.local else []), "--import", "--disk",
-                        opts(dict(path=f"{pool}/{name}.{a['format']}", size=a["size"], format=a["format"], **disk_type(a))), "--check", "disk_size=off,path_in_use=off", "--dry-run", "--print-xml")
+                        opts(dict(path=a["disk_path"], **disk_type(a)) if a.get("disk") == "drive" else
+                             dict(path=f"{pool}/{name}.{a['format']}", size=a["size"], format=a["format"], **disk_type(a))), "--check", "disk_size=off,path_in_use=off", "--dry-run", "--print-xml")
         root = _first_stage(xml)
         devs, osel = root.find("devices"), root.find("os")
         for b in osel.findall("boot"):
@@ -1033,7 +1035,7 @@ class Host:
         elif a["disk"] == "new":
             pool = ET.fromstring(self.pool_for_new_disks(a.get("pool")).XMLDesc(0)).findtext("target/path")
             args += ["--disk", opts(dict(path=f"{pool}/{name}.{a['format']}", size=a["size"], format=a["format"], **self._place(a)))]
-        elif a["disk"] == "existing" and a["disk_path"]:
+        elif a["disk"] in ("existing", "drive") and a["disk_path"]:      # a real drive is given to virt-install by its path, like an image
             args += ["--disk", opts(dict(path=a["disk_path"], **self._place(a)))]
         else:
             args += ["--disk", "none"]
@@ -1069,7 +1071,7 @@ class Host:
             uuid = str(uuids.uuid4())
             args += ["--uuid", uuid, *bootlog.options(uuid)]
         method, src = a["method"], a["source"].strip()
-        if method != "manual" and not src:
+        if method not in ("manual", "pxe") and not src:        # the network needs no file or address
             raise HostError("Choose what to install from first.")
         if method == "url":
             args += ["--location", src]
@@ -1091,7 +1093,7 @@ class Host:
                 fmt = a["format"]
                 made = self.create_volume(pool, f"{name}.{fmt}", a["size"], fmt)
                 args += ["--disk", opts({"vol": f"{pool}/{made.name()}", **self._place(a)})]
-            elif a["disk"] == "existing":
+            elif a["disk"] in ("existing", "drive"):
                 args += ["--disk", opts(dict(path=a["disk_path"], **self._place(a)))]
             else:
                 args += ["--disk", "none"]
@@ -1103,7 +1105,7 @@ class Host:
                 xml = self.virt("virt-install", *args, "--print-xml",
                                 *(["1"] if "--import" not in args else []))
                 dom = self.define(_first_stage(xml))
-                if not a["customize"]:
+                if not a["customize"] and method != "manual":       # "Nothing yet" only saves the VM: there is nothing to start from
                     self.begin(dom.create, dom.UUIDString())
             else:
                 self.virt("virt-install", *args)

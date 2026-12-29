@@ -49,7 +49,7 @@ def compare(want, root, disks=(), names=None, networks=None):
         folder = want.get("folder")
         add("Disk", path and path + (f", {size / 2 ** 30:g} GiB" if size else ""),
             path and (not size or size == want["size"] << 30) and (not folder or os.path.dirname(path) == folder), "overview")
-    elif want.get("disk") == "existing" or want.get("method") == "import":
+    elif want.get("disk") in ("existing", "drive") or want.get("method") == "import":
         path = want["source"] if want.get("method") == "import" else want["disk_path"]
         add("Disk", ", ".join(now["disks"]), path in now["disks"], "overview")
     else:

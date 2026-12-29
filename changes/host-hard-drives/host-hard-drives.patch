@@ -1,0 +1,1191 @@
+diff -ruN a/README.md b/README.md
+--- a/README.md	2026-12-28 22:55:43.000000000 +0000
++++ b/README.md	2026-12-28 23:06:36.317500780 +0000
+@@ -200,6 +200,17 @@
+ - **Copy files onto it** copies files from Ubuntu onto a floppy or stick. While the VM runs, Virt Menu takes it out for that and puts it back.
+   New floppies and sticks are files in `~/virtmenu-media`.
+ 
++### A real hard drive as the VM's disk
++
++Under **Disk**, choose **Use a hard drive of this computer**. The list has every drive with its partitions below it. The buttons above it choose the kind of name: **sda**, **UUID**, **by-label** or **by-id**.
++What the list shows is what is written into the VM. The same list is under **Add hardware**, and behind **Hard drives of this computer…** when the VM starts from a system that is on a drive already.
++
++- **by-id** is maker, model and serial number. It always means the same drive, so the list starts with it.
++- **sda** is the order in which the drives were found. After a restart it can be another drive.
++- **UUID** and **by-label** belong to a file system, so mostly partitions have them. They change when the partition is formatted. A drive without one goes in by its by-id name, and the page says so.
++- **The VM can erase the drive**, so Virt Menu names what is on it and asks before the VM is created. If Virt Menu installs Ubuntu by itself, it writes the system to the drive, which needs your password.
++- **A drive that this computer uses** can be chosen, too, but no VM starts with it while that is so, see [One disk or card in two VMs](#one-disk-or-card-in-two-vms).
++
+ ### Not finished yet?
+ 
+ **Save for later** keeps your choices. The VM stands in the menu as "not built yet", also after a restart. When you change something and leave,
+diff -ruN a/tests/test_host_drives.py b/tests/test_host_drives.py
+--- a/tests/test_host_drives.py	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/test_host_drives.py	2026-12-28 23:06:36.317771539 +0000
+@@ -0,0 +1,191 @@
++"""The hard drives of this computer under their different names, and what the person is told about them."""
++import io
++import json
++import os
++import xml.etree.ElementTree as ET
++
++import pytest
++
++pytest.importorskip("libvirt")
++from virtmenu import builder, core, disk_use, gpu, host_drives  # noqa: E402
++
++FREE = dict(names=[], mounted=[], deep=False, swap=False)
++
++
++def row(path, size, kind="disk", children=(), **more):
++    """One line of lsblk's answer."""
++    return dict(dict(name=os.path.basename(path), path=path, type=kind, size=size, model=None, tran=None, fstype=None, label=None, partlabel=None, parttypename=None, pttype=None), **more,
++                children=list(children))
++
++
++ROWS = [
++    row("/dev/sda", 10 ** 12, model="Samsung SSD 870 ", tran="sata", pttype="gpt", children=[
++        row("/dev/sda1", 5 * 10 ** 11, "part", fstype="ntfs", label="My Games", pttype="gpt"), row("/dev/sda2", 10 ** 9, "part", fstype="vfat", pttype="gpt")]),
++    row("/dev/nvme0n1", 2 * 10 ** 12, model="WD Black", tran="nvme", children=[row("/dev/nvme0n1p1", 10 ** 12, "part", fstype="ext4", children=[row("/dev/dm-0", 5, "crypt")])]),
++    row("/dev/vdb", 10 ** 9), row("/dev/sdc", 0, model="Card reader"), row("/dev/loop3", 10 ** 9, "loop"), row("/dev/zram0", 10 ** 9), row("/dev/sr0", 10 ** 9, "rom")]
++ID = "/dev/disk/by-id/ata-Samsung_1"
++NAMED = {"sda": {"id": ID}, "sda1": {"id": ID + "-part1", "uuid": "/dev/disk/by-uuid/01AB", "label": r"/dev/disk/by-label/My\x20Games"}, "sda2": {"id": ID + "-part2", "uuid": "/dev/disk/by-uuid/9C-12"},
++         "nvme0n1": {"id": "/dev/disk/by-id/nvme-WD_2"}, "nvme0n1p1": {"id": "/dev/disk/by-id/nvme-WD_2-part1"}}
++
++
++@pytest.fixture
++def places():
++    return host_drives.find(ROWS, NAMED, lambda n: dict(FREE, mounted=[("nvme0n1p1", "/")]) if n.startswith("nvme") else FREE)
++
++
++def words(found):
++    return " ".join(text for _style, text in found)
++
++
++def test_drives_with_their_partitions_and_nothing_else(places):
++    assert [p.short for p in places] == ["sda", "sda1", "sda2", "nvme0n1", "nvme0n1p1", "vdb"]
++    assert [p.whole for p in places] == [True, False, False, True, False, True]
++    assert places[0].drive == "Samsung SSD 870" and "SATA" in host_drives.facts(places[0])
++
++
++def test_every_kind_of_name(places):
++    names = lambda kind: [host_drives.title(p, kind) for p in places[:3]]
++    assert names("dev") == ["sda", "sda1", "sda2"]
++    assert names("uuid") == ["sda has no UUID", "UUID=01AB", "UUID=9C-12"]
++    assert names("label") == ["sda has no label", "My Games", "sda2 has no label"]
++    assert names("id") == ["ata-Samsung_1", "ata-Samsung_1-part1", "ata-Samsung_1-part2"]
++
++
++def test_what_is_saved_is_the_name_that_shows(places):
++    assert [host_drives.name_in(places[1], k) for k in ("dev", "uuid", "label", "id")] == ["/dev/sda1", *(NAMED["sda1"][k] for k in ("uuid", "label", "id"))]
++    assert host_drives.name_in(places[0], "uuid") == ID         # a whole drive has no UUID, so the safest name that it has
++    assert host_drives.name_in(places[5], "label") == "/dev/vdb"        # and this one has no other name at all
++    assert "no by-id name" in words(host_drives.warnings(places[5], "id"))
++
++
++def test_a_drive_is_found_again_by_each_name(places):
++    for p in places:
++        for k, _t in host_drives.KINDS:
++            assert host_drives.at(places, host_drives.name_in(p, k)) is p
++    assert host_drives.at(places, "") is None and host_drives.at(places, "/dev/disk/by-id/gone") is None
++    assert [host_drives.kind_of(p) for p in ("/dev/sda", ID, "/dev/disk/by-uuid/1", "/dev/disk/by-label/x")] == ["dev", "id", "uuid", "label"]
++
++
++def test_the_readable_link_of_several(tmp_path):
++    (tmp_path / "id").mkdir()
++    (tmp_path / "sda").write_text("")
++    for n in ("wwn-0x5002", "ata-Samsung_SSD", "scsi-35002"):
++        (tmp_path / "id" / n).symlink_to("../sda")
++    assert host_drives.links({"id": str(tmp_path / "id"), "uuid": str(tmp_path / "none")}) == {"sda": {"id": str(tmp_path / "id/ata-Samsung_SSD")}}
++
++
++def test_warnings_fit_the_choice(places):
++    system, games = places[3], places[1]
++    assert host_drives.warnings(system, "id")[0][0] == "bad" and "as /" in host_drives.warnings(system, "id")[0][1]
++    assert not any(style == "bad" for style, _t in host_drives.warnings(games, "id"))
++    assert "whole drive with everything on it: sda1 (My Games, NTFS), sda2 (FAT)" in words(host_drives.warnings(places[0], "id"))
++    assert "After a restart" in words(host_drives.warnings(games, "dev")) and "After a restart" not in words(host_drives.warnings(games, "id"))
++    assert "UUID is gone" in words(host_drives.warnings(games, "uuid"))
++    assert "by-id name is saved: ata-Samsung_1." in words(host_drives.warnings(places[0], "uuid"))
++
++
++def test_virt_install_gets_the_backslash_of_a_label():
++    assert core.opts(dict(path=r"/dev/disk/by-label/My\x20Games", bus="")) == r"path=/dev/disk/by-label/My\\x20Games"
++
++
++def spec(system="ubuntu26.04", **settings):
++    s = dict(dict(name="x", memory=1, vcpus=1, size=9, format="qcow2", pool="", disk="drive", disk_path=ID), **settings)
++    return dict(system=system, settings=s, uuid="u", done=[])
++
++
++def test_only_ubuntu_needs_root_for_the_disk():
++    assert builder.needs_root_at_disk(spec()) and not builder.needs_root_at_disk(spec("windows11")) and not builder.needs_root_at_disk(spec(disk="new"))
++    assert ID in dict(builder.steps(spec()))["disk"] and "over everything" in dict(builder.steps(spec()))["disk"]
++    assert dict(builder.steps(spec(disk="new", disk_path="")))["disk"] == "Make the disk"
++    old = spec()
++    del old["settings"]["disk"], old["settings"]["disk_path"]       # a build that an older version began
++    assert builder.real_drive(old) == ""
++
++
++def test_the_root_part_writes_only_what_was_approved(monkeypatch, capsys):
++    done = []
++    monkeypatch.setattr(host_drives, "write", lambda *a: done.append(a[:2]))
++    builder.serve(io.StringIO(json.dumps(dict(plan=None, edits={}, drive=dict(image="/i", path=ID))) + "\ndrive\n"), lambda: None)
++    assert done == [("/i", ID)] and capsys.readouterr().out.split() == ["HELLO", "OK"]
++    builder.serve(io.StringIO(json.dumps(dict(plan=None, edits={})) + "\ndrive\n"), lambda: None)
++    assert len(done) == 1 and "not part of the approved plan" in capsys.readouterr().out
++
++
++def test_nothing_is_written_to_a_file_or_a_drive_in_use(monkeypatch, tmp_path):
++    ran = []
++    monkeypatch.setattr(host_drives.subprocess, "run", lambda *a, **k: ran.append(a))
++    (tmp_path / "f").write_text("x")
++    for path in (str(tmp_path / "f"), "/dev/null"):
++        with pytest.raises(gpu.GpuError):
++            host_drives.write("/i", path, None)
++
++    class Conn:
++        def listAllDomains(self):
++            return []
++    monkeypatch.setattr(disk_use, "key", lambda _p: ("drive", 1))
++    monkeypatch.setattr(disk_use, "ubuntus", lambda p, what, hook=False: [disk_use.Use(p, what, "host", drives=dict(FREE, mounted=[("sda1", "/home")]))])
++    with pytest.raises(core.HostError, match="as /home"):
++        host_drives.write("/i", "/dev/sda", Conn())
++    monkeypatch.setattr(disk_use, "ubuntus", lambda *a, **k: [])
++    monkeypatch.setattr(disk_use, "claimed", lambda _p: True)
++    with pytest.raises(core.HostError, match="ZFS"):
++        host_drives.write("/i", "/dev/sda", Conn())
++    assert not ran
++
++
++def test_nothing_yet_only_saves_the_vm_and_the_network_needs_no_file(monkeypatch):
++    h = core.Host.__new__(core.Host)
++    begun = []
++
++    class Dom:
++        create = None
++
++        def UUIDString(self):
++            return "u"
++    h.uri, h.open = "qemu:///system", lambda: type("C", (), dict(listAllDomains=lambda _s: [], lookupByName=lambda _s, _n: Dom()))()
++    for name, answer in dict(_settings=lambda a: [], _medium=lambda a: ["--import"], _more_media=lambda a: [], define=lambda x: Dom(), begin=lambda *a, **k: begun.append(a),
++                             _place=lambda a: {}, virt=lambda *a: "<domain><os/></domain>").items():
++        monkeypatch.setattr(h, name, answer, raising=False)
++    monkeypatch.setattr(core.Host, "local", False, raising=False)
++    a = dict(name="x", source="", method="manual", disk="drive", disk_path=ID, customize=False)
++    assert h.create_vm(a) == "u" and not begun
++    assert h.create_vm(dict(a, method="pxe")) == "u"
++
++
++def test_the_list_on_the_page(places, monkeypatch):
++    gi = pytest.importorskip("gi")
++    gi.require_version("Gtk", "3.0")
++    from gi.repository import Gtk
++    if not Gtk.init_check()[0]:
++        pytest.skip("needs a display")
++    from virtmenu.later import put, values
++    from virtmenu.pick_drive import DrivePicker
++    from virtmenu.ui import Form
++    monkeypatch.setattr(host_drives, "find", lambda: places)
++
++    class App:
++        def bg(self, fn, done=None, failed=None):
++            done(fn())
++    clicks, f = [], Form()
++    p = f.drive("drive", "Hard drive", DrivePicker(App(), changed=lambda: clicks.append(1)))
++    assert f["drive"] == "" and all(w.get_sensitive() for w in p.lines.values())        # nothing is chosen by itself, and nothing is locked
++    p.lines["/dev/sda1"].clicked()
++    assert f["drive"] == ID + "-part1"
++    p.kinds["label"].clicked()                          # another kind of name keeps the drive
++    assert f["drive"] == NAMED["sda1"]["label"] and p.lines["/dev/sda1"].get_active() and values(f) == {"drive": f["drive"]}
++    at = p.list.get_children()
++    assert at.index(p.said) == at.index(p.lines["/dev/sda1"]) + 1        # the warning is right below the line that it is about
++    kept, g = f["drive"], Form()                        # a VM that was kept for later
++    q = g.drive("drive", "Hard drive", DrivePicker(App()))
++    put(g, "drive", kept)
++    assert g["drive"] == kept and q.kind == "label" and q.place() is places[1]
++    q.choose("/dev/disk/by-id/usb-gone")                # its drive is not plugged in: the choice stays, and the page says so
++    assert q.get() == "/dev/disk/by-id/usb-gone" and "is not there now" in q.said.get_children()[0].get_text()
++
++
++def test_the_definition_counts_as_chosen():
++    from virtmenu import made
++    root = ET.fromstring(f"<domain><name>x</name><memory unit='MiB'>1024</memory><vcpu>1</vcpu><os><type machine='q35'>hvm</type></os><devices><disk type='block' device='disk'><source dev='{ID}'/>"
++                         "<target dev='sda' bus='sata'/></disk></devices></domain>")
++    want = dict(name="x", memory=1024, vcpus=1, disk="drive", disk_path=ID, network="none", firmware="bios", machine="q35", tpm=False, graphics="none")
++    assert next(ok for title, _t, ok, _p in made.compare(want, root) if title == "Disk")
+diff -ruN a/virtmenu/build_pages.py b/virtmenu/build_pages.py
+--- a/virtmenu/build_pages.py	2026-12-27 18:59:36.000000000 +0000
++++ b/virtmenu/build_pages.py	2026-12-28 23:06:36.317901385 +0000
+@@ -16,6 +16,7 @@
+ from .gpu_pages import UsbPicker, as_root
+ from .host_pages import MACS
+ from .later import put
++from .pick_drive import DrivePicker
+ from .pick_hardware import HardwarePicker
+ from .ui import Form, Page, button, label, pretty, row
+ from .vm_pages import CUTS, with_edits
+@@ -107,10 +108,15 @@
+         vcpus = part("cpu", "application-x-firmware-symbolic", "Processor").options("vcpus", "Processor threads", (), given.get("vcpus"), "threads", 1, 1, threads)
+         ram = part("memory", "media-flash-symbolic", "Memory").options("memory", "Memory", (), given.get("memory"), "GiB", 1024, 1, max(memory, 2))
+         disk = part("disk", "drive-harddisk-symbolic", "Disk")
++        disk.options("disk", "Disk", [("new", "Create a new disk", "it starts small and grows when it is used", True),
++                                      ("drive", "Use a hard drive of this computer", "the drive or partition itself, not a file on it. No snapshots", False)],
++                     given.get("disk") if given.get("disk") in ("new", "drive") else None)
++        picker = disk.drive("drive", "Hard drive", DrivePicker(self, given.get("drive", ""), lambda: refresh(True)))
+         bus = disk.options("bus", "Disk type", (), given.get("bus"))
+         disc_tick = driver_tick(disk, given)
+         size = disk.options("size", "Size", (), given.get("size"), "GiB", 1, 10, 65536)
+-        disk.attach(label(f"It starts small and grows when it is used. {free} GiB are free now.", "dim-label"), 1, 40, 1, 1)
++        room = label(f"{free} GiB are free now.", "dim-label")
++        disk.attach(room, 1, 40, 1, 1)
+         disk.combo("pool", "Kept in", [("" if n == "default" else n, f"{n}, {room} GiB free") for n, _where, room in places], given.get("pool", ""))
+         network = part("network", "network-wired-symbolic", "Network").options("network", "Network", (), given.get("network"))
+         d.networks = networks.add_to(forms["network"], self, URI, network, nets, lambda: refresh(True))
+@@ -136,6 +142,9 @@
+                 a.update({k: f[k] for k in f.fields if k != "size"})
+             a["cards"], a["devices"] = hardware.cards(), hardware.others()
+             a["usb"] = usb.chosen()
++            if a["system"].startswith("macos"):         # its disks are chosen under System
++                a["disk"] = "new"
++            a["disk_path"] = a["drive"] if a["disk"] == "drive" else ""
+             return dict(a, memory=a["memory"] // 1024, size=disk["size"], picture_size=card["size"], card=(a["cards"] or [""])[0])
+ 
+         def possibilities():
+@@ -213,6 +222,8 @@
+                     out.append(("account", wrong))
+                 elif a["password"] != a["again"]:
+                     out.append(("account", "Type the same password twice."))
++            if a["disk"] == "drive" and not (a["disk_path"] and os.path.exists(a["disk_path"])):
++                out.append(("disk", "This hard drive is not there." if a["disk_path"] else "Choose the hard drive."))
+             if a["memory"] > memory and (not mac or files):
+                 out.append(("memory", f"This computer has {memory} GiB. Give the VM less than that."))
+             if a["network"] == "none" and not mac and not win:
+@@ -274,23 +285,31 @@
+             sysf.show_rows(mac, "mac_from")
+             sysf.show_rows(mac and not files, "mac_vm", "mac_xml")
+             sysf.show_rows(files, "mac_boot", "mac_install", "mac_disk")
+-            disk.show_rows(len(places) > 1, "pool")
+-            disk.show_rows(not mac, "bus", "driver_disc")
++            real = a["disk"] == "drive"
++            disk.show_rows(len(places) > 1, "pool")     # also with a real drive: the small disc for the installation is kept there meanwhile
++            disk.show_rows(not mac, "bus", "driver_disc", "disk")
++            disk.show_rows(real, "drive")
++            disk.show_rows(not real, "size")
++            room.set_no_show_all(real)
++            room.set_visible(not real)
+             for k in ("account", "cpu", "memory", "disk", "network", "usb", "firmware"):
+                 d.parts[k]["visible"] = (files and k != "account") or not mac
+             d.parts["usb"]["visible"] = not mac
+             chosen, more = [devs[c] for c in a["cards"]], a["devices"]
+-            whole, parts = compat.check(a["system"] if a["system"] in compat.load()["systems"] else "ubuntu26.04", chosen, memory, threads, free)
++            # What counts as room for the system: that of the drive that it goes on, or what is free for a new disk
++            spare = picker.place().size >> 30 if real and picker.place() else free
++            whole, parts = compat.check(a["system"] if a["system"] in compat.load()["systems"] else "ubuntu26.04", chosen, memory, threads, spare)
+             title = dict(systems)[a["system"]]
+             words = {compat.YES: f"{title} runs on this computer.", compat.LIMITED: f"{title} runs on this computer, with limits.",
+                      compat.NO: f"{title} does not run on this computer.", compat.UNKNOWN: f"{title} probably runs on this computer, but not every part is on the list."}
+-            tips = [tip(MARKS[whole], words[whole]), *from_check(parts, ("Free disk",) if a["size"] > free else ())]
++            tips = [tip(MARKS[whole], words[whole]), *from_check(parts, ("Free disk",) if a["size"] > free and not real else ())]
+             if mac:
+                 tips.append(tip("caution", "Apple's licence allows macOS in a VM only on Apple computers. Virt Menu does not include or download macOS, a boot image, or "
+                                 "Apple's key that macOS asks for, so those have to come from you."))
+             else:
+-                for w, what in ((vcpus, "Processor threads"), (ram, "Memory"), (size, "Disk")):
++                for w, what in ((vcpus, "Processor threads"), (ram, "Memory"), *([] if real else [(size, "Disk")])):
+                     tips += better(w, what)
++                tips += picker.tips("part|ai|disk") if real else []
+             if win and (a["edition"] == "0" or state["hole"]):
+                 tips.append(tip("caution", "This disc image looks damaged or not completely downloaded, so Windows probably does not start or install from it. "
+                                            "Choose another one under System, or download it again.") if state["hole"] else
+@@ -315,7 +334,7 @@
+             if memory - 2 < a["memory"] <= memory:
+                 tips.append(tip("caution", f"This computer has {memory} GiB, and {HOST} needs some of it as well. With so much for the VM, {HOST} can become very slow or stop "
+                                 "programs.", "part|ai|memory", "Memory"))
+-            if not mac and a["size"] > free:
++            if not mac and not real and a["size"] > free:
+                 tips.append(tip("caution", f"The disk can grow to {a['size']} GiB, but only {free} GiB are free now.", "part|ai|disk", "Disk"))
+             wrong = problems(a) + [("card", t) for t in blocked]
+             ready = not wrong
+@@ -326,7 +345,7 @@
+             d.set("account", a["user"])
+             d.set("cpu", thread_count(a["vcpus"]))
+             d.set("memory", f"{a['memory']} GiB")
+-            d.set("disk", f"{a['size']} GiB, {made.BUSES[a['bus']]}" + (", driver disc" if a["driver_disc"] else ""))
++            d.set("disk", (picker.about() if real else f"{a['size']} GiB") + f", {made.BUSES[a['bus']]}" + (", driver disc" if a["driver_disc"] else ""))
+             d.set("network", dict(nets).get(a["network"], a["network"]).split(": ")[-1])
+             d.set("sound", "" if mac else sound.NAMES[a["sound"]])
+             d.set("card", hardware.names())
+@@ -343,7 +362,9 @@
+             if a["system"].startswith("macos"):
+                 self.build_mac(a)
+                 return
+-            self.with_access(URI, [a["iso"] if a["system"] == "windows11" else ""], lambda: plan(a))
++            # A real drive is erased by this build, so that has a question of its own before the plan is even worked out
++            self.with_access(URI, [a["iso"] if a["system"] == "windows11" else ""], lambda: self.ask_second(
++                URI, "", a["disk_path"], lambda: self.ask_drive(a["disk_path"], a["name"], lambda _free: plan(a), fills=True)))
+ 
+         def plan(a):
+             # The build takes many minutes and would end in an error of Windows that does not name the disc. So this is asked before it starts.
+@@ -383,7 +404,7 @@
+         """(the definition of the VM while its system is installed, its settings). Nothing is made."""
+         win, h = a["system"] == "windows11", self.hosts[URI]
+         s = dict(name=a["name"], memory=a["memory"] * 1024, vcpus=a["vcpus"], size=a["size"], format="qcow2", machine="q35", tpm=win,
+-                 firmware="secure" if win else "uefi", network=a["network"], pool=a["pool"], graphics="both", virt="auto", cpu=self.cfg["cpu"], os="", bus=a["bus"],
++                 firmware="secure" if win else "uefi", network=a["network"], pool=a["pool"], disk=a["disk"], disk_path=a["disk_path"], graphics="both", virt="auto", cpu=self.cfg["cpu"], os="", bus=a["bus"],
+                  sound=a["sound"], sound_uid=os.getuid(),
+                  driver_disc=bool(drivers.disc()) and (a["driver_disc"] or win and a["bus"] == "virtio"))
+         prefix = {"windows11": "win11"}.get(a["system"], a["system"])
+@@ -470,7 +491,7 @@
+         def work():
+             root = None
+             try:
+-                if "card" in left and spec.get("plan"):
++                if "card" in left and spec.get("plan") or "disk" in left and builder.needs_root_at_disk(spec):
+                     job["text"] = "Waiting for your password"
+                     root = builder.RootHelp(spec, spec.get("edits") or {}, as_root())
+                 job["build"] = b = builder.Build(spec, self.hosts[URI], root, lambda t: job.update(text=t))
+@@ -526,7 +547,7 @@
+         stop = button("Stop", lambda: job and job.get("build") and setattr(job["build"], "stop", True))
+         away = button("Give up and delete it", lambda: self.drop_build(spec), "destructive-action")
+         p.add_row(row(screen, on, restart, stop, away))
+-        p.add_row(label(f"{s['vcpus']} processor threads, {s['memory'] // 1024} GiB memory, {s['size']} GiB disk" +
++        p.add_row(label(f"{s['vcpus']} processor threads, {s['memory'] // 1024} GiB memory, " + (f"the drive {builder.real_drive(spec)}" if builder.real_drive(spec) else f"{s['size']} GiB disk") +
+                         (", with its own graphics card" if spec.get("card") else "") + ". You can use other pages meanwhile. Keep Virt Menu open.", "dim-label"))
+ 
+         def look():
+@@ -574,7 +595,8 @@
+     def drop_build(self, spec):
+         """Give a build up. Only what this build made is deleted: its VM, its disc with the answers, and its disk if that is its own."""
+         name, uuid = spec["settings"]["name"], spec["uuid"]
+-        if not self.ask(f"Delete {name}?", "The unfinished VM and its new disk are deleted. Other VMs and your installation discs stay.", "Delete", danger=True):
++        if not self.ask(f"Delete {name}?", ("The unfinished VM is deleted. What was written to the hard drive stays there." if builder.real_drive(spec) else
++                                                  "The unfinished VM and its new disk are deleted.") + " Other VMs and your installation discs stay.", "Delete", danger=True):
+             return
+         h = self.hosts[URI]
+ 
+diff -ruN a/virtmenu/builder.py b/virtmenu/builder.py
+--- a/virtmenu/builder.py	2026-12-28 00:07:24.000000000 +0000
++++ b/virtmenu/builder.py	2026-12-28 23:06:36.318112766 +0000
+@@ -24,7 +24,7 @@
+ 
+ import libvirt
+ 
+-from . import debug, distro, drivers, gpu, guest, own_files, vital
++from . import debug, disk_use, distro, drivers, gpu, guest, host_drives, own_files, usb, vital
+ from .core import HostError
+ 
+ FOLDER = os.path.expanduser("~/.local/share/virtmenu/builds")
+@@ -405,7 +405,8 @@
+     out = []
+     if not win:
+         out.append(("image", "Download Ubuntu and check that it is genuine"))
+-    out += [("disk", "Make the disk"), ("vm", "Create the VM"),
++    to = real_drive(spec)
++    out += [("disk", "Make the disk" if not to else "Prepare the installation" if win else f"Write Ubuntu to {to}, over everything that is on it"), ("vm", "Create the VM"),
+             ("install", "Windows installs itself" if win else "Ubuntu sets itself up"), ("clean", "Take the installation discs out")]
+     if spec.get("card") or spec.get("usb") or spec.get("devices"):
+         what = [t for k, t in (("card", "the graphics card"), ("devices", "the other hardware"), ("usb", "the USB devices")) if spec.get(k)]
+@@ -423,6 +424,17 @@
+     return out
+ 
+ 
++def real_drive(spec):
++    """The hard drive of this computer that the VM gets in place of a disk image, or ""."""
++    s = spec["settings"]
++    return s["disk_path"] if s.get("disk") == "drive" else ""
++
++
++def needs_root_at_disk(spec):
++    """Whether the step "disk" writes to a real drive, which only root may. Windows does that itself, from inside the VM."""
++    return bool(real_drive(spec)) and spec["system"] != "windows11"
++
++
+ def seed_name(spec):
+     return f"{spec['settings']['name']}-setup.iso"
+ 
+@@ -559,13 +571,16 @@
+         s, pool = self.spec["settings"], self._pool()
+         name = f"{s['name']}.{s['format']}"
+         self._drop_volume(seed_name(self.spec))
+-        if name in pool.listVolumes():
+-            if not self.spec.get("disk_ours"):
+-                raise BuildError(f"There is already a disk called {name}. Choose another name for the VM.")
+-            self._drop_volume(name)
+-        self.spec["disk_ours"] = True
+-        save(self.spec)
+-        if self.spec.get("image"):
++        if not real_drive(self.spec):
++            if name in pool.listVolumes():
++                if not self.spec.get("disk_ours"):
++                    raise BuildError(f"There is already a disk called {name}. Choose another name for the VM.")
++                self._drop_volume(name)
++            self.spec["disk_ours"] = True
++            save(self.spec)
++        if real_drive(self.spec):
++            self._fill_drive()
++        elif self.spec.get("image"):
+             self.say("Copying the image")
+             source, work = self.spec["image"], None
+             if s["format"] != "qcow2":
+@@ -584,6 +599,27 @@
+             self.host.upload_volume(pool.name(), seed_name(self.spec), f"{work}/disc.iso")
+         self.spec.pop("password", None)         # the disc has it now, and goes away after the installation
+ 
++    def _fill_drive(self):
++        """The same for a real drive: Ubuntu's image goes onto it, over what is there. Windows only needs it to be free, because its own Setup erases it.
++        That was approved before, see BuildPages.ask_drive(). It is refused when the drive came into use since then."""
++        path = real_drive(self.spec)
++        if not os.path.exists(path):
++            raise BuildError(f"{path} is not there. Plug the drive in, then press Go on.")
++        if not needs_root_at_disk(self.spec):
++            host_drives.refuse_used(path, hook=False)
++            return
++        if not self.root:
++            raise BuildError("Writing to a real drive needs administrator rights. Press Go on.")
++        self.say("Writing Ubuntu to the drive. That can take some minutes")
++        self.root.ask("drive")
++
++    def _free_drive(self):
++        """Ubuntu's desktop may open a drive by itself as soon as it finds a file system there, above all one on USB. The VM could not start then."""
++        path = real_drive(self.spec)
++        for use in disk_use.ubuntus(path, "hard disk") if path else ():
++            if disk_use.can_unmount(use):
++                usb.eject(use.drives)
++
+     def _drop_volume(self, name):
+         pool = self._pool()
+         if name in pool.listVolumes():
+@@ -605,6 +641,7 @@
+         elif win and not fresh and not self._cut_off(dom):
+             return                              # it ended while nobody watched
+         else:
++            self._free_drive()
+             self.host.begin(dom.create, self.spec["uuid"])
+         self.spec["installing"] = True
+         save(self.spec)
+@@ -758,6 +795,8 @@
+         """Start the part with administrator rights. The password is asked for once here, and the program then waits for its orders, so that a long
+         build does not ask again and again. command: how to become root."""
+         order = dict(plan=spec.get("plan"), edits=edits)
++        if needs_root_at_disk(spec):            # named here, so that nothing else can be written later
++            order["drive"] = dict(image=f"{CACHE}/{IMAGES[spec['system']][1]}", path=real_drive(spec))
+         self.process = subprocess.Popen([*command, gpu.TOOL, "build"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         text=True)
+         self.process.stdin.write(json.dumps(order) + "\n")
+@@ -797,7 +836,7 @@
+ def serve(lines, connect):
+     """The other end of RootHelp, run by virtmenu-gpu as root. It knows its whole job from the first line."""
+     order = json.loads(lines.readline(8 << 20))
+-    plan, edits = order.get("plan"), order.get("edits") or {}
++    plan, edits, drive = order.get("plan"), order.get("edits") or {}, order.get("drive")
+     if plan:
+         plan = {**gpu.check_plan_input(plan)}
+     if "xml" in edits:
+@@ -808,6 +847,8 @@
+             if line.strip() == "apply" and plan:
+                 print("REBOOT" if gpu.apply(plan, connect(), edits) else "READY", flush=True)
+                 gpu.remember_helper(plan["uuid"], bool(plan.get("window")), system=guest.likely_system(connect().lookupByUUIDString(plan["uuid"])))
++            elif line.strip() == "drive" and drive:
++                host_drives.write(str(drive["image"]), str(drive["path"]), connect())
+             else:
+                 raise gpu.GpuError("That is not part of the approved plan.")
+             print("OK", flush=True)
+diff -ruN a/virtmenu/core.py b/virtmenu/core.py
+--- a/virtmenu/core.py	2026-12-28 10:36:33.000000000 +0000
++++ b/virtmenu/core.py	2026-12-28 23:06:36.318383150 +0000
+@@ -255,8 +255,9 @@
+ 
+ 
+ def opts(d):
+-    """{'path': '/a,b', 'bus': ''} -> 'path=/a,,b' for virt-install options."""
+-    return ",".join(f"{k}={str(v).replace(',', ',,')}" for k, v in d.items() if v not in ("", None))
++    """{'path': '/a,b', 'bus': ''} -> 'path=/a,,b' for virt-install options. It drops single backslashes, and the name of a drive's label can have some: My\\x20Games."""
++    bare = lambda v: str(v).replace("\\", "\\\\").replace(",", ",,")
++    return ",".join(f"{k}={bare(v)}" for k, v in d.items() if v not in ("", None))
+ 
+ 
+ class Host:
+@@ -959,11 +960,12 @@
+         return None
+ 
+     def draft_vm(self, a, uuid, discs):
+-        """The definition of a VM that does not exist yet: a new disk, then the given discs. Nothing is made."""
++        """The definition of a VM that does not exist yet: a new disk or a real drive, then the given discs. Nothing is made."""
+         pool = ET.fromstring(self.pool_for_new_disks(a.get("pool")).XMLDesc(0)).findtext("target/path")
+         name = a["name"].strip()
+         xml = self.virt("virt-install", *self._settings(a), "--uuid", uuid, *(bootlog.options(uuid) if self.local else []), "--import", "--disk",
+-                        opts(dict(path=f"{pool}/{name}.{a['format']}", size=a["size"], format=a["format"], **disk_type(a))), "--check", "disk_size=off,path_in_use=off", "--dry-run", "--print-xml")
++                        opts(dict(path=a["disk_path"], **disk_type(a)) if a.get("disk") == "drive" else
++                             dict(path=f"{pool}/{name}.{a['format']}", size=a["size"], format=a["format"], **disk_type(a))), "--check", "disk_size=off,path_in_use=off", "--dry-run", "--print-xml")
+         root = _first_stage(xml)
+         devs, osel = root.find("devices"), root.find("os")
+         for b in osel.findall("boot"):
+@@ -1033,7 +1035,7 @@
+         elif a["disk"] == "new":
+             pool = ET.fromstring(self.pool_for_new_disks(a.get("pool")).XMLDesc(0)).findtext("target/path")
+             args += ["--disk", opts(dict(path=f"{pool}/{name}.{a['format']}", size=a["size"], format=a["format"], **self._place(a)))]
+-        elif a["disk"] == "existing" and a["disk_path"]:
++        elif a["disk"] in ("existing", "drive") and a["disk_path"]:      # a real drive is given to virt-install by its path, like an image
+             args += ["--disk", opts(dict(path=a["disk_path"], **self._place(a)))]
+         else:
+             args += ["--disk", "none"]
+@@ -1069,7 +1071,7 @@
+             uuid = str(uuids.uuid4())
+             args += ["--uuid", uuid, *bootlog.options(uuid)]
+         method, src = a["method"], a["source"].strip()
+-        if method != "manual" and not src:
++        if method not in ("manual", "pxe") and not src:        # the network needs no file or address
+             raise HostError("Choose what to install from first.")
+         if method == "url":
+             args += ["--location", src]
+@@ -1091,7 +1093,7 @@
+                 fmt = a["format"]
+                 made = self.create_volume(pool, f"{name}.{fmt}", a["size"], fmt)
+                 args += ["--disk", opts({"vol": f"{pool}/{made.name()}", **self._place(a)})]
+-            elif a["disk"] == "existing":
++            elif a["disk"] in ("existing", "drive"):
+                 args += ["--disk", opts(dict(path=a["disk_path"], **self._place(a)))]
+             else:
+                 args += ["--disk", "none"]
+@@ -1103,7 +1105,7 @@
+                 xml = self.virt("virt-install", *args, "--print-xml",
+                                 *(["1"] if "--import" not in args else []))
+                 dom = self.define(_first_stage(xml))
+-                if not a["customize"]:
++                if not a["customize"] and method != "manual":       # "Nothing yet" only saves the VM: there is nothing to start from
+                     self.begin(dom.create, dom.UUIDString())
+             else:
+                 self.virt("virt-install", *args)
+diff -ruN a/virtmenu/disk_pages.py b/virtmenu/disk_pages.py
+--- a/virtmenu/disk_pages.py	2026-12-28 00:07:24.000000000 +0000
++++ b/virtmenu/disk_pages.py	2026-12-28 23:06:36.318576382 +0000
+@@ -6,8 +6,10 @@
+ 
+ from gi.repository import Gtk
+ 
+-from . import core, debug, disk_use, gpu, in_vm, usb
+-from .cards import ask_card
++from . import core, debug, disk_use, gpu, host_drives, in_vm, usb
++from .cards import ask_card, yes_or_cancel
++from .distro import HOST
++from .pick_drive import DrivePicker
+ from .ui import button, label, row
+ 
+ GO, COPY, ANYWAY, ALWAYS, WHO, AGAIN, UNMOUNT, BARE = range(1, 9)     # the answers of the question before a start
+@@ -136,6 +138,62 @@
+         else:
+             go()
+ 
++    def ask_drive(self, path, name, go, fills=False):
++        """Before a new VM gets a real drive of this computer: say what is on it and what can happen to it, then go(whether the VM may start right away). For an image file, and for
++        anything else that is no drive of this computer, go(True) comes at once. fills: the drive is written over for sure, because the system is installed by itself."""
++        if not host_drives.is_drive(path):
++            go(True)
++            return
++
++        def ask(places):
++            # Looked at again now: since the list was filled, the drive may have been mounted, or sda may have become another one
++            p = host_drives.at(places, path)
++            if p is None:                       # an LVM volume or a RAID that was typed in. What comes next says it when it isn't there
++                go(True)
++                return
++            what = f"{p.short}, {p.drive}, {core.human(p.size)}" if p.whole else f"the partition {p.short} on {p.drive}, {core.human(p.size)}"
++            has = host_drives.inside(p)
++            text = f"{name} gets {what}.\n\nOn it now: {has or 'nothing that ' + HOST + ' knows'}.\n\n"
++            text += "All of it is erased, and can't be brought back." if fills else "The VM can change and erase all of it, and an installer usually does. What it erases can't be brought back."
++            if not p.used:
++                if self.ask(f"Erase {p.short} and install {name} on it?" if fills else f"Give {name} the real drive {p.short}?", text, f"Erase {p.short}" if fills else "Give it the drive", danger=True):
++                    go(True)
++                return
++            text += f"\n\n{HOST} itself uses it now, as {p.used_as}. As long as that is so, no VM can start with it, because two systems that write to one drive destroy what is on it."
++            if not fills:                       # a VM may have it in its settings all the same. Its start then offers to unmount it, where that is possible
++                if self.ask(f"Give {name} a drive that {HOST} uses?", text + f" {name} is created, but not started.", "Create it without starting", danger=True):
++                    go(False)
++            elif disk_use.can_unmount(disk_use.Use(path, "hard disk", "host", drives=p.use)):
++                if self.ask(f"Unmount {p.short}, erase it and install {name} on it?", text, "Unmount and erase", danger=True):
++                    self.bg(lambda: usb.eject(p.use), lambda _r: self.bg(host_drives.find, still, failed=lost), f"Unmounting {p.used_as}")
++            else:
++                self.message(f"{HOST} can't let go of {p.short}.", text + "\n\nChoose another drive, or choose “I click through the installer” under System. The VM can then be created without "
++                             "starting it.")
++
++        def still(places):
++            """After the unmounting: go on only if it worked."""
++            p = host_drives.at(places, path)
++            if p is not None and p.used:
++                self.message(f"{HOST} still uses {p.short}, as {p.used_as}.", "A program may have files open there. Close it, then try again. Nothing was erased.")
++            else:
++                go(True)
++
++        def lost(e):
++            self.message("The drives can't be looked at, so nothing was done.", str(e))
++        self.bg(host_drives.find, ask, "Looking at the drive", lost)
++
++    def pick_drive(self, take):
++        """The list of hard drives as a card, for a field that takes the path of a disk image or a drive. take(path) gets the choice."""
++        dlg = ask_card("Hard drives of this computer", self)
++        yes = yes_or_cancel(dlg, "Use this one")
++        picker = DrivePicker(self, changed=lambda: yes.set_sensitive(bool(picker.get())))
++        yes.set_sensitive(False)
++        dlg.get_content_area().add(picker)
++        path = picker.get() if dlg.run() == Gtk.ResponseType.OK else ""
++        dlg.destroy()
++        if path:
++            take(path)
++
+     def shared_note(self, uri, uuid, path):
+         """For a hard disk among the VM's hardware: a line that says who else has it, with the way to a copy. Empty and without height for any other disk."""
+         h, box = self.hosts[uri], Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+diff -ruN a/virtmenu/host_drives.py b/virtmenu/host_drives.py
+--- a/virtmenu/host_drives.py	1970-01-01 00:00:00.000000000 +0000
++++ b/virtmenu/host_drives.py	2026-12-28 23:06:36.318619358 +0000
+@@ -0,0 +1,213 @@
++"""The hard drives of this computer and their partitions, under every name that Linux has for them, so that a VM can get one instead of a disk image.
++
++Linux knows one drive under several names, and the person picks which kind is written into the VM:
++
++- sda: the order in which Linux found the drives. After a restart, or with one more drive plugged in, it can be another drive.
++- UUID and label: these belong to a file system and not to a drive. So mostly partitions have them, and they change when the partition is formatted.
++- by-id: maker, model and serial number. It stays the same whatever happens to the drive, so it is what the list starts with.
++
++What the list shows is exactly what is saved. The names are read from /dev/disk, because a name that has no link there would not work in a VM's settings either.
++
++This file only finds things out, and write() puts an image on a drive. The list on the page is in pick_drive.py. Whether a VM may start with a drive is decided
++in disk_use.py, for every start, whatever was chosen here."""
++import dataclasses
++import json
++import os
++import re
++import subprocess
++
++from . import core, debug, disk_use, gpu, usb
++from .distro import HOST
++
++BY = {"uuid": "/dev/disk/by-uuid", "label": "/dev/disk/by-label", "id": "/dev/disk/by-id"}      # where the links of each kind are. "dev" is /dev itself
++KINDS = [("dev", "sda"), ("uuid", "UUID"), ("label", "by-label"), ("id", "by-id")]              # the buttons above the list, in this order
++COLUMNS = "NAME,PATH,TYPE,SIZE,MODEL,TRAN,FSTYPE,LABEL,PARTLABEL,PARTTYPENAME,PTTYPE"
++BUSES = {"nvme": "NVMe", "sata": "SATA", "ata": "ATA", "usb": "USB", "sas": "SAS", "mmc": "memory card", "virtio": "VirtIO"}
++NO_DRIVES = re.compile(r"(loop|ram|zram|nbd|sr|fd|dm-|md)\d")       # to the kernel these are drives, too, but nobody can hold them in the hand
++
++
++@dataclasses.dataclass
++class Place:
++    """A whole drive or one partition."""
++    path: str                                   # /dev/sda or /dev/sda1
++    size: int                                   # bytes
++    drive: str                                  # the drive in words, such as "Samsung SSD 870 EVO". The partitions have it, too
++    bus: str = ""                               # how it is connected, in words
++    whole: bool = True
++    holds: str = ""                             # what is on it, in words. Empty when nothing is known to be there
++    parts: list = dataclasses.field(default_factory=list)           # of a whole drive: its partitions
++    names: dict = dataclasses.field(default_factory=dict)           # {"uuid" | "label" | "id": path of the link}
++    use: dict = dataclasses.field(default_factory=lambda: dict(names=[], mounted=[], deep=False, swap=False))      # what usb.drives_in() says
++
++    @property
++    def short(self):
++        """sda or sda1"""
++        return os.path.basename(self.path)
++
++    @property
++    def used(self):
++        """Whether this computer itself uses it now. disk_use.py then refuses every start of a VM that has it."""
++        return bool(self.use["mounted"] or self.use["swap"])
++
++    @property
++    def used_as(self):
++        """What for, in words, or "". """
++        folders = list(dict.fromkeys(f for _part, f in self.use["mounted"]))
++        # A drive with many small mounts, such as those of Btrfs or snap, would fill the page. The first ones say enough
++        text = ", ".join(folders[:3]) + (f" and {len(folders) - 3} more" if len(folders) > 3 else "")
++        return text or ("swap space" if self.use["swap"] else "")
++
++
++# -- finding them --------------------------------------------------------------
++
++def read():
++    """What lsblk knows. It asks udev, so that it can tell what is on a drive without administrator rights."""
++    return json.loads(core.tool(["lsblk", "--json", "--bytes", "-o", COLUMNS], timeout=20))["blockdevices"]
++
++
++def links(by=None):
++    """{name in /dev: {"uuid" | "label" | "id": the link to it}}"""
++    out = {}
++    for kind, folder in (by or BY).items():
++        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else ():
++            out.setdefault(os.path.basename(os.path.realpath(f"{folder}/{name}")), {}).setdefault(kind, []).append(f"{folder}/{name}")
++    return {dev: {kind: min(found, key=plainest) for kind, found in kinds.items()} for dev, kinds in out.items()}
++
++
++def plainest(link):
++    """For sorting: a drive has several links in by-id. One with maker and serial number says more to a person than a bare number does."""
++    name = os.path.basename(link)
++    return bool(re.match(r"wwn-|nvme-(eui|nvme|uuid)\.|scsi-[0-9]|lvm-pv-uuid-|md-|dm-", name)), len(name), name
++
++
++def find(rows=None, named=None, used=None):
++    """[Place] of every drive of this computer, each one followed by its partitions. The arguments are for the tests: read(), links(), and what tells the use of a device."""
++    rows, named = read() if rows is None else rows, links() if named is None else named
++    used = used or (lambda name: usb.drives_in("/sys/class/block/" + name))
++    out = []
++    for r in rows:
++        # An empty card reader is a drive without a size
++        if r["type"] != "disk" or not int(r["size"] or 0) or NO_DRIVES.match(r["name"]):
++            continue
++        words = dict(drive=(r["model"] or "").strip() or "Drive without a name", bus=BUSES.get(r["tran"], (r["tran"] or "").upper()))
++        # The kernel names the partitions after the drive, so everything about them is found the same way
++        place = lambda x, words=words: Place(x["path"], int(x["size"] or 0), names=named.get(os.path.basename(x["path"]), {}), holds=contents(x), use=used(os.path.basename(x["path"])), **words)
++        whole = place(r)
++        whole.parts = [dataclasses.replace(place(c), whole=False) for c in r.get("children") or () if c["type"] == "part"]
++        out += [whole, *whole.parts]
++    return out
++
++
++def contents(r):
++    """What is on a drive or partition, in a few words: its own name first, then the kind of file system or the purpose."""
++    name = r["label"] or r["partlabel"] or ""
++    kind = {"crypto_LUKS": "encrypted", "LVM2_member": "part of an LVM volume", "linux_raid_member": "part of a RAID", "zfs_member": "part of a ZFS pool", "ntfs": "NTFS",
++            "BitLocker": "encrypted with BitLocker", "vfat": "FAT", "exfat": "exFAT"}.get(r["fstype"], r["fstype"] or (r["parttypename"] or "" if not r["pttype"] else ""))
++    return ", ".join(dict.fromkeys(filter(None, (name, kind))))
++
++
++def at(places, path):
++    """The Place that a path means, under whatever name, or None. A link that leads nowhere means nothing."""
++    if not path:
++        return None
++    real = os.path.realpath(path)
++    return next((p for p in places if path == p.path or path in p.names.values() or real == p.path), None)
++
++
++def kind_of(path):
++    """Which of KINDS a path is written in."""
++    return next((k for k, folder in BY.items() if path.startswith(folder + "/")), "dev" if path.startswith("/dev/") and not path.startswith("/dev/disk/") else "id")
++
++
++def name_in(place, kind):
++    """The path that is saved for a place when the list shows this kind of name. One that has no such name goes by its by-id, and without that by its /dev name."""
++    return place.path if kind == "dev" else place.names.get(kind) or place.names.get("id") or place.path
++
++
++def is_drive(path):
++    """Whether this path is a real drive and no file."""
++    return path.startswith("/dev/")
++
++
++# -- in words ------------------------------------------------------------------
++
++def plain(link):
++    """The name in a link as the person wrote it. udev writes a blank as \\x20."""
++    raw = re.sub(rb"\\x([0-9a-fA-F]{2})", lambda m: bytes([int(m[1], 16)]), os.path.basename(link).encode())
++    return raw.decode("utf-8", "replace")
++
++
++def title(place, kind):
++    """The first line for a place in the list: its name of this kind."""
++    if kind == "dev":
++        return place.short
++    if kind in place.names:
++        return ("UUID=" if kind == "uuid" else "") + plain(place.names[kind])
++    return f"{place.short} has no " + {"uuid": "UUID", "label": "label", "id": "by-id name"}[kind]
++
++
++def facts(place):
++    """The second line, the same under every kind of name, so that a drive is recognized whatever the first line says."""
++    what = ["whole drive", place.drive, place.bus] if place.whole else ["partition", place.holds or "nothing known on it"]
++    if place.whole and not place.parts:
++        what.append(place.holds or "no partitions")
++    return ", ".join(filter(None, [place.short, *what, core.human(place.size)])) + (f". {HOST} uses it: {place.used_as}" if place.used else "")
++
++
++def inside(place):
++    """What would be lost if a VM wrote over all of this, in words, or "". """
++    if place.whole and place.parts:
++        return ", ".join(p.short + (f" ({p.holds})" if p.holds else "") for p in place.parts)
++    return place.holds
++
++
++def warnings(place, kind):
++    """[(style, text)] about the chosen place. They only show for the one that is chosen, or nobody would read them."""
++    out, has = [], inside(place)
++    if place.used:
++        out.append(("bad", f"{HOST} itself uses this {'drive' if place.whole else 'partition'} now, as {place.used_as}. The VM can have it in its settings, but can't start as long as that is so, "
++                    "because two systems that write to one drive destroy what is on it."))
++    if place.whole:
++        out.append(("caution", "The VM gets the whole drive" + (f" with everything on it: {has}" if has else "") + ". Installing a system there erases all of it."))
++    else:
++        out.append(("caution", f"The VM gets only this partition, and sees it as a whole drive. Installing a system there erases what is on it{f': {has}' if has else ''}. "
++                    "A system that is installed in it already usually doesn't start in the VM, because that needs the whole drive."))
++    if name_in(place, kind) == place.path:
++        out.append(("caution", f"{place.short} only says in which order {HOST} found the drives. After a restart it can be another drive, and the VM would then write to that one. "
++                    + ("by-id always means this one." if "id" in place.names else "This one has no by-id name that would be safer.")))
++    elif kind in ("uuid", "label"):
++        word = {"uuid": "UUID", "label": "label"}[kind]
++        out.append(("caution", f"The {word} belongs to the file system. When the VM formats {'the drive' if place.whole else 'the partition'}, for example while a system is installed, the {word} is "
++                    "gone, and the VM can't start until you choose the drive again. by-id stays the same.") if kind in place.names else
++                   ("dim-label", f"{'A drive with partitions has no ' + word + ' of its own' if place.whole and place.parts else 'It has no ' + word}, so its by-id name is saved: "
++                    f"{os.path.basename(place.names['id'])}."))
++    return out
++
++
++# -- writing to one --------------------------------------------------------------
++
++def refuse_used(path, others=(), hook=True):
++    """Raises HostError when this computer or a VM that runs has the drive, by the same rules as for a start: see the top of disk_use.py. others: disk_use.other() of the VMs."""
++    uses = disk_use.ubuntus(path, "hard disk", hook) + [u for o in others if (u := disk_use.clash(path, "hard disk", True, o, True)) and u.firm]
++    if uses:
++        raise core.HostError(" ".join(disk_use.plain(uses, "The new VM")) + " So nothing was written to it.")
++
++
++def write(image, path, conn):
++    """Put a system's image on a drive, in place of everything that is there. Runs as root, in the part of a build that the person approved, see builder.serve()."""
++    if not is_drive(path) or disk_use.key(path)[0] != "drive":
++        raise gpu.GpuError(f"{path} is not a drive of this computer, or it was unplugged. Nothing was written.")
++    # Looked at again here, right before the writing: between the approval and now, somebody may have mounted it
++    refuse_used(path, [o for d in conn.listAllDomains() if (o := disk_use._try(lambda d=d: disk_use.other(d, "", conn)))])
++    if disk_use.claimed(path):
++        raise core.HostError(f"{HOST} is using {path} for something, for example for ZFS or a RAID. Nothing was written to it.")
++    needs = json.loads(core.tool(["qemu-img", "info", "-f", "qcow2", "--output=json", image]))["virtual-size"]
++    with open(path, "rb") as f:
++        room = f.seek(0, os.SEEK_END)
++    if room < needs:
++        raise core.HostError(f"{path} has {core.human(room)}, and the system needs {core.human(needs)}. Nothing was written.")
++    debug.log.info("Writing %s to %s (%s)", image, path, os.path.realpath(path))
++    # -n: the target is there already. The places that are empty in the image are cleared, too, so nothing of an old system is found there later
++    p = subprocess.run(["qemu-img", "convert", "-n", "-f", "qcow2", "-O", "raw", image, path], capture_output=True, text=True)
++    if p.returncode:
++        raise core.HostError(f"The system could not be written to {path}: {p.stderr.strip()}")
+diff -ruN a/virtmenu/later.py b/virtmenu/later.py
+--- a/virtmenu/later.py	2026-12-27 23:27:18.000000000 +0000
++++ b/virtmenu/later.py	2026-12-28 23:06:36.318736557 +0000
+@@ -79,6 +79,8 @@
+         w.set_text(str(value))
+     elif hasattr(w, "entry"):
+         w.entry.set_text(str(value))
++    elif hasattr(w, "choose"):                  # the list of hard drives
++        w.choose(value)
+ 
+ 
+ class LaterPages:
+diff -ruN a/virtmenu/made.py b/virtmenu/made.py
+--- a/virtmenu/made.py	2026-12-27 17:35:57.000000000 +0000
++++ b/virtmenu/made.py	2026-12-28 23:06:36.318836666 +0000
+@@ -49,7 +49,7 @@
+         folder = want.get("folder")
+         add("Disk", path and path + (f", {size / 2 ** 30:g} GiB" if size else ""),
+             path and (not size or size == want["size"] << 30) and (not folder or os.path.dirname(path) == folder), "overview")
+-    elif want.get("disk") == "existing" or want.get("method") == "import":
++    elif want.get("disk") in ("existing", "drive") or want.get("method") == "import":
+         path = want["source"] if want.get("method") == "import" else want["disk_path"]
+         add("Disk", ", ".join(now["disks"]), path in now["disks"], "overview")
+     else:
+diff -ruN a/virtmenu/pick_drive.py b/virtmenu/pick_drive.py
+--- a/virtmenu/pick_drive.py	1970-01-01 00:00:00.000000000 +0000
++++ b/virtmenu/pick_drive.py	2026-12-28 23:06:36.318903784 +0000
+@@ -0,0 +1,138 @@
++"""The list of this computer's hard drives, to pick one for a VM: as the disk of a new VM, and as one more disk of a VM that exists. It looks the same in every place."""
++import os
++
++from gi.repository import Gtk
++
++from . import host_drives
++from .advice import tip
++from .distro import HOST
++from .ui import button, clear, label, row
++
++
++class DrivePicker(Gtk.Box):
++    """Buttons for the kind of name on top (sda, UUID, by-label, by-id), and below them each drive with its partitions under that name.
++
++    What a line shows first is what is written into the VM. Changing the kind keeps the drive that is chosen and only changes how it is written.
++    Nothing is grey, also not the drive that Ubuntu runs from. What that means is said below the list as soon as it is chosen."""
++
++    def __init__(self, app, value="", changed=lambda: None):
++        """app: the window, which looks for the drives in the background. value: the path that is chosen already. changed: called after each choice and after each look."""
++        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
++        self.app, self.changed, self.places, self.looked, self.quiet = app, changed, [], False, False
++        self.kind, self.path = "id", ""         # path: what is chosen, as it is written into the VM
++        self.kinds, first = {}, None
++        top = Gtk.Box()
++        top.get_style_context().add_class("linked")
++        for k, text in host_drives.KINDS:
++            w = self.kinds[k] = Gtk.RadioButton.new_with_label_from_widget(first, text)
++            w.set_mode(False)                   # looks like a button that stays pressed
++            first = first or w
++            w.connect("toggled", lambda w, k=k: w.get_active() and not self.quiet and self.show_kind(k))
++            top.pack_start(w, False, False, 0)
++        self.pack_start(row(top, button("Look again", self.look, tip="For a drive that was plugged in just now")), False, False, 0)
++        self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
++        self.said = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
++        self.pack_start(self.list, False, False, 0)
++        self.choose(value)
++        self.look()
++
++    # -- for the form ------------------------------------------------------------
++
++    def get(self):
++        return self.path
++
++    def choose(self, path):
++        """Choose a drive from the program, for example the one that was kept with a VM that is not built yet."""
++        self.path = path or ""
++        if self.path:
++            self.kind = host_drives.kind_of(self.path)
++        self._fill()
++
++    def place(self):
++        """The host_drives.Place that is chosen, or None: nothing is, or the drive isn't there."""
++        return host_drives.at(self.places, self.path)
++
++    def about(self):
++        """The choice in a few words, for the overview of a new VM."""
++        p = self.place()
++        return f"{p.short}, {p.drive}" if p else os.path.basename(self.path)
++
++    def tips(self, node):
++        """The warnings about the choice again, for the page with the warnings of a new VM. node: the page where the drive is chosen."""
++        p = self.place()
++        return [tip(style, text, node, "Disk") for style, text in host_drives.warnings(p, self.kind) if style != "dim-label"] if p else []
++
++    # -- the list ------------------------------------------------------------------
++
++    def look(self):
++        """Find the drives. That asks other programs, so the window doesn't wait for it."""
++        def got(places):
++            if not self.in_destruction():
++                self.places, self.looked = places, True
++                self._fill()
++                self.changed()
++
++        def failed(e):
++            if not self.in_destruction():
++                self.looked = True
++                self._fill(f"The drives can't be listed: {e}")
++        self.app.bg(host_drives.find, got, failed=failed)
++
++    def show_kind(self, kind):
++        """Show the drives under another kind of name. The one that is chosen stays chosen, and is written that way from now on."""
++        chosen, self.kind = self.place(), kind
++        if chosen:
++            self.path = host_drives.name_in(chosen, kind)
++        self._fill()
++        self.changed()
++
++    def _pick(self, place):
++        self.path = host_drives.name_in(place, self.kind)
++        self._warn()
++        self.changed()
++
++    def _fill(self, wrong=""):
++        """Build the list anew."""
++        self.quiet = True                       # the buttons that are set here are no clicks
++        self.kinds[self.kind].set_active(True)
++        if self.said.get_parent():              # it is needed again, so it must not go with the old lines
++            self.list.remove(self.said)
++        clear(self.list)
++        self.lines = {}
++        chosen, first = self.place(), Gtk.RadioButton()          # the first one isn't shown. It is active while no drive is chosen
++        self.none = first
++        for p in self.places:
++            w = Gtk.RadioButton.new_from_widget(first)
++            w.set_mode(False)                   # a frame that is outlined when it is chosen, as in every other list of choices
++            w.get_style_context().add_class("choice")
++            w.get_accessible().set_name(f"{host_drives.title(p, self.kind)}, {host_drives.facts(p)}")
++            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
++            box.add(label(host_drives.title(p, self.kind)))
++            box.add(label(host_drives.facts(p), "dim-label"))
++            w.add(box)
++            w.set_margin_start(0 if p.whole else 28)            # partitions stand below their drive, a little further in
++            w.set_active(p is chosen)
++            w.connect("toggled", lambda w, p=p: w.get_active() and not self.quiet and self._pick(p))
++            self.list.pack_start(w, False, False, 0)
++            self.lines[p.path] = w
++        self.list.pack_start(self.said, False, False, 0)
++        if not self.places:
++            self.list.pack_start(label(wrong or (f"{HOST} sees no hard drive." if self.looked else "Looking for the drives…"), "dim-label"), False, False, 0)
++        self.quiet = False
++        self._warn()
++        for w in self.get_children():           # only the parts: the whole can be hidden while another choice of the form is open
++            w.show_all()
++
++    def _warn(self):
++        """What to know about the chosen drive, right below its line. At the end of a long list nobody would see it."""
++        clear(self.said)
++        chosen = self.place()
++        self.said.set_margin_start(0 if not chosen or chosen.whole else 28)
++        rest = [w for w in self.list.get_children() if w is not self.said]
++        self.list.reorder_child(self.said, rest.index(self.lines[chosen.path]) + 1 if chosen else len(rest))
++        for style, text in host_drives.warnings(chosen, self.kind) if chosen else ():
++            self.said.pack_start(label(text, style), False, False, 0)
++        if self.path and not chosen and self.looked:
++            self.said.pack_start(label(f"{self.path} is not there now. Plug the drive in and press Look again, or choose another one. While it is missing, the VM can't start.", "caution"),
++                                 False, False, 0)
++        self.said.show_all()
+diff -ruN a/virtmenu/ui.py b/virtmenu/ui.py
+--- a/virtmenu/ui.py	2026-12-28 00:21:47.000000000 +0000
++++ b/virtmenu/ui.py	2026-12-28 23:06:36.319017116 +0000
+@@ -329,6 +329,14 @@
+         box.entry = e
+         return self._add(key, text, box, hint)
+ 
++    def drive(self, key, text, picker):
++        """The list of this computer's hard drives, see pick_drive.DrivePicker."""
++        self.fields[key] = picker.get
++        self._add(key, text, picker, "")
++        self.rows[key][0].set_yalign(0)         # beside the first line, because the list can be long
++        self.rows[key][0].set_margin_top(8)
++        return picker
++
+     def show_rows(self, visible, *keys):
+         for k in keys:
+             for w in self.rows.get(k, ()):
+diff -ruN a/virtmenu/vm_pages.py b/virtmenu/vm_pages.py
+--- a/virtmenu/vm_pages.py	2026-12-28 00:21:47.000000000 +0000
++++ b/virtmenu/vm_pages.py	2026-12-28 23:06:36.319184616 +0000
+@@ -19,6 +19,7 @@
+ from .gpu_pages import UsbPicker
+ from .graphs import VM_GRAPHS, Graphs, vm_sampler
+ from .host_pages import MACS, isos
++from .pick_drive import DrivePicker
+ from .pick_hardware import HardwarePicker
+ from .ui import Facts, Form, Lines, Options, Page, Scroll, Sunken, Table, XmlEditor, XmlPage, add_line, beside, button, clear, edit_title, label, menu_button, row
+ 
+@@ -425,7 +426,7 @@
+         self.bg(h.os_list, lambda found: d.alive and [osbox.append(n, n) for n in found], failed=lambda e: None)
+         inst = part("disc", "media-optical-symbolic", "Install from", "Where does the system come from?")
+         inst.options("method", "Install from", [("iso", "A disc, floppy or USB stick image", "", True), ("url", "An internet address", "for Linux installers", False),
+-                                                ("import", "A disk image that has a system on it", "", False), ("pxe", "The network (PXE)", "", False),
++                                                ("import", "A disk image or hard drive that has a system on it", "", False), ("pxe", "The network (PXE)", "", False),
+                                                 ("manual", "Nothing yet", "saves the VM now, you add an installer later", False)])
+         source = inst.path("source", "Disc file", given.get("source", ""), browse=h.local)
+         found = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+@@ -435,6 +436,8 @@
+         if h.local and not given.get("source"):
+             self.discs_for(given.get("system", "other"), d, found, lambda p, asked: (asked or not source.entry.get_text()) and source.entry.set_text(p))
+         inst.entry("kernel_args", "Installer options", "", "Optional kernel arguments.")
++        drives = row(button("Hard drives of this computer…", lambda: self.pick_drive(source.entry.set_text)))        # shown for a system that is there already
++        inst.attach(drives, 1, 41, 1, 1)
+         found.pack_start(label("A disc, a floppy or an image for a USB stick. Virt Menu sees which one it is.", "dim-label"), False, False, 0)
+         ram = part("memory", "media-flash-symbolic", "Memory", "How much memory should the VM get while it runs?" + (
+             f" This computer has {memory} GiB." if h.local else "")).options("memory", "Memory", (), given.get("memory"), "GiB", 1024, 1, memory if h.local else 4096)
+@@ -442,7 +445,9 @@
+             f" This computer has {threads} threads." if h.local else "")).options("vcpus", "Threads", (), given.get("vcpus"), "threads", 1, 1, threads if h.local else 512)
+         disk = part("disk", "drive-harddisk-symbolic", "Disk", "Where does the VM keep its files?")
+         disk.options("disk", "Disk", [("new", "Create a new disk", "it starts small and grows when it is used", True), ("existing", "Use a disk image that is here already", "", False),
+-                                      ("none", "No disk", "", False)])
++                                      *([("drive", "Use a hard drive of this computer", "the drive or partition itself, not a file on it. No snapshots", False)] if h.local else []),
++                                      ("none", "No disk", "", False)], given.get("disk"))
++        picker = disk.drive("drive", "Hard drive", DrivePicker(self, given.get("drive", ""), lambda: refresh(True))) if h.local else None
+         bus = disk.options("bus", "Disk type", (), given.get("bus"))
+         disc_tick = driver_tick(disk, given)
+         size = disk.options("size", "Size", (), given.get("size"), "GiB", 1, 1, 65536)
+@@ -505,6 +510,8 @@
+             for f in forms.values():
+                 a.update(f.answers())
+             a["tpm"] = a["tpm"] and a["hardware"] == "current"
++            if a["disk"] == "drive":            # from here on, a drive is a path like that of a disk image
++                a["disk_path"] = a["drive"]
+             a.update(cpu=self.cfg["cpu"], format=self.cfg["disk_format"], virt="auto", uuid=state["uuid"], customize=custom.get_active(),
+                      cards=hardware.cards() if hardware else [], devices=hardware.others() if hardware else [], usb=usb.chosen() if usb else [],
+                      extra_iso=[a["drivers"]] if a["drivers"] else [],
+@@ -526,6 +533,8 @@
+             out += [("extras", f"{a[k]} is not there.") for k in ("drivers", "floppy", "stick") if a[k] and h.local and not os.path.exists(a[k])]
+             if a["method"] != "import" and a["disk"] == "existing" and a["disk_path"] and h.local and not os.path.exists(a["disk_path"]):
+                 out.append(("disk", "This disk image is not there."))
++            if a["method"] != "import" and a["disk"] == "drive" and not (a["disk_path"] and os.path.exists(a["disk_path"])):
++                out.append(("disk", "This hard drive is not there." if a["disk_path"] else "Choose the hard drive."))
+             if a["method"] != "import" and a["disk"] == "existing" and not a["disk_path"]:
+                 out.append(("disk", "Choose the disk image."))
+             return out
+@@ -559,6 +568,9 @@
+             disk.show_rows(m != "import" and a["disk"] == "new", "size")
+             disk.show_rows(m != "import" and a["disk"] == "new" and len(pools) > 1, "pool")
+             disk.show_rows(m != "import" and a["disk"] == "existing", "disk_path")
++            disk.show_rows(m != "import" and a["disk"] == "drive", "drive")
++            drives.set_no_show_all(True)
++            drives.set_visible(m == "import" and h.local)
+             disk.show_rows(m == "import" or a["disk"] != "none", "bus")
+             disk.show_rows(h.local, "driver_disc")
+             wrong = problems(a)
+@@ -568,7 +580,7 @@
+             d.set("disc", {"iso": os.path.basename(a["source"]), "url": a["source"], "import": os.path.basename(a["source"]), "pxe": "the network", "manual": "nothing yet"}[m])
+             d.set("memory", f"{a['memory'] / 1024:.4g} GiB" if a["memory"] >= 1024 else f"{a['memory']} MB")
+             d.set("cpu", thread_count(a["vcpus"]))
+-            d.set("disk", os.path.basename(a["source"]) if m == "import" else {"new": f"{a['size']} GiB, {made.BUSES[a['bus']]}", "existing": os.path.basename(a["disk_path"]), "none": "none"}[a["disk"]])
++            d.set("disk", os.path.basename(a["source"]) if m == "import" else {"new": f"{a['size']} GiB, {made.BUSES[a['bus']]}", "existing": os.path.basename(a["disk_path"]), "drive": picker.about() if picker else "", "none": "none"}[a["disk"]])
+             d.set("network", dict(nets).get(a["network"], a["network"]).split(": ")[-1])
+             d.set("display", {"both": "SPICE and VNC", "spice": "SPICE", "vnc": "VNC"}.get(a["graphics"], "none"))
+             d.set("sound", sound.NAMES[a["sound"]])
+@@ -581,6 +593,8 @@
+                 d.set(k, (d.parts[k]["value"] + ", XML edited").lstrip(", "))
+             tips = [t for w, what in ((vcpus, "Processor threads"), (ram, "Memory"), (size, "Disk")) for t in better(w, what)]
+             tips += self.tight(uri, a["memory"] / 1024, a["cards"] + a["devices"], devs)
++            if m != "import" and a["disk"] == "drive":
++                tips += picker.tips(f"part|{uri}|disk")
+             if h.local and not os.path.exists("/dev/kvm"):
+                 tips.append(tip("bad", "Hardware virtualization is off, so VMs will be very slow. " + (gpu.NO_SVM if gpu.in_vm() else "Turn on VT-x or SVM in the BIOS setup.")))
+             starts = state.get("starts") if m == "iso" else None
+@@ -627,11 +641,19 @@
+                 self.wanted[new] = dict(a, cards=a["cards"] + a["devices"])
+                 self.go(f"made|{uri}|{new}")
+ 
+-            def begin():
++            main = a["source"] if a["method"] == "import" else a["disk_path"] if a["disk"] in ("existing", "drive") else ""      # the disk, where it is there already
++
++            def begin(may_start):
++                a["customize"] = a["customize"] or not may_start        # this computer still uses its drive, so its first start would be refused
+                 go.set_sensitive(False)
+                 self.bg(work, done, f"Creating {a['name']}", failed)
+-            self.with_access(uri, [a["source"] if a["method"] in ("iso", "import") else "", a["disk_path"], a["drivers"], a["floppy"], a["stick"]],
+-                             lambda: self.ask_second(uri, "", a["source"] if a["method"] == "import" else a["disk_path"] if a["disk"] == "existing" else "", begin))
++
++            def ask():
++                if h.local:
++                    self.ask_drive(main, a["name"], begin)
++                else:
++                    begin(True)
++            self.with_access(uri, [a["source"] if a["method"] in ("iso", "import") else "", a["disk_path"], a["drivers"], a["floppy"], a["stick"]], lambda: self.ask_second(uri, "", main, ask))
+         d.answers, d.refresh, d.forms, d.edits, d.custom = answers, refresh, forms, state["xml"], custom
+         d.uuid, d.uri, d.given = state["uuid"], uri, given
+         d.say(said)
+@@ -642,7 +664,7 @@
+     @staticmethod
+     def as_settings(system, a):
+         """What was chosen for a system with its own installer, for the build that does the installation."""
+-        return dict({k: a[k] for k in ("name", "memory", "vcpus", "size", "network", "pool", "cards", "devices", "usb", "uuid", "bus", "driver_disc")}, system=system,
++        return dict({k: a[k] for k in ("name", "memory", "vcpus", "size", "network", "pool", "cards", "devices", "usb", "uuid", "bus", "driver_disc", "disk", "drive") if k in a}, system=system,
+                     source=a["source"] if a["method"] == "iso" else "")
+ 
+     def with_xml(self, d, key, page, state, answers, whole):
+@@ -1113,10 +1135,13 @@
+             slot.pack_start(f, False, False, 0)
+             if flag == "disk":
+                 dev = f.combo("device", "Kind", [("disk", "Disk"), ("lun", "Physical disk (LUN)")])
+-                src = f.combo("source", "Storage", [("new", "Create a new disk"), ("path", "Use an existing image or device")])
++                src = f.combo("source", "Storage", [("new", "Create a new disk"), ("path", "Use an existing image or device"),
++                                                       *([("drive", "Use a hard drive of this computer")] if h.local else [])])
+                 f.combo("pool", "Pool", [q["name"] for q in self.data[uri]["pools"] if q["active"]] or [("", "Default")])
+                 f.spin("size", "Size (GiB)", 20, 1, 65536)
+                 f.path("path", "Path", "", browse=h.local)
++                if h.local:
++                    f.drive("drive", "Hard drive", DrivePicker(self))
+                 f.combo("bus", "Connection", [(b, made.BUSES[b] + (", the fastest that this VM is known to have a driver for" if b == best else ""))
+                                               for b in dict.fromkeys([best, *(("ide", "virtio") if best == "ide" else ("virtio", "sata", "scsi", "usb"))])],
+                         hint="" if best == "virtio" else "VirtIO is faster, but only for a system that has its driver. Windows gets it from the driver disc.")
+@@ -1126,7 +1151,8 @@
+                     f.show_rows(real, "source")
+                     new = real and f["source"] == "new"
+                     f.show_rows(new, "pool", "size")
+-                    f.show_rows(not new, "path")
++                    f.show_rows(real and f["source"] == "drive", "drive")
++                    f.show_rows(not real or f["source"] == "path", "path")
+                 dev.connect("changed", lambda *_: (f.rows["bus"][1].set_active_id("scsi" if f["device"] == "lun" else best), swap()))
+                 src.connect("changed", swap)
+                 state["after"] = swap
+@@ -1162,6 +1188,8 @@
+                 state["pci"]()
+                 return
+             a = state["form"].answers()         # read here, because GTK belongs to this thread
++            if flag == "disk" and a["device"] == "disk" and a["source"] == "drive":
++                a["path"] = a["drive"]          # from here on it is a path like any other
+ 
+             def work():
+                 made = None

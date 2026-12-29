@@ -24,7 +24,7 @@ from xml.sax.saxutils import escape
 
 import libvirt
 
-from . import debug, distro, drivers, gpu, guest, own_files, vital
+from . import debug, disk_use, distro, drivers, gpu, guest, host_drives, own_files, usb, vital
 from .core import HostError
 
 FOLDER = os.path.expanduser("~/.local/share/virtmenu/builds")
@@ -405,7 +405,8 @@ def steps(spec):
     out = []
     if not win:
         out.append(("image", "Download Ubuntu and check that it is genuine"))
-    out += [("disk", "Make the disk"), ("vm", "Create the VM"),
+    to = real_drive(spec)
+    out += [("disk", "Make the disk" if not to else "Prepare the installation" if win else f"Write Ubuntu to {to}, over everything that is on it"), ("vm", "Create the VM"),
             ("install", "Windows installs itself" if win else "Ubuntu sets itself up"), ("clean", "Take the installation discs out")]
     if spec.get("card") or spec.get("usb") or spec.get("devices"):
         what = [t for k, t in (("card", "the graphics card"), ("devices", "the other hardware"), ("usb", "the USB devices")) if spec.get(k)]
@@ -421,6 +422,17 @@ def steps(spec):
     if spec.get("picture"):
         out.append(("check", "Check that the picture appears"))
     return out
+
+
+def real_drive(spec):
+    """The hard drive of this computer that the VM gets in place of a disk image, or ""."""
+    s = spec["settings"]
+    return s["disk_path"] if s.get("disk") == "drive" else ""
+
+
+def needs_root_at_disk(spec):
+    """Whether the step "disk" writes to a real drive, which only root may. Windows does that itself, from inside the VM."""
+    return bool(real_drive(spec)) and spec["system"] != "windows11"
 
 
 def seed_name(spec):
@@ -559,13 +571,16 @@ class Build:
         s, pool = self.spec["settings"], self._pool()
         name = f"{s['name']}.{s['format']}"
         self._drop_volume(seed_name(self.spec))
-        if name in pool.listVolumes():
-            if not self.spec.get("disk_ours"):
-                raise BuildError(f"There is already a disk called {name}. Choose another name for the VM.")
-            self._drop_volume(name)
-        self.spec["disk_ours"] = True
-        save(self.spec)
-        if self.spec.get("image"):
+        if not real_drive(self.spec):
+            if name in pool.listVolumes():
+                if not self.spec.get("disk_ours"):
+                    raise BuildError(f"There is already a disk called {name}. Choose another name for the VM.")
+                self._drop_volume(name)
+            self.spec["disk_ours"] = True
+            save(self.spec)
+        if real_drive(self.spec):
+            self._fill_drive()
+        elif self.spec.get("image"):
             self.say("Copying the image")
             source, work = self.spec["image"], None
             if s["format"] != "qcow2":
@@ -583,6 +598,30 @@ class Build:
             make_disc(self.spec, f"{work}/disc.iso")
             self.host.upload_volume(pool.name(), seed_name(self.spec), f"{work}/disc.iso")
         self.spec.pop("password", None)         # the disc has it now, and goes away after the installation
+
+    def _fill_drive(self):
+        """The same for a real drive: Ubuntu's image goes onto it, over what is there. Windows only needs it to be free, because its own Setup erases it.
+        That was approved before, see BuildPages.ask_drive(). It is refused when the drive came into use since then."""
+        path = real_drive(self.spec)
+        if not os.path.exists(path):
+            raise BuildError(f"{path} is not there. Plug the drive in, then press Go on.")
+        host_drives.refuse_other(path, self.spec["settings"].get("drive_mark"))
+        if not needs_root_at_disk(self.spec):
+            host_drives.refuse_used(path, hook=False)
+            return
+        if not self.root:
+            raise BuildError("Writing to a real drive needs administrator rights. Press Go on.")
+        self.say("Writing Ubuntu to the drive. That can take some minutes")
+        self.root.ask("drive")
+
+    def _free_drive(self):
+        """Ubuntu's desktop may open a drive by itself as soon as it finds a file system there, above all one on USB. The VM could not start then."""
+        path = real_drive(self.spec)
+        if path:                                # the build can go on after a restart, and Windows Setup erases whatever drive it finds
+            host_drives.refuse_other(path, self.spec["settings"].get("drive_mark"))
+        for use in disk_use.ubuntus(path, "hard disk") if path else ():
+            if disk_use.can_unmount(use):
+                usb.eject(use.drives)
 
     def _drop_volume(self, name):
         pool = self._pool()
@@ -605,6 +644,7 @@ class Build:
         elif win and not fresh and not self._cut_off(dom):
             return                              # it ended while nobody watched
         else:
+            self._free_drive()
             self.host.begin(dom.create, self.spec["uuid"])
         self.spec["installing"] = True
         save(self.spec)
@@ -758,6 +798,8 @@ class RootHelp:
         """Start the part with administrator rights. The password is asked for once here, and the program then waits for its orders, so that a long
         build does not ask again and again. command: how to become root."""
         order = dict(plan=spec.get("plan"), edits=edits)
+        if needs_root_at_disk(spec):            # named here, so that nothing else can be written later
+            order["drive"] = dict(image=f"{CACHE}/{IMAGES[spec['system']][1]}", path=real_drive(spec), mark=spec["settings"].get("drive_mark"))
         self.process = subprocess.Popen([*command, gpu.TOOL, "build"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         text=True)
         self.process.stdin.write(json.dumps(order) + "\n")
@@ -797,7 +839,7 @@ class RootHelp:
 def serve(lines, connect):
     """The other end of RootHelp, run by virtmenu-gpu as root. It knows its whole job from the first line."""
     order = json.loads(lines.readline(8 << 20))
-    plan, edits = order.get("plan"), order.get("edits") or {}
+    plan, edits, drive = order.get("plan"), order.get("edits") or {}, order.get("drive")
     if plan:
         plan = {**gpu.check_plan_input(plan)}
     if "xml" in edits:
@@ -808,6 +850,8 @@ def serve(lines, connect):
             if line.strip() == "apply" and plan:
                 print("REBOOT" if gpu.apply(plan, connect(), edits) else "READY", flush=True)
                 gpu.remember_helper(plan["uuid"], bool(plan.get("window")), system=guest.likely_system(connect().lookupByUUIDString(plan["uuid"])))
+            elif line.strip() == "drive" and drive:
+                host_drives.write(str(drive["image"]), str(drive["path"]), connect(), drive.get("mark"))
             else:
                 raise gpu.GpuError("That is not part of the approved plan.")
             print("OK", flush=True)

@@ -1,0 +1,683 @@
+diff --git a/README.md b/README.md
+index aeb0580..b5067b1 100644
+--- a/README.md
++++ b/README.md
+@@ -413,17 +413,27 @@ at such a card waits up to a minute. Virt Menu itself no longer wakes cards when
+ **A monitor that stays dark:** shut the VM down, open **Display**, *Turn on or off, set up*, and press **Reset** below "The card's own monitor stays dark". It resets the
+ card together with its connection to this computer, and refuses when a VM or Ubuntu uses the card or when the card no longer answers. In a terminal: `sudo virtmenu-gpu card-reset 0000:01:00.0`.
+ 
+-## VMs inside a VM
++## Nested Virtualization
+ 
+-A VM can run Virt Menu itself and hand its graphics card on to a VM inside it. On the real computer, select the VM and open **VMs inside this VM**, or **Add hardware**, *Virtual IOMMU*.
++A VM can run Virt Menu itself and hand its graphics card on to a VM inside it. On the real computer, select the VM and open **Nested Virtualization**, or **Add hardware**, *Virtual IOMMU*.
+ Every VM has the same choice there: the virtual IOMMU **On** or **Off**. *Show the changes* shows them before anything is saved. For a VM that runs, they count after it is fully shut down and started again.
+ 
+ - **On** adds a virtual IOMMU of the Intel kind (also on AMD processors, because QEMU 10.2.1 has a fault in the AMD kind) and, if the VM lacks it, the real processor. The card's HDMI sound
+   leaves the VM when it shares a group with the picture. The file `/etc/modprobe.d/virtmenu-inside.conf` lets the card's memory be cut into more pieces.
+ - **Off** takes the virtual IOMMU out and undoes all of that. One that Virt Menu did not add can be taken out, too. The other settings then stay as they are.
+-- **Disks and CD drives on SATA** can move to VirtIO or stay. QEMU 10.2.1's simulated SATA controller crashes a VM that has a virtual IOMMU. Windows starts from VirtIO only when it has the driver, so put that in first, under *Windows drivers*.
++- **Disks and CD drives on SATA** can move to VirtIO or stay. QEMU 10.2.1's simulated SATA controller crashes a VM that has a virtual IOMMU. Windows starts from VirtIO only when it has used the driver before, and it gains nothing from a virtual IOMMU.
+ - **The old chipset i440FX** changes to Q35, because QEMU has a virtual IOMMU only there. Linux mostly takes that well, but its network card can get another name. Windows may stop with a blue screen. Virt Menu warns, and *Off* puts the old chipset back.
+ 
++**The programs that fit:** Hyper-V, and possibly VirtualBox, in a Windows VM, and QEMU/KVM in a Linux VM. VirtualBox in a Windows VM needs only the real processor. It was not tried yet, and it is slower when Hyper-V is on in Windows too.
++
++**Windows VMs:** the page looks which Windows is in the VM, and says when a release has no Hyper-V, such as a Home edition or Windows 7. The edition comes from the guest agent
++while the VM runs, or from the last look into its disk under *Windows drivers*. For all others there is the choice **Hyper-V in Windows**:
++
++- **On** gives the VM the real processor, and hides from Windows that it is virtual. Hyper-V then starts as on a real computer. Neither the virtual IOMMU nor the disks have to change for that. **Off** puts it back.
++- Turn it on here first, then turn on Hyper-V in Windows. **Make a backup before that.** With some processors, Windows no longer starts once Hyper-V is on. On an AMD EPYC 7302P, Windows hung with a hidden hypervisor even without Hyper-V, since the updates of January 2026. On a Ryzen 7700 it ran. Each is a single report, and we have not tried it with a real Windows yet.
++- If Windows no longer starts, shut the VM down and choose **Off**. If it still fails, open *Troubleshoot*, *Advanced options*, *Command Prompt* on its repair screen, and type `bcdedit /set {default} hypervisorlaunchtype off`. Don't reset Windows.
++- Hyper-V in Windows 10 and 11 can't hand a graphics card on to a VM inside. Microsoft offers that only in Windows Server. Use a Linux VM for it.
++
+ The virtual IOMMU is a part of the VM's hardware, so it is added from outside. No program in the VM can do that, not even the helper. Ubuntu 26.04 inside the VM uses it by itself. Other Linux systems can need the kernel option `intel_iommu=on`. Virt Menu inside the VM says so under *Check this computer*, and adds the option when you set up passthrough there.
+ 
+ A VM with a virtual screen and several cards of its own keeps the one with the monitor for its desktop, and Virt Menu ticks only the others. In a VM, Virt Menu never sends you to a BIOS; it says what the computer outside has to change. This worked with a real Radeon card (Ryzen 9 7900X, Ubuntu 26.04, QEMU 10.2.1). It was not tried with an NVIDIA card yet.
+diff --git a/tests/test_nested.py b/tests/test_nested.py
+index 0d4296e..88098f4 100644
+--- a/tests/test_nested.py
++++ b/tests/test_nested.py
+@@ -138,7 +138,7 @@ def test_nobody_is_sent_to_the_bios_of_a_vm(pc):  # noqa: F811
+     for flags in ("hypervisor svm", "hypervisor"):
+         inside(pc, flags)
+         said = " ".join(d for _l, t, d in gpu.checks() if t in ("Processor virtualization", "IOMMU"))
+-        assert "BIOS setup" not in said and "VMs inside this VM" in said and "nothing to change in a BIOS" in said
++        assert "BIOS setup" not in said and "Nested Virtualization" in said and "nothing to change in a BIOS" in said
+     (p,) = watch.match("error: unsupported configuration: host doesn't support passthrough of host PCI devices")
+     assert "nothing to change in a BIOS" in p["why"] and p["fixes"][0]["go"] == "gpu-status"
+     inside(pc, "svm")
+@@ -262,3 +262,82 @@ def test_the_desktops_own_card_is_not_handed_on(pc):
+     assert gpu.recommend(single)[0] == ["0000:05:00.0"]      # the virtual screen carries the desktop then, as before
+     pc.put("proc/cpuinfo", "vendor_id : AuthenticAMD\nflags : svm")
+     assert gpu.desktop_cards(both) == []
++
++
++def test_which_windows_can_have_vms(pc):  # noqa: F811
++    """The person asked for two messages: not supported now, and a Windows release that can't do it at all."""
++    linux = ET.fromstring(VM.format(""))
++
++    def says(name, version, variant="client", machine="x86_64"):
++        return {"id": "mswindows", "pretty-name": name, "version-id": version, "variant-id": variant, "machine": machine}
++    for answer, has in ((says("Windows 10 Home", "11"), False), (says("Windows 10 Home Single Language", "10"), False), (says("Windows 10 Pro", "11"), True),
++                        (says("Windows 10 Pro N", "10"), True), (says("Windows 10 Education", "10"), True), (says("Windows 10 IoT Enterprise LTSC", "10"), True),
++                        (says("Windows 10 Pro", "10", machine="x86"), False), (says("Windows 8.1", "8.1"), False), (says("Windows 8.1 Pro", "8.1"), True),
++                        (says("Windows 7 Professional", "7"), False), (says("Windows 10 S", "10"), None), (says("Windows Server 2025 Standard", "2025", "server"), True),
++                        (says("Windows Server 2003", "2003", "server"), False)):
++        assert nested.release(linux, answer)[1] is has, answer
++    assert nested.release(linux, says("Windows 10 Home", "11"))[0] == "Windows 11 Home"
++
++    def by_id(short, arch="x86_64"):
++        root = ET.fromstring(VM.format(WINDOWS.replace("win/10", "win/" + short)))
++        root.find("os/type").set("arch", arch)
++        return nested.release(root)
++    assert by_id("11") == ("Windows 11", None) and by_id("7") == ("Windows 7", False) and by_id("xp") == ("Windows XP", False) and by_id("2k") == ("Windows 2000", False)
++    assert by_id("2k3r2") == ("Windows Server 2003 R2", False) and by_id("2k22") == ("Windows Server 2022", True) and by_id("10", "i686")[1] is False
++    assert nested.release(linux) is None and "QEMU/KVM" in nested.windows_note(None)[0][1]
++    # what the VM itself says counts more than its definition
++    assert nested.release(ET.fromstring(VM.format(WINDOWS)), {"id": "ubuntu"}) is None
++    ((level, text),) = nested.windows_note(("Windows 11 Home", False))
++    assert level == "bad" and "Windows 11 Home does not support Hyper-V" in text and "VirtualBox may work" in text
++    assert "VirtualBox" not in nested.windows_note(("Windows 7", False))[0][1]      # today's VirtualBox does not run there
++    ((level, text),) = nested.windows_note(("Windows 11 Pro", True))
++    assert level == "caution" and "Hyper-V in Windows" in text and "Home" not in text and "only in Windows Server" in text
++    assert "Home edition" in nested.windows_note(("Windows 11", None))[0][1] and "only in Windows Server" not in nested.windows_note(("Windows Server 2025", True))[0][1]
++    # the last look into the disk knows the edition while the VM is off, but calls Windows 11 "Windows 10"
++    eleven = ET.fromstring(VM.format(WINDOWS.replace("win/10", "win/11")))
++    assert nested.release(eleven, nested.from_disk(eleven, {"system": "windows", "name": "Windows 10 Home"})) == ("Windows 11 Home", False)
++    assert nested.release(linux, nested.from_disk(linux, {"system": "windows", "name": "Windows Server 2022 Standard"}))[1] is True
++    assert nested.release(eleven, nested.from_disk(eleven, {"system": "linux", "name": "Ubuntu 26.04"})) is None and nested.from_disk(eleven, {}) is None
++
++
++WIN_FEATURES = ('<features><acpi/><hyperv mode="custom"><relaxed state="on"/><vapic state="on"/><spinlocks state="on" retries="8191"/><vpindex state="on"/><synic state="on"/>'
++                '<stimer state="on"><direct state="on"/></stimer><tlbflush state="on"><direct state="on"/></tlbflush><ipi state="on"/><evmcs state="on"/></hyperv>%s</features>')
++
++
++def test_hyperv_in_windows_there_and_back(pc):  # noqa: F811
++    for kvm in ("", '<kvm><hidden state="off"/><poll-control state="on"/></kvm>'):
++        for cpu in ("", '<cpu mode="host-passthrough" check="none"/>', '<cpu mode="host-passthrough"><feature policy="disable" name="svm"/></cpu>',
++                    '<cpu mode="custom"><model>EPYC</model><topology sockets="1" cores="4" threads="2"/></cpu>'):
++            root = ET.fromstring(VM.format(WIN_FEATURES % kvm + cpu).replace("<devices>", "<devices>" + SATA))
++            before = copy.deepcopy(root)
++            assert not nested.hyperv(root)
++            nested.hyperv_on(nested.hyperv_on(root))                        # twice does no harm
++            assert nested.hyperv(root) and root.find("features/kvm/hidden").get("state") == "on"
++            assert [e.tag for e in root.find("features/hyperv") if e.get("state") == "off"] == ["relaxed", "vapic", "tlbflush", "ipi", "evmcs"]
++            assert not any(f.get("name") == "svm" and f.get("policy") == "disable" for f in root.findall("cpu/feature"))
++            assert root.find("devices/iommu") is None and len(nested.sata(root)) == 2           # Windows keeps its disk where it is
++            assert same(nested.hyperv_off(root), before)
++
++
++def test_hyperv_and_the_iommu_do_not_disturb_each_other(pc):  # noqa: F811
++    groups(pc, 15, 15)
++    before = ET.fromstring(VM.format(WIN_FEATURES % "" + '<cpu mode="custom"><model>EPYC</model></cpu>'))
++    iommu_on, iommu_off = (lambda r: nested.change(r, gpu.scan(), True)), (lambda r: nested.change(r, gpu.scan(), False))
++    for steps in ((iommu_on, nested.hyperv_on, iommu_off, nested.hyperv_off), (nested.hyperv_on, iommu_on, nested.hyperv_off, iommu_off),
++                  (iommu_on, nested.hyperv_on, nested.hyperv_off, iommu_off), (nested.hyperv_on, iommu_on, iommu_off, nested.hyperv_off)):
++        root = copy.deepcopy(before)
++        for i, step in enumerate(steps):
++            step(root)
++            if i == 2 and steps[3] is nested.hyperv_off:
++                assert nested.hyperv(root)                                  # still there after the IOMMU went
++        assert same(root, before), steps
++
++
++def test_hyperv_warns_and_says_the_way_back(pc):  # noqa: F811
++    root = ET.fromstring(VM.format(WIN_FEATURES % ""))
++    said = " ".join(t for level, t in nested.hyperv_warnings(root, True, ("Windows 11 Pro", True)) if level == "bad")
++    assert "backup" in said and "choose Off here" in said and "January 2026" in said and "bcdedit /set {default} hypervisorlaunchtype off" in said
++    assert "has no Hyper-V" in nested.hyperv_warnings(root, True, ("Windows 11 Home", False))[0][1]
++    assert nested.hyperv_warnings(root, False, None) == []
++    nested.hyperv_on(root)
++    assert "bcdedit" in nested.hyperv_warnings(root, False, None)[0][1]
+diff --git a/virtmenu/ai_pages.py b/virtmenu/ai_pages.py
+index 3ae5308..9e9ec35 100644
+--- a/virtmenu/ai_pages.py
++++ b/virtmenu/ai_pages.py
+@@ -33,7 +33,7 @@ def with_settings(facts, g, question):
+     asks_bios = re.search(r"\bbios\b|\bsvm\b|\biommu\b|\bvt-?[dx]\b", question, re.I)
+     if nested.ASK.search(question) or asks_bios and gpu.in_vm():
+         text = (gpu.OUTSIDE if gpu.in_vm() else "") + nested.KNOWN
+-        return dict(text="[1] " + text, records=[dict(n=1, title="VMs inside a VM", fit="any computer", sure="", sources=[])], nothing=False)
++        return dict(text="[1] " + text, records=[dict(n=1, title="Nested Virtualization", fit="any computer", sure="", sources=[])], nothing=False)
+     if sound.ASK.search(question):
+         return dict(text="[1] " + sound.KNOWN, records=[dict(n=1, title="Sound with little delay", fit="any computer", sure="", sources=[])], nothing=False)
+     if not re.search(r"\bbios\b|\buefi\b|\bsettings?\b|\bsvm\b|\biommu\b|\bvt-?[dx]\b|\bturn on\b|\benable\b|\bmenu", question, re.I) or not g["settings"]:
+diff --git a/virtmenu/devices.py b/virtmenu/devices.py
+index e51809b..5cae44f 100644
+--- a/virtmenu/devices.py
++++ b/virtmenu/devices.py
+@@ -44,7 +44,7 @@ ELSEWHERE = {
+                                 "press Put in a CD below the VM's screen."),
+     "USB device of this computer": ("screen|{at}", "Open the VM's screen", "All USB devices are in the list below the VM's screen. Choose one there and press Add."),
+     "TPM": ("hw|{at}|firmware", "Open Firmware and TPM", "The TPM belongs to the firmware: Windows 11 asks for Secure Boot and a TPM 2.0 together, and both are chosen there."),
+-    "Virtual IOMMU": ("inside|{at}", "Open VMs inside this VM", "With a virtual IOMMU, the VM can hand its graphics card on to a VM inside it. It is turned on and off there, "
++    "Virtual IOMMU": ("inside|{at}", "Open Nested Virtualization", "With a virtual IOMMU, the VM can hand its graphics card on to a VM inside it. It is turned on and off there, "
+                       "together with the other settings that it needs."),
+ }
+ 
+diff --git a/virtmenu/firmware.py b/virtmenu/firmware.py
+index 5ed8ac2..e525961 100644
+--- a/virtmenu/firmware.py
++++ b/virtmenu/firmware.py
+@@ -273,7 +273,7 @@ def notes(root, want, tpm_wanted, disks, windows, plan=None, direct=lambda _root
+     if not new and tpm_wanted == had:
+         return []
+     if new and want == SECURE and "q35" not in root.find("os/type").get("machine", "") and root.find("os/type").get("arch", "x86_64") == "x86_64":
+-        return [("bad", "This VM has the i440FX chipset, and Secure Boot works only with Q35. The safe way is a new VM. Virt Menu changes the chipset of this one only together with a virtual IOMMU, on the page VMs inside this VM.")]
++        return [("bad", "This VM has the i440FX chipset, and Secure Boot works only with Q35. The safe way is a new VM. Virt Menu changes the chipset of this one only together with a virtual IOMMU, on the page Nested Virtualization.")]
+     if disks is None:
+         return [("note", "Looking at the VM's disks, to see what this change means for them…")]
+     if disks["empty"]:
+diff --git a/virtmenu/gpu.py b/virtmenu/gpu.py
+index 88eaf89..9771f60 100644
+--- a/virtmenu/gpu.py
++++ b/virtmenu/gpu.py
+@@ -426,8 +426,8 @@ def in_vm():
+ 
+ 
+ OUTSIDE = "This computer is a VM itself, so there is nothing to change in a BIOS. "
+-NO_SVM = (OUTSIDE + "The computer outside has to give it the real processor. In Virt Menu there, shut this VM down, select it and open VMs inside this VM.")
+-NO_IOMMU = (OUTSIDE + "The computer outside has to give it a virtual IOMMU. In Virt Menu there, shut this VM down, select it and open VMs inside this VM.")
++NO_SVM = (OUTSIDE + "The computer outside has to give it the real processor. In Virt Menu there, shut this VM down, select it and open Nested Virtualization.")
++NO_IOMMU = (OUTSIDE + "The computer outside has to give it a virtual IOMMU. In Virt Menu there, shut this VM down, select it and open Nested Virtualization.")
+ 
+ 
+ def intel_iommu():
+@@ -1154,7 +1154,7 @@ def vm_advice(xml):
+     machine = root.find("os/type").get("machine", "")
+     if "q35" not in machine:
+         out.append("This VM uses the old i440FX chipset. GPUs work best with Q35. It is chosen when a VM "
+-                   "is created, or comes together with a virtual IOMMU on the page VMs inside this VM.")
++                   "is created, or comes together with a virtual IOMMU on the page Nested Virtualization.")
+     osel = root.find("os")
+     ldr = osel.find("loader")
+     if osel.get("firmware") != "efi" and (ldr is None or ldr.get("type") != "pflash"):
+diff --git a/virtmenu/jobs.py b/virtmenu/jobs.py
+index d02ae0d..4f63b85 100644
+--- a/virtmenu/jobs.py
++++ b/virtmenu/jobs.py
+@@ -22,7 +22,7 @@ JOBS = {
+     "share": ("use this computer's mouse and keyboard on the VM's own monitor, or the pointer does not go there", "share|{at}",
+               "This page sets up the mouse and keyboard for the VM. Open the grid from there to say where its screen stands.", True),
+     "in-vm": ("show another VM or Virt Menu itself on a monitor that is plugged into this running VM, or give such a monitor back", "invm|{at}", "Here you choose what this VM's monitors show. Read the warning first.", True),
+-    "inside": ("run Virt Menu or other VMs inside this VM", "inside|{at}", "This page prepares the VM for running VMs of its own, and says what it still lacks.", True),
++    "inside": ("nested virtualization: run Virt Menu, Hyper-V, VirtualBox, QEMU/KVM or other VMs inside this VM", "inside|{at}", "This page prepares the VM for running VMs of its own, and says what it still lacks.", True),
+     "cards": ("give the VM a graphics card or other real hardware inside this computer, or take it away", "gpu|{at}", "Here you choose the real hardware that the VM gets.", True),
+     "usb": ("give the VM a USB device that is plugged into this computer, such as a webcam or headset, or take it away", "screen|{at}",
+             "Choose the device in the list below the VM's screen, then press Add or Remove.", True),
+diff --git a/virtmenu/menu.py b/virtmenu/menu.py
+index e4044dc..316f4d8 100644
+--- a/virtmenu/menu.py
++++ b/virtmenu/menu.py
+@@ -741,7 +741,7 @@ class Menu:
+             yield from branch(key, title, icon, [x[:3] for x in hw if x[3] not in BASIC and kind_of(x[3]) == key])
+         yield f"more|{at}", None, "More hardware", "view-more-symbolic"             # too many for a branch: its page lists them
+         yield from branch("pass", "Passthrough", "applications-engineering-symbolic",
+-                          ([(f"gpu|{at}", "Hardware passthrough", "video-display-symbolic"), (f"inside|{at}", "VMs inside this VM", "computer-symbolic")] if local else []) +
++                          ([(f"gpu|{at}", "Hardware passthrough", "video-display-symbolic"), (f"inside|{at}", "Nested Virtualization", "computer-symbolic")] if local else []) +
+                           [(f"vmdrivers|{at}", "Windows drivers", "application-x-firmware-symbolic")])
+         yield from branch("tools", "Tools", "applications-utilities-symbolic",
+                           [(f"notes|{at}", "Notes", "accessories-text-editor-symbolic"), (f"backups|{at}", "Backups", "drive-harddisk-symbolic"), (f"snapshots|{at}", "Snapshots", "document-open-recent-symbolic"),
+diff --git a/virtmenu/nested.py b/virtmenu/nested.py
+index f7c3bb0..6bb28aa 100644
+--- a/virtmenu/nested.py
++++ b/virtmenu/nested.py
+@@ -1,4 +1,4 @@
+-"""VMs inside a VM: what a VM needs so that it can run VMs of its own and hand its graphics card on to one of them."""
++"""Nested virtualization, VMs inside a VM: what a VM needs so that it can run VMs of its own and hand its graphics card on to one of them."""
+ import copy
+ import json
+ import os
+@@ -10,6 +10,9 @@ from .distro import HOST
+ 
+ NS = "https://virtmenu.invalid/screen"               # as in virtual_screen.py
+ KEPT = f"{{{NS}}}inside"
++HYPERV = f"{{{NS}}}hyperv"
++# KVM's shortcuts for Windows that get in the way of Hyper-V in the VM. evmcs and emsr_bitmap build on vapic, so they go with it.
++SHORTCUTS = ("relaxed", "vapic", "tlbflush", "ipi", "evmcs", "emsr_bitmap")
+ ET.register_namespace("virtmenu", NS)
+ # Linux allows 65535 pieces of memory for each card, and a VM with a virtual IOMMU can need more
+ LIMIT, PIECES = "/sys/module/vfio_iommu_type1/parameters/dma_entry_limit", 4000000
+@@ -19,8 +22,10 @@ options vfio_iommu_type1 dma_entry_limit={PIECES}
+ """
+ ASK = re.compile(r"\bnest|(vm|machine)s?\b[^?.]{0,40}\b(in|inside|within)\b[^?.]{0,20}\b(vm|machine)|guest[^?.]{0,20}guest", re.I)
+ KNOWN = ("A VM can run VMs of its own and hand its passed-through graphics card on to one of them. On the real computer, in Virt Menu, shut the VM down, select it and open "
+-         "VMs inside this VM. There, turn the virtual IOMMU on. It is a part of the VM's hardware, so nothing inside the VM can add it, not even Virt Menu's helper. Then start the VM, "
++         "Nested Virtualization. There, turn the virtual IOMMU on. It is a part of the VM's hardware, so nothing inside the VM can add it, not even Virt Menu's helper. Then start the VM, "
+          "install Virt Menu inside it and set up passthrough there as usual. The VM needs the chipset Q35 and the processor setting host-passthrough, and gets them with the same step. The card's HDMI sound stays behind, because devices of one group cannot share a virtual IOMMU. Only one VM at a time can use the card. "
++         "Windows VMs are different: they use Hyper-V for VMs of their own. For that, the same page has the choice Hyper-V in Windows, which needs no virtual IOMMU. It is not certain "
++         "to work, so make a backup first. Home editions of Windows have no Hyper-V, and Hyper-V in Windows 10 and 11 cannot hand a graphics card on. "
+          "This worked with a real Radeon card on a Ryzen 9 7900X with Ubuntu 26.04 and QEMU 10.2.1. It was not tried with an NVIDIA card yet.")
+ 
+ 
+@@ -52,6 +57,234 @@ def is_windows(root):
+     return any("microsoft.com" in n for n in named) if named else root.find("features/hyperv") is not None
+ 
+ 
++def release(root, says=None):
++    """(name, whether it has Hyper-V) of the Windows in a VM, or None for any other system. Hyper-V is Windows' own way to run VMs. Whether a Windows
++    has it depends on the release and on the edition: True, False, or None when that is not known.
++
++    says: what the VM's guest agent answered to guest-get-osinfo, now or the last time. Only that tells the edition. Without it the VM's definition
++    has to do, and that knows no more than "Windows 11"."""
++    if says and says.get("id"):
++        if says["id"] != "mswindows":
++            return None
++        name, version = says.get("pretty-name") or "Windows", says.get("version-id") or ""
++        if version == "11":
++            name = name.replace("Windows 10", "Windows 11")     # Windows 11 still calls itself Windows 10 in its registry, where the agent looks
++        if says.get("machine", "x86_64") == "x86":              # there is no Hyper-V to run VMs in any 32-bit Windows
++            return f"{name} (32-bit)", False
++        if says.get("variant-id") == "server":
++            year = re.search(r"20\d\d", f"{name} {version}")
++            return name, int(year[0]) >= 2008 if year else None
++        if version not in ("8", "8.1", "10", "11"):
++            return name, False
++        if re.search(r"\b(Pro|Enterprise|Education)\b", name):
++            return name, True
++        # The plain edition of Windows 8 has no word for it in its name. For 10 and 11 it is Home.
++        return name, False if version.startswith("8") or "Home" in name else None
++    if not is_windows(root):
++        return None
++    found = next((m for e in root.iter() if e.tag.endswith("}os") and (m := re.search(r"microsoft\.com/win/([\w.]+)", e.get("id") or ""))), None)
++    if not found:
++        return "Windows", None
++    short = found[1]                                            # as libosinfo names them: 11, 8.1, xp, 2k8r2, 2k22
++    server = re.match(r"2k(\d+)", short)
++    name = f"Windows Server 20{int(server[1]):02}{' R2' if short.endswith('r2') else ''}" if server else "Windows " + {"2k": "2000", "xp": "XP", "vista": "Vista"}.get(short, short)
++    if root.find("os/type").get("arch") == "i686":
++        return f"{name} (32-bit)", False
++    return name, int(server[1]) >= 8 if server else None if short in ("8", "8.1", "10", "11") else False
++
++
++def from_disk(root, seen):
++    """What the last look into the VM's disk said (drivers.seen()), in the words of the guest agent for release(). None when nobody has looked."""
++    if not (seen or {}).get("name"):
++        return None
++    if seen.get("system") != "windows":
++        return {"id": seen.get("system") or "linux"}
++    name = seen["name"]
++    # The name on the disk can be that of Windows 10 for Windows 11, too. The VM's definition knows better, when it names one of them.
++    told = release(root)
++    eleven = "Windows 11" in name or told and told[0].startswith("Windows 11")
++    number = re.search(r"Windows (\d+(?:\.\d)?|Server.*?20\d\d)", name)
++    return {"id": "mswindows", "pretty-name": name, "version-id": "11" if eleven else number[1] if number else "", "variant-id": "server" if "Server" in name else "client"}
++
++
++def windows_note(found):
++    """[(level, text)] for the top of the page: the programs that run VMs in the system of this VM. found: from release(), so None is any other system.
++
++    VirtualBox is named only as something to try. It brings its own hypervisor and needs just the real processor, but we found no report of it in a Windows
++    VM on KVM, neither good nor bad. When Hyper-V runs in Windows, VirtualBox has to go through that, which its makers call slower and experimental."""
++    if not found:
++        return [("note", "A Linux VM runs VMs of its own with QEMU/KVM, for example in Virt Menu. For that it needs the real processor, and to hand a card on also the virtual IOMMU.")]
++    name, has = found
++    box = " VirtualBox may work without Hyper-V, but that was not tried yet. It needs only the real processor, so leave Hyper-V in Windows on Off for it."
++    if has is False:
++        # Today's VirtualBox is only made for 64-bit Windows 10 and newer
++        fits = re.match(r"Windows 1[01]\b", name) and "32-bit" not in name
++        return [("bad", f"{name} does not support Hyper-V. This Windows release doesn't have it. Windows Pro does, and a Linux VM can use QEMU/KVM instead." + (box if fits else ""))]
++    text = f"This VM runs {name}. For Hyper-V, choose On under Hyper-V in Windows before you turn Hyper-V on there." + box
++    if "Server" not in name:
++        text += " Hyper-V can't hand a graphics card on to a VM inside. Microsoft offers that only in Windows Server."
++    if has is None:
++        text += " A Home edition has no Hyper-V at all. Virt Menu sees the edition while the VM runs with the guest agent in it."
++    return [("caution", text)]
++
++
++def hyperv(root):
++    """Whether the VM is prepared for Hyper-V in Windows, see hyperv_on()."""
++    cpu = root.find("cpu")
++    return cpu is not None and cpu.get("mode") in ("host-passthrough", "maximum") and any(f.get("name") == "hypervisor" and f.get("policy") == "disable" for f in cpu.findall("feature"))
++
++
++def hyperv_kept(root):
++    """What the VM had before hyperv_on() changed it, or None. In the definition, for the same reason as kept()."""
++    el = root.find(f"metadata/{HYPERV}")
++    try:
++        return json.loads(el.text) if el is not None else None
++    except (ValueError, TypeError):
++        return None
++
++
++def _keep_hyperv(root, old):
++    """Write what hyperv_off() needs into the definition. None takes it out."""
++    meta = root.find("metadata")
++    if meta is None:
++        meta = ET.Element("metadata")
++        root.insert(0, meta)
++    for el in meta.findall(HYPERV):
++        meta.remove(el)
++    if old is not None:
++        ET.SubElement(meta, HYPERV).text = json.dumps(old)
++    elif not len(meta):
++        root.remove(meta)
++
++
++def hyperv_on(root):
++    """Prepare the VM for Hyper-V in Windows.
++
++    When Windows sees that it runs in a VM, its Hyper-V expects the services that Microsoft's own Hyper-V offers to it. KVM has only a part of them, and
++    Windows then may crash while it starts. So the VM gets the real processor, and that no longer says that it is virtual: Hyper-V starts as on a real
++    computer. KVM's name is hidden, too, and the shortcuts are off. One person wrote in March 2026 that a Ryzen 7700 ran without crashes when the processor
++    did not say that it is virtual (Windows 10, https://forum.proxmox.com/threads/181469/). We have not tried it with a real Windows.
++    Against it speaks one report of an AMD EPYC 7302P (https://forum.proxmox.com/threads/179856/): since the updates of January 2026, Windows hangs there
++    while it starts, even without Hyper-V, when the real processor hides that it is virtual. That is why hyperv_warnings() names Off as the first way back:
++    Windows does not get far enough for its repair screen. This needs neither a virtual IOMMU nor another connection for the disks."""
++    if hyperv(root):
++        return root
++    old, cpu = dict(cpu=None, policies={}, hidden=None, had_features=root.find("features") is not None, had_kvm=False, shortcuts={}), root.find("cpu")
++    if cpu is None or cpu.get("mode") not in ("host-passthrough", "maximum"):
++        old["cpu"] = ET.tostring(cpu, encoding="unicode").strip() if cpu is not None else ""
++        new = ET.Element("cpu", mode="host-passthrough", check="none", migratable="on")
++        if cpu is not None:
++            new.extend(cpu.findall("topology"))         # Windows can count the processors anew when this changes
++            root.insert(list(root).index(cpu), new)
++            root.remove(cpu)
++        else:
++            root.append(new)
++        cpu = new
++
++    def policy(name, value):
++        """Set one ability of the processor, and note what was said about it before."""
++        f = next((x for x in cpu.findall("feature") if x.get("name") == name), None)
++        old["policies"][name] = f.get("policy") if f is not None else None
++        if f is None:
++            f = ET.SubElement(cpu, "feature", name=name)
++        f.set("policy", value)
++    policy("hypervisor", "disable")
++    for name in ("svm", "vmx"):                         # AMD's and Intel's help for VMs. The real processor has it, unless somebody turned it off here
++        if any(f.get("name") == name and f.get("policy") in ("disable", "forbid") for f in cpu.findall("feature")):
++            policy(name, "require")
++    features = root.find("features")
++    if features is None:
++        features = ET.SubElement(root, "features")
++    kvm = features.find("kvm")
++    old["had_kvm"] = kvm is not None
++    if kvm is None:
++        kvm = ET.SubElement(features, "kvm")
++    hidden = kvm.find("hidden")
++    old["hidden"] = hidden.get("state") if hidden is not None else None
++    if hidden is None:
++        hidden = ET.SubElement(kvm, "hidden")
++    hidden.set("state", "on")
++    helpers = features.find("hyperv")
++    for tag in SHORTCUTS if helpers is not None else ():
++        el = helpers.find(tag)
++        if el is not None and el.get("state") == "on":
++            old["shortcuts"][tag] = ET.tostring(el, encoding="unicode").strip()
++            for kid in list(el):                        # the parts of a shortcut that is off
++                el.remove(kid)
++            el.set("state", "off")
++    _keep_hyperv(root, old)
++    return root
++
++
++def hyperv_off(root):
++    """Put back what hyperv_on() changed, and nothing else. When somebody else hid that the processor is virtual, only that is taken back."""
++    old, cpu, features = hyperv_kept(root), root.find("cpu"), root.find("features")
++    if old is None:
++        for f in cpu.findall("feature") if cpu is not None else ():
++            if f.get("name") == "hypervisor":
++                cpu.remove(f)
++        return root
++    if old["cpu"] is not None:
++        at = list(root).index(cpu) if cpu is not None else len(root)
++        if cpu is not None:
++            root.remove(cpu)
++        if old["cpu"]:
++            root.insert(at, ET.fromstring(old["cpu"]))
++    elif cpu is not None:
++        for name, before in old["policies"].items():
++            for f in cpu.findall("feature"):
++                if f.get("name") == name:
++                    if before:
++                        f.set("policy", before)
++                    else:
++                        cpu.remove(f)
++    if features is not None:
++        kvm, helpers = features.find("kvm"), features.find("hyperv")
++        hidden = kvm.find("hidden") if kvm is not None else None
++        if hidden is not None:
++            if old["hidden"]:
++                hidden.set("state", old["hidden"])
++            else:
++                kvm.remove(hidden)
++            if not old["had_kvm"] and not len(kvm):
++                features.remove(kvm)
++        for tag, text in old["shortcuts"].items() if helpers is not None else ():
++            el = helpers.find(tag)
++            if el is not None:
++                helpers.insert(list(helpers).index(el), ET.fromstring(text))
++                helpers.remove(el)
++        if not old["had_features"] and not len(features):
++            root.remove(features)
++    _keep_hyperv(root, None)
++    return root
++
++
++# First what always works, because it needs nothing from Windows. Then the way for when only Hyper-V itself fails.
++RESCUE = ("If Windows no longer starts: shut the VM down and choose Off here. If it still fails: on its blue repair screen, open Troubleshoot, Advanced options, Command Prompt. Type  bcdedit /set {default} hypervisorlaunchtype off  "
++          "and press Enter. Then close it and choose Continue. That keeps Hyper-V from starting and deletes nothing.")
++
++
++def hyperv_warnings(root, on, found):
++    """[(level, text)] about the choice "Hyper-V in Windows". found: from release(). "bad" is asked about before anything is saved."""
++    out = []
++    if not on:
++        if hyperv(root):
++            out.append(("caution", "If Windows still starts, turn Hyper-V off in it first, or it may not start afterwards. " + RESCUE))
++        return out
++    if found and found[1] is False:
++        out.append(("bad", f"{found[0]} has no Hyper-V, so this brings it nothing."))
++    elif not found:
++        out.append(("note", "This is only for Windows. A Linux VM runs VMs of its own without it."))
++    if allowed() is False:
++        out.append(("bad", f"{HOST}'s KVM does not allow VMs inside VMs. Its option \"nested\" is off, so Hyper-V can't work."))
++    if not hyperv(root):
++        out.append(("bad", "Hyper-V in a VM is not certain to work. With some processors, Windows no longer starts once Hyper-V is turned on in it. "
++                    "On an AMD server, Windows stopped starting with this choice alone after the updates of January 2026. "
++                    f"This was not tried with a real Windows yet. Make a backup of the VM first. {RESCUE}"))
++        out.append(("note", "Windows then takes the VM for a real computer. It can run a little slower, and may ask to be activated again."))
++    return out
++
++
+ def to_virtio(root):
+     """Move everything on SATA to VirtIO's SCSI controller. The names of the disks and the boot order stay."""
+     devices, found = root.find("devices"), sata(root)
+@@ -170,7 +403,8 @@ def look(root):
+     if iommu(root):
+         out.append(("good", "It has a virtual IOMMU, so it can hand its card on."))
+         if sata(root):
+-            out.append(("bad", "Its disk or disc drive is on SATA. Together with the virtual IOMMU that crashes the VM while it starts. Choose On and Move to VirtIO below."))
++            out.append(("bad", "Its disk or disc drive is on SATA. Together with the virtual IOMMU that crashes the VM while it starts. " +
++                        ("Choose Off below." if is_windows(root) else "Choose On and Move to VirtIO below.")))
+     elif root.find("devices/iommu") is not None:
+         out.append(("caution", "It has a virtual IOMMU of another kind, which can't hand a card on here. On replaces it."))
+     else:
+@@ -193,6 +427,9 @@ def warnings(root, on, move):
+                         ("" if kept(root) is not None else " Virt Menu did not add this one, so only the IOMMU goes. The other settings stay as they are.")))
+         return out
+     windows = is_windows(root)
++    if windows and not iommu(root):
++        out.append(("bad", "A Windows VM gains nothing from this. Hyper-V needs no virtual IOMMU, and Windows 10 and 11 can't hand a card on to a VM inside. "
++                    "For Hyper-V, use only the choice Hyper-V in Windows."))
+     if old_chipset(root):
+         out.append(("bad", "The chipset changes from i440FX to Q35, which is like a new motherboard. " +
+                     ("Windows may stop with a blue screen, find its devices anew and ask to be activated again." if windows else
+@@ -201,7 +438,8 @@ def warnings(root, on, move):
+     if on_sata(root):
+         if move and windows:
+             out.append(("bad", "Windows can only start from VirtIO when it has the driver for it. Otherwise it stops with a blue screen that says INACCESSIBLE BOOT DEVICE. "
+-                        "Put the driver in first, under Windows drivers. Nothing on the disk is lost: Off puts the disk back where it was."))
++                        "Having the driver on the disk is not enough, Windows must have used it once: put it in under Windows drivers, add a small second disk with the connection SCSI, "
++                        "start Windows and shut it down. Then move the disks. If Windows does not start, don't let it repair or reset itself. Off puts the disk back where it was."))
+         elif move:
+             out.append(("note", "The disks and disc drives move to VirtIO, which is also faster."))
+         else:
+@@ -328,7 +566,13 @@ def turn_off(root):
+             features.remove(features.find("ioapic"))
+         if not old["had_features"] and not len(features):
+             root.remove(features)
+-    if old["cpu"] is not None:
++    also = hyperv_kept(root)
++    if old["cpu"] is not None and also is not None:
++        # Hyper-V in Windows still needs the real processor. It gets the earlier one to put back later, if it does not have one itself.
++        if also["cpu"] is None:
++            also["cpu"] = old["cpu"]
++            _keep_hyperv(root, also)
++    elif old["cpu"] is not None:
+         for c in root.findall("cpu"):
+             at = list(root).index(c)
+             root.remove(c)
+@@ -355,7 +599,8 @@ def limit(on):
+ def advice(root, at, cards):
+     """[(level, text, page, button)] for a VM on this computer."""
+     if iommu(root) and sata(root):
+-        return [("bad", "This VM has a virtual IOMMU and a disk or disc drive on SATA. QEMU crashes with that, mostly while the system starts. Move them to VirtIO first.", f"inside|{at}", "Fix it")]
++        return [("bad", "This VM has a virtual IOMMU and a disk or disc drive on SATA. QEMU crashes with that, mostly while the system starts. " +
++                 ("Turn the virtual IOMMU off." if is_windows(root) else "Move them to VirtIO first."), f"inside|{at}", "Fix it")]
+     if iommu(root) or not cards or not re.search(r"ubuntu|debian|fedora|linux|arch|suse", ET.tostring(root, encoding="unicode"), re.I):
+         return []
+     return [("note", "This VM can also run VMs of its own and hand its card on to one of them, after a change to its definition.", f"inside|{at}", "Show how")]
+diff --git a/virtmenu/nested_pages.py b/virtmenu/nested_pages.py
+index 2f8b78d..1941328 100644
+--- a/virtmenu/nested_pages.py
++++ b/virtmenu/nested_pages.py
+@@ -1,9 +1,10 @@
+ """The page that lets a VM run VMs of its own."""
+ from gi.repository import Gtk
+ 
+-from . import compare, gpu, nested
++from . import compare, drivers, gpu, guest, nested
+ from .ui import Options, Page, button, clear, label, row
+ 
++SAVED = "This VM was saved while it ran. It goes on without the change until it is shut down fully, or until you discard the saved state on its page Power."
+ ON, OFF, MOVE, STAY = "on", "off", "virtio", "sata"
+ # level: (the mark before a line, its style), as on the page of the firmware
+ MARKS = {"good": ("✓  ", "good"), "caution": ("!  ", "caution"), "bad": ("✗  ", "bad"), "note": ("", "dim-label")}
+@@ -15,11 +16,39 @@ class InsidePages:
+         """Let a VM run VMs of its own, and hand its card on."""
+         h, v = self.hosts[uri], self.vm(uri, uuid)
+         root = h.xml(uuid)
+-        p = Page(f"VMs inside {v['name']}", "This VM can run VMs of its own. With a virtual IOMMU it can also hand its graphics card on to one of them, for example to try Virt Menu in it.")
++        p = Page("Nested Virtualization", f"VMs inside {v['name']}. Here you prepare this VM for VMs of its own. With a virtual IOMMU it can also hand its graphics card on to one of them, for example to try Virt Menu in it.")
+         if uri != gpu.URI:
+             p.add_row(label("This works only for VMs on this computer."))
+             return p
+         self.next_start_note(p, uri, uuid)
++        # For a Windows VM: what it needs for VMs inside it, or that its release can't have any. Nothing on the page is locked because of that.
++        about = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
++        known = self.cfg.setdefault("systems", {})
++
++        def found():
++            """The Windows in the VM, as far as it is known: from the guest agent, now or earlier, else from the last look into the VM's disk (see the page
++            Windows drivers), else from the VM's definition."""
++            return nested.release(root, known.get(uuid) or nested.from_disk(root, drivers.seen().get(uuid)))
++
++        def tell_system():
++            """Show what fits the system in the VM."""
++            clear(about)
++            for level, text in nested.windows_note(found()):
++                about.pack_start(label(MARKS[level][0] + text, MARKS[level][1]), False, False, 0)
++            about.show_all()
++
++        def heard(says):
++            """The agent has answered. Its answer is kept, because the edition can't be asked for while the VM is off."""
++            says = {k: says[k] for k in ("id", "pretty-name", "version-id", "variant-id", "machine") if says.get(k)}
++            if says and known.get(uuid) != says:
++                known[uuid] = says
++                self.save()
++            if says and about.get_parent():     # the person may be on another page by now
++                tell_system()
++                hv_show()
++        tell_system()
++        if v["state"] == "running":             # without an agent there is no answer, and then the definition has to do
++            self.bg(lambda: guest.Agent(h.dom(uuid)).call("guest-get-osinfo", 5), heard, failed=lambda _e: None)
+         for level, text in nested.look(root):
+             p.add_row(label(MARKS[level][0] + text, MARKS[level][1]))
+         cards = [d.name for d in self.vm_gpus(uri, uuid)]
+@@ -37,12 +66,44 @@ class InsidePages:
+                 else:
+                     self.go(f"inside|{uri}|{uuid}")
+             return then
++        # Before the virtual IOMMU, because it is all that Windows needs, and changes much less.
++        p.heading("Hyper-V in Windows")
++        hv_now = ON if nested.hyperv(root) else OFF
++        hv = p.add_row(Options([(ON, "On", "for Hyper-V in a Windows VM", False), (OFF, "Off", "for VirtualBox, for QEMU/KVM in a Linux VM, and for all other VMs", False)], hv_now))
++        hv_box = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
++
++        def hv_show():
++            """The notes about the present choice, and the next steps in Windows once it is on."""
++            clear(hv_box)
++            lines = nested.hyperv_warnings(root, hv.value == ON, found())
++            if hv.value == hv_now == ON:
++                lines.append(("note", "1.  Start the VM, and see that Windows works. If it hangs, shut it down and choose Off.\n2.  In Windows, open Turn Windows features on or off, tick Hyper-V, and restart.\n"
++                              "3.  Open Hyper-V Manager, and create a VM.\n" + nested.RESCUE))
++            for level, text in lines if hv.value != hv_now or hv_now == ON else ():
++                hv_box.pack_start(label(MARKS[level][0] + text, MARKS[level][1]), False, False, 0)
++            hv_box.show_all()
++
++        def hv_save():
++            on = hv.value == ON
++            if on == (hv_now == ON):
++                self.say("Nothing was changed.")
++                return
++            risks = [text for level, text in nested.hyperv_warnings(root, on, found()) if level != "note"]
++            if h.dom(uuid).hasManagedSaveImage(0):
++                risks.append(SAVED)
++            if risks and not self.ask("Change it all the same?", "\n\n".join(risks), "Change it", danger=True):
++                return
++            self.approve_settings(uri, uuid, "Hyper-V in Windows", nested.hyperv_on if on else nested.hyperv_off)
++        hv.picked = hv_show
++        hv_show()
++        p.add_row(row(button("Show the changes for Hyper-V", hv_save, "suggested-action"), button("Backups…", lambda: self.go(f"backups|{uri}|{uuid}"))))
+         # The same choice for every VM, and never locked. What is special about this VM shows only after On or Off was picked, and what could keep it
+         # from starting is asked about before anything is saved.
+         p.heading("Virtual IOMMU")
+         now = ON if nested.iommu(root) else OFF
+         want = p.add_row(Options([(ON, "On", "the VM can hand its graphics card on", False), (OFF, "Off", "as in most VMs", False)], now))
+-        disks = Options([(MOVE, "Move to VirtIO", "needed with a virtual IOMMU", True), (STAY, "Stay on SATA", "the VM can crash", False)])
++        disks = Options([(MOVE, "Move to VirtIO", "Windows starts only if it has used the driver before" if nested.is_windows(root) else "needed with a virtual IOMMU",
++                           not nested.is_windows(root)), (STAY, "Stay on SATA", "the VM can crash", False)])
+         # The box is filled by show(). It holds the question about the disks, for a VM that has some on SATA, and the notes.
+         box = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
+         notes = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+@@ -77,20 +138,20 @@ class InsidePages:
+             risks = [text for level, text in said() if level == "bad"]
+             if h.dom(uuid).hasManagedSaveImage(0):
+                 # libvirt goes on with the hardware of the saved state, so the change would seem to do nothing
+-                risks.append("This VM was saved while it ran. It goes on without the change until it is shut down fully, or until you discard the saved state on its page Power.")
++                risks.append(SAVED)
+             if risks and not self.ask("Change it all the same?", "\n\n".join(risks), "Change it", danger=True):
+                 return
+             # Linux's limit is one for all VMs. It goes back only when no other VM here needs it any more.
+             others = [x for x in (self.data.get(uri) or {}).get("vms", ()) if x["uuid"] != uuid and nested.iommu(h.xml(x["uuid"]))]
+             then = limits(on) if on or not others else lambda _r: self.go(f"inside|{uri}|{uuid}")
+-            self.approve_settings(uri, uuid, "VMs inside this VM", lambda r: nested.change(r, gpu.scan(), on, move), then)
++            self.approve_settings(uri, uuid, "Nested Virtualization", lambda r: nested.change(r, gpu.scan(), on, move), then)
+         want.picked, disks.picked = show, tell
+         if now == ON and nested.sata(root):     # the warnings lead here for that, so the way out shows at once
+             show()
+-        p.add_row(row(button("Show the changes", save, "suggested-action")))
++        p.add_row(row(button("Show the changes for the IOMMU", save, "suggested-action")))
+         p.add_row(label("You see every change to the VM before it is saved. Off also puts back what On had changed. The virtual IOMMU is a part of the VM's hardware, like its processor. "
+                         "So it is added here, and no program inside the VM can add it, not even Virt Menu's helper.", "dim-label"))
+-        p.heading("Afterwards")
++        p.heading("Afterwards, in a Linux VM")
+         p.add_row(label("1.  Start the VM and install Virt Menu inside it.\n2.  There, open Check this computer. The line IOMMU says On.\n"
+                         "3.  Create a VM in it and give it the card, as on a real computer."))
+         p.heading("Good to know")
+diff --git a/virtmenu/problems_more.json b/virtmenu/problems_more.json
+index 2a68b49..10b12a9 100644
+--- a/virtmenu/problems_more.json
++++ b/virtmenu/problems_more.json
+@@ -304,7 +304,7 @@
+    "why": "QEMU's simulated SATA controller reads wrong memory when the VM has a virtual IOMMU, and QEMU stops.",
+    "fixes": [
+     {
+-     "text": "Shut the VM down, open VMs inside this VM and move its disks to VirtIO."
++     "text": "Shut the VM down, open Nested Virtualization and move its disks to VirtIO."
+     }
+    ],
+    "sample": "qemu-system-x86_64: hw/ide/core.c:934: ide_dma_cb: Assertion `prep_size >= 0 && prep_size <= n * 512' failed.",

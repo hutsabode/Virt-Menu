@@ -108,7 +108,7 @@ If the VM's system shows the same picture on several monitors, the arrow beside 
 
 ## Install
 
-    sudo apt install ./virtmenu-drivers_0.1.302_all.deb ./virtmenu_1.69.0_amd64.deb
+    sudo apt install ./virtmenu-drivers_0.1.302_all.deb ./virtmenu_1.71.0_amd64.deb
 
 The first file holds Fedora's drivers and the helper for VMs. You need it only once, later updates are just the second file.
 
@@ -116,7 +116,7 @@ This also updates older versions. Looking Glass is no longer used, and its packa
 
 On Fedora:
 
-    sudo dnf install ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.69.0-1.x86_64.rpm
+    sudo dnf install ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.71.0-1.x86_64.rpm
 
 Use `dnf`, not `rpm -i`: it fetches what Virt Menu needs from Fedora.
 
@@ -126,7 +126,7 @@ not needed, and updating turns it off again.
 
 On openSUSE Tumbleweed and Leap 16:
 
-    sudo zypper install --allow-unsigned-rpm ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.69.0-1.x86_64.rpm
+    sudo zypper install --allow-unsigned-rpm ./virtmenu-drivers-0.1.302-1.noarch.rpm ./virtmenu-1.71.0-1.x86_64.rpm
 
 These are the same files as for Fedora. They carry no signature, which is why zypper needs that option.
 
@@ -199,6 +199,17 @@ cannot install by itself starts its own installer.
 - For a set of floppies, put the images in one folder. Under **Details > Disks** a button then puts in the next one.
 - **Copy files onto it** copies files from Ubuntu onto a floppy or stick. While the VM runs, Virt Menu takes it out for that and puts it back.
   New floppies and sticks are files in `~/virtmenu-media`.
+
+### A real hard drive as the VM's disk
+
+Under **Disk**, choose **Use a hard drive of this computer**. The list has every drive with its partitions below it. The buttons above it choose the kind of name: **sda**, **UUID**, **by-label** or **by-id**.
+What the list shows is what is written into the VM. The same list is under **Add hardware**, and behind **Hard drives of this computer…** when the VM starts from a system that is on a drive already.
+
+- **by-id** is maker, model and serial number. It always means the same drive, so the list starts with it.
+- **sda** is the order in which the drives were found. After a restart it can be another drive.
+- **UUID** and **by-label** belong to a file system, so mostly partitions have them. They change when the partition is formatted. A drive without one goes in by its by-id name, and the page says so.
+- **The VM can erase the drive**, so Virt Menu names what is on it and asks before the VM is created. If Virt Menu installs Ubuntu by itself, it writes the system to the drive, which needs your password.
+- **A drive that this computer uses** can be chosen, too, but no VM starts with it while that is so, see [One disk or card in two VMs](#one-disk-or-card-in-two-vms).
 
 ### Not finished yet?
 

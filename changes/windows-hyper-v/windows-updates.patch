@@ -1,0 +1,562 @@
+diff --git a/README.md b/README.md
+index b5067b1..32488b2 100644
+--- a/README.md
++++ b/README.md
+@@ -432,6 +432,8 @@ while the VM runs, or from the last look into its disk under *Windows drivers*.
+ - **On** gives the VM the real processor, and hides from Windows that it is virtual. Hyper-V then starts as on a real computer. Neither the virtual IOMMU nor the disks have to change for that. **Off** puts it back.
+ - Turn it on here first, then turn on Hyper-V in Windows. **Make a backup before that.** With some processors, Windows no longer starts once Hyper-V is on. On an AMD EPYC 7302P, Windows hung with a hidden hypervisor even without Hyper-V, since the updates of January 2026. On a Ryzen 7700 it ran. Each is a single report, and we have not tried it with a real Windows yet.
+ - If Windows no longer starts, shut the VM down and choose **Off**. If it still fails, open *Troubleshoot*, *Advanced options*, *Command Prompt* on its repair screen, and type `bcdedit /set {default} hypervisorlaunchtype off`. Don't reset Windows.
++- **Windows updates:** with *On* selected, the page compares the exact version of Windows with a list of updates that broke Hyper-V. It says for each whether Microsoft has confirmed it, several people report it, or only one person does. *Read the Windows version* asks the guest agent, or reads the disk of a VM that is off. The page also says when an update waits for a restart.
++- That list comes with each release and shows its date. *Get the newest list* reads the newest one from Virt Menu's repository on GitHub, `virtmenu/hyperv_updates.json`. Nothing about your computer is sent.
+ - Hyper-V in Windows 10 and 11 can't hand a graphics card on to a VM inside. Microsoft offers that only in Windows Server. Use a Linux VM for it.
+ 
+ The virtual IOMMU is a part of the VM's hardware, so it is added from outside. No program in the VM can do that, not even the helper. Ubuntu 26.04 inside the VM uses it by itself. Other Linux systems can need the kernel option `intel_iommu=on`. Virt Menu inside the VM says so under *Check this computer*, and adds the option when you set up passthrough there.
+diff --git a/tests/test_hyperv_updates.py b/tests/test_hyperv_updates.py
+new file mode 100644
+index 0000000..6ea669f
+--- /dev/null
++++ b/tests/test_hyperv_updates.py
+@@ -0,0 +1,124 @@
++"""The list of Windows updates that broke Hyper-V, and what the page says about the version in a VM."""
++import copy
++import datetime
++import io
++import json
++import os
++import sys
++import xml.etree.ElementTree as ET
++
++import pytest
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++from virtmenu import guest, hyperv_updates as hu  # noqa: E402
++
++DAY = datetime.date(2026, 12, 28)
++
++
++def vm(machine="pc-q35-10.2"):
++    return ET.fromstring(f"<domain><os><type arch='x86_64' machine='{machine}'>hvm</type></os></domain>")
++
++
++def ids(build, patch, server=False, machine="pc-q35-10.2"):
++    return {e["id"] for e in hu.matching(json.load(open(hu.HERE)), dict(build=build, patch=patch), server, vm(machine))}
++
++
++@pytest.fixture(autouse=True)
++def computer(monkeypatch, tmp_path):
++    monkeypatch.setattr(hu, "processor", lambda: "AMD")
++    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
++
++
++def test_the_list_that_comes_with_the_program_is_valid():
++    data = json.load(open(hu.HERE))
++    assert hu.valid(data) and hu.load() == data
++    assert len({e["id"] for e in data["entries"]}) == len(data["entries"])
++    assert all(e["sources"] for e in data["entries"])
++
++
++def test_the_first_and_last_version_with_a_fault(monkeypatch):
++    assert "plan9-shares-2026-09" not in ids(26200, 9444) and "plan9-shares-2026-09" in ids(26200, 9445) and "plan9-shares-2026-09" not in ids(26200, 9448)
++    # Windows 11 24H2 and Windows Server 2025 have the same build number, but not the same updates
++    assert ids(26100, 32230, server=True) == {"amd-hidden-2026-01"} and "amd-hidden-2026-01" not in ids(26100, 32230)
++    # The fault with the real processor of AMD is only in QEMU's machines up to 10.0. One whose version isn't in its name could have it.
++    for machine, has in (("pc-q35-10.0", True), ("pc-q35-9.2", True), ("pc-q35-10.1", False), ("pc-q35-noble", True)):
++        assert ("amd-unsupported-processor-2025" in ids(26100, 4349, machine=machine)) == has, machine
++    monkeypatch.setattr(hu, "processor", lambda: "Intel")
++    assert ids(26200, 9711) == set() and ids(26200, 9445) == {"plan9-shares-2026-09"}
++
++
++def test_what_the_page_says():
++    data = json.load(open(hu.HERE))
++    version = dict(build=26200, patch=9711, restart=True, read="2026-12-28")
++    said = hu.lines(data, version, False, vm(), DAY)
++    assert [level for level, _t in said] == ["caution", "bad", "caution", "note", "note"]
++    text = " ".join(t for _l, t in said)
++    assert "waits for a restart" in text and "26200.9711" in text and "Microsoft has not confirmed" in text and "from 2026-12-28." in text
++    assert "no promise" in hu.lines(data, dict(version, patch=1), False, vm(), DAY)[1][1]
++    for nothing in ({}, None):                                          # never read: that is said, and not taken for a good sign
++        said = hu.lines(data, nothing, False, vm(), DAY + datetime.timedelta(days=60))
++        assert [level for level, _t in said] == ["caution", "caution"] and "is not known" in said[0][1] and "60 days ago" in said[1][1]
++
++
++def test_a_newer_list(monkeypatch):
++    own = json.load(open(hu.HERE))
++    newer = dict(copy.deepcopy(own), looked="2027-02-01")
++
++    def answer(data):
++        monkeypatch.setattr(hu.urllib.request, "urlopen", lambda *_a, **_k: io.BytesIO(json.dumps(data).encode()))
++    answer(own)
++    assert hu.get() is False and not os.path.exists(hu.newest_file())
++    answer(newer)
++    assert hu.get() is True and hu.load()["looked"] == "2027-02-01"
++    for path, wrong in ((("format",), 2), (("looked",), "soon"), (("entries", 0, "builds"), {"26100": ["a", None]}), (("entries", 0, "sources"), ["file:///etc/passwd"]), (("entries",), [])):
++        damaged = copy.deepcopy(newer)
++        at = damaged
++        for step in path[:-1]:
++            at = at[step]
++        at[path[-1]] = wrong
++        answer(damaged)
++        with pytest.raises(hu.GpuError):
++            hu.get()
++        assert hu.load()["looked"] == "2027-02-01"                      # the good one stays
++
++
++def test_the_version_from_the_guest_agent():
++    class Agent(guest.Agent):
++        waits = 0
++
++        def run(self, path, *args, wait=120):
++            assert path == guest.REG and args[0] == "query" and args[1].startswith("HKLM\\SOFTWARE\\Microsoft\\")
++            if "/v" not in args:
++                return (0 if self.waits else 1), ""
++            return 0, "\r\nHKEY_LOCAL_MACHINE\\...\r\n    " + {"UBR": "UBR    REG_DWORD    0x25ef", "CurrentBuildNumber": "CurrentBuildNumber    REG_SZ    26200"}[args[-1]] + "\r\n"
++    agent = Agent(None)
++    got = agent.windows_version()
++    assert (got["build"], got["patch"], got["restart"]) == (26200, 9711, False)
++    agent.waits = 1
++    assert agent.windows_version()["restart"] is True
++    agent.run = lambda *_a, **_k: (1, "Access is denied.")
++    assert agent.windows_version() == {}
++
++
++def test_the_version_from_the_disk():
++    tree = {"Microsoft": {"Windows NT": {"CurrentVersion": {"UBR": (9711).to_bytes(4, "little"), "CurrentBuildNumber": "26200"}}}}
++
++    class G:
++        closed = 0
++        hivex_root = lambda self: tree  # noqa: E731
++        hivex_node_get_child = lambda self, node, name: node[name]  # noqa: E731
++        hivex_node_get_value = hivex_node_get_child
++        hivex_value_value = hivex_value_utf8 = lambda self, value: value  # noqa: E731
++        inspect_get_windows_systemroot = lambda self, _root: "/Windows"  # noqa: E731
++        case_sensitive_path = lambda self, path: path  # noqa: E731
++
++        def hivex_open(self, path):
++            assert path == "/Windows/System32/config/SOFTWARE"
++
++        def hivex_close(self):
++            self.closed += 1
++    disk = guest.Disk.__new__(guest.Disk)
++    disk.g, disk.root = G(), "/dev/sda3"
++    got = disk.windows_version()
++    assert (got["build"], got["patch"], got["restart"]) == (26200, 9711, False) and disk.g.closed == 1
+diff --git a/virtmenu/guest.py b/virtmenu/guest.py
+index 4ebaf75..9fbee19 100644
+--- a/virtmenu/guest.py
++++ b/virtmenu/guest.py
+@@ -133,6 +133,19 @@ def helper_files(system):
+     return {WIN_EXE: f"{HELPERS}/windows/{WIN_EXE}"}
+ 
+ 
++REG = r"C:\Windows\System32\reg.exe"
++CURRENT = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
++
++
++def version_of(build, patch, waits=False):
++    """{"build", "patch", "restart", "read"} from what the registry has. 26200 and 9711 (or 0x25ef) mean version 26200.9711, and the second number grows
++    with each update. restart: whether an update waits for one. {} when it is not a version."""
++    try:
++        return {"build": int(build), "patch": int(str(patch), 0), "restart": waits, "read": time.strftime("%Y-%m-%d")}
++    except ValueError:
++        return {}
++
++
+ # ------------------------------------------------ a running VM, through its agent
+ 
+ class Agent:
+@@ -187,6 +200,25 @@ class Agent:
+         raise GpuError("The VM did not finish in time.")
+ 
+ 
++    def windows_version(self):
++        """The exact version of Windows, see version_of(). The agent's own answer has only its first part, so Windows' registry is asked.
++        {} when that fails, for example because the agent may not run programs."""
++        def value(name):
++            code, out = self.run(REG, "query", "HKLM\\" + CURRENT, "/v", name, wait=20)
++            found = re.search(rf"{name}\s+REG_\w+\s+(\S+)", out)
++            return found[1] if found and not code else ""
++
++        def there(key):
++            return self.run(REG, "query", "HKLM\\" + key, wait=20)[0] == 0
++        try:
++            # Windows writes these keys when an update has been installed and is only finished by the next start
++            waits = any(there(k) for k in (r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
++                                           r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"))
++            return version_of(value("CurrentBuildNumber"), value("UBR"), waits)
++        except Exception as e:                  # libvirt's errors and the agent's own; the version is only a help, and never stops anything
++            log(f"The version of Windows could not be read: {e}")
++            return {}
++
+     def driver_releases(self):
+         """{driver: release} that Windows uses now."""
+         from . import drivers
+@@ -391,6 +423,27 @@ class Disk:
+     def win(self, path):
+         return self.g.case_sensitive_path(path)
+ 
++    def windows_version(self):
++        """The same as Agent.windows_version(), from the disk of a VM that is off. Whether an update waits for a restart can't be seen there: Windows
++        keeps that only in its memory."""
++        g = self.g
++        try:
++            g.hivex_open(self.win(g.inspect_get_windows_systemroot(self.root) + "/System32/config/SOFTWARE"))
++        except RuntimeError as e:
++            log(f"The version of Windows could not be read: {e}")
++            return {}
++        try:
++            node = g.hivex_root()
++            for name in CURRENT.split("\\")[1:]:       # the file itself is SOFTWARE
++                node = g.hivex_node_get_child(node, name)
++            patch = g.hivex_value_value(g.hivex_node_get_value(node, "UBR"))
++            return version_of(g.hivex_value_utf8(g.hivex_node_get_value(node, "CurrentBuildNumber")), int.from_bytes(patch[:4], "little"))
++        except RuntimeError as e:
++            log(f"The version of Windows could not be read: {e}")
++            return {}
++        finally:
++            g.hivex_close()
++
+     def services(self, change):
+         """Open the list of services, run change(hive, services node), and save it."""
+         g = self.g
+@@ -579,16 +632,18 @@ def look(dom):
+                            "Shut it down and try again.")
+         system, name = found
+         have = agent.driver_releases() if system == "windows" else {}
++        version = agent.windows_version() if system == "windows" else {}
+     else:
+         log(f"Looking at the disk of {dom.name()} without changing it. This takes a moment.")
+         d = Disk(dom)
+         try:
+             system, name = d.system, d.name
+             have = d.driver_releases() if system == "windows" else {}
++            version = d.windows_version() if system == "windows" else {}
+         finally:
+             d.close()
+     known = drivers.seen().get(dom.UUIDString(), {})
+-    drivers.remember(dom.UUIDString(), system=system, name=name, have=have,
++    drivers.remember(dom.UUIDString(), system=system, name=name, have=have, version=version,
+                      put="" if known.get("put") in have.values() else known.get("put", ""))
+     log(f"{dom.name()} runs {name}. " + (f"It has virtio drivers of version {drivers.main_release(have)}." if have else
+                                         "It has none of Fedora's virtio drivers." if system == "windows" else "It brings its own virtio drivers."))
+diff --git a/virtmenu/hyperv_updates.json b/virtmenu/hyperv_updates.json
+new file mode 100644
+index 0000000..4407799
+--- /dev/null
++++ b/virtmenu/hyperv_updates.json
+@@ -0,0 +1,95 @@
++{
++ "format": 1,
++ "about": "Windows updates after which Hyper-V, or Windows in a VM with Hyper-V, was reported to fail. sure: confirmed (Microsoft says so), reports (several people), single (one person). harm: start (Windows or its VMs may not start), part (something else fails). windows: client or server, because both can share a build number. from and to: the last part of the version, to is the first one without the fault, null when none is known. only: what the computer or the VM must have for it.",
++ "looked": "2026-12-28",
++ "entries": [
++  {
++   "id": "amd-hidden-2026-01",
++   "windows": "server",
++   "builds": {"26100": [32230, null], "20348": [4648, null], "17763": [8276, null]},
++   "only": {"cpu": "AMD"},
++   "sure": "single",
++   "harm": "start",
++   "text": "Since the updates of January 2026, Windows hung while it started on an AMD EPYC 7302P when the processor hides that it is virtual. The choice On does exactly that.",
++   "fix": "If it hangs, choose Off here.",
++   "sources": ["https://forum.proxmox.com/threads/args-cpu-host-hypervisor-no-longer-boot-since-windows-update-01-2026-kb5073723-kb5073457-kb5074109-kb5073379-amd-epyc-7302p.179856/"]
++  },
++  {
++   "id": "amd-hidden-2026-01-client",
++   "windows": "client",
++   "builds": {"19045": [6809, null], "19044": [6809, null]},
++   "only": {"cpu": "AMD"},
++   "sure": "single",
++   "harm": "start",
++   "text": "Since the updates of January 2026, Windows 10 hung while it started on an AMD EPYC 7302P when the processor hides that it is virtual. The choice On does exactly that.",
++   "fix": "If it hangs, choose Off here.",
++   "sources": ["https://forum.proxmox.com/threads/args-cpu-host-hypervisor-no-longer-boot-since-windows-update-01-2026-kb5073723-kb5073457-kb5074109-kb5073379-amd-epyc-7302p.179856/"]
++  },
++  {
++   "id": "amd-hypervisor-hang-25h2",
++   "windows": "client",
++   "builds": {"26200": [8246, null]},
++   "only": {"cpu": "AMD"},
++   "sure": "reports",
++   "harm": "start",
++   "text": "On several real AMD computers, Windows 11 25H2 stopped starting once its hypervisor was on, with the error 0xc0000001 or Automatic Repair. For some, a later update helped.",
++   "fix": "Turning the hypervisor off with bcdedit, as described here, brought Windows back.",
++   "sources": ["https://github.com/microsoft/WSL/issues/40344", "https://learn.microsoft.com/en-us/answers/questions/5942024/windows-11-25h2-26200-8737-enabling-the-hypervisor"]
++  },
++  {
++   "id": "amd-unsupported-processor-2025",
++   "windows": "client",
++   "builds": {"26100": [4202, 4484]},
++   "only": {"cpu": "AMD", "machine_up_to": [10, 0]},
++   "sure": "reports",
++   "harm": "start",
++   "text": "With the updates of May and June 2025, Windows 11 24H2 stopped with UNSUPPORTED PROCESSOR in KVM VMs that have the real AMD processor.",
++   "fix": "Update Windows before you choose On. Build 26100.4484 and newer started again.",
++   "sources": ["https://forum.proxmox.com/threads/amd-bsod-unsupported-processor-since-windows-build-26100-4202-update-kb5060842-its-preview-kb5058499.166828/page-4", "https://gitlab.com/qemu-project/qemu/-/issues/3001"]
++  },
++  {
++   "id": "amd-nested-off-2026-10",
++   "windows": "client",
++   "builds": {"26100": [9711, null], "26200": [9711, null]},
++   "only": {"cpu": "AMD"},
++   "sure": "reports",
++   "harm": "part",
++   "text": "Since the update KB5127648 of October 2026, Linux in WSL2 can't run VMs of its own any more on some AMD computers. VMs of Hyper-V itself were not reported.",
++   "fix": "Removing that update helped one person, but it also removes its security fixes.",
++   "sources": ["https://github.com/microsoft/WSL/issues/41917"]
++  },
++  {
++   "id": "plan9-shares-2026-09",
++   "windows": "client",
++   "builds": {"26100": [9445, 9448], "26200": [9445, 9448]},
++   "only": {},
++   "sure": "confirmed",
++   "harm": "part",
++   "text": "With the update KB5124008 of September 2026, Linux VMs that use WSL's kind of shared folders don't see them. Ordinary VMs of Hyper-V are not affected.",
++   "fix": "Update Windows. KB5129195 and everything newer repairs it.",
++   "sources": ["https://support.microsoft.com/en-us/servicing/os/windows-11/2026/09/kb5124008-windows-11-24h2-25h2-security-update"]
++  },
++  {
++   "id": "acpi-2025-05",
++   "windows": "client",
++   "builds": {"22621": [5335, 5415], "22631": [5335, 5415]},
++   "only": {},
++   "sure": "confirmed",
++   "harm": "start",
++   "text": "With the update KB5058405 of May 2025, Windows 11 22H2 and 23H2 may not start in a VM, with the error 0xc0000098 in ACPI.sys. Microsoft named VMs in Azure, Citrix and Hyper-V.",
++   "fix": "Update Windows. KB5062170 and everything newer repairs it.",
++   "sources": ["https://support.microsoft.com/en-gb/topic/may-13-2025-kb5058405-os-builds-22621-5335-and-22631-5335-aa3c8a36-80c4-4c57-91b1-c57b27f3aedb"]
++  },
++  {
++   "id": "server2022-2023-10",
++   "windows": "server",
++   "builds": {"20348": [2031, 2113]},
++   "only": {},
++   "sure": "confirmed",
++   "harm": "start",
++   "text": "With the update KB5031364 of October 2023, Windows Server 2022 stopped with PNP DETECTED FATAL ERROR in VMs that have a virtual IOMMU, on AMD servers with VMware. VMs of Hyper-V failed to start in other reports.",
++   "fix": "Update Windows. KB5032198 and everything newer repairs it.",
++   "sources": ["https://www.bleepingcomputer.com/news/microsoft/microsoft-fixes-windows-server-vms-broken-by-october-updates/", "https://learn.microsoft.com/en-us/answers/questions/1390624/virtual-machines-failed-to-start-after-installing?page=2"]
++  }
++ ]
++}
+diff --git a/virtmenu/hyperv_updates.py b/virtmenu/hyperv_updates.py
+new file mode 100644
+index 0000000..4c30ee9
+--- /dev/null
++++ b/virtmenu/hyperv_updates.py
+@@ -0,0 +1,122 @@
++"""Which Windows updates are known to break Hyper-V, and whether the Windows in a VM has one of them.
++
++The facts are in hyperv_updates.json, each with its sources and with how sure it is. This module only compares them with the VM. The list comes with each
++release of Virt Menu. It goes out of date, because Microsoft publishes updates every month, so the page says how old it is, and a button gets the newest
++one from Virt Menu's own repository. Nothing here locks anything: the page warns, and the person decides."""
++import datetime
++import json
++import os
++import re
++import urllib.request
++
++from . import own_files
++from .gpu import GpuError, P
++
++HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hyperv_updates.json")
++# HEAD is the repository's main branch, whatever its name is
++URL = "https://raw.githubusercontent.com/hutsabode/virt-menu/HEAD/virtmenu/virtmenu/hyperv_updates.json"
++FORMAT = 1
++LARGEST = 1 << 20                                       # far more than the list will ever have; a wrong answer must not fill the memory
++OLD = 45                                                # days. Microsoft's updates come each month, so an older list surely lacks some
++SURE = {"confirmed": "Microsoft has confirmed this", "reports": "Several people report this, Microsoft has not confirmed it",
++        "single": "One person reported this, nobody has confirmed it"}
++
++
++def newest_file():
++    """Where a list goes that the person got later. Not beside the program, because that belongs to the package."""
++    return os.path.join(own_files.state_dir(), "virtmenu", "hyperv_updates.json")
++
++
++def valid(data):
++    """Whether this is a list that this version of Virt Menu understands, down to each part that is used. A downloaded one is never trusted unseen."""
++    def number(x):
++        return isinstance(x, int) and not isinstance(x, bool)
++
++    def entry(e):
++        only = e["only"]
++        return (e["windows"] in ("client", "server") and e["sure"] in SURE and e["harm"] in ("start", "part") and isinstance(e["text"], str) and isinstance(e["fix"], str)
++                and all(b.isdigit() and len(r) == 2 and number(r[0]) and (r[1] is None or number(r[1])) for b, r in e["builds"].items())
++                and only.get("cpu") in (None, "AMD", "Intel")
++                and ("machine_up_to" not in only or len(only["machine_up_to"]) == 2 and all(map(number, only["machine_up_to"])))
++                and all(isinstance(s, str) and s.startswith("https://") for s in e["sources"]))
++    try:
++        datetime.date.fromisoformat(data["looked"])
++        return data["format"] == FORMAT and bool(data["entries"]) and all(map(entry, data["entries"]))
++    except (KeyError, TypeError, ValueError, AttributeError):
++        return False
++
++
++def load():
++    """The newer one of the list that came with the program and the one that the person got."""
++    own, later = own_files.read_json(HERE, {}), own_files.read_json(newest_file(), {})
++    return later if valid(later) and later["looked"] > own["looked"] else own
++
++
++def get():
++    """Get the newest list from Virt Menu's repository. Returns whether it is newer than the one that was here."""
++    try:
++        with urllib.request.urlopen(urllib.request.Request(URL, headers={"User-Agent": "virtmenu"}), timeout=20) as r:
++            data = json.loads(r.read(LARGEST).decode("utf-8"))
++    except (OSError, ValueError) as e:
++        raise GpuError(f"The newest list could not be read: {e}") from e
++    if not valid(data):
++        raise GpuError("The newest list needs a newer Virt Menu, or it is damaged. The one that is here stays.")
++    if data["looked"] <= load()["looked"]:
++        return False
++    own_files.write_json(newest_file(), data)
++    return True
++
++
++def processor():
++    """"AMD", "Intel" or "", for this computer."""
++    try:
++        with open(P("/proc/cpuinfo"), encoding="utf-8", errors="replace") as f:
++            text = f.read(4096)
++    except OSError:
++        return ""
++    return "AMD" if "AuthenticAMD" in text else "Intel" if "GenuineIntel" in text else ""
++
++
++def machine(root):
++    """The version of QEMU's machine in the VM's definition, as (10, 2). None for names without one, such as Ubuntu's pc-q35-noble."""
++    found = re.search(r"-(\d+)\.(\d+)", root.find("os/type").get("machine") or "")
++    return (int(found[1]), int(found[2])) if found else None
++
++
++def matching(data, version, server, root):
++    """The entries that fit this Windows, on this computer, in this VM. What isn't known about the computer or the VM counts as fitting: a warning too
++    many does less harm than one too few."""
++    build, patch, out = str(version["build"]), version["patch"], []
++    for e in data["entries"]:
++        first, fixed = e["builds"].get(build, (None, None))
++        if first is None or patch < first or fixed is not None and patch >= fixed or (e["windows"] == "server") != server:
++            continue
++        cpu, upto, now = e["only"].get("cpu"), e["only"].get("machine_up_to"), machine(root)
++        if cpu and processor() not in (cpu, "") or upto and now and now > tuple(upto):
++            continue
++        out.append(e)
++    return out
++
++
++def lines(data, version, server, root, today=None):
++    """[(level, text)] about the updates in the VM's Windows, for the choice "Hyper-V in Windows".
++
++    version: {"build", "patch", "restart", "read"} from the guest agent or the VM's disk (see guest.py), or None when nobody could read it."""
++    today = today or datetime.date.today()
++    age = (today - datetime.date.fromisoformat(data["looked"])).days
++    out = []
++    if not version or not version.get("patch"):
++        out.append(("caution", "The exact version of Windows is not known, so its updates can't be compared with the list of those that broke Hyper-V. "
++                    "Press Read the Windows version. A VM that is on needs the guest agent for that. For one that is off, its disk is read."))
++    else:
++        found = matching(data, version, server, root)
++        if version.get("restart"):
++            # The update is only half in until then. If Hyper-V is turned on together with it, nobody can tell which one broke Windows.
++            out.append(("caution", "A Windows update waits for a restart. Restart Windows and see that it works before you turn Hyper-V on."))
++        for e in found:
++            out.append(("bad" if e["harm"] == "start" else "caution", f"{e['text']} {e['fix']} ({SURE[e['sure']]}.)"))
++        out.append(("note", f"Windows has version {version['build']}.{version['patch']}, read on {version['read']}. " +
++                    ("" if found else "The list names no update in it that broke Hyper-V. That is no promise that it works.")))
++    out.append(("caution" if age > OLD else "note", f"The list of these updates is from {data['looked']}" + (f", {age} days ago." if age > 1 else ".") +
++                (" Newer Windows updates are not in it. Press Get the newest list." if age > OLD else "")))
++    return out
+diff --git a/virtmenu/nested_pages.py b/virtmenu/nested_pages.py
+index 1941328..8dbf447 100644
+--- a/virtmenu/nested_pages.py
++++ b/virtmenu/nested_pages.py
+@@ -1,7 +1,7 @@
+ """The page that lets a VM run VMs of its own."""
+ from gi.repository import Gtk
+ 
+-from . import compare, drivers, gpu, guest, nested
++from . import compare, drivers, gpu, guest, hyperv_updates, nested
+ from .ui import Options, Page, button, clear, label, row
+ 
+ SAVED = "This VM was saved while it ran. It goes on without the change until it is shut down fully, or until you discard the saved state on its page Power."
+@@ -30,6 +30,17 @@ class InsidePages:
+             Windows drivers), else from the VM's definition."""
+             return nested.release(root, known.get(uuid) or nested.from_disk(root, drivers.seen().get(uuid)))
+ 
++        versions = self.cfg.setdefault("windows_versions", {})
++
++        def version():
++            """The exact version of that Windows, from the agent or from its disk, whichever was read later. {} when nobody has read it."""
++            return max(versions.get(uuid) or {}, drivers.seen().get(uuid, {}).get("version") or {}, key=lambda x: x.get("read", ""))
++
++        def updates():
++            """What the list of Windows updates that broke Hyper-V says about this VM. Nothing for other systems, and for a Windows without Hyper-V."""
++            now = found()
++            return hyperv_updates.lines(hyperv_updates.load(), version(), "Server" in now[0], root) if now and now[1] is not False else []
++
+         def tell_system():
+             """Show what fits the system in the VM."""
+             clear(about)
+@@ -46,6 +57,17 @@ class InsidePages:
+             if says and about.get_parent():     # the person may be on another page by now
+                 tell_system()
+                 hv_show()
++            if says.get("id") == "mswindows":
++                self.bg(lambda: guest.Agent(h.dom(uuid)).windows_version(), version_read, failed=lambda _e: None)
++
++        def version_read(got):
++            """Keep the version, for the time when the VM is off. An empty answer never replaces one that was read before."""
++            if got and versions.get(uuid) != got:
++                versions[uuid] = got
++                self.save()
++            if about.get_parent():
++                hv_show()
++            return bool(got)
+         tell_system()
+         if v["state"] == "running":             # without an agent there is no answer, and then the definition has to do
+             self.bg(lambda: guest.Agent(h.dom(uuid)).call("guest-get-osinfo", 5), heard, failed=lambda _e: None)
+@@ -75,7 +97,7 @@ class InsidePages:
+         def hv_show():
+             """The notes about the present choice, and the next steps in Windows once it is on."""
+             clear(hv_box)
+-            lines = nested.hyperv_warnings(root, hv.value == ON, found())
++            lines = nested.hyperv_warnings(root, hv.value == ON, found()) + (updates() if hv.value == ON else [])
+             if hv.value == hv_now == ON:
+                 lines.append(("note", "1.  Start the VM, and see that Windows works. If it hangs, shut it down and choose Off.\n2.  In Windows, open Turn Windows features on or off, tick Hyper-V, and restart.\n"
+                               "3.  Open Hyper-V Manager, and create a VM.\n" + nested.RESCUE))
+@@ -88,15 +110,32 @@ class InsidePages:
+             if on == (hv_now == ON):
+                 self.say("Nothing was changed.")
+                 return
+-            risks = [text for level, text in nested.hyperv_warnings(root, on, found()) if level != "note"]
++            risks = [text for level, text in nested.hyperv_warnings(root, on, found()) + (updates() if on else []) if level != "note"]
+             if h.dom(uuid).hasManagedSaveImage(0):
+                 risks.append(SAVED)
+             if risks and not self.ask("Change it all the same?", "\n\n".join(risks), "Change it", danger=True):
+                 return
+             self.approve_settings(uri, uuid, "Hyper-V in Windows", nested.hyperv_on if on else nested.hyperv_off)
++
++        def read_version():
++            """Ask the VM's guest agent, or look into the disk of a VM that is off. Only root may read the disk, so that goes the same way as under Windows drivers."""
++            if v["state"] == "running":
++                self.bg(lambda: guest.Agent(h.dom(uuid)).windows_version(),
++                        lambda got: self.say("The version was read." if version_read(got) else "The guest agent did not say which version of Windows this is."),
++                        "Reading the Windows version", failed=lambda e: self.say(f"The guest agent in the VM does not answer: {e}"))
++            else:
++                self.root_steps(f"Looking into {v['name']}", [(["drivers-look", uuid], None)], lambda _o: self.go(f"inside|{uri}|{uuid}"))
++
++        def get_list():
++            def got(newer):
++                self.say("A newer list is here." if newer else "The list that is here is the newest one.")
++                if about.get_parent():
++                    hv_show()
++            self.bg(hyperv_updates.get, got, "Getting the list of Windows updates", failed=lambda e: self.say(str(e)))
+         hv.picked = hv_show
+         hv_show()
+         p.add_row(row(button("Show the changes for Hyper-V", hv_save, "suggested-action"), button("Backups…", lambda: self.go(f"backups|{uri}|{uuid}"))))
++        p.add_row(row(button("Read the Windows version", read_version), button("Get the newest list", get_list)))
+         # The same choice for every VM, and never locked. What is special about this VM shows only after On or Off was picked, and what could keep it
+         # from starting is asked about before anything is saved.
+         p.heading("Virtual IOMMU")
