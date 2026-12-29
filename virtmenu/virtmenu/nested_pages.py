@@ -143,13 +143,16 @@ class InsidePages:
         want = p.add_row(Options([(ON, "On", "the VM can hand its graphics card on", False), (OFF, "Off", "as in most VMs", False)], now))
         disks = Options([(MOVE, "Move to VirtIO", "Windows starts only if it has used the driver before" if nested.is_windows(root) else "needed with a virtual IOMMU",
                            not nested.is_windows(root)), (STAY, "Stay on SATA", "the VM can crash", False)])
+        # Only for a Windows VM that an older version of Virt Menu left with its disks on VirtIO, see nested.left_behind()
+        stranded = nested.left_behind(root)
+        back = Options([(STAY, "Back to SATA", "Windows can always start from there", True), (MOVE, "Leave on VirtIO", "if Windows starts from there", False)])
         # The box is filled by show(). It holds the question about the disks, for a VM that has some on SATA, and the notes.
         box = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
         notes = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
 
         def said():
             """What there is to know about the present choice."""
-            return nested.warnings(root, want.value == ON, disks.value == MOVE)
+            return nested.warnings(root, want.value == ON, disks.value == MOVE, back.value == STAY)
 
         def tell():
             clear(notes)
@@ -163,6 +166,9 @@ class InsidePages:
             if want.value == ON and nested.on_sata(root):
                 box.pack_start(label("Its disks and disc drives"), False, False, 0)
                 box.pack_start(disks, False, False, 0)
+            if want.value == OFF and stranded:
+                box.pack_start(label("Its disks and disc drives, which are on VirtIO"), False, False, 0)
+                box.pack_start(back, False, False, 0)
             box.pack_start(notes, False, False, 0)
             tell()
             box.show_all()
@@ -170,7 +176,7 @@ class InsidePages:
         def save():
             on, move = want.value == ON, disks.value == MOVE
             # Already on: then only the disks can be left to do. Already off: then only something can be left over, an IOMMU of another kind or old settings.
-            left = move and nested.sata(root) if on else root.find("devices/iommu") is not None or nested.kept(root) is not None
+            left = move and nested.sata(root) if on else root.find("devices/iommu") is not None or nested.kept(root) is not None or stranded
             if on == (now == ON) and not left:
                 self.say("Nothing was changed.")
                 return
@@ -183,9 +189,9 @@ class InsidePages:
             # Linux's limit is one for all VMs. It goes back only when no other VM here needs it any more.
             others = [x for x in (self.data.get(uri) or {}).get("vms", ()) if x["uuid"] != uuid and nested.iommu(h.xml(x["uuid"]))]
             then = limits(on) if on or not others else lambda _r: self.go(f"inside|{uri}|{uuid}")
-            self.approve_settings(uri, uuid, "Nested Virtualization", lambda r: nested.change(r, gpu.scan(), on, move), then)
-        want.picked, disks.picked = show, tell
-        if now == ON and nested.sata(root):     # the warnings lead here for that, so the way out shows at once
+            self.approve_settings(uri, uuid, "Nested Virtualization", lambda r: nested.change(r, gpu.scan(), on, move, back.value == STAY), then)
+        want.picked, disks.picked, back.picked = show, tell, tell
+        if now == ON and nested.sata(root) or now == OFF and stranded:      # the warnings lead here for that, so the way out shows at once
             show()
         p.add_row(row(button("Show the changes for the IOMMU", save, "suggested-action")))
         p.add_row(label("You see every change to the VM before it is saved. Off also puts back what On had changed. The virtual IOMMU is a part of the VM's hardware, like its processor. "

@@ -266,8 +266,10 @@ def hyperv_warnings(root, on, found):
         out.append(("bad", f"{HOST}'s KVM does not allow VMs inside VMs. Its option \"nested\" is off, so Hyper-V can't work."))
     if not hyperv(root):
         out.append(("bad", "Hyper-V in a VM is not certain to work. With some processors, Windows no longer starts once Hyper-V is turned on in it. "
+                    "Windows 11 may also start its hypervisor by itself, for Memory integrity. "
+                    "In December 2026, several Windows 11 VMs no longer started after choices on this page were turned on. Try it with one VM first. "
                     "On an AMD server, Windows stopped starting with this choice alone after the updates of January 2026. "
-                    f"This was not tried with a real Windows yet. Make a backup of the VM first. {RESCUE}"))
+                    f"We know of no real Windows where it worked with Virt Menu. Make a backup of the VM first. {RESCUE}"))
         out.append(("note", "Windows then takes the VM for a real computer. It can run a little slower, and may ask to be activated again."))
     return out
 
@@ -404,14 +406,19 @@ def on_sata(root):
     return bool(sata(root)) or old_chipset(root) and any(d.find("target").get("bus") == "ide" for d in root.findall("devices/disk"))
 
 
-def warnings(root, on, move):
-    """[(level, text)] about what is chosen on the page: on, whether the VM gets the virtual IOMMU, and move, whether its disks leave SATA.
+def warnings(root, on, move, to_sata=True):
+    """[(level, text)] about what is chosen on the page: on, whether the VM gets the virtual IOMMU, and move, whether its disks leave SATA. to_sata: see
+    change().
     What is "bad" can keep the VM from starting. The person is asked about that, and decides."""
     out = []
     if not on:
         if root.find("devices/iommu") is not None:
             out.append(("note", "The VM loses its virtual IOMMU. A VM inside it that has the card won't start any more." +
-                        ("" if kept(root) is not None else " Virt Menu did not add this one, so only the IOMMU goes. The other settings stay as they are.")))
+                        ("" if kept(root) is not None else " What the VM had before is not known, so only the IOMMU goes. The other settings stay as they are."
+                         if not left_behind(root) else "")))
+        if left_behind(root):
+            out.append(("note", "The disks go back to SATA, from where Windows can always start. Nothing on them changes." if to_sata else
+                        "The disks stay on VirtIO. If Windows then stops with INACCESSIBLE BOOT DEVICE, open Disks and choose the connection sata for them."))
         return out
     windows = is_windows(root)
     if windows and not iommu(root):
@@ -436,10 +443,39 @@ def warnings(root, on, move):
     return out
 
 
-def change(root, devs, on, move=True):
-    """What the page does after the approval. on: with a virtual IOMMU or without. move: take the disks off SATA."""
+def left_behind(root):
+    """The disks and discs of a Windows VM that Virt Menu may have moved to VirtIO without a way back, or [].
+
+    Up to 1.69.0, the note about what a VM had before could get lost (see notes.py). Off then took out only the IOMMU and left the disks on VirtIO, and
+    Windows stops there with INACCESSIBLE BOOT DEVICE when it has not used that driver before. Such a VM can be told by the setting "ioapic qemu", which
+    turn_on() makes and which nothing else in Virt Menu does. Linux has the driver, so its disks may stay."""
+    ioapic = root.find("features/ioapic")
+    if kept(root) is not None or not is_windows(root) or ioapic is None or ioapic.get("driver") != "qemu":
+        return []
+    ours = {c.get("index", "0") for c in root.findall("devices/controller") if c.get("type") == "scsi" and c.get("model") == "virtio-scsi"}
+    found = [d for d in root.findall("devices/disk") if d.find("target").get("bus") == "scsi" and (d.find("address") is None or d.find("address").get("controller", "0") in ours)]
+    return found if any(d.get("device", "disk") == "disk" for d in found) else []
+
+
+def bring_back(root, to_sata=True):
+    """Repair what left_behind() finds. to_sata=False leaves the disks where they are, for a Windows that starts from there. Both take out the setting by
+    which such a VM is told, so that nobody is asked twice. libvirt gives the disks their new places."""
+    found = left_behind(root)
+    for d in found if to_sata else ():
+        d.find("target").set("bus", "sata")
+        if d.find("address") is not None:
+            d.remove(d.find("address"))
+    if found:
+        features = root.find("features")
+        features.remove(features.find("ioapic"))        # only a virtual IOMMU needs it
+    return root
+
+
+def change(root, devs, on, move=True, to_sata=True):
+    """What the page does after the approval. on: with a virtual IOMMU or without. move: take the disks off SATA. to_sata: with Off, bring disks back
+    to SATA that an older version left on VirtIO."""
     if not on:
-        return turn_off(root) if kept(root) is not None else remove(root)
+        return turn_off(root) if kept(root) is not None else bring_back(remove(root), to_sata)
     if iommu(root):                             # also one that somebody else added: only the disks can be missing
         return to_virtio(root) if move else root
     return turn_on(root, devs, move)
@@ -576,6 +612,9 @@ def limit(on):
 
 def advice(root, at, cards):
     """[(level, text, page, button)] for a VM on this computer."""
+    if left_behind(root) and not iommu(root):
+        return [("bad", "An older version of Virt Menu moved this VM's disks to VirtIO and did not bring them back. If Windows stops with INACCESSIBLE BOOT DEVICE, that is why.",
+                 f"inside|{at}", "Fix it")]
     if iommu(root) and sata(root):
         return [("bad", "This VM has a virtual IOMMU and a disk or disc drive on SATA. QEMU crashes with that, mostly while the system starts. " +
                  ("Turn the virtual IOMMU off." if is_windows(root) else "Move them to VirtIO first."), f"inside|{at}", "Fix it")]
