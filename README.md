@@ -13,6 +13,7 @@ Everything the program does is described in [virtmenu/README.md](virtmenu/README
 | [allshot](allshot) | The source of All Shot, which puts every monitor and VM into one picture. |
 | [meshcentral-installer](meshcentral-installer) | Sets up a MeshCentral server behind nginx. MeshCentral is a separate open source program, which the installer downloads. |
 | [find-slowdown](find-slowdown) | Watches a computer for a few minutes and writes down what slows it. |
+| [setup-recorder](setup-recorder) | Records how a fresh Ubuntu is set up, and makes a script that does it again. |
 | [changes](changes) | How the project grew: one folder for each piece of work, with its notes, patches, tests and pictures. |
 | [LATER.md](LATER.md) | Ideas for later that are not started. |
 
