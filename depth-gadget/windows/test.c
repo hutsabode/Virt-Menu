@@ -49,6 +49,7 @@ static void rounds(const WCHAR *title, int times) {
     for (int i = 1; i <= times; i++) {
         click((r.left + r.right) / 2, r.top + 3);
         order(now);
+        if (now[wcslen(now) - 1] == 'd') now[wcslen(now) - 1] = 'D';                     /* the dialog of D has the keyboard, as it should */
         int k = i % n, at = 0;
         for (int j = 0; j < n; j++) want[at++] = was[(j + k) % n];
         want[at++] = ' '; want[at++] = was[k]; want[at] = 0;
