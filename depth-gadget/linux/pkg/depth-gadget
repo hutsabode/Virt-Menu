@@ -1,0 +1,27 @@
+#!/bin/sh
+# Opens the settings of Depth Gadget, and turns it on if it is off. With --first-time, at every sign-in, it only turns it on, and only once for each person:
+# whoever turns it off later keeps it off.
+ID=depth-gadget@hutsabode
+DONE="${XDG_CONFIG_HOME:-$HOME/.config}/depth-gadget/turned-on"
+case "$XDG_CURRENT_DESKTOP" in *GNOME*) ;; *)
+    [ "$1" = --first-time ] || zenity --info --text="Depth Gadget works in the GNOME desktop only." 2>/dev/null
+    exit 0;;
+esac
+if [ "$1" = --first-time ]; then
+    [ -e "$DONE" ] && exit 0
+    # GNOME may still be starting, so it is asked a few times
+    for _ in 1 2 3 4 5 6; do
+        if gnome-extensions enable "$ID" 2>/dev/null; then
+            mkdir -p "${DONE%/*}" && : > "$DONE"
+            exit 0
+        fi
+        sleep 3
+    done
+    exit 1
+fi
+if ! gnome-extensions info "$ID" >/dev/null 2>&1; then
+    zenity --info --title="Depth Gadget" --text="Please sign out of Ubuntu and in again once. GNOME looks for new extensions only then." 2>/dev/null
+    exit 1
+fi
+gnome-extensions enable "$ID"
+exec gnome-extensions prefs "$ID"
