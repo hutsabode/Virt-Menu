@@ -1,4 +1,4 @@
-# Dash to Panel at the bottom with GNOME's bar kept, as on Hollis's computer. Then a dialog, 50 windows, and virtual-virtman's list of parts for a VM's monitor
+# Dash to Panel at the bottom with GNOME's bar kept. Then a dialog, 50 windows, and virtual-virtman's list of parts for a VM's monitor
 from common import *
 js("""(()=>{for (let i=0;i<50;i++) imports.gi.GLib.spawn_command_line_async(`/usr/bin/true`); return 1})()""")
 code = '''

@@ -104,8 +104,8 @@ static int find_piles(HMONITOR monitor, Pile *out, int most) {
     int count = 0, seen = 0;
     for (HWND w = GetTopWindow(NULL); w && seen < 20000; w = GetWindow(w, GW_HWNDNEXT), seen++) {
         if (!usable(w)) continue;
-        HWND root = GetAncestor(w, GA_ROOTOWNER);
-        if (!root) root = w;
+        HWND root = w;                          /* GA_ROOTOWNER isn't enough: it finds the owner of popup windows only */
+        for (HWND owner; (owner = GetWindow(root, GW_OWNER));) root = owner;
         if (MonitorFromWindow(usable(root) ? root : w, MONITOR_DEFAULTTONEAREST) != monitor) continue;
         int i = 0;
         while (i < count && out[i].root != root) i++;

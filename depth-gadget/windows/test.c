@@ -64,6 +64,11 @@ int wmain(int c, WCHAR **v) {
     const WCHAR *how[] = {L"normal", L"max", L"full", L"dialog", L"max", L"normal"};
     _snwprintf(line, 599, L"\"%ls\" /quiet", v[1]); start(line); Sleep(1500);
     HWND p = FindWindowW(L"DepthGadgetSettings", NULL); ShowWindow(p, SW_HIDE);         /* the first start shows it */
+    for (HWND w = GetTopWindow(NULL), next; w; w = next) {                              /* what else is open here would count as well */
+        next = GetWindow(w, GW_HWNDNEXT);
+        if (IsWindowVisible(w) && (GetWindowLongW(w, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) ShowWindowAsync(w, SW_FORCEMINIMIZE);
+    }
+    Sleep(800);
     for (int i = 0; i < 6; i++) { _snwprintf(line, 599, L"\"%ls\" win %c %d %d 500 300 %ls", self, 'A' + i, 60 + 40 * i, 90 + 30 * i, how[i]); start(line); Sleep(900); }
     rounds(L"Front and back (corner)", 13);
     if (FindWindowW(L"Front and back (taskbar)", NULL) || FindWindowW(L"DepthGadgetButton", L"Front and back (taskbar)")) {
