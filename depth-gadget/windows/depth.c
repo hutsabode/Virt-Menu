@@ -564,7 +564,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE unused, LPWSTR words_given, in
     RegisterClassW(&window);
     POINT zero = {0, 0};
     int dpi = dpi_of(MonitorFromPoint(zero, MONITOR_DEFAULTTOPRIMARY));
-    if (!CreateWindowExW(0, SETTINGS_CLASS, L"Depth Gadget", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, PX(640), PX(600), NULL, NULL, me, NULL)) return 1;
+    if (!CreateWindowExW(0, SETTINGS_CLASS, L"Depth Gadget", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, PX(740), PX(620), NULL, NULL, me, NULL)) return 1;
     SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, heard, 0, 0, WINEVENT_OUTOFCONTEXT);
     place_buttons();
     if (first || !wcsstr(words_given, L"/quiet")) show_settings();
