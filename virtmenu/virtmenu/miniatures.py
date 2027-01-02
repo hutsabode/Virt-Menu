@@ -5,7 +5,7 @@ virtual screen. Both can take a while or get stuck, so each VM has a thread of i
 
 Nothing runs while nobody looks. The page asks again and again, and a thread whose VM wasn't asked for during some seconds ends by itself.
 
-MeshCentral computers get a picture only when their screen is open in Virt Menu anyway. A connection of its own could show a message to whoever sits there, just for a small picture."""
+MeshCentral computers get a picture only when their screen is open in virtual-virtman anyway. A connection of its own could show a message to whoever sits there, just for a small picture."""
 import threading
 import time
 

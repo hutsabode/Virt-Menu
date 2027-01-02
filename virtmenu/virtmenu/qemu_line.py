@@ -1,9 +1,9 @@
-"""The line in a VM's definition with which QEMU hands the VM's screen straight to Virt Menu: <graphics type="dbus" p2p="yes"/>. See qemu_screen.py for what is done with it.
+"""The line in a VM's definition with which QEMU hands the VM's screen straight to virtual-virtman: <graphics type="dbus" p2p="yes"/>. See qemu_screen.py for what is done with it.
 
 "p2p" means that QEMU talks to the one program that libvirt introduces to it. It opens no port, and it doesn't use the bus of the system or of the desktop."""
 import xml.etree.ElementTree as ET
 
-KIND, NAME, GRAPHICS = "qemu", "QEMU Screen", "dbus"       # Virt Menu's name for this display, what people read, and libvirt's name for the line
+KIND, NAME, GRAPHICS = "qemu", "QEMU Screen", "dbus"       # virtual-virtman's name for this display, what people read, and libvirt's name for the line
 
 
 def has_line(root):

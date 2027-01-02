@@ -50,11 +50,11 @@ KINDS = [
      "At every start, by a rule that comes with driverctl. That is after the startup image, so a graphics driver can be faster.",
      lambda: (gpu.driverctl_works(), "driverctl's startup rule is in place." if gpu.driverctl_works() else
               f"Your settings are saved, but {HOST} is not reading them: driverctl's startup rule is not in a folder that udev looks into.")),
-    ("udev", [gpu.UDEV_RULE], f"Virt Menu's own rule: {HOST} leaves the graphics cards at these places alone, so that any VM can take them.",
+    ("udev", [gpu.UDEV_RULE], f"virtual-virtman's own rule: {HOST} leaves the graphics cards at these places alone, so that any VM can take them.",
      "The moment the kernel finds a device, already in the startup image. That is before any driver can take it.",
      lambda: (True, "udev reads every file in this folder.")),
     ("hook", ["/etc/libvirt/hooks/qemu", "/etc/libvirt/hooks/qemu.d/**/*"], "Programs that run when a VM starts or stops, for example to hand over a graphics card.",
-     "When a VM starts and after it stops. Virt Menu's own hook takes the hardware for the VM and gives it back.", _hooks_read),
+     "When a VM starts and after it stops. virtual-virtman's own hook takes the hardware for the VM and gives it back.", _hooks_read),
 ]
 
 
@@ -148,7 +148,7 @@ def explained(path, text):
 def story(path, text=None):
     """Everything about one file, for people. text: what it will say, in place of what it says now."""
     if path == gpu.INITRAMFS_HOOK:
-        return "What it is for: puts Virt Menu's rule for the VMs' cards into the startup image, when initramfs-tools makes it.\nWhen it is read: when update-initramfs -u runs."
+        return "What it is for: puts virtual-virtman's rule for the VMs' cards into the startup image, when initramfs-tools makes it.\nWhen it is read: when update-initramfs -u runs."
     found = next((k for k in KINDS if k[0] == kind_of(path)), None)
     if not found:
         return ""

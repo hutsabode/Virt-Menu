@@ -13,8 +13,12 @@ if not Gtk.init_check()[0]:
 from virtmenu.advice import NEW_VM, WarningsPage, tip  # noqa: E402
 
 
+ABOUT = "vm", "here", "u"
+
+
 def page(opened=None):
-    return WarningsPage(SimpleNamespace(open_debug=None, open_warnings=lambda: opened.append(1)))
+    return WarningsPage(SimpleNamespace(open_debug=None, open_warnings=lambda: opened.append(1), close_warnings=lambda: opened.append("back"), advised=ABOUT, desks={}, talk_about=lambda _about: (),
+                                        warned_vms=lambda: (), on_ask=lambda: False))
 
 
 def test_no_text_makes_the_window_larger():
@@ -31,7 +35,7 @@ def test_a_question_about_a_vm_is_no_wish_for_another_one():
 
 
 def test_the_buttons_show_that_something_is_wrong():
-    """The word stays the same on all of them. Its colour is that of the worst finding, and a click opens the page."""
+    """All of them say the same. The colour of the word is that of the worst finding, and a click opens the page."""
     clicks = []
     p = page(clicks)
     early, gone = p.door(), p.door()
@@ -39,11 +43,12 @@ def test_the_buttons_show_that_something_is_wrong():
 
     def colours(b):
         return [c for c in ("bad", "caution") if b.get_child().get_style_context().has_class(c)]
+    p.read[ABOUT] = {"Careful.", "Broken.", "Choose a disk."}           # what is new has another look, see below
     p.fill([tip("good", "Fine."), tip("tip", "Could be faster.")])
     assert colours(early) == []
     p.fill([tip("caution", "Careful."), tip("bad", "Broken.")])
     late = p.door()
-    assert colours(early) == colours(late) == ["bad"] and early.get_label() == late.get_label() == "Warnings"
+    assert colours(early) == colours(late) == ["bad"] and early.get_child().get_text() == late.get_child().get_text() == "Messages 2"
     assert "1 problem, 1 warning" in early.get_tooltip_text()
     p.fill([tip("todo", "Choose a disk.")])
     assert colours(early) == colours(late) == ["caution"]
@@ -51,3 +56,31 @@ def test_the_buttons_show_that_something_is_wrong():
     assert colours(early) == [] and "nothing to say" in early.get_tooltip_text()
     early.clicked()
     assert clicks == [1]
+
+
+def test_all_messages_are_behind_one_button_that_shows_what_is_new():
+    clicks, did = [], []
+    p = page(clicks)
+    desk = SimpleNamespace(said=("", ()))
+    p.app.desks["here|u"] = desk
+    b = p.door()
+    wide = b.get_preferred_width()
+    new = lambda: b.get_style_context().has_class("news")
+    p.fill([tip("good", "Fine.")])
+    assert b.get_child().get_text() == "Messages" and not new()
+    desk.said = "The helper is old.", (("Renew it", lambda: did.append("renewed")),)
+    p.app.talk_about = lambda _about: (("Why?", "Because."), ("And now?", None))
+    p.fill([tip("caution", "Careful.")])
+    assert b.get_child().get_text() == "Messages 3" and new() and b.get_preferred_width() == wide      # so nothing beside it moves
+    w = Gtk.OffscreenWindow()
+    w.add(p)
+    w.show()                                    # the page opens
+    assert not new() and b.get_child().get_text() == "Messages 3"
+    w.hide()
+    p.act_on_screen(0)
+    assert clicks == ["back"] and did == ["renewed"]       # the screen is back before something happens there
+    p.app.advised = "vm", "here", "other"
+    p.waiting = True
+    p.news()
+    assert not new()                            # the old findings are not taken for new ones of the other VM
+    w.destroy()

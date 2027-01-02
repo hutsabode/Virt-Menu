@@ -24,12 +24,12 @@ from xml.sax.saxutils import escape
 
 import libvirt
 
-from . import debug, disk_use, distro, drivers, gpu, guest, host_drives, own_files, usb, vital
+from . import debug, disk_use, distro, drivers, gpu, guest, host_drives, own_files, permission, usb, vital
 from .core import HostError
 
 FOLDER = os.path.expanduser("~/.local/share/virtmenu/builds")
 CACHE = os.path.expanduser("~/.cache/virtmenu")
-# Ubuntu's public key, which its images are checked with. The system's own copy comes first, because updates renew it. openSUSE has none, so Virt Menu brings one along.
+# Ubuntu's public key, which its images are checked with. The system's own copy comes first, because updates renew it. openSUSE has none, so virtual-virtman brings one along.
 KEYRINGS = ("/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg", "/usr/lib/virtmenu/ubuntu-cloudimage-keyring.gpg")
 IMAGES = {"ubuntu26.04": ("https://cloud-images.ubuntu.com/releases/resolute/release/", "ubuntu-26.04-server-cloudimg-amd64.img"),
           "ubuntu24.04": ("https://cloud-images.ubuntu.com/releases/noble/release/", "ubuntu-24.04-server-cloudimg-amd64.img")}
@@ -38,6 +38,7 @@ DESKTOPS = {"ubuntu": ("Ubuntu, with the GNOME desktop", "ubuntu-desktop"), "kub
             "server": ("No desktop, for a server", "")}
 STATUS = "/var/lib/virtmenu-setup"              # in the VM: what it is doing
 DONE, FAILED = "done", "failed: "
+DRIVER = "Installing the graphics card's driver"      # what it says at the first start with an NVIDIA card
 
 
 def picture_of(plan):
@@ -97,7 +98,7 @@ def image_of(system, progress=lambda done, total: None, stopped=lambda: False):
             raise BuildError(f"Ubuntu's download site does not answer: {e}") from e
         keyring = next((k for k in KEYRINGS if os.path.exists(k)), None)
         if not keyring:                         # else gpgv would fail, and the message below would blame Ubuntu's list
-            raise BuildError("Ubuntu's public key is missing on this computer, so the images cannot be checked. Install Virt Menu again, which brings it along.")
+            raise BuildError("Ubuntu's public key is missing on this computer, so the images cannot be checked. Install virtual-virtman again, which brings it along.")
         r = subprocess.run(["gpgv", "--keyring", keyring, f"{work}/SHA256SUMS.gpg", f"{work}/SHA256SUMS"], capture_output=True, text=True)
         if r.returncode:
             raise BuildError("The list of Ubuntu's images is not signed with Ubuntu's key, so nothing was downloaded.\n" + r.stderr.strip()[-300:])
@@ -132,15 +133,21 @@ def hash_password(password):
 
 
 SETUP = r"""#!/bin/bash
-# Written by Virt Menu. Runs on this VM's first start, and again if that was interrupted. Turns it off when it is done.
+# Written by virtual-virtman. Runs on this VM's first start, and again if that was interrupted. Turns it off when it is done.
 exec > >(tee -a /var/log/virtmenu-setup.log) 2>&1
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
-say() { echo "$1" > @STATUS@; echo "== $1"; }
-stop() { say "@FAILED@$1"; echo "Virt Menu: $1 See /var/log/virtmenu-setup.log" > /dev/tty1; exit 1; }
+# Whoever opens the VM's screen meanwhile sees a sign-in without a desktop, which looks broken. So each step is written there, too
+say() { echo "$1" > @STATUS@; echo "== $1"; case "$1" in "@FAILED@"*) ;; "@DONE@") echo "virtual-virtman: Ubuntu is ready and turns itself off." ;;
+    *) printf '\nvirtual-virtman is still installing Ubuntu: %s.\nPlease leave this VM on. It turns itself off when it is done.\n' "$1" ;; esac 2>/dev/null > /dev/tty1; }
+stop() { say "@FAILED@$1"; echo "virtual-virtman: $1 See /var/log/virtmenu-setup.log" > /dev/tty1; exit 1; }
 try() { for i in 1 2 3; do "$@" && return 0; sleep 20; done; return 1; }
 apt="apt-get -y -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=600"
 
+# Turned off in the middle of an installation, Ubuntu's package system refuses everything until this was done. Up to 1.120.3 it was not, so "Go on" failed every time
+# On a fresh system both have nothing to do
 say "Getting the list of programs"
+dpkg --force-confold --configure -a
+$apt --fix-broken install
 try $apt update || stop "Ubuntu's servers could not be reached."
 $apt install qemu-guest-agent && systemctl start qemu-guest-agent
 say "Installing updates"
@@ -156,6 +163,8 @@ if [ -n "$desktop" ]; then
     fi
     say "Installing the desktop, which takes the longest"
     try $apt install linux-generic ubuntu-drivers-common pciutils spice-vdagent "$desktop" || stop "The desktop could not be installed."
+    # The line above can end well without it, when a repair took it out again. A VM without a desktop must never count as done
+    [ "$(dpkg-query -W -f '${db:Status-Status}' "$desktop" 2>/dev/null)" = installed ] || stop "The desktop is not there, although Ubuntu reported no error."
     systemctl set-default graphical.target
     echo "network: {config: disabled}" > /etc/cloud/cloud.cfg.d/99-virtmenu-network.cfg
     rm -f /etc/netplan/50-cloud-init.yaml
@@ -187,10 +196,22 @@ fi
 cat > /usr/local/sbin/virtmenu-card-driver <<'CARD'
 #!/bin/bash
 lspci -n | grep -qE ' 03(00|02): 10de:' || exit 0
+exec >> /var/log/virtmenu-card-driver.log 2>&1
+export DEBIAN_FRONTEND=noninteractive
+echo "@DRIVER@" > @STATUS@         # virtual-virtman shows it, and asks before it turns the VM off meanwhile
+# A start that was cut off here left the driver half installed: its module is there, but the desktop doesn't come up, and Ubuntu refuses every further package. So this is mended first.
+# Something else can be at work on the packages, such as Ubuntu's own updates, so it waits for that
+for i in $(seq 30); do dpkg --force-confold --configure -a && break; sleep 20; done
+apt-get -y -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=600 --fix-broken install
 modinfo nvidia >/dev/null 2>&1 || { ubuntu-drivers install && again=1; }
-modinfo nvidia >/dev/null 2>&1 || exit 1
+if ! modinfo nvidia >/dev/null 2>&1 || [ -n "$(dpkg --audit)" ]; then
+    echo "@FAILED@The graphics card's driver could not be installed. See /var/log/virtmenu-card-driver.log in the VM." > @STATUS@
+    exit 1                          # it tries again at the next start
+fi
 systemctl disable virtmenu-card-driver.service
-[ -z "$again" ] || systemctl reboot
+echo "@DONE@" > @STATUS@
+sync
+[ -z "$again" ] || systemctl reboot || { sleep 60; systemctl reboot --check-inhibitors=no || systemctl reboot -i; }
 CARD
 chmod 755 /usr/local/sbin/virtmenu-card-driver
 cat > /etc/systemd/system/virtmenu-card-driver.service <<'UNIT'
@@ -211,12 +232,14 @@ touch /etc/cloud/cloud-init.disabled
 systemctl disable virtmenu-setup.service
 say "@DONE@"
 sync
-sleep 15    # so that Virt Menu reads that it is done
-systemctl poweroff
+sleep 15    # so that virtual-virtman reads that it is done
+# An update in the background may forbid turning off, and from Ubuntu 26.04 on that holds for the administrator, too. The VM would stay on for ever. That update goes on at the next start
+for i in 1 2 3 4 5 6; do systemctl poweroff && exit 0; sleep 20; done
+systemctl poweroff --check-inhibitors=no || systemctl poweroff -i
 """
 
 SETUP_UNIT = """[Unit]
-Description=Virt Menu sets this VM up
+Description=virtual-virtman sets this VM up
 Wants=network-online.target
 After=network-online.target
 [Service]
@@ -226,13 +249,19 @@ WantedBy=multi-user.target
 """
 
 
+def setup_script(spec):
+    """What the new Ubuntu runs on its first start, for the choices of this build."""
+    script = SETUP
+    for k, v in dict(STATUS=STATUS, FAILED=FAILED, DONE=DONE, DRIVER=DRIVER, DESKTOP=DESKTOPS[spec["desktop"]][1], HELPER="yes" if spec.get("picture") else "no",
+                     CARD="yes" if spec.get("card") else "no").items():
+        script = script.replace(f"@{k}@", v)
+    return script
+
+
 def seed_ubuntu(spec, folder):
     """The files of the disc that Ubuntu's image sets itself up from."""
     s, h = spec["settings"], spec["habits"]
-    script = SETUP
-    for k, v in dict(STATUS=STATUS, FAILED=FAILED, DONE=DONE, DESKTOP=DESKTOPS[spec["desktop"]][1], HELPER="yes" if spec.get("picture") else "no",
-                     CARD="yes" if spec.get("card") else "no").items():
-        script = script.replace(f"@{k}@", v)
+    script = setup_script(spec)
     # JSON is also YAML, and needs no care with quotes.
     config = {
         "hostname": s["name"], "manage_etc_hosts": True, "locale": h["lang"], "timezone": h["zone"],
@@ -266,7 +295,7 @@ KEYBOARDS = {"us": "0409:00000409", "gb": "0809:00000809", "de": "0407:00000407"
              "ch": "0807:00000807", "be": "080c:0000080c", "latam": "080a:0000080a", "jp": "0411:00000411", "ca": "0409:00000409"}
 
 WIN_SETUP = """@echo off\r
-rem Written by Virt Menu. Runs once, at the first sign-in, and turns this VM off when it is done.\r
+rem Written by virtual-virtman. Runs once, at the first sign-in, and turns this VM off when it is done.\r
 set log=%SystemDrive%\\virtmenu-setup.log\r
 echo Adding drivers > %log%\r
 set tools=\r
@@ -424,6 +453,11 @@ def steps(spec):
     return out
 
 
+def lacks_hardware(spec):
+    """Whether hardware was chosen for this VM that it does not have yet."""
+    return bool(spec.get("plan")) and "card" in [k for k, _t in steps(spec)] and "card" not in spec["done"]
+
+
 def real_drive(spec):
     """The hard drive of this computer that the VM gets in place of a disk image, or ""."""
     s = spec["settings"]
@@ -513,6 +547,16 @@ def forget(spec):
         os.unlink(path_of(spec["uuid"]))
 
 
+def half_installed(spec):
+    """Whether the system in this VM began to install itself and didn't get to the end. Ubuntu then starts all the same, but only to a sign-in in text, without a desktop."""
+    return bool(spec.get("installing")) and "install" not in spec["done"]
+
+
+def without_desktop(spec):
+    """Whether it is half installed and its screen shows only text until the end."""
+    return half_installed(spec) and spec["system"].startswith("ubuntu") and bool(DESKTOPS[spec.get("desktop") or "ubuntu"][1])
+
+
 def unfinished():
     """The builds that were begun and not finished. A file that cannot be read or lacks something is left out."""
     out = []
@@ -525,6 +569,16 @@ def unfinished():
         except (OSError, ValueError, KeyError, TypeError):
             continue
     return out
+
+
+def cut_off(uuid):
+    """The build of this VM when its system began to install itself and didn't get to the end, or None."""
+    return next((s for s in unfinished() if s["uuid"] == uuid and half_installed(s)), None)
+
+
+def gets_driver(uuid):
+    """Whether this Ubuntu has just got its card, and nobody has seen it work yet. It may be installing the card's driver, see SETUP."""
+    return any(s["uuid"] == uuid and s["system"].startswith("ubuntu") and bool(s.get("card")) and "card" in s["done"] for s in unfinished())
 
 
 def boot_id():
@@ -639,6 +693,7 @@ class Build:
         started = not dom.isActive()
         if not started:
             if not win and self._status(dom).startswith(FAILED):
+                self._renew(dom)
                 dom.reset(0)                    # its setup runs again from the start
                 time.sleep(20)
         elif win and not fresh and not self._cut_off(dom):
@@ -650,11 +705,19 @@ class Build:
         save(self.spec)
         if win and started:
             self._start_disc(dom)
-        ready = 0
+        ready, again = 0, started and not win and not fresh         # again: whether it may try once more by itself
         while dom.isActive():
             if self.stop:
                 raise BuildError("Stopped. The VM itself keeps running.")
             now = "" if win else self._status(dom)
+            if now.startswith(FAILED) and again:
+                # An installation that was cut off goes on with the setup that it began with. An older one can't mend itself, and "Go on" had to be pressed twice, which nobody could know
+                again = False
+                debug.log.info("Build %s: %s It tries again with the setup of this version", self.spec["settings"]["name"], now)
+                self._renew(dom)
+                dom.reset(0)
+                time.sleep(20)
+                continue
             if now.startswith(FAILED):
                 raise BuildError(now[len(FAILED):] + " The VM is still on, so you can look at its screen. Go on tries once more.")
             if now == DONE:
@@ -708,6 +771,16 @@ class Build:
     def _cut_off(dom):
         """Whether it ended in another way than by shutting itself down."""
         return dom.state()[1] in (libvirt.VIR_DOMAIN_SHUTOFF_DESTROYED, libvirt.VIR_DOMAIN_SHUTOFF_CRASHED, libvirt.VIR_DOMAIN_SHUTOFF_FAILED)
+
+    def _renew(self, dom):
+        """Give the VM this version's setup before it tries again. It keeps the one that it began with, so a mistake in that would stop every further try, too."""
+        try:
+            # Beside the old one and then in its place at once, because the old one may run just now, and bash reads a script bit by bit. Without sync, the reset that follows would lose the file
+            agent, path = guest.Agent(dom), "/usr/local/sbin/virtmenu-setup"
+            agent.write(setup_script(self.spec).encode(), path + ".new")
+            agent.run("/bin/sh", "-c", 'chmod 755 "$1.new" && mv "$1.new" "$1" && sync', "sh", path, wait=60)
+        except (libvirt.libvirtError, gpu.GpuError, KeyError) as e:
+            debug.log.info("The setup in %s could not be renewed, so it goes on with its own: %s", self.spec["settings"]["name"], e)
 
     def _status(self, dom):
         """What the setup in an Ubuntu VM is doing, once its guest agent runs."""
@@ -771,6 +844,14 @@ class Build:
         while time.monotonic() < end and not self.stop:
             if not dom.isActive():
                 raise BuildError("The VM turned itself off.")
+            now = self._status(dom) if self.spec["system"].startswith("ubuntu") else ""
+            if now.startswith(FAILED):
+                raise BuildError(now[len(FAILED):] + " It is tried again at the VM's next start.")
+            if now == DRIVER:                   # NVIDIA's driver can take longer than all the rest, and giving up here made people restart the VM in the middle of it
+                self.say(DRIVER + ". Leave the VM on")
+                end = max(end, time.monotonic() + 600)
+                time.sleep(5)
+                continue
             private = plan["window"].get("link")
             if version := guest.answers(dom) if private else self.shared_answer(plan):
                 seen = version
@@ -794,14 +875,13 @@ class RootHelp:
     """One process with administrator rights that can do nothing but the parts of one approved build, so that the password
     is asked once, at the beginning. It ends when this program ends."""
 
-    def __init__(self, spec, edits, command):
+    def __init__(self, spec, edits):
         """Start the part with administrator rights. The password is asked for once here, and the program then waits for its orders, so that a long
-        build does not ask again and again. command: how to become root."""
+        build does not ask again and again."""
         order = dict(plan=spec.get("plan"), edits=edits)
         if needs_root_at_disk(spec):            # named here, so that nothing else can be written later
             order["drive"] = dict(image=f"{CACHE}/{IMAGES[spec['system']][1]}", path=real_drive(spec), mark=spec["settings"].get("drive_mark"))
-        self.process = subprocess.Popen([*command, gpu.TOOL, "build"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                        text=True)
+        self.process = permission.popen("build", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.process.stdin.write(json.dumps(order) + "\n")
         self.process.stdin.flush()
         if self.process.stdout.readline().strip() != "HELLO":

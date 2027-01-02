@@ -42,9 +42,9 @@ def about_disk(d):
         return Loss("disk", f"{d.name} ({d.addr}) holds {HOST} itself: the disk {disk} is in use as {where}. The VM never starts with it, because that would destroy "
                     "files and freeze this computer.", True, d.addr)
     if not places:                              # ZFS spreads over disks without saying so in the list of mounts
-        return Loss("disk", f"{HOST} may be using the disk {disk} on {d.name} ({d.addr}). It is part of a combined or ZFS drive, and Virt Menu cannot see what is on it. If {HOST} needs "
+        return Loss("disk", f"{HOST} may be using the disk {disk} on {d.name} ({d.addr}). It is part of a combined or ZFS drive, and virtual-virtman cannot see what is on it. If {HOST} needs "
                     "it, this computer can freeze when the VM starts, and files can be damaged.", True, d.addr)
-    return Loss("disk", f"{HOST} uses the disk {disk} on {d.name} ({d.addr}) as {listed(places)}. Virt Menu closes it there before the VM starts and opens it again afterwards. While files "
+    return Loss("disk", f"{HOST} uses the disk {disk} on {d.name} ({d.addr}) as {listed(places)}. virtual-virtman closes it there before the VM starts and opens it again afterwards. While files "
                 "on it are open, the VM does not start. A VM whose own disk is kept there cannot start either.", False, d.addr)
 
 

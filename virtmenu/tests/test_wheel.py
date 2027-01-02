@@ -1,4 +1,4 @@
-"""The click with the wheel on this computer's desktop: the service that takes it from the mouse, and Virt Menu's end of the line."""
+"""The click with the wheel on this computer's desktop: the service that takes it from the mouse, and virtual-virtman's end of the line."""
 import os
 import selectors
 import socket
@@ -104,7 +104,7 @@ def test_the_service_from_connection_to_connection(desk, tmp_path, monkeypatch):
     mouse.press(1)
     mouse.press(0)
     assert s.recv(9) == b"w"
-    s.close()                                   # the same as a Virt Menu that crashed
+    s.close()                                   # the same as a virtual-virtman that crashed
     until(lambda: mouse.key == w.BTN_MIDDLE)
     first, second = connect(), connect()
     assert first.recv(9) == b""                 # the one that came last has it
@@ -145,7 +145,9 @@ def test_virt_menus_end_of_the_line(tmp_path, monkeypatch):
             turn(True)
     assert clicks == [1]
     other.close()
-    turn(True)
+    for _ in range(20):
+        if line.line is not None:
+            turn(True)
     assert line.line is None
     line.want(True)
     line.want(False)

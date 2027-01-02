@@ -10,6 +10,7 @@ import subprocess
 
 from gi.repository import Gio, GLib
 
+from . import share
 from .debug import log
 
 NAME, PATH = "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig"
@@ -39,9 +40,9 @@ def together(areas):
     return not left
 
 
-def beside(at, others):
+def beside(at, others, taken=()):
     """Where a monitor goes that is let go at this area: the nearest place where it stands edge to edge with another one, with their edges or middles in line when it is near that,
-    and covers none. (x, y), or None when there is no other one."""
+    and covers none. (x, y), or None when there is no other one. taken: areas that it must not cover either, though it need not touch them."""
     x, y, w, h = at
     spots = []
     for ox, oy, ow, oh in others:
@@ -49,7 +50,7 @@ def beside(at, others):
             spots += [(sx, v) for v in _line(y, oy, oh, h)]
         for sy in (oy - h, oy + oh):
             spots += [(v, sy) for v in _line(x, ox, ow, w)]
-    free = [(a, b) for a, b in spots if not any(a < o[0] + o[2] and o[0] < a + w and b < o[1] + o[3] and o[1] < b + h for o in others)]
+    free = [(a, b) for a, b in spots if not any(a < o[0] + o[2] and o[0] < a + w and b < o[1] + o[3] and o[1] < b + h for o in (*others, *taken))]
     return min(free, key=lambda p: ((p[0] - x) ** 2 + (p[1] - y) ** 2, p), default=None)
 
 
@@ -121,7 +122,13 @@ def move(own, now, then):
             log.info("Moving this computer's monitors: GNOME measures them in another way: %s, and here %s", [(e[:3], [m[0] for m in e[5]]) for e in state[2]], own)
             then("can't")
             return
-        ask("ApplyMonitorsConfig", packed(*orders), lambda _: then("asked"), lambda e: then(e.message))
+        still = share.STILL
+        still.__enter__()                       # until a moment after the answer, because the monitors change only then
+
+        def answered(what):
+            GLib.timeout_add(500, lambda: still.__exit__() and False)
+            then(what)
+        ask("ApplyMonitorsConfig", packed(*orders), lambda _: answered("asked"), lambda e: answered(e.message))
     ask("GetCurrentState", None, known, lambda _e: _xrandr(own, now, then))
 
 

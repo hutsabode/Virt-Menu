@@ -69,7 +69,7 @@ def test_full_screen_leaves_the_main_monitor_free():
     from virtmenu.placement import STAYS, best_monitor
     areas = {"main": (0, 1080, 1920, 1080), "left": (-1280, 0, 1280, 1024), "up": (0, 0, 1920, 1080), "right": (1920, 0, 1920, 1080)}
     assert best_monitor(areas, "main", "main") == "up"                      # the largest, and then the leftmost
-    assert best_monitor(areas, "main", "left") == "left"                    # Virt Menu is beside the main one already
+    assert best_monitor(areas, "main", "left") == "left"                    # virtual-virtman is beside the main one already
     assert best_monitor(areas, "main", "left", "main") == "main"
     assert best_monitor(areas, "main", "main", STAYS) == "main"
     assert best_monitor(areas, "main", "main", "unplugged") == "up"

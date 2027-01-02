@@ -1,7 +1,7 @@
 """One mouse and keyboard for this computer and its VMs: what is chosen, where the pointer is, and what goes over the wire.
 
 The pointer leaves Ubuntu at an edge of the screen and comes out on the monitor of the VM that sits on that side. share_agent.py
-runs in the background and does this, also without Virt Menu's window. helper/share.c in the VM is the other end. The computer
+runs in the background and does this, also without virtual-virtman's window. helper/share.c in the VM is the other end. The computer
 alone keeps track of where the pointer is, so a VM that hangs or cheats can never keep it.
 """
 import copy
@@ -12,12 +12,14 @@ import secrets
 import socket
 import struct
 import subprocess
+import threading
 import time
 import xml.etree.ElementTree as ET
 
 from gi.repository import GLib
 
 from . import gpu, own_files, share_options
+from .debug import log
 
 PORT = 48055                                    # within the range that gpu.link_firewall opens. The same for all VMs
 HELLO = b"VMSHARE1"
@@ -50,8 +52,13 @@ def status_path():
     return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or config_dir(), "virtmenu-share.json")
 
 
+def still_path():
+    """Where a window says that it is about to change the monitors, see Still."""
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or config_dir(), "virtmenu-still.json")
+
+
 def full_path():
-    """Where Virt Menu's window says which monitor it fills, see full_screen.py."""
+    """Where virtual-virtman's window says which monitor it fills, see full_screen.py."""
     return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or config_dir(), "virtmenu-full-screen.json")
 
 
@@ -69,7 +76,7 @@ def write(path, text):
 
 
 def load():
-    """{"text": share copied text, "asked": counts up when the person wants to be asked again, "vms": {uuid: {"name", "spot", "address"}},
+    """{"off": the person turned all sharing off, "text": share copied text, "asked": counts up when the person wants to be asked again, "vms": {uuid: {"name", "spot", "address"}},
     "others": let Deskflow and Barrier in, "port": where they call, "unasked": the person does not want Ubuntu's question,
     "empty": {"empty:...": {"name", "spot", "for"}}}.
     Those with Deskflow or Barrier can have two things more: "mac", the network card they call from, and "vm", the VM on this computer that has this card.
@@ -97,7 +104,7 @@ def load():
             empty[i] = {"name": str(v.get("name") or NEW), "spot": free_spot(good | empty, v["spot"]), "for": str(v.get("for") or "")}
     own, chosen = data.get("own"), data.get("options")
     own = {u: share_options.checked_screen(v) for u, v in own.items() if isinstance(v, dict) and (u in good or u == share_options.HERE)} if isinstance(own, dict) else {}
-    return {"options": share_options.checked_all(chosen if isinstance(chosen, dict) else {}), "own": own, "freed": int(data.get("freed") or 0),
+    return {"off": data.get("off") is True, "options": share_options.checked_all(chosen if isinstance(chosen, dict) else {}), "own": own, "freed": int(data.get("freed") or 0),
             "text": data.get("text") is not False, "asked": int(data.get("asked") or 0), "others": data.get("others") is True, "unasked": data.get("unasked") is True,
             "port": port if type(port := data.get("port")) is int and 1024 <= port <= 65535 else OTHERS_PORT, "vms": good, "empty": empty,
             "out": sorted({u for u in out if isinstance(u, str) and u not in good}) if isinstance(out, list) else []}
@@ -130,8 +137,18 @@ def doubles(vms, here):
 
 
 def wanted(config):
-    """Whether the program in the background has something to do."""
-    return config["others"] or any(not u.startswith("other:") for u in config["vms"])
+    """Whether the program in the background has something to do. The switch for all sharing comes first: with it off the program ends and does not come
+    back at the next sign-in, while the grid and every VM's place in it stay in the settings."""
+    return not config["off"] and (config["others"] or any(not u.startswith("other:") for u in config["vms"]))
+
+
+def turn(on, version):
+    """Turn all sharing on or off. Off, the program in the background ends, and with it everything that the desktop does for it: no edge is watched any more, and
+    no port is open. version: see keep_running()."""
+    config = load()
+    config["off"] = not on
+    save(config)
+    keep_running(version)
 
 
 def save(config):
@@ -264,8 +281,53 @@ def running():
         return {}
 
 
+class Still:
+    """No edge is watched for the mouse while this holds: with share.STILL: ... around everything that changes this computer's monitors. Why, is in share_input.Capture.pause().
+
+    The program in the background watches them, so it is asked with a file and says in its status when it has done so. Several threads can hold it at the same time. The edges come back when
+    the last one is done, or by themselves after a while, in case we end in between."""
+    WAIT, LONGEST = 1.0, 20                     # seconds: for the answer, and until the edges come back without a word
+
+    def __init__(self):
+        self.lock, self.holders, self.number = threading.Lock(), 0, 0
+
+    def __enter__(self):
+        with self.lock:
+            self.holders += 1
+            now = running()
+            if now.get("still") is None:        # it doesn't run, or it is one from before 1.105 that can't do it
+                return self
+            self.number = max(self.number + 1, int(time.monotonic() * 1000))
+            write(still_path(), json.dumps({"number": self.number, "until": time.monotonic() + self.LONGEST}))
+            end = time.monotonic() + self.WAIT
+            while running().get("still") != self.number:
+                if time.monotonic() > end:
+                    log.warning("Sharing the mouse: the program in the background doesn't take the edges away. The monitors change all the same")
+                    break
+                time.sleep(0.005)
+        return self
+
+    def __exit__(self, *_):
+        with self.lock:
+            self.holders -= 1
+            if not self.holders and self.number:
+                write(still_path(), json.dumps({"number": 0, "until": 0}))
+
+
+STILL = Still()
+
+
+def held_still():
+    """The number of the Still that counts now, or 0."""
+    said = read(still_path())
+    try:
+        return int(said["number"]) if said["until"] > time.monotonic() else 0
+    except (KeyError, TypeError, ValueError):
+        return 0
+
+
 def filled():
-    """The monitors that Virt Menu's window fills: {(width, height, x, y)}. Nothing when that Virt Menu is gone, also if it was killed and could not
+    """The monitors that virtual-virtman's window fills: {(width, height, x, y)}. Nothing when that virtual-virtman is gone, also if it was killed and could not
     clean up, or the edges would stay closed for ever."""
     said = read(full_path())
     try:
@@ -296,7 +358,7 @@ def say(status):
 
 def take_out(uuid, version):
     """Take one screen out of the grid for good. The settings are read now, because they can have changed while a question was open.
-    version: this Virt Menu's, see keep_running()."""
+    version: this virtual-virtman's, see keep_running()."""
     config = load()
     remove(config, uuid)
     save(config)
@@ -307,7 +369,7 @@ def keep_running(version=""):
     """Have the background program run now and after every sign-in while a VM is chosen, and not otherwise."""
     needed, now = wanted(load()), running()
     if needed:
-        write(autostart_path(), "[Desktop Entry]\nType=Application\nName=Virt Menu: mouse and keyboard for VMs\nIcon=virtmenu\n"
+        write(autostart_path(), "[Desktop Entry]\nType=Application\nName=virtual-virtman: mouse and keyboard for VMs\nIcon=virtmenu\n"
                                  f"Exec={AGENT}\nTryExec={AGENT}\nNoDisplay=true\n")
     elif os.path.exists(autostart_path()):
         os.unlink(autostart_path())
@@ -341,11 +403,20 @@ def edge(zones, side):
     return parts, (min(p[n] for p in parts), max(p[n + 2] for p in parts) + 1)
 
 
+def on_a_screen(part, zones):
+    """Whether this piece of an edge lies on the edge of one of the screens, from its beginning to its end. zones: as for edge().
+
+    This must be asked about every piece before GNOME gets it. Mutter 50 and 51 refuse one that touches no screen, but without a reason, and then read that reason
+    (handle_add_barrier in meta-input-capture-session.c). That ends the whole desktop with every program on it."""
+    a, b, x, y = part
+    return any((a == x and a in (left, left + w) and top <= b < y <= top + h) or (b == y and b in (top, top + h) and left <= a < x <= left + w) for w, h, left, top in zones)
+
+
 CORNER = 90                                     # pixels of the desktop: GNOME's top bar and the title bar of a window below it
 
 
 def still_open(parts, full, corners=0):
-    """The parts of an edge where the pointer may leave this computer. full: the monitors that Virt Menu's window fills. While there is one, no part
+    """The parts of an edge where the pointer may leave this computer. full: the monitors that virtual-virtman's window fills. While there is one, no part
     of any monitor is open. Closing only the edges of the filled one is not enough: nothing stops the pointer between two monitors, so one that is
     thrown at the bar on top of the VM flies on over the monitor above, to that one's outer edge. Mouse and keyboard were gone then, and F11 with them.
     corners: how much of each end stays closed as well, or (at the beginning, at the end) when the person chose that. The buttons of a large window are there, and the desktop's own menus. Whoever reaches for

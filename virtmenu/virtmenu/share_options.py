@@ -1,4 +1,4 @@
-"""The settings that Deskflow's own server has. Virt Menu takes the place of that server, so this is the only place where they can be chosen.
+"""The settings that Deskflow's own server has. virtual-virtman takes the place of that server, so this is the only place where they can be chosen.
 
 There are two kinds: those of one screen, in config["own"][id], and those for all screens, in config["options"]. A few are obeyed by the other side
 and are only handed on (wire()). The rest is done in share_agent.py. Everything comes from a file, so everything is checked here, once."""

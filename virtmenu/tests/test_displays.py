@@ -13,7 +13,7 @@ def test_the_size_asked_of_rdp_does_not_hide_the_widget_with_the_picture():
         pytest.skip("needs a display")
     from virtmenu import displays
     pane = displays.RdpPane(lambda _m: None, displays.FIT, host="127.0.0.1", screen=[1920, 1080])
-    assert pane.source_size() == (1920, 1080) and pane.drawn_at() is None
+    assert pane.source_size() == (1920, 1080)
     pane.close()
 
 

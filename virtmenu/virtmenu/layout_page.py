@@ -83,7 +83,7 @@ class LayoutPages:
         """Two drawings to choose from. A click changes the window at once, and it stays so for every VM."""
         p = Page("Layout", "Choose where you want the lists of your VMs and their hardware. The window changes as soon as you click, for every VM.")
         scale = self.points() / 13              # 13 points is the size that the drawing was made for
-        choices, first = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=2, column_spacing=12, row_spacing=12,
+        choices, first = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=2, column_spacing=12, row_spacing=6,
                                      homogeneous=True), None      # with large text, one goes below the other
         for at in PLACES:
             b = Gtk.RadioButton.new_from_widget(first)
@@ -97,7 +97,7 @@ class LayoutPages:
             b.connect("toggled", lambda w, at=at: w.get_active() and self.put_lists(at))
             choices.add(b)
         p.add_row(choices)
-        p.add_row(label("The first one is how Virt Menu starts. The arrow back stays in its corner in both.", "dim-label"))
+        p.add_row(label("The first one is how virtual-virtman starts. The arrow back stays in its corner in both.", "dim-label"))
         return p
 
     def put_lists(self, at):

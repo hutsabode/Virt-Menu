@@ -1,7 +1,7 @@
 """The page that lets a VM run VMs of its own."""
 from gi.repository import Gtk
 
-from . import compare, drivers, gpu, guest, hyperv_updates, nested
+from . import compare, core, drivers, gpu, guest, hyperv_updates, nested
 from .ui import Options, Page, button, clear, label, row
 
 SAVED = "This VM was saved while it ran. It goes on without the change until it is shut down fully, or until you discard the saved state on its page Power."
@@ -16,7 +16,7 @@ class InsidePages:
         """Let a VM run VMs of its own, and hand its card on."""
         h, v = self.hosts[uri], self.vm(uri, uuid)
         root = h.xml(uuid)
-        p = Page("Nested Virtualization", f"VMs inside {v['name']}. Here you prepare this VM for VMs of its own. With a virtual IOMMU it can also hand its graphics card on to one of them, for example to try Virt Menu in it.")
+        p = Page("Nested Virtualization", f"VMs inside {v['name']}. Here you prepare this VM for VMs of its own. With a virtual IOMMU it can also hand its graphics card on to one of them, for example to try virtual-virtman in it.")
         if uri != gpu.URI:
             p.add_row(label("This works only for VMs on this computer."))
             return p
@@ -143,13 +143,16 @@ class InsidePages:
         want = p.add_row(Options([(ON, "On", "the VM can hand its graphics card on", False), (OFF, "Off", "as in most VMs", False)], now))
         disks = Options([(MOVE, "Move to VirtIO", "Windows starts only if it has used the driver before" if nested.is_windows(root) else "needed with a virtual IOMMU",
                            not nested.is_windows(root)), (STAY, "Stay on SATA", "the VM can crash", False)])
+        # Only for a Windows VM that an older version of virtual-virtman left with its disks on VirtIO, see nested.left_behind()
+        stranded = nested.left_behind(root)
+        back = Options([(STAY, "Back to SATA", "Windows can always start from there", True), (MOVE, "Leave on VirtIO", "if Windows starts from there", False)])
         # The box is filled by show(). It holds the question about the disks, for a VM that has some on SATA, and the notes.
         box = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
         notes = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
 
         def said():
             """What there is to know about the present choice."""
-            return nested.warnings(root, want.value == ON, disks.value == MOVE)
+            return nested.warnings(root, want.value == ON, disks.value == MOVE, back.value == STAY)
 
         def tell():
             clear(notes)
@@ -163,6 +166,9 @@ class InsidePages:
             if want.value == ON and nested.on_sata(root):
                 box.pack_start(label("Its disks and disc drives"), False, False, 0)
                 box.pack_start(disks, False, False, 0)
+            if want.value == OFF and stranded:
+                box.pack_start(label("Its disks and disc drives, which are on VirtIO"), False, False, 0)
+                box.pack_start(back, False, False, 0)
             box.pack_start(notes, False, False, 0)
             tell()
             box.show_all()
@@ -170,7 +176,7 @@ class InsidePages:
         def save():
             on, move = want.value == ON, disks.value == MOVE
             # Already on: then only the disks can be left to do. Already off: then only something can be left over, an IOMMU of another kind or old settings.
-            left = move and nested.sata(root) if on else root.find("devices/iommu") is not None or nested.kept(root) is not None
+            left = move and nested.sata(root) if on else root.find("devices/iommu") is not None or nested.kept(root) is not None or stranded
             if on == (now == ON) and not left:
                 self.say("Nothing was changed.")
                 return
@@ -181,20 +187,20 @@ class InsidePages:
             if risks and not self.ask("Change it all the same?", "\n\n".join(risks), "Change it", danger=True):
                 return
             # Linux's limit is one for all VMs. It goes back only when no other VM here needs it any more.
-            others = [x for x in (self.data.get(uri) or {}).get("vms", ()) if x["uuid"] != uuid and nested.iommu(h.xml(x["uuid"]))]
+            others = [x for x in core.listed(self.data, uri) if x["uuid"] != uuid and nested.iommu(h.xml(x["uuid"]))]
             then = limits(on) if on or not others else lambda _r: self.go(f"inside|{uri}|{uuid}")
-            self.approve_settings(uri, uuid, "Nested Virtualization", lambda r: nested.change(r, gpu.scan(), on, move), then)
-        want.picked, disks.picked = show, tell
-        if now == ON and nested.sata(root):     # the warnings lead here for that, so the way out shows at once
+            self.approve_settings(uri, uuid, "Nested Virtualization", lambda r: nested.change(r, gpu.scan(), on, move, back.value == STAY), then)
+        want.picked, disks.picked, back.picked = show, tell, tell
+        if now == ON and nested.sata(root) or now == OFF and stranded:      # the warnings lead here for that, so the way out shows at once
             show()
         p.add_row(row(button("Show the changes for the IOMMU", save, "suggested-action")))
         p.add_row(label("You see every change to the VM before it is saved. Off also puts back what On had changed. The virtual IOMMU is a part of the VM's hardware, like its processor. "
-                        "So it is added here, and no program inside the VM can add it, not even Virt Menu's helper.", "dim-label"))
+                        "So it is added here, and no program inside the VM can add it, not even virtual-virtman's helper.", "dim-label"))
         p.heading("Afterwards, in a Linux VM")
-        p.add_row(label("1.  Start the VM and install Virt Menu inside it.\n2.  There, open Check this computer. The line IOMMU says On.\n"
+        p.add_row(label("1.  Start the VM and install virtual-virtman inside it.\n2.  There, open Check this computer. The line IOMMU says On.\n"
                         "3.  Create a VM in it and give it the card, as on a real computer."))
         p.heading("Good to know")
-        p.add_row(label("•  Sound of the VMs inside goes through this VM's sound card, best an ICH9 with PipeWire. Virt Menu inside this VM checks its part under Check this computer.\n"
+        p.add_row(label("•  Sound of the VMs inside goes through this VM's sound card, best an ICH9 with PipeWire. virtual-virtman inside this VM checks its part under Check this computer.\n"
                         "•  The card's HDMI sound leaves the VM, because devices of one group cannot share a virtual IOMMU.\n"
                         "•  The virtual screen has to stay on. The VM needs it for its own desktop when the card goes to the VM inside.\n"
                         "•  VMs inside a VM are slower than on the real computer.\n"

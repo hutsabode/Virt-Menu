@@ -1,7 +1,7 @@
 """The list of MeshCentral computers: signing in to a server, the page of each computer, and which ones the Pause key stops at.
 
 The settings keep for each server what is no secret: its address, the fingerprint of a certificate that the person accepted, and the choices on its
-page. The name and password that Virt Menu signs in with are in the desktop's keyring, see keep_secret.py, and never in the settings or the log.
+page. The name and password that virtual-virtman signs in with are in the desktop's keyring, see keep_secret.py, and never in the settings or the log.
 
 A page of a computer is called mesh|<server>|<computer>. The server's part is a made-up number that stays, so that removing one server does not
 make the others change their names."""
@@ -27,7 +27,8 @@ except ImportError as e:                        # python3-websocket is missing, 
 
 ON, OFF = "media-playback-start-symbolic", "media-playback-stop-symbolic"      # as for VMs, so that a computer that is on is green as well
 UP = "go-previous-symbolic"                    # the row that leads out of a server or a group
-MISSING = f"Virt Menu needs the package {distro.package('python3-websocket')} for this. Put it in with: {distro.how_to_install('python3-websocket')}"
+NEXT_STOPS = "Stops of the Next key"            # which computers of a group the key for the next VM goes to, see page_meshgroup()
+MISSING = f"virtual-virtman needs the package {distro.package('python3-websocket')} for this. Put it in with: {distro.how_to_install('python3-websocket')}"
 SPEEDS = [(100, "Up to 10 pictures a second, for a slow connection"), (50, "Up to 20 pictures a second"), (33, "Up to 30 pictures a second"), (16, "Up to 60 pictures a second, for your own network")]
 DEFAULTS = {"quality": 60, "pause": 50, "by_number": False, "skip": [], "auto": True}
 
@@ -182,7 +183,7 @@ class MeshPages:
     @staticmethod
     def mesh_says(server, off=False):
         """Why the computers of a server are not there. off: the person disconnected it."""
-        return "Disconnected." if off else "Virt Menu is not signed in to this server." if not server else server.problem or "Connecting…"
+        return "Disconnected." if off else "virtual-virtman is not signed in to this server." if not server else server.problem or "Connecting…"
 
     def mesh_state(self, sid, node):
         """What the page of a computer depends on."""
@@ -195,21 +196,23 @@ class MeshPages:
         """What there is about MeshCentral as a whole, for the column beside the list: [(id, label, icon)]. It is not in the list, so that the list has nothing
         but computers."""
         yield "meshes", "MeshCentral", "network-workgroup-symbolic"
-        place = self.mesh_place_now()
-        if place and len(place) == 2:           # what the key for the next VM does here. Without an open group it has nowhere to go
-            yield mesh_row(place).replace("meshin", "meshgroup", 1), f"Next in {place[1] or mesh_list.NO_GROUP}", ""
+        yield "session", "Choose a client", ""  # a session has this row at its top instead, see session_column()
         yield "newmesh", "Connect to another server" if self.cfg["mesh"] else "Connect to a server", ""
         for s in self.cfg["mesh"]:
             yield f"meshserver|{s['id']}", f"Settings of {s['name']}", ""
         yield "meshsetup", "Set up a server here", ""
         yield "work", "Work done", ""
+        place = self.mesh_place_now()
+        if place and len(place) == 2:           # What the key for the next VM does here. Without an open group it has nowhere to go. It was "Next in" the group and stood at the top, and was taken for
+            yield mesh_row(place).replace("meshin", "meshgroup", 1), NEXT_STOPS, ""        # the way to another client
 
     def mesh_lines(self, node):
         """What there is to know about a computer, for the page beside the list: [(what, value)]. Without one, how many each server has."""
         kind, *args = node.split("|")
         c = self.mesh_computer(*args) if kind == "mesh" else None
         if c:
-            return [("State", "on" if c.on else "off, or its agent has no connection"), ("Group", c.group or "none"), ("System", c.system or "unknown"), ("Server", self.mesh_settings(args[0])["name"]),
+            return [("State", "on" if c.on else "off, or its agent has no connection"), *([("Last on", time.strftime("%Y-%m-%d %H:%M", time.localtime(c.last)))] if c.last and not c.on else []),
+                    ("Group", c.group or "none"), ("System", c.system or "unknown"), ("Server", self.mesh_settings(args[0])["name"]),
                     *notebook.lines(notebook.key_of(node))]
         return [(s["name"], f"{sum(c.on for c in server.computers)} of {len(server.computers)} computers are on" if server and server.connected else self.mesh_says(server, s["id"] in self.mesh_off))
                 for s in self.cfg["mesh"] for server in (self.mesh_servers.get(s["id"]),)]
@@ -323,7 +326,7 @@ class MeshPages:
     def page_meshes(self):
         """All servers, and the two ways to get one."""
         p = Page("MeshCentral", "MeshCentral reaches computers wherever they are, through a small program on each of them. Their screens open here like those of your VMs, and "
-                 "the key for the next VM goes round among those of one group while you look at it. You can have as many servers as you like. Virt Menu is connected to all of them at the same time, and "
+                 "the key for the next VM goes round among those of one group while you look at it. You can have as many servers as you like. virtual-virtman is connected to all of them at the same time, and "
                  "connects again by itself at every start.")
         if not mesh:
             p.add_row(label(MISSING, "caution"))
@@ -341,8 +344,8 @@ class MeshPages:
 
     def mesh_form(self, s, intro=""):
         """The sign-in. s: the settings of a server that is there already, None for a new one."""
-        p = Page(f"Sign in to {s['name']}" if s else "Connect to a MeshCentral server", intro or "Virt Menu signs in with your password once. The server then gives it a sign-in of its own, "
-                 "which you can take back on the server's page under My Account. Your password is not kept. From then on Virt Menu connects by itself."
+        p = Page(f"Sign in to {s['name']}" if s else "Connect to a MeshCentral server", intro or "virtual-virtman signs in with your password once. The server then gives it a sign-in of its own, "
+                 "which you can take back on the server's page under My Account. Your password is not kept. From then on virtual-virtman connects by itself."
                  + (f" Your other {'servers stay' if len(self.cfg['mesh']) > 1 else 'server stays'} connected." if self.cfg["mesh"] and not s else ""))
         if not mesh:
             p.add_row(label(MISSING, "caution"))
@@ -411,11 +414,11 @@ class MeshPages:
         kept = json.dumps({"user": user, "password": password, "key": key})
         self.mesh_secrets[s["id"]] = kept       # also when the keyring takes it, which then need not be asked again
         self.bg(lambda: keep_secret.keep("mesh:" + s["id"], s["name"], kept, "sign-in to MeshCentral on"),
-                lambda ok: ok or self.message("The sign-in could not be stored.", "The keyring of your desktop did not take it, so Virt Menu will ask you again after the next start.",
+                lambda ok: ok or self.message("The sign-in could not be stored.", "The keyring of your desktop did not take it, so virtual-virtman will ask you again after the next start.",
                                               Gtk.MessageType.WARNING))
         if not token:
             log.info("MeshCentral gives no tokens, so the password itself is in the keyring")
-            self.message("Your password itself is in the keyring.", "This server gives no login tokens, so Virt Menu had to keep the password. The keyring of your desktop protects it.", Gtk.MessageType.INFO)
+            self.message("Your password itself is in the keyring.", "This server gives no login tokens, so virtual-virtman had to keep the password. The keyring of your desktop protects it.", Gtk.MessageType.INFO)
         self.mesh_off.discard(s["id"])
         self.mesh_at = (s["id"],)               # the list shows what the new server has
         self.connect_mesh(s)
@@ -429,7 +432,7 @@ class MeshPages:
         if server is None and sid in self.mesh_off and mesh:
             p = Page(s["name"], f"{s['url']}\n{self.mesh_says(None, True)}")
             f = p.add_row(Form())
-            f.check("auto", "Connect by itself when Virt Menu starts", s.get("auto", True))
+            f.check("auto", "Connect by itself when virtual-virtman starts", s.get("auto", True))
             f.rows["auto"][1].connect("toggled", lambda b: (s.update(auto=b.get_active()), self.save()))
             p.add_row(row(button("Connect", lambda: self.mesh_switch(s, True), "suggested-action"), button("Remove this server", lambda: self.remove_mesh(s), "destructive-action")))
             return p
@@ -445,7 +448,7 @@ class MeshPages:
         f.check("by_number", "Send letters as keys, not as characters", s.get("by_number"), "Some games need this. The other computer then goes by its own keyboard layout, "
                 "so letters can come out wrong if it is not the same as yours.")
 
-        f.check("auto", "Connect by itself when Virt Menu starts", s.get("auto", True), "Without the tick, you connect with the button on this page.")
+        f.check("auto", "Connect by itself when virtual-virtman starts", s.get("auto", True), "When it is off, you connect with the button on this page.")
 
         def save():
             a = f.answers()
@@ -470,7 +473,7 @@ class MeshPages:
 
     def remove_mesh(self, s):
         """Forget a server. Nothing changes on the server itself."""
-        if not self.ask(f"Remove {s['name']} from Virt Menu?", "The server and its computers stay as they are. The sign-in that Virt Menu got there stays valid until you delete it on the "
+        if not self.ask(f"Remove {s['name']} from virtual-virtman?", "The server and its computers stay as they are. The sign-in that virtual-virtman got there stays valid until you delete it on the "
                         "server's page, under My Account.", "Remove it", danger=True):
             return
         self.forget_mesh(s)
@@ -479,7 +482,8 @@ class MeshPages:
 
     def end_mesh(self, s):
         """Close the screens that are open through a server, then the connection to it. Whether it may connect again is up to whoever calls this."""
-        shut_screens(self.panes, f"mesh|{s['id']}|")
+        for kind in ("mesh", "meshterm"):
+            shut_screens(self.panes, f"{kind}|{s['id']}|")
         server = self.mesh_servers.pop(s["id"], None)
         if server:
             server.close()
@@ -498,13 +502,17 @@ class MeshPages:
         """The screen of a computer. When it can't be shown, a page that says why and what can be done."""
         page, c, server = f"mesh|{sid}|{node}", self.mesh_computer(sid, node), self.mesh_servers.get(sid)
         self.mesh_shown = self.mesh_state(sid, node)
+        if c and c.on:
+            self.session_begin(sid, node)
         if page in self.panes:
             view = self.show_view(page, "", None)
             if not view.pane and c and c.shows: # it had ended, and the person comes back to it
                 view.start()
+            self.session_icons(sid, node)
             return None
         if c and c.shows:
             self.open_mesh(sid, c)
+            self.session_icons(sid, node)
             return None
         if not c:
             return Page("MeshCentral", "This computer is not on the server any more." if server and server.connected and server.listed else self.mesh_says(server, sid in self.mesh_off))
@@ -526,7 +534,7 @@ class MeshPages:
             def ended(why=""):
                 """When the computer only fell silent, the screen comes back by itself as soon as it can be reached again."""
                 lost = pane.lost
-                on_end(f"{why} Virt Menu connects again when it is back." if lost else why)
+                on_end(f"{why} virtual-virtman connects again when it is back." if lost else why)
                 if lost:
                     self.mesh_again(page, time.monotonic() + 600)
             pane = mesh_pane.MeshPane(ended, mode, self.mesh_servers[sid], c.id, c.mac, s.get("quality", 60), s.get("pause", 50), s.get("by_number", False), c.here)
@@ -536,7 +544,7 @@ class MeshPages:
             self.panes[page].shut()
             self.go(f"meshserver|{sid}")
         view = self.show_view(page, c.name, make, [("Disconnect", leave)])
-        view.pane_items = [None, ("Notes", lambda: self.go(f"meshnotes|{sid}|{c.id}")), ("Type the copied text", lambda: self.mesh_type(view)),
+        view.pane_items = [None, ("Notes", lambda: self.go(f"meshnotes|{sid}|{c.id}")), ("Type the copied text", lambda: self.type_copied(view)),
                            (f"Copy my text to {c.name}", lambda: self.mesh_clip_put(view, server, c)), (f"Copy the text from {c.name}", lambda: self.mesh_clip_get(server, c)),
                            None, ("Restart it…", lambda: self.mesh_power(sid, c, mesh.RESTART)), ("Put it to sleep…", lambda: self.mesh_power(sid, c, mesh.SLEEP)),
                            ("Shut it down…", lambda: self.mesh_power(sid, c, mesh.OFF))]
@@ -575,7 +583,7 @@ class MeshPages:
             return
         self.bg(lambda: self.mesh_servers[sid].power(c.id, what), lambda _r: self.say(f"Asked for: {'wake up' if what == 'wake' else words[what][0].lower()}, {c.name}"))
 
-    def mesh_type(self, view):
+    def type_copied(self, view):
         """Type what was copied here, letter by letter. That works everywhere, also at a sign-in screen, where nothing can be pasted."""
         def got(_c, text):
             if text and view.pane:
@@ -590,7 +598,7 @@ class MeshPages:
             if not text:
                 self.say("There is no copied text")
                 return
-            self.bg(lambda: server.put_copied(c.id, text), lambda _r: (self.say(f"The text can be pasted on {c.name} now"), view.pane and view.pane.grab()), f"Copying to {c.name}")
+            self.bg(lambda: server.put_copied(c.id, text), lambda _r: (self.say(f"The text can be pasted on {c.name} now"), view and view.pane and view.pane.grab()), f"Copying to {c.name}")
         Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_text(got)
 
     def mesh_clip_get(self, server, c):
@@ -611,15 +619,19 @@ class MeshPages:
         f.entry("user", "Name for your account", "", "Only you can sign in. Nobody else can make an account. Leave it empty if the server or its database has accounts already.")
         f.entry("password", "Password for it", "", "At least 10 characters.", secret=True)
         f.entry("again", "The same once more", "", secret=True)
-        f.check("replace", "Replace the site, if nginx has one for this address already", False, "Your file is kept, and taking the server off puts it back. Without the tick, the setup stops at such a site.")
+        f.check("replace", "Replace the site, if nginx has one for this address already", False, "Your file is kept, and taking the server off puts it back. When it is off, the setup stops at such a site.")
         # Only root may read the settings of a server that is here, so this page can't show them. Everything that can be changed later therefore starts with
         # "as it is now", and only what the person chooses is changed. A tick would have to claim something, and would turn it back on by accident.
         f.combo("two_step", "Two-step sign-in", [("", "As it is now (a new server: required)"), ("on", "Required"), ("off", "Not required")], "",
                 "A code from an authenticator app besides the password. The app takes the secret as text, too, without a camera. You can change this later: fill in this page again with the same address.")
         note(f, "two_step", mesh_setup.RISK, lambda c: c == "off")
-        f.combo("wayland", "Wayland desktops of Linux computers", [("", "As it is now (a new server: shown)"), ("on", "Shown"), ("off", "Not shown")], "",
-                "Ubuntu 26.04 has one. The server hands out MeshCentral's newer agent for that, and computers that have the older one get it by themselves. You can change this later, too.")
+        f.combo("wayland", "Wayland desktops of Linux computers", [("", "As it is now (a new server: shown)"), ("project", "Shown, by MeshCentral's own newer agent"),
+                                                                            ("off", "Not shown, the older agent")], "",
+                "Ubuntu 26.04 has one. The server hands out a newer agent for that, and computers that have another one get it by themselves. MeshCentral's own can end when a screen is opened and closed quickly. Computers that Connect set up start it again by themselves. A server with the agent that virtual-virtman had changed keeps it until you choose here. You can change this later, too.")
         note(f, "wayland", mesh_setup.TRIAL, lambda c: c != "off")
+        f.combo("updates", "Updates of the server", [("", "As it is now (a new server: only by you)"), ("button", "Only by you, on its page My Server"), ("auto", "By itself, at night"), ("off", "None")], "",
+                "MeshCentral's own updates. You can change this later, too.")
+        note(f, "updates", mesh_setup.LOCKED, lambda c: c == "off")
         # Its database. Each choice brings its own fields and its own warning, so the page stays short for those who don't care.
         f.combo("store", "Database", [("", "As it is now (a new server: built-in)"), ("existing", "MySQL or MariaDB: a database that exists"), ("new", "MySQL: make a new database on this computer"),
                                       ("builtin", "Go back to the built-in one")], "", "Where the accounts and computers are kept. An empty database gets everything that this server has now, after a copy was put aside.")
@@ -629,7 +641,7 @@ class MeshPages:
         f.entry("db_user", "User of the database", "meshcentral", "Not your own account, but the one that MeshCentral signs in to the database with.")
         f.entry("db_password", "Password of that user", "", secret=True)
         f.check("take", "Use what is in the database, if it has a MeshCentral already", False, "Its accounts and computers take the place of this server's. This server's stay in its folder. "
-                "Without the tick, the setup stops if both have accounts.")
+                "When it is off, the setup stops if both have accounts.")
         only_when(f, "store", ("db_host", "db_port", "db_user", "db_password", "take"), lambda c: c == "existing")
         only_when(f, "store", ("db_name",), lambda c: c in ("existing", "new"))
         note(f, "store", mesh_setup.KEYS, lambda c: c == "existing")
@@ -650,7 +662,7 @@ class MeshPages:
                 self.message("The password needs at least 10 characters.")
             else:
                 who, more = {"user": a["user"].strip(), "password": a["password"]}, ["--replace"] if a["replace"] else []
-                for key, option in (("two_step", "--two-step"), ("wayland", "--wayland")):
+                for key, option in (("two_step", "--two-step"), ("wayland", "--wayland"), ("updates", "--updates")):
                     more += [option, a[key]] if a[key] else []
                 if a["store"]:
                     more += ["--database", a["store"], *(["--take"] if a["take"] and a["store"] == "existing" else [])]
@@ -661,13 +673,13 @@ class MeshPages:
                 self.root_steps("Setting up MeshCentral", [(["mesh-setup", "install", name, "--stdin", *more], who)], lambda _out: done(name, a))
 
         def done(name, a):
-            """Virt Menu connects by itself to the server that it has just set up. That only fails when something is left to do there, such as the second step."""
+            """virtual-virtman connects by itself to the server that it has just set up. That only fails when something is left to do there, such as the second step."""
             url = mesh and mesh.address(name)[0]
             there = next((s for s in self.cfg["mesh"] if s["url"] == url), None)
             if there:                           # it was changed and not made, and has started anew
                 self.mesh_off.discard(there["id"])
                 self.connect_mesh(there)
-                self.message("Your MeshCentral server is running.", "Virt Menu connects to it again by itself.", Gtk.MessageType.INFO)
+                self.message("Your MeshCentral server is running.", "virtual-virtman connects to it again by itself.", Gtk.MessageType.INFO)
                 self.go("meshes")
                 return
 
@@ -676,7 +688,7 @@ class MeshPages:
                     log.info("MeshCentral: the new server has to be connected by hand: %s", why)
                 Gtk.show_uri_on_window(self, f"https://{name}/", Gdk.CURRENT_TIME)
                 self.message("Your MeshCentral server is running.", f"Its page opens in your browser. Sign in there once{', and set up the second step if it asks for one' if a['two_step'] != 'off' else ''}. "
-                             f"Then connect Virt Menu to {name}.", Gtk.MessageType.INFO)
+                             f"Then connect virtual-virtman to {name}.", Gtk.MessageType.INFO)
                 self.mesh_typed = {"url": name, "user": a["user"]}
                 self.go("newmesh")
 
@@ -685,7 +697,7 @@ class MeshPages:
                     by_hand(got)
                     return
                 self.mesh_signed_in(None, url, "", "", *got)
-                self.message("Your MeshCentral server is running.", f"Virt Menu is connected to {name}, and connects by itself from now on. To add computers, open its web page from its settings.", Gtk.MessageType.INFO)
+                self.message("Your MeshCentral server is running.", f"virtual-virtman is connected to {name}, and connects by itself from now on. To add computers, open its web page from its settings.", Gtk.MessageType.INFO)
 
             def work():
                 try:

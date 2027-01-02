@@ -1,6 +1,6 @@
-"""The page that puts Virt Menu on the monitors of a VM, and what is different in that second Virt Menu. How it works is in in_vm.py.
+"""The page that puts virtual-virtman on the monitors of a VM, and what is different in that second virtual-virtman. How it works is in in_vm.py.
 
-It is off for every VM until the person turns it on. Whoever sits at the VM can then do here whatever Virt Menu can do. That is said plainly before, and it
+It is off for every VM until the person turns it on. Whoever sits at the VM can then do here whatever virtual-virtman can do. That is said plainly before, and it
 is the person's choice."""
 import json
 import os
@@ -23,13 +23,13 @@ STYLE = ("gtk-theme-name", "gtk-icon-theme-name", "gtk-application-prefer-dark-t
 
 def warning(name):
     """What the person should know before turning it on."""
-    return (f"Whoever uses {name} can then use Virt Menu on this computer as you do: start, stop, change and delete all VMs, see their screens, read files through them, "
+    return (f"Whoever uses {name} can then use virtual-virtman on this computer as you do: start, stop, change and delete all VMs, see their screens, read files through them, "
             f"and shut this computer down. A harmful program in {name} could do that, too. Only what needs your password still asks for it, on this computer's own screen.\n\n"
             "You can turn it off again at any time, and it is off at once.")
 
 
 class InVmPages:
-    """Virt Menu on the monitors of a VM: its part of the first window, and of the second."""
+    """virtual-virtman on the monitors of a VM: its part of the first window, and of the second."""
     rooms = far = None                          # in_vm.Rooms in the first window; in_vm.Line in the second
 
     # -- in the first window -------------------------------------------------
@@ -59,7 +59,7 @@ class InVmPages:
                     try:
                         self.in_vm_known[uuid] = share.address_in(h.dom(uuid).XMLDesc(0))
                     except Exception as e:      # deleted, or libvirt is busy. The next look can work
-                        log.debug("Virt Menu in a VM: no address of %s: %s", uuid, e)
+                        log.debug("virtual-virtman in a VM: no address of %s: %s", uuid, e)
 
         def done(_r):
             if self.rooms:                      # the settings of now: it may have been turned off while libvirt answered
@@ -84,7 +84,7 @@ class InVmPages:
                 door = self.main_door(gpu.URI, uuid) if self.vm(gpu.URI, uuid) else None
                 port = door.port if door else 0
             except Exception:                   # GLib would only print it
-                log.exception("The main screen for Virt Menu in a VM")
+                log.exception("The main screen for virtual-virtman in a VM")
             answer.put(port)
             return False
         GLib.idle_add(ask)
@@ -99,7 +99,7 @@ class InVmPages:
         def go():
             v = self.vm(gpu.URI, uuid)
             if v:
-                log.info("Virt Menu in a VM asks to shut down %s and then start %s", ", ".join(others), v["name"])
+                log.info("virtual-virtman in a VM asks to shut down %s and then start %s", ", ".join(others), v["name"])
                 self.start_after(gpu.URI, v["name"], [(u, (self.vm(gpu.URI, u) or {}).get("name", u)) for u in others],
                                  lambda: self.power(gpu.URI, self.vm(gpu.URI, uuid) or v, "start"))
             return False
@@ -108,18 +108,18 @@ class InVmPages:
     def page_invm(self, uri, uuid):
         """The switch for one VM, how to open the window there, and what to know about it. The same for every VM."""
         v = self.vm(uri, uuid)
-        p = Page(TITLE, "What the monitors that are plugged into this VM's graphics card show: another VM or Virt Menu on a whole monitor, or Virt Menu in a window of the VM.")
+        p = Page(TITLE, "What the monitors that are plugged into this VM's graphics card show: another VM or virtual-virtman on a whole monitor, or virtual-virtman in a window of the VM.")
         if uri != gpu.URI:
             p.add_row(label("This works only for VMs on this computer."))
             return p
         if in_vm.SHOWN_IN:
-            p.add_row(label("Turn this on or off in the first Virt Menu window, on the computer itself."))
+            p.add_row(label("Turn this on or off in the first virtual-virtman window, on the computer itself."))
             return p
         name, mine = v["name"], self.cfg["in_vms"].get(uuid)
         address = share.address_in(self.hosts[uri].dom(uuid).XMLDesc(0 if v["state"] != "shut off" else 2))
         self.lend_part(p, uuid, name, address)
-        p.heading("Virt Menu in a window of the VM")
-        p.add_row(label("A second Virt Menu, which you can move and close there like any other window. You can start and switch VMs from it."))
+        p.heading("virtual-virtman in a window of the VM")
+        p.add_row(label("A second virtual-virtman, which you can move and close there like any other window. You can start and switch VMs from it."))
         here = lambda: self.go(f"invm|{uri}|{uuid}")
         if not mine:
             p.add_row(label("It is off."))
@@ -127,7 +127,7 @@ class InVmPages:
         if not in_vm.there():
             p.add_row(label(f"!  This computer still needs a program for it. In a terminal: {distro.how_to_install(in_vm.PACKAGE)}", "caution"))
         if not address:
-            p.add_row(label(f"!  {name} has no card on Virt Menu's private network yet, which the window comes over. {ADD_HELPER} brings it.", "caution"))
+            p.add_row(label(f"!  {name} has no card on virtual-virtman's private network yet, which the window comes over. {ADD_HELPER} brings it.", "caution"))
             p.add_row(row(button(ADD_HELPER, lambda: self.add_helper(uri, uuid))))
         if mine:
             state = p.add_row(label(""))
@@ -148,15 +148,16 @@ class InVmPages:
             p.add_row(row(button(f"Put the icon into {name}", lambda: self.in_vm_icon(uri, uuid, f["start"]), "suggested-action"),
                           button("Turn it off", lambda: self.in_vm_off(uri, uuid))))
             p.add_row(label("The icon is on the desktop in Windows, and among the programs in Linux. It opens a window that you can put on any of the VM's monitors. "
-                            "The VM has to run for this, with Virt Menu's helper or a guest agent."))
+                            "The VM has to run for this, with virtual-virtman's helper or a guest agent."))
             if address:
                 host = address.rpartition(".")[0] + ".1"
                 by_hand = p.add_row(label(f"Without the icon, open this in the VM's browser:\n{in_vm.address(host)}\nand type the code {mine['code']}"))
                 by_hand.set_selectable(True)
+                by_hand.get_style_context().add_class("private")    # whoever has the code gets in, so it is in no report
         p.heading("What the window does")
         p.add_row(label(warning(name), "caution"))
-        p.add_row(label("•  It is a Virt Menu of its own. What you open or switch there doesn't change the window here, and the other way round.\n"
-                        "•  It is there while Virt Menu is open on this computer.\n"
+        p.add_row(label("•  It is a virtual-virtman of its own. What you open or switch there doesn't change the window here, and the other way round.\n"
+                        "•  It is there while virtual-virtman is open on this computer.\n"
                         "•  A VM's screen opens there over VNC, without sound. Direct Access stays with the window here, because a VM sends that picture only once.\n"
                         "•  SPICE serves one window at a time. If you open it there, it closes here.\n"
                         "•  RDP in Windows locks the VM's own monitors. Don't open it there for the VM that shows the window."))
@@ -164,7 +165,7 @@ class InVmPages:
 
     def in_vm_on(self, uuid, name):
         """Turn it on, after the plain warning."""
-        if not self.ask(f"Let {name} show and use Virt Menu?", warning(name), "Turn it on", danger=True):
+        if not self.ask(f"Let {name} show and use virtual-virtman?", warning(name), "Turn it on", danger=True):
             return False
         self.cfg["in_vms"][uuid] = {"code": in_vm.new_code(), "start": False}
         self.save()
@@ -252,7 +253,7 @@ class InVmPages:
 
     def page_gpu_elsewhere(self, uri, uuid):
         """In place of Direct Access in the second window."""
-        p = Page("Direct Access is in the first window", "A VM sends the picture of its graphics card only once, to the Virt Menu window on the computer itself.")
+        p = Page("Direct Access is in the first window", "A VM sends the picture of its graphics card only once, to the virtual-virtman window on the computer itself.")
         p.add_row(row(button("Show it over VNC", lambda: self.go(f"view|{uri}|{uuid}|vnc"), "suggested-action")))
         p.add_row(label("VNC shows the VM's main screen here, also when that is on its graphics card.", "dim-label"))
         return p

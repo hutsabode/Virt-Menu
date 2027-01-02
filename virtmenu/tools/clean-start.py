@@ -22,7 +22,7 @@ ROOT = os.environ.get("CLEAN_START_ROOT", "").rstrip("/")       # tests point th
 STORE = "/var/lib/clean-start"
 TOOL = "/usr/sbin/virtmenu-gpu"
 NET = "virtmenu-picture"
-# what Virt Menu itself may write
+# what virtual-virtman itself may write
 OURS = ["/etc/udev/rules.d/10-virtmenu-vfio.rules", "/etc/dracut.conf.d/90-virtmenu-vfio.conf", "/etc/initramfs-tools/hooks/virtmenu-vfio",
         "/etc/default/grub.d/90-virtmenu.cfg", "/etc/modprobe.d/virtmenu-awake.conf", "/etc/virtmenu/plans.json", "/etc/virtmenu/reserved.json"]
 KEEP = OURS + ["/etc/libvirt/hooks/qemu.d/virtmenu"]
@@ -134,7 +134,7 @@ def cards():
 
 
 def virt_menu():
-    """Whether Virt Menu has a setup of its own."""
+    """Whether virtual-virtman has a setup of its own."""
     return bool(json.loads(text("/etc/virtmenu/plans.json") or "{}")) or text("/etc/virtmenu/reserved.json") is not None
 
 
@@ -148,7 +148,7 @@ def look():
         print(f"  {f}: " + ("the whole file" if new is None else "some lines"))
     print("" if found else "  none")
     if virt_menu():
-        print("Virt Menu's own setup is there too. \"aside\" undoes it with Virt Menu's own Undo.\n")
+        print("virtual-virtman's own setup is there too. \"aside\" undoes it with virtual-virtman's own Undo.\n")
     stay = left_alone()
     if stay:
         print("These stay as they are:\n" + "\n".join("  " + x for x in stay) + "\n")
@@ -306,17 +306,17 @@ def aside():
         return
     show(found)
     print()
-    if not agreed("Keep copies, then take these settings away?" + (" Virt Menu's own setup is undone first." if menu else "")):
+    if not agreed("Keep copies, then take these settings away?" + (" virtual-virtman's own setup is undone first." if menu else "")):
         print("Nothing was changed.")
         return
     folder, state = copies("aside", found)
     print(f"\nThe copies are in {folder}.", flush=True)
     if menu:
-        print("Virt Menu undoes its own setup.", flush=True)
+        print("virtual-virtman undoes its own setup.", flush=True)
         code, out = run(TOOL, "undo", "all")
         if code:
-            raise Stop("Virt Menu could not undo its setup, so the hand-made settings are still there:\n" + out[-1500:])
-        found = hand_made()                     # Undo may bring back files that Virt Menu had put away
+            raise Stop("virtual-virtman could not undo its setup, so the hand-made settings are still there:\n" + out[-1500:])
+        found = hand_made()                     # Undo may bring back files that virtual-virtman had put away
         fresh = [p for p in found if p not in state["files"]]
         if fresh:
             state["files"].update(dict.fromkeys(fresh))
@@ -345,7 +345,7 @@ def back():
     else:
         changes = {p: r for p, r in changes.items() if p not in OURS and not p.startswith("/etc/virtmenu/")}
         if state["menu"]:
-            print("Virt Menu is not installed, so only the hand-made settings come back. With Virt Menu installed, its own setup comes back too.")
+            print("virtual-virtman is not installed, so only the hand-made settings come back. With virtual-virtman installed, its own setup comes back too.")
     if not changes and not vms:
         print("Everything is already as it was.")
         return

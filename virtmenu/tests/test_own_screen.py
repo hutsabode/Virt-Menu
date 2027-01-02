@@ -20,10 +20,12 @@ def test_it_is_unknown_when_the_two_do_not_fit(place, monitors):
 
 class Memory:
     """What OwnScreen needs of a screen of the helper."""
+    adapter = staticmethod(lambda: "")          # it hasn't said its name
     base, at = 0, (1920, 0, 5760, 2160)
     state = lambda self: (1, 1920, 1080, 1, 7, 0)
     frame = lambda self, *_: 0
     place = lambda self: self.at
+    monitors = lambda self: (2, 1)
 
 
 @pytest.fixture
@@ -33,7 +35,7 @@ def own(monkeypatch):
     class Source:
         def __init__(self, *_): pass
         follow = lambda self, now: None
-        screens = lambda self: {1: m}
+        screens, main = lambda self: {1: m}, m
     monkeypatch.setattr(lend, "Source", Source)
     return lambda n: (lend.OwnScreen("", 0, None, 1, lambda: ROOM, n), m)
 
@@ -271,4 +273,20 @@ def test_short_stops_get_into_the_log(monkeypatch):
     assert not lines
     time.sleep(0.8)
     beats[0]()
-    assert len(lines) == 1 and "1 times" in lines[0] and "time.sleep" in lines[0]
+    assert len(lines) == 1 and "1 times" in lines[0] and "time.sleep" in lines[0] and "by place: 1 x unknown." in lines[0]
+
+
+def test_a_short_stop_while_a_drawing_is_handed_over_is_named(monkeypatch):
+    """Five of eight stops had no step of ours in them, and nobody could say what they waited for."""
+    import time
+
+    from virtmenu import debug
+    beats, lines = [], []
+    monkeypatch.setattr(debug, "SHORT", 0.3)
+    monkeypatch.setattr(debug.log, "warning", lambda text, *a: lines.append(text % a))
+    monkeypatch.setattr(debug.time, "monotonic", lambda real=time.monotonic: real() + 100)
+    monkeypatch.setattr(debug, "drawing", 1.0)
+    debug.watch(beats.append)
+    time.sleep(0.8)
+    beats[0]()
+    assert "by place: 1 x handing a drawing over to the desktop." in lines[0]

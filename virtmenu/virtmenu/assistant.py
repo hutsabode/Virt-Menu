@@ -32,6 +32,9 @@ MODELS = {
 }                                               # the last number is the memory it needs, in GiB
 DESKTOPS = ("ubuntu", "kubuntu", "xubuntu", "studio", "server")
 IDLE = 300                                      # seconds until the memory is given back
+CONTEXT, LENGTH = 6144, 500                     # how much the model keeps in mind, and how long an answer can get, both in tokens. A token is about three quarters of a word
+THREADS = 0                                     # processor threads for the model. 0: one for each real core, see cores()
+FREEDOM = 0                                     # the "temperature": 0 always takes the likeliest word, more lets the model vary
 
 # id: (name, id in libosinfo or its start, memory GiB, processors, disk GiB at least, disk GiB advised, download page)
 SYSTEMS = {
@@ -309,10 +312,11 @@ class Engine:
 
     def __init__(self):
         self.process, self.size, self.used, self.lock = None, None, 0.0, threading.Lock()
+        self.began_with = None                  # CONTEXT and THREADS of the engine that runs. With others it has to start again
         self.sock = f"{os.environ.get('XDG_RUNTIME_DIR') or FOLDER}/virtmenu-ai-{os.getpid()}.sock"
 
     def start(self, size):
-        if self.process and self.process.poll() is None and self.size == size:
+        if self.process and self.process.poll() is None and self.size == size and self.began_with == (CONTEXT, THREADS):
             return
         self.stop()
         exe = engine()
@@ -324,11 +328,11 @@ class Engine:
         os.makedirs(os.path.dirname(log), exist_ok=True)
         with open(log, "wb") as out:
             self.process = subprocess.Popen(
-                ["sh", "-c", GUARD, "sh", exe, "-m", path(size), "--host", self.sock, "--device", "none", "--no-webui", "--offline", "-c", "6144", "-np", "1",
-                 "--reasoning-budget", "0", "-t", str(cores())],
+                ["sh", "-c", GUARD, "sh", exe, "-m", path(size), "--host", self.sock, "--device", "none", "--no-webui", "--offline", "-c", str(CONTEXT), "-np", "1",
+                 "--reasoning-budget", "0", "-t", str(THREADS or cores())],
                 stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, umask=0o077, start_new_session=True,
                 env=dict(os.environ, LD_LIBRARY_PATH=BUNDLE) if exe.startswith(BUNDLE) else None)
-        self.size = size
+        self.size, self.began_with = size, (CONTEXT, THREADS)
         end = time.monotonic() + 180
         while time.monotonic() < end:
             if self.process.poll() is not None:
@@ -387,7 +391,7 @@ class Engine:
             try:
                 self.start(size)
                 began = time.monotonic()
-                body = dict(messages=messages, temperature=0, max_tokens=500,
+                body = dict(messages=messages, temperature=FREEDOM, max_tokens=LENGTH,
                             chat_template_kwargs=dict(enable_thinking=False),
                             response_format=dict(type="json_schema", json_schema=dict(name="answer", strict=True, schema=shape)))
                 c = Unix(self.sock, 600)

@@ -137,11 +137,11 @@ class Flip:
         f.check("next_wheel", "Clicking the wheel goes to the next VM", c["next_wheel"], "Turning the wheel scrolls as always. The key works with and without this.")
         note(f, "next_wheel", "The VMs then don't get this click. There it opens links in a new tab, closes tabs and pastes in Linux. In a game that has locked the "
              "mouse it stays the game's.")
-        f.check("next_here", f"This computer ({here.computer()}) is one of the stops", c["next_here"], "It comes after the last VM. Its screen shows in Virt Menu's window, and the desktop asks once whether it may. In full screen the monitor's own desktop comes back in its place.")
+        f.check("next_here", f"This computer ({here.computer()}) is one of the stops", c["next_here"], "It comes after the last VM. Its screen shows in virtual-virtman's window, and the desktop asks once whether it may. In full screen the monitor's own desktop comes back in its place.")
         note(f, "next_here", self.way_back_words())
         f.check("next_wheel_here", "The wheel's click works on this desktop, too", c["next_wheel_here"], "The way on from this computer to the first VM, without the keyboard.")
-        note(f, "next_wheel_here", "While Virt Menu runs but isn't in front, no other program on this computer gets this click: no links in new tabs, no closing of tabs, no "
-             "pasting. Moving, scrolling and the other buttons stay as they are. When Virt Menu closes, the click is back. This computer has to be one of the stops. A small "
+        note(f, "next_wheel_here", "While virtual-virtman runs but isn't in front, no other program on this computer gets this click: no links in new tabs, no closing of tabs, no "
+             "pasting. Moving, scrolling and the other buttons stay as they are. When virtual-virtman closes, the click is back. This computer has to be one of the stops. A small "
              "service does this, so the first time asks for your password.")
 
         def save():
@@ -170,10 +170,10 @@ class Flip:
     def way_back_words(self):
         """What to know about this computer as a stop: how to get back from it, on this desktop."""
         if not self.shortcuts.media:
-            return "This desktop doesn't let Virt Menu listen for the key there. To come back, click Virt Menu in the dock or the taskbar."
+            return "This desktop doesn't let virtual-virtman listen for the key there. To come back, click virtual-virtman in the dock or the taskbar."
         taken = [f"{Gtk.accelerator_get_label(*Gtk.accelerator_parse(k))} already does something else on this desktop ({other}), so it stays with that."
                  for k, other in self.wanted_shortcuts() if other]
-        return " ".join([f"While Virt Menu runs but isn't in front, the key and {FIXED} work on the whole desktop, so other programs don't get them then.", *taken])
+        return " ".join([f"While virtual-virtman runs but isn't in front, the key and {FIXED} work on the whole desktop, so other programs don't get them then.", *taken])
 
 
 class RdpWatch:
@@ -224,7 +224,7 @@ class RdpWatch:
         code, before = key_of(app.cfg)["code"] + X_KEYCODES, self.pressed
         self.pressed = bool(pane.x.query_keymap()[code // 8] >> code % 8 & 1)
         # FreeRDP can take the keyboard while the X server still says that it belongs to our own window. GTK then hears nothing of the key. So this
-        # looks whenever Virt Menu is in front. When GTK did see the same press, next_vm() counts it only once.
+        # looks whenever virtual-virtman is in front. When GTK did see the same press, next_vm() counts it only once.
         front = top.is_active() or pane.has_keyboard()
         new = self.pressed and not before and front and is_key(app.cfg, code, pane.x.screen().root.query_pointer().mask)
         # In full screen, the bar at the top looks for Ctrl+F11 itself, because it has to tell it from F11 alone, see FullScreenTab.check().

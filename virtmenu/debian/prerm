@@ -3,13 +3,30 @@ set -e
 # Never leave a machine reserving hardware for a program that is gone.
 if [ "$1" = remove ] && { [ -s /etc/virtmenu/reserved.json ] || { [ -s /etc/virtmenu/plans.json ] && ! grep -qx '{}' /etc/virtmenu/plans.json; }; }; then
     if ! /usr/sbin/virtmenu-gpu undo all; then
-        echo "virtmenu: shut down the VMs that use passthrough, then remove the package again." >&2
+        echo "virtmenu: nothing was removed, for the reason above. Once that is solved, remove the package again." >&2
         exit 1
     fi
 fi
 # Its program goes with the package. On an update it stays.
 if [ "$1" = remove ] && [ -e /etc/systemd/system/virtmenu-wheel.service ]; then
     /usr/sbin/virtmenu-gpu wheel off || true
+fi
+if [ "$1" = remove ] && [ -e /etc/systemd/system/virtmenu-reach.service ]; then
+    /usr/sbin/virtmenu-gpu reach suspend || true
+fi
+# The rule that lets accounts use our root program without the password. It must not wait there for a later installation
+if [ "$1" = remove ] && [ -e /etc/virtmenu/no-password.json ]; then
+    /usr/sbin/virtmenu-gpu password ask all || true
+fi
+# Without the hook, nobody would open the cores of running VMs to this computer again when they stop
+if [ "$1" = remove ]; then
+    /usr/sbin/virtmenu-gpu cores-off || true
+fi
+# The USB devices go back to where they are plugged in
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl disable --now wg-quick@virtmenu-home.service >/dev/null 2>&1 || true      # the port for Windows computers that call home
+    systemctl disable --now virtmenu-usb.socket virtmenu-usb.service >/dev/null 2>&1 || true
+    rm -f /var/lib/virtmenu/usb-on
 fi
 rm -rf /usr/lib/virtmenu/virtmenu/__pycache__
 exit 0

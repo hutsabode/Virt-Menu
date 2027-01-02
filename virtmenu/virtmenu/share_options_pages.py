@@ -9,7 +9,7 @@ from . import __version__, gpu, share, share_options  # noqa: E402
 from .distro import HOST  # noqa: E402
 from .share_keys import key_id  # noqa: E402
 from .share_options import HERE  # noqa: E402
-from .ui import Row, Form, Page, button, label, row  # noqa: E402
+from .ui import Row, Form, Page, OnOff, button, label, row  # noqa: E402
 
 X_KEYCODES = 8                                  # what X adds to the kernel's number of a key
 GTK_MODIFIERS = {"ctrl": Gdk.ModifierType.CONTROL_MASK, "alt": Gdk.ModifierType.MOD1_MASK, "shift": Gdk.ModifierType.SHIFT_MASK, "super": Gdk.ModifierType.MOD4_MASK}
@@ -23,7 +23,7 @@ class KeyField(Row):
     def __init__(self, key=None):
         super().__init__(spacing=10)
         self.key, self.waits = dict(key or {}), False
-        self.ticks = {role: Gtk.CheckButton(label=share_options.ROLES[role].split(" (")[0], active=bool(self.key.get("mods", 0) & bit)) for role, bit, _c, _w in share_options.MODIFIERS}
+        self.ticks = {role: OnOff(share_options.ROLES[role].split(" (")[0], bool(self.key.get("mods", 0) & bit)) for role, bit, _c, _w in share_options.MODIFIERS}
         for tick in self.ticks.values():
             self.pack_start(tick, False, False, 0)
         self.button = Gtk.Button()
@@ -120,10 +120,10 @@ class ShareOptionsPages:
         name = vm["name"] if vm else entry["name"]
         p = Page(f"Edit {name}", "These are the settings that Deskflow has for each computer.")
         f = p.add_row(Form())
-        f.entry("name", "Name", name, hint="This is the VM's title, so it changes everywhere in Virt Menu. Leave it empty for the VM's own name." if vm else
+        f.entry("name", "Name", name, hint="This is the VM's title, so it changes everywhere in virtual-virtman. Leave it empty for the VM's own name." if vm else
                 "It is only for you, and changes nothing on that computer. Leave it empty for the computer's own name.")
         f.entry("aliases", "Aliases", ", ".join(own["aliases"]), hint="Other names that this computer may call itself in Deskflow or Barrier, with commas between them. It then keeps its place and need not be allowed again.")
-        helper = f"This has no effect while {name} uses Virt Menu's helper. It counts for Deskflow and Barrier."
+        helper = f"This has no effect while {name} uses virtual-virtman's helper. It counts for Deskflow and Barrier."
         if not foreign:
             note(f, "aliases", helper)
         p.heading("Modifier keys")
@@ -133,7 +133,7 @@ class ShareOptionsPages:
         for role, text in share_options.ROLES.items():
             k.combo(role, text, choices, own["keys"].get(role, role))
             if not foreign:
-                note(k, role, "In a VM with Virt Menu's helper, Meta is the same key as Super.", lambda to, role=role: to == "meta" and role != "meta")
+                note(k, role, "In a VM with virtual-virtman's helper, Meta is the same key as Super.", lambda to, role=role: to == "meta" and role != "meta")
         p.heading("Dead corners")
         p.add_row(label("The pointer does not leave this screen in these corners."))
         c = p.add_row(Form())
@@ -190,7 +190,7 @@ class ShareOptionsPages:
     def page_options(self):
         config = share.load()
         now = share_options.for_all(config)
-        p = Page("Settings for all screens", "These are the settings that Deskflow has for its server, which Virt Menu takes the place of.")
+        p = Page("Settings for all screens", "These are the settings that Deskflow has for its server, which virtual-virtman takes the place of.")
         p.heading("Switching")
         f = p.add_row(Form())
         f.spin("delay", "Switch after waiting", now["delay"], 0, 60000, 50, hint="Milliseconds that the pointer has to stay at the edge. 0 switches at once. Deskflow suggests 250.")
@@ -206,14 +206,14 @@ class ShareOptionsPages:
         c = p.add_row(Form())
         c.check("text", "Share copied text", config["text"])
         c.spin("most", "At most", now["most"], 1, share_options.MOST, hint="In MB. A longer text is not shared.")
-        note(c, "most", "More than 1 MB only goes to and from computers with Deskflow or Barrier. Virt Menu's helper in a VM takes 1 MB at most.", lambda n: n > 1)
+        note(c, "most", "More than 1 MB only goes to and from computers with Deskflow or Barrier. virtual-virtman's helper in a VM takes 1 MB at most.", lambda n: n > 1)
         p.heading("Deskflow and Barrier")
         d = p.add_row(Form())
         d.check("front", "Don't take the foreground window", now["front"], hint="On Windows, Deskflow then leaves the window in front that is there.")
-        note(d, "front", "This has no effect on Linux, on a Mac, or on VMs with Virt Menu's helper.")
+        note(d, "front", "This has no effect on Linux, on a Mac, or on VMs with virtual-virtman's helper.")
         d.check("beats", "Choose how often the computers are checked", bool(now["beat"]), hint="Without this, twice a second, and the mouse comes back after 3 seconds from a computer that does not answer.")
         d.spin("beat", "Check every", now["beat"] or 5000, 500, 60000, 500, hint="In milliseconds. It counts only when it is chosen above.")
-        note(d, "beats", "The mouse comes back only after three checks without an answer. If a computer hangs, Super+Shift+Escape brings it back sooner. VMs with Virt Menu's helper are always checked twice a second.")
+        note(d, "beats", "The mouse comes back only after three checks without an answer. If a computer hangs, Super+Shift+Escape brings it back sooner. VMs with virtual-virtman's helper are always checked twice a second.")
         d.combo("greeting", "Network protocol", share_options.GREETINGS, now["greeting"], hint="Deskflow, Barrier and Input Leap work with Barrier. Old versions of Synergy need Synergy.")
         note(d, "greeting", "Barrier and Input Leap may not connect with this. It counts for computers that connect from now on.", lambda name: name == "Synergy")
 
@@ -268,7 +268,7 @@ class ShareOptionsPages:
         p = Page("Edit a hotkey" if old else "New hotkey", "It works while the mouse is on another screen, which then does not get this key.")
         f, mine, typed = p.add_row(Form()), KeyField(h["key"]), KeyField(h["keys"])
         f.fields["key"], f.fields["keys"] = mine.get, typed.get
-        f._add("key", "Hotkey", mine, "Tick the modifiers yourself if the desktop takes the shortcut.")
+        f._add("key", "Hotkey", mine, "Press the modifiers yourself if the desktop takes the shortcut.")
         f.combo("up", "When", [("down", "When it is pressed"), ("up", "When it is released")], "up" if h["up"] else "down")
         do = f.combo("do", "Action", list(share_options.ACTIONS.items()), h["do"])
         screens = [(u, v["name"]) for u, v in config["vms"].items()]

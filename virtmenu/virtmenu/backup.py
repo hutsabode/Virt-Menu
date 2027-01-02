@@ -1,7 +1,7 @@
 """Backups of whole VMs: a copy of a VM's disks and of everything that it needs to start, in a folder of the person's choice, and the way back.
 
 A snapshot lives inside the disk that it protects, so it is gone together with that disk. A backup is a copy somewhere else. It is made of ordinary files that also work
-without Virt Menu: each disk is a qcow2 image, and vm.xml is the VM's definition.
+without virtual-virtman: each disk is a qcow2 image, and vm.xml is the VM's definition.
 
 How a disk is read: its image belongs to the system, and while the VM runs it changes all the time. So QEMU itself hands out the disk as it was at one moment (libvirt calls that a
 backup in pull mode), and qemu-img, which runs as the person, stores it. That is why no password is needed, a drive that only the person may use works, and the VM goes on running.
@@ -804,7 +804,7 @@ def image_info(source):
     """What qemu-img says about an image of a backup. One that points to another file is refused: what opens it has the rights of the system, and it could bring any file of this computer into a VM."""
     info = json.loads(core.tool(["qemu-img", "info", "-U", "-f", "qcow2", "--output=json", source]))
     if info.get("backing-filename") or (info.get("format-specific") or {}).get("data", {}).get("data-file"):
-        raise HostError(f"{source} is not an image that Virt Menu made.")
+        raise HostError(f"{source} is not an image that virtual-virtman made.")
     return info
 
 
@@ -866,7 +866,7 @@ def notify(title, text):
     if shutil.which("gdbus"):
         with contextlib.suppress(HostError):
             core.tool(["gdbus", "call", "--session", "--dest=org.freedesktop.Notifications", "--object-path=/org/freedesktop/Notifications", "--method=org.freedesktop.Notifications.Notify",
-                       "--", "Virt Menu", "uint32 0", "virtmenu", json.dumps(title), json.dumps(text), "@as []", "@a{sv} {}", "int32 -1"], timeout=10)
+                       "--", "virtual-virtman", "uint32 0", "virtmenu", json.dumps(title), json.dumps(text), "@as []", "@a{sv} {}", "int32 -1"], timeout=10)
 
 
 def run_due(uri="qemu:///system"):
@@ -900,7 +900,7 @@ def start(*args):
     exe = "/usr/bin/virtmenu-backup"
     here = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "virtmenu-backup")        # started from the source
     cmd = [sys.executable, here if os.path.exists(here) else exe, *args]
-    keep_awake = ["systemd-inhibit", "--what=sleep", "--who=Virt Menu", "--why=A backup is running"]
+    keep_awake = ["systemd-inhibit", "--what=sleep", "--who=virtual-virtman", "--why=A backup is running"]
     if shutil.which("systemd-inhibit") and os.path.isdir("/run/systemd/system"):
         cmd = keep_awake + cmd
     return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)

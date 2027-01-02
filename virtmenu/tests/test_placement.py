@@ -12,7 +12,7 @@ place = lambda name: NS(key=name, name=name, mine=name, owner=None, number=None)
 
 
 def now(**more):
-    """Two monitors, and Virt Menu on the main one."""
+    """Two monitors, and virtual-virtman on the main one."""
     return P.Now(**{"monitors": {"Philips": PHILIPS, "LG": LG}, "main": "Philips", "here": "Philips", **more})
 
 

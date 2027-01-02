@@ -1,0 +1,16 @@
+#!/bin/sh
+# Turns on the door for USB devices of other computers after the package was installed. Both kinds of package call it. Only the first time, so that somebody who turned it off
+# keeps it off. A service that runs is left alone, because VMs may use devices through it. It takes the new program the next time it starts.
+if [ -e /etc/systemd/system/virtmenu-usb.socket ]; then
+    # Connect of another computer has put this service here before there was a package. The package's own takes its place, or the old one would win for ever
+    /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, "/usr/lib/virtmenu"); from virtmenu import ssh_there; ssh_there.drop_part("usb")' >/dev/null
+    rm -f /var/lib/virtmenu/usb-on
+fi
+systemctl daemon-reload
+if [ ! -e /var/lib/virtmenu/usb-on ]; then
+    systemctl enable virtmenu-usb.socket virtmenu-usb.service >/dev/null 2>&1
+    systemctl start virtmenu-usb.socket
+    mkdir -p /var/lib/virtmenu
+    touch /var/lib/virtmenu/usb-on
+fi
+exit 0

@@ -12,6 +12,7 @@ import collections
 import glob
 
 from . import like_here
+from .like_here import overlap
 
 HERE = "here"                                   # the source that leaves a monitor of this computer as it is, with its desktop
 VIRTUAL_MAKERS = ("4914", "0000")               # Red Hat's simulated monitor calls itself RHT, which is 0x4914. Zeros are what a dummy without a maker has
@@ -83,6 +84,16 @@ def key_at_card(marks, card, uuid, name):
     return f"{marks[0]}@{brand(card) or card}" if marks[0] and card else marks[0] or f"{uuid}:{name}"
 
 
+def at_card(monitors, cards):
+    """A VM's monitors, each with the graphics card that it is plugged into. Windows names the card, Linux doesn't. This computer knows which cards the VM has, so it fills that in.
+
+    Without it, the monitor of a card that a Windows and a Linux VM take turns with was remembered twice, once with the card in its key and once without. Both stood on the page, and nothing could
+    go to the one that still belonged to the VM that is off. monitors: [lend.Monitor]. cards: the names of the VM's cards. With several makers nobody knows which one it is, and it stays as it is."""
+    if len({brand(c) or c for c in cards}) != 1:
+        return list(monitors)
+    return [m if split_name(m.name)[1] or simulated(m) else m._replace(name=f"{m.name}, {cards[0].replace(', ', ' ')}") for m in monitors]
+
+
 def split_name(name):
     """(what the monitor is called, its graphics card) out of the helper's name for it: "Generic PnP Monitor, NVIDIA GeForce RTX 3050", or only the first of the two."""
     first, _comma, card = name.rpartition(", ")
@@ -129,8 +140,8 @@ def pieces(own, own_marks_, guests, kept):
     for key, was in seen.items():
         if not isinstance(was, dict) or was.get("owner") in guests or any(p.key == key for p in out) or any(same((key.split("@")[0], was.get("name", "")), other) for other in mine):
             continue                            # its VM answers and doesn't have it any more, or it is this computer's now
-        if "@" not in key and any(p.key.startswith(key + "@") for p in out):
-            continue                            # known under its older name, see matched()
+        if "@" not in key and any(k.startswith(key + "@") for k in (*(p.key for p in out), *seen)):
+            continue                            # known under its older name, see matched(). Also when all its VMs are off, or it would be there twice
         size = _spot(was.get("size"))
         if size and min(size) > 0:
             out.append(Piece(key, str(was.get("name") or "Monitor"), _spot(places.get(key)), size, "", str(was.get("owner", "")), None, str(was.get("card") or "")))
@@ -236,7 +247,7 @@ def matched(kept, found, of_vms):
 
 
 def settled(kept, found, of_vms):
-    """The settings without the monitors that Virt Menu itself put there for a card of which none was known, once the helper tells of the real ones and each has its place. Otherwise the one
+    """The settings without the monitors that virtual-virtman itself put there for a card of which none was known, once the helper tells of the real ones and each has its place. Otherwise the one
     that stood for them stays on the desk for ever, as a monitor that doesn't exist. None when nothing is to do. One that has a screen stays, so that no choice is lost without a word, and
     so does one that the person added: it may be plugged in later. of_vms: as in matched()."""
     hand, now = _dict(kept, "hand"), _dict(kept, "now")
@@ -267,13 +278,13 @@ def _spot(value):
     return (round(value[0]), round(value[1])) if good else None
 
 
+def holds(at, x, y):
+    """Whether this point is inside the area at: (x, y, width, height)."""
+    return at[0] <= x < at[0] + at[2] and at[1] <= y < at[1] + at[3]
+
+
 def area(piece):
     return (*piece.where, *piece.size)
-
-
-def overlap(a, b):
-    """Whether two areas (x, y, width, height) have more than an edge in common."""
-    return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
 
 
 def apart(found):
@@ -358,6 +369,17 @@ def mesh_source(server, node, screen=None):
     return f"mesh|{server}|{node}" + ("" if screen is None else f"|{screen}")
 
 
+def renumbered(kept, uuid, moves):
+    """The settings after this VM has numbered its monitors anew, see screen_numbers.renumbered(). A source can be a value anywhere in them, also in a saved arrangement, so all of them are looked at.
+    The names of monitors are keys, and those stay."""
+    if isinstance(kept, dict):
+        return {k: renumbered(v, uuid, moves) for k, v in kept.items()}
+    if isinstance(kept, (list, tuple)):
+        return type(kept)(renumbered(v, uuid, moves) for v in kept)
+    what = parsed(kept) if isinstance(kept, str) and kept.startswith("vm|") else None
+    return vm_source(what[1], uuid, moves.get(what[3], what[3])) if what and what[2] == uuid else kept
+
+
 def middles(places):
     """Where the middle of each monitor is, as a part of the whole desktop: from 0 to 1 each way. So two lists of the same monitors can be compared, although each
     counts in units of its own. places: [(x, y, width, height)]."""
@@ -395,6 +417,41 @@ def shown(kept, found):
     """{key: source} for the monitors that are on the desk now. What was chosen for others stays in the settings, for when they are back."""
     chosen = _dict(kept, "now")
     return {p.key: chosen[p.key] for p in found if parsed(chosen.get(p.key)) not in (None, (HERE,))}
+
+
+def withdrawn(kept):
+    """The settings without the screen that Arrange put on this computer's main monitor by itself, because the person came from it. What it had replaced there is back.
+
+    It is an offer for whoever wants to work with that VM. As soon as the person puts another screen somewhere, they have said what they want, and the offer isn't it. It used to stay and to
+    count as chosen from then on. So somebody put a MeshCentral computer on a VM's monitor and pressed Show, and the VM that they had looked at covered this computer's main monitor as well."""
+    now, auto, was = dict(_dict(kept, "now")), kept.get("auto"), kept.get("swapped")
+    if not (isinstance(auto, list) and len(auto) == 2 and all(isinstance(a, str) for a in auto) and now.get(auto[0]) == auto[1]):
+        return kept                             # there is none, or that monitor shows something else by now
+    del now[auto[0]]
+    ours = isinstance(was, list) and len(was) == 3 and [was[0], was[2]] == auto
+    if ours and isinstance(was[1], str) and was[1] not in now.values():        # a screen is on one monitor at a time
+        now[auto[0]] = was[1]
+    return {**kept, "now": now, "auto": None, **({"swapped": None} if ours else {})}
+
+
+def declined(kept, key, monitor):
+    """The settings after the person cleared this monitor, or all of them with key None. monitor: the key of this computer's main one. A VM that is taken off that one isn't offered there again,
+    or it would be back each time that somebody comes to Arrange from its screen, whatever they clear."""
+    what = parsed(_dict(kept, "now").get(monitor)) if key in (None, monitor) else None
+    if not what or what[0] != "vm":
+        return kept
+    return {**kept, "declined": [*refused(kept, *what[1:3])["declined"], vm_source(*what[1:3])]}
+
+
+def refused(kept, uri, uuid):
+    """The settings with this VM taken out of those that declined() wrote down. Once the person puts it on a monitor again, Arrange may offer it again as well."""
+    was = kept.get("declined")
+    return {**kept, "declined": [s for s in (was if isinstance(was, list) else []) if s != vm_source(uri, uuid)]}
+
+
+def decided(kept, found):
+    """shown() without what Arrange only offered, for whatever shows the arrangement while nobody is looking at the page and presses Show there."""
+    return {k: s for k, s in shown(kept, found).items() if kept.get("auto") != [k, s]}
 
 
 def placed_at(now, uri, uuid):

@@ -1,8 +1,8 @@
-"""This computer's own screen in Virt Menu's window, like the screen of a VM. When its turn comes in Next VM, the window so stays where it is.
+"""This computer's own screen in virtual-virtman's window, like the screen of a VM. When its turn comes in Next VM, the window so stays where it is.
 
 It is a picture to look at. Clicks and keys in it do nothing, because the real screen is right there, and a click in the picture would have to move the same mouse away from it.
 
-A monitor that Virt Menu is on contains this window, and in it itself again and again. So with several monitors it begins with one that the window is not on. The person can choose any of them, or all,
+A monitor that virtual-virtman is on contains this window, and in it itself again and again. So with several monitors it begins with one that the window is not on. The person can choose any of them, or all,
 with the arrow beside Full screen, also the one with the endless mirror."""
 import threading
 
@@ -18,6 +18,8 @@ from .desk_cast import Cast, missing  # noqa: E402
 from .displays import ACTUAL, FIT, Pane  # noqa: E402
 from .mesh_pane import other_monitor  # noqa: E402
 from .ui import monitors  # noqa: E402
+from .screen_numbers import found, kept, read  # noqa: E402
+from .which_screen import shrunk  # noqa: E402
 
 REST = 10000                                    # milliseconds out of sight until the desktop's sharing ends. Its sign in the panel says that somebody looks, which is not so then
 LOOK = 1000                                     # milliseconds between two looks at where the window is. There is no signal for that which also covers full screen
@@ -33,7 +35,8 @@ class DeskPane(Pane):
         """word: the desktop's word for a permission that it gave before. keep: called with the next one. cast: what gets the pictures, for the tests."""
         super().__init__(on_end, mode)
         self.places, self.pictures, self.lock, self.alone, self.chosen, self.keep = {}, {}, threading.Lock(), None, False, keep
-        self.note.set_text("The desktop asks which monitors Virt Menu may show. Choose all of them. It asks only once.")
+        self.kept = None                        # what the person chose, also an earlier time, see screen_numbers.py
+        self.note.set_text("The desktop asks which monitors virtual-virtman may show. Choose all of them. It asks only once.")
         self.area = Gtk.DrawingArea(can_focus=True)
         self.area.connect("draw", self._draw)
         self.area.connect("map", lambda _a: self._rest())
@@ -68,6 +71,10 @@ class DeskPane(Pane):
             if not got:
                 self.end("No monitor was chosen.")
                 return
+            if choice := read(self.kept):       # by the place of the monitor. The one that is gone leaves the choice to this program again
+                number = None if choice[0] is None else found(*choice, {n: tuple(p) for n, p in got.items()})
+                self.chosen = choice[0] is None or number is not None
+                self.alone = number if self.chosen else self.alone
             if self.alone not in got and not (self.chosen and self.alone is None):       # not after a rest, when it goes on as it was
                 self.alone = next(iter(got))
             self.show_widget(self.area)
@@ -174,9 +181,23 @@ class DeskPane(Pane):
         """[(number or None, name)] of the screens to choose from, see ScreenView.screens()."""
         return [*([(None, "All screens")] if len(self.places) > 1 else []), *((n, f"Screen {n + 1}") for n in self.places)]
 
+    def recall(self, said):
+        """Show what the person chose the last time, as soon as the desktop has told its monitors."""
+        self.kept = said if read(said) else None
+
+    def to_keep(self):
+        """The choice for the settings."""
+        return self.kept
+
+    def small(self, number, width):
+        """A small picture of this monitor, see PicturePane.small(). Only what shows now has one, because nothing else is sent."""
+        with self.lock:
+            p = self.pictures.get(number)
+            return shrunk(p, p.get_width(), p.get_height(), width) if p else None
+
     def show_only(self, number):
         """What the person chose. From then on nothing is chosen for them."""
-        self.chosen = True
+        self.chosen, self.kept = True, kept(number, self.places.get(number))
         self._change(number)
 
     def screenshot(self):

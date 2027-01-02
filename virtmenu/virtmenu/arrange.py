@@ -48,15 +48,18 @@ def numbered(count, main, simulated=()):
 MAIN_SCREEN = "main"      # a choice that follows the VM's main screen, wherever the desktop has it
 
 
-def picked(choice, count, main, simulated=()):
+def picked(choice, count, main, simulated=(), lacking=()):
     """The one monitor to show, from 0, or None for all of them in one picture.
 
     choice: MAIN_SCREEN, the number of a monitor from 0, or None for all. main: from 1, 0: not known.
+    lacking: monitors, from 0, that don't show the VM itself now, because they have no picture or are covered with another one, see PicturePane.lacking.
+    Nobody is brought to one of those while another has the VM's picture. Who picks it gets it all the same.
     A monitor that is gone gives way to the main screen and not to all of them, because the person sees all only after picking that.
     """
     if choice is None or choice != MAIN_SCREEN and choice < count:
         return choice
-    return numbered(max(count, 1), main, simulated)[0]
+    order = numbered(max(count, 1), main, simulated)
+    return next((i for i in order if i not in lacking), order[0])
 
 
 def fit(places, whole, area, middle=True):

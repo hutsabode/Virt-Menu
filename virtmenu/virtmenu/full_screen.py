@@ -1,4 +1,4 @@
-"""Tells the program that shares the mouse which monitors Virt Menu's window fills.
+"""Tells the program that shares the mouse which monitors virtual-virtman's window fills.
 
 That program hands over the mouse and the keyboard as soon as the pointer pushes against an edge of the screens. In full screen the VM's own edges
 are there, and the pointer runs into them all the time: at a scroll bar, or at the button that closes a window. The keyboard went along then, so F11
@@ -66,7 +66,7 @@ def say(monitors):
     try:
         if monitors:
             share.write(path, json.dumps({"pid": os.getpid(), "monitors": monitors, "arranged": bool(_arranged), "keeps": _keeps[0]}) + "\n")
-        elif share.read(path).get("pid") == os.getpid():        # not the one of a second Virt Menu
+        elif share.read(path).get("pid") == os.getpid():        # not the one of a second virtual-virtman
             os.unlink(path)
     except OSError as e:
         log.warning("Full screen could not be told to the program that shares the mouse: %s", e)

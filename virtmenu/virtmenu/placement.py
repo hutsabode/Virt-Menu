@@ -13,9 +13,9 @@ The rules came one by one, and each lived beside the button that it was made for
                   its place is at a card, and nothing else was chosen           there. If that VM doesn't answer, or with RDP, the rows below count
                   one monitor here, no place and no choice                      another VM's card. Without one, it shows at its own card already, so a question
                                                                                 offers this monitor. Without either, this monitor
-                  several monitors were chosen                                  those. With Virt Menu's window among them, that window is one of them
-                  one was chosen, or is its place                               that one, also where Virt Menu's window is
-                  Virt Menu's window was dragged beside the main monitor        there
+                  several monitors were chosen                                  those. With virtual-virtman's window among them, that window is one of them
+                  one was chosen, or is its place                               that one, also where virtual-virtman's window is
+                  virtual-virtman's window was dragged beside the main monitor        there
                   anything else                                                 the best monitor beside the main one, see best_monitor()
     Set Screens   another VM is on top of the open VM's place                   the open VM is back there
                   the open VM has no place, and shows                           all of it ends
@@ -29,11 +29,13 @@ The rules came one by one, and each lived beside the button that it was made for
     Arrange       the open VM has a place                                       its monitor is selected
                   its place is unplugged, or there is no main monitor           nothing
                   it is off                                                     the page says so
-                  anything else                                                 it goes on the main monitor, as a suggestion. Once shown, that is its place
+                  anything else                                                 it goes on the main monitor, as a suggestion. Once shown, that is its place.
+                                                                                When another screen is put anywhere before that, it leaves again. One that the person
+                                                                                cleared from there isn't suggested again until it is put on a monitor
 
 What is beneath: a VM that the arrangement shows comes back when the one on top leaves. A VM without a place that another one replaced doesn't.
 
-No two rows clash: the first one that fits counts. Two buttons can answer differently for the same VM, and that is meant, because the person likes how each of them works. While Virt Menu's
+No two rows clash: the first one that fits counts. Two buttons can answer differently for the same VM, and that is meant, because the person likes how each of them works. While virtual-virtman's
 window itself is full screen, the button ends that, before anything here is asked, so that the way out depends on nothing.
 
 "Place" is the monitor that the VM has under Arrange. A row that changes here has to change in tests/test_placement.py, which has one test for each. Nothing here needs GTK, a VM or a monitor,
@@ -43,11 +45,11 @@ from dataclasses import dataclass, field
 
 # What was pressed
 FULL, SET, ARRANGE = "Full screen", "Set Screens", "Arrange"
-APART = "Full screen beside Virt Menu"          # Set Screens uses it for the open VM, because that button leaves Virt Menu's window alone
+APART = "Full screen beside virtual-virtman"          # Set Screens uses it for the open VM, because that button leaves virtual-virtman's window alone
 
 # What the settings have under "full_on" for a VM
 FREE = "free"                                   # it has a place under Arrange, and shall go by the usual order all the same
-STAYS = "stays"                                 # its full screen comes where Virt Menu's window is
+STAYS = "stays"                                 # its full screen comes where virtual-virtman's window is
 
 # What a step does
 END_BESIDE = "end beside"                       # off the other monitors
@@ -61,7 +63,7 @@ OWN_CARD = "its own card"                       # to: all its wall.Pieces there
 BACK = "back on top"                            # to: the monitor where it waits beneath another VM
 OFF = "off its place"                           # to: the monitor where the arrangement shows it already
 BESIDE = "beside"                               # to: {monitor: its screen, None for the one that shows now}, in windows of their own
-MAIN = "main window"                            # Virt Menu's window becomes the full screen, where it is
+MAIN = "main window"                            # virtual-virtman's window becomes the full screen, where it is
 END_ALL = "end all"
 SHOW_ALL = "show the arrangement"
 SHOW_WITH = "show it with the VM"               # the arrangement, and then the VM that is open. For that one decide() is asked again, because what shows has changed
@@ -78,7 +80,7 @@ class Now:
     """How things are. The defaults are a computer with nothing special, so that a test only names what it is about."""
     monitors: dict = field(default_factory=dict)        # {name: (x, y, width, height)} of this computer
     main: str = None                            # its main monitor. Some desktops name none
-    here: str = None                            # the one with Virt Menu's window
+    here: str = None                            # the one with virtual-virtman's window
     beside: bool = False                        # this VM shows on other monitors by Full screen or Set Screens, and not as a part of the arrangement
     on_cards: bool = False                      # the same on monitors at VMs' cards
     arranged: bool = False                      # the arrangement shows
@@ -89,7 +91,7 @@ class Now:
     sends: bool = True                          # whether its picture can go to a VM's card. During an RDP session the VM itself has only its locked desktop
     local: bool = True                          # it runs on this computer or comes through MeshCentral. A VM on another computer can't send its picture to a card here
     rdp: bool = False
-    in_vm: bool = False                         # Virt Menu itself runs in a VM, where it can't lend monitors
+    in_vm: bool = False                         # virtual-virtman itself runs in a VM, where it can't lend monitors
     helpers_new: bool = False                   # it only began to listen for the helpers just now, and VMs with cards are there
     other_cards: tuple = ()                     # wall.Pieces that can be had, see free_monitors()
     own_cards: tuple = ()
@@ -111,7 +113,7 @@ class Wants:
 
     @property
     def chosen(self):
-        """Whether a choice leads to any monitor now. When it leads nowhere, Virt Menu looks for one by itself."""
+        """Whether a choice leads to any monitor now. When it leads nowhere, virtual-virtman looks for one by itself."""
         return self.full_on not in (None, FREE) or self.way or bool(self.several) or self.cards
 
     @property
@@ -120,7 +122,7 @@ class Wants:
 
 
 def best_monitor(areas, main, here, chosen=None, taken=()):
-    """The monitor for a full screen that takes only one of them. areas: {monitor: (x, y, width, height)}, main: this computer's main one, here: the one with Virt Menu's window, chosen: what
+    """The monitor for a full screen that takes only one of them. areas: {monitor: (x, y, width, height)}, main: this computer's main one, here: the one with virtual-virtman's window, chosen: what
     the person picked for this VM, which always counts while that monitor is there.
 
     Otherwise it is not the main monitor, if there is another one, so that this computer's own panel and windows stay in sight beside the VM. A window that is on another one already stays
@@ -214,7 +216,7 @@ def _goes_to(pressed, now, wants):
         else:
             steps.append(Step(BESIDE, places, "the chosen monitors" if at else "its place or its choice" if to == wants.full_on or wants.place and to == wants.place.mine else "the best monitor by the usual order"))
     # Always possible, so it ends the list. to: where it should have gone, if that is another monitor
-    steps.append(Step(MAIN, to if to != now.here else None, "it belongs where Virt Menu's window is" if to == now.here else "this display can't open on another monitor"))
+    steps.append(Step(MAIN, to if to != now.here else None, "it belongs where virtual-virtman's window is" if to == now.here else "this display can't open on another monitor"))
     return steps
 
 

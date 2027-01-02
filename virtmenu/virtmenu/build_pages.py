@@ -8,12 +8,12 @@ import xml.etree.ElementTree as ET
 from gi.repository import Gdk, GLib, Gtk
 
 from . import assistant as ai
-from . import builder, compare, compat, core, debug, discs, drivers, gpu, made, networks, possible, sound
+from . import boot_files, builder, compare, compat, core, debug, discs, drivers, gpu, made, networks, new_hardware, possible, sound
 from .distro import HOST
 from .advice import MARKS, about_options, better, from_check, from_records, tip
 from .details import thread_count
 from .draft import OVERVIEW, Draft, driver_tick
-from .gpu_pages import UsbPicker, as_root
+from .gpu_pages import UsbPicker
 from .host_pages import MACS
 from .later import put
 from .pick_drive import DrivePicker
@@ -56,13 +56,13 @@ class BuildPages:
         devs = gpu.scan()
         facts = dict(self.facts(), **self.free_now(URI))
         held = self.using(URI)
-        memory, threads, free = facts["memory"], facts["threads"], facts["disk"]
+        memory, threads = facts["memory"], facts["threads"]
         names = {v["real"] for v in data["vms"]}
         kept = {s["name"] for s in self.drafts_kept(URI)}   # only for the suggested name, so that two that are not built yet differ
         places = self.disk_places()
         nets = self.network_choices(URI)
         d = Draft(self, "ai", "build", "Build a virtual machine for me", self.forget,
-                  "Choose what you want. Virt Menu then gets the system, installs it without questions, passes the graphics card through and adds the "
+                  "Choose what you want. virtual-virtman then gets the system, installs it without questions, passes the graphics card through and adds the "
                   "picture helper. You approve everything before anything changes.")
         go = d.finish("Create this VM", lambda: start(), "You see every change first and approve it. Nothing is made before that.")
         forms = {}
@@ -80,11 +80,11 @@ class BuildPages:
         systems = [("ubuntu26.04", "Ubuntu 26.04"), ("ubuntu24.04", "Ubuntu 24.04"), ("windows11", "Windows 11"), *MACS]
         system = sysf.combo("system", "System", systems, given.get("system", "ubuntu26.04"))
         sysf.entry("name", "Name of the VM", given.get("name") or next(n for n in ("vm", *(f"vm{i}" for i in range(2, 999))) if n not in names | kept))
-        sysf.options("how", "Installation", [("auto", "Install it for me", "Virt Menu does all of it, you approve the plan", True),
-                                             ("own", "I click through the installer", "Virt Menu only creates the VM. Works with any disc", False)])
+        sysf.options("how", "Installation", [("auto", "Install it for me", "virtual-virtman does all of it, you approve the plan", True),
+                                             ("own", "I click through the installer", "virtual-virtman only creates the VM. Works with any disc", False)])
         sysf.options("desktop", "Desktop", [(k, t, "", k == "ubuntu") for k, (t, _p) in builder.DESKTOPS.items()], given.get("desktop"))
         isobox = sysf.path("iso", "Windows installation disc", given.get("source") if given.get("system") == "windows11" else "",
-                           "The ISO file from microsoft.com/software-download/windows11. Virt Menu cannot download it for you, because "
+                           "The ISO file from microsoft.com/software-download/windows11. virtual-virtman cannot download it for you, because "
                            "Microsoft gives out personal links.")
         site = button("Open Microsoft's download page", lambda: self.open_site(ai.SYSTEMS["windows11"][-1]))
         site.set_halign(Gtk.Align.START)
@@ -96,7 +96,7 @@ class BuildPages:
         sysf.combo("mac_from", "Start from", [("vm", "A macOS VM that is here already, or its XML file"), ("files", "My own disk images")])
         sysf.combo("mac_vm", "VM", [("", "Choose…"), *((v["uuid"], v["name"]) for v in data["vms"])])
         sysf.path("mac_xml", "Or an XML file", "", "A libvirt definition. Everything in it is kept, QEMU's own options as well.")
-        sysf.path("mac_boot", "Disk image that starts macOS", "", "Your own. Virt Menu does not include or download one.")
+        sysf.path("mac_boot", "Disk image that starts macOS", "", "Your own. virtual-virtman does not include or download one.")
         sysf.path("mac_install", "Installation image", "", "Your own copy of macOS, from Apple. Leave it empty if macOS is on the disk already.")
         sysf.path("mac_disk", "Disk with macOS", "", "Leave it empty to create a new disk.")
         user = part("account", "avatar-default-symbolic", "Your account in the VM")
@@ -104,20 +104,26 @@ class BuildPages:
         user.entry("password", "Password", given.get("password", ""), secret=True)
         user.entry("again", "Password again", given.get("again", ""), "You sign in to the VM with it. It is only used on this computer.", secret=True)
         user.attach(button("I will click through the installer myself", lambda: sysf.rows["how"][1].choose("own")), 1, 41, 1, 1)
-        user.attach(label("Virt Menu needs these to install the system for you. Without that, nothing has to be filled in here.", "dim-label"), 1, 40, 1, 1)
+        user.attach(label("virtual-virtman needs these to install the system for you. Without that, nothing has to be filled in here.", "dim-label"), 1, 40, 1, 1)
         vcpus = part("cpu", "application-x-firmware-symbolic", "Processor").options("vcpus", "Processor threads", (), given.get("vcpus"), "threads", 1, 1, threads)
         ram = part("memory", "media-flash-symbolic", "Memory").options("memory", "Memory", (), given.get("memory"), "GiB", 1024, 1, max(memory, 2))
         disk = part("disk", "drive-harddisk-symbolic", "Disk")
         disk.options("disk", "Disk", [("new", "Create a new disk", "it starts small and grows when it is used", True),
                                       ("drive", "Use a hard drive of this computer", "the drive or partition itself, not a file on it. No snapshots", False)],
                      given.get("disk") if given.get("disk") in ("new", "drive") else None)
+        panes = boot_files.BootFiles(self, URI, disk, lambda what, path: use(what, path))
         picker = disk.drive("drive", "Hard drive", DrivePicker(self, given.get("drive", ""), lambda: refresh(True)))
         bus = disk.options("bus", "Disk type", (), given.get("bus"))
         disc_tick = driver_tick(disk, given)
         size = disk.options("size", "Size", (), given.get("size"), "GiB", 1, 10, 65536)
-        room = label(f"{free} GiB are free now.", "dim-label")
+        room = label("", "dim-label")
+        there = {"" if n == "default" else n: gib for n, _where, gib in places}
+        bus.least = size.least = 190            # or in a small window, the folder pane at the right would be cut off
         disk.attach(room, 1, 40, 1, 1)
         disk.combo("pool", "Kept in", [("" if n == "default" else n, f"{n}, {room} GiB free") for n, _where, room in places], given.get("pool", ""))
+        if folder := boot_files.kept_folder(given):
+            panes.offer(folder)
+            put(disk, "pool", folder)
         network = part("network", "network-wired-symbolic", "Network").options("network", "Network", (), given.get("network"))
         d.networks = networks.add_to(forms["network"], self, URI, network, nets, lambda: refresh(True))
         voice = part("sound", "audio-card-symbolic", "Sound").options("sound", "Sound", sound.rows(), given.get("sound"))
@@ -129,7 +135,7 @@ class BuildPages:
                     0, 1, 2, 1)
         card.n = 2                              # the fields go below the list
         card.combo("size", "Largest resolution", [(f"{w}x{x}", f"{w} x {x}") for w, x in gpu.SIZES], given.get("picture_size", "3840x2160"))
-        card.check("picture", "Direct Access: show the card's picture in Virt Menu", given.get("picture", True), "Adds the picture helper that All Shot uses, too. Needs another "
+        card.check("picture", "Direct Access: show the card's picture in virtual-virtman", given.get("picture", True), "Adds the picture helper that All Shot uses, too. Needs another "
                    f"graphics card for {HOST}.")
         usb = UsbPicker(given.get("usb") or (), held=held["usb"])
         part("usb", "media-removable-symbolic", "USB devices").attach(usb, 0, 0, 2, 1)
@@ -222,6 +228,8 @@ class BuildPages:
                     out.append(("account", wrong))
                 elif a["password"] != a["again"]:
                     out.append(("account", "Type the same password twice."))
+            if not mac and boot_files.gone(a):
+                out.append(("disk", boot_files.gone(a)))
             if a["disk"] == "drive" and not (a["disk_path"] and os.path.exists(a["disk_path"])):
                 out.append(("disk", "This hard drive is not there." if a["disk_path"] else "Choose the hard drive."))
             if a["memory"] > memory and (not mac or files):
@@ -238,9 +246,28 @@ class BuildPages:
                     out.append(("system", "Choose the disk image that starts macOS."))
             return out
 
-        def own(said, foreign=False, maybe11=False):
+        def use(what, path):
+            """What the person chose in the folder panes. virtual-virtman's own installation makes a new disk or takes a whole drive. With anything else, the VM goes on as one with its own installer,
+            where nothing that was chosen so far is lost."""
+            name = os.path.basename(path)
+            if what == "drive":
+                put(disk, "disk", "drive")
+                picker.choose(path)
+            elif what == "disc" and sysf["system"] == "windows11":
+                put(sysf, "iso", path)          # look_at_disc() sees whether it is Windows
+                self.say(f"The installation disc is {name} now")
+            elif what == "disc":
+                own(f"The VM starts from {name}, and you click through its installer.", source=path)
+            elif what == "vbox":
+                self.open_virtualbox(URI, path, {})
+            elif what == "system":
+                own(f"The VM starts the system on {name}. You can change that under Install from.", method="import", source=path)
+            elif what == "disk":
+                own(f"The VM's disk is {name}. Its system comes from an installer, which you choose under Install from and click through.", disk="existing", disk_path=path)
+
+        def own(said, foreign=False, maybe11=False, **more):
             """Go on with the same hardware, for an installer that the person clicks through. foreign: the disc is not known to be Windows. maybe11: it
-            could be Windows 11 all the same."""
+            could be Windows 11 all the same. more: other settings that the new form begins with."""
             if state["last"] != "own" and d.alive:
                 state["last"] = "own"
                 given = dict(self.settings_of(answers()), foreign=foreign, maybe11=maybe11, uuid=state["uuid"])
@@ -248,6 +275,7 @@ class BuildPages:
                     if not w.touched:           # only suggested, and another system may need something else
                         del given[k]
                 del given["driver_disc"]
+                given.update(more)
                 GLib.idle_add(lambda: d.alive and self.own_installer(URI, given, said) and False)
 
         def refresh(force=False):
@@ -286,7 +314,11 @@ class BuildPages:
             sysf.show_rows(mac and not files, "mac_vm", "mac_xml")
             sysf.show_rows(files, "mac_boot", "mac_install", "mac_disk")
             real = a["disk"] == "drive"
-            disk.show_rows(len(places) > 1, "pool")     # also with a real drive: the small disc for the installation is kept there meanwhile
+            panes.tell(a)
+            free = there[a["pool"]] if a["pool"] in there else boot_files.free_in(a["pool"]) or 0       # where the new disk goes, which can be another drive than the default storage
+            room.set_text(f"{free} GiB are free there now.")
+            disk.show_rows(not mac and not real, "files")
+            disk.show_rows(len(disk.rows["pool"][1].get_model()) > 1, "pool")     # also with a real drive: the small disc for the installation is kept there meanwhile
             disk.show_rows(not mac, "bus", "driver_disc", "disk")
             disk.show_rows(real, "drive")
             disk.show_rows(not real, "size")
@@ -304,7 +336,7 @@ class BuildPages:
                      compat.NO: f"{title} does not run on this computer.", compat.UNKNOWN: f"{title} probably runs on this computer, but not every part is on the list."}
             tips = [tip(MARKS[whole], words[whole]), *from_check(parts, ("Free disk",) if a["size"] > free and not real else ())]
             if mac:
-                tips.append(tip("caution", "Apple's licence allows macOS in a VM only on Apple computers. Virt Menu does not include or download macOS, a boot image, or "
+                tips.append(tip("caution", "Apple's licence allows macOS in a VM only on Apple computers. virtual-virtman does not include or download macOS, a boot image, or "
                                 "Apple's key that macOS asks for, so those have to come from you."))
             else:
                 for w, what in ((vcpus, "Processor threads"), (ram, "Memory"), *([] if real else [(size, "Disk")])):
@@ -328,7 +360,7 @@ class BuildPages:
                 tips += from_records(a["cards"], a["system"] if a["system"] in ai.SYSTEMS else "macos")
             if chosen and only:
                 tips.append(tip("caution", ("That is every graphics card" if len(chosen) > 1 else "This is the only graphics card") + f", so {HOST}'s desktop closes while "
-                                "the VM runs. The picture cannot be shown in Virt Menu then, and you start the VM yourself at the end."))
+                                "the VM runs. The picture cannot be shown in virtual-virtman then, and you start the VM yourself at the end."))
             card.show_rows(bool(chosen) and not only, "size", "picture")
             tips += self.tight(URI, a["memory"], a["cards"] + more, devs)
             if memory - 2 < a["memory"] <= memory:
@@ -345,7 +377,7 @@ class BuildPages:
             d.set("account", a["user"])
             d.set("cpu", thread_count(a["vcpus"]))
             d.set("memory", f"{a['memory']} GiB")
-            d.set("disk", (picker.about() if real else f"{a['size']} GiB") + f", {made.BUSES[a['bus']]}" + (", driver disc" if a["driver_disc"] else ""))
+            d.set("disk", (picker.about() if real else f"{a['size']} GiB") + f", {made.BUSES[a['bus']]}" + ("" if real else boot_files.where(a)) + (", driver disc" if a["driver_disc"] else ""))
             d.set("network", dict(nets).get(a["network"], a["network"]).split(": ")[-1])
             d.set("sound", "" if mac else sound.NAMES[a["sound"]])
             d.set("card", hardware.names())
@@ -363,7 +395,7 @@ class BuildPages:
                 self.build_mac(a)
                 return
             # A real drive is erased by this build, so that has a question of its own before the plan is even worked out
-            self.with_access(URI, [a["iso"] if a["system"] == "windows11" else ""], lambda: self.ask_second(
+            self.with_access(URI, [a["iso"] if a["system"] == "windows11" else "", boot_files.closed(a)], lambda: self.ask_second(
                 URI, "", a["disk_path"], lambda: self.ask_drive(a["disk_path"], a["name"], lambda sure: plan({**a, **sure}), fills=True)))
 
         def plan(a):
@@ -486,14 +518,14 @@ class BuildPages:
     def run_build(self, spec):
         """Go through the steps in the background. The page only looks at the result."""
         left = [k for k, _t in builder.steps(spec) if k not in spec["done"]]
-        job = self.builds[spec["uuid"]] = dict(spec=spec, states={k: "done" for k in spec["done"]}, text="", error="", running=True, wait="")
+        job = self.builds[spec["uuid"]] = dict(spec=spec, states={k: "done" for k in spec["done"]}, text="", error="", running=True, wait="", build=None)
 
         def work():
             root = None
             try:
                 if "card" in left and spec.get("plan") or "disk" in left and builder.needs_root_at_disk(spec):
                     job["text"] = "Waiting for your password"
-                    root = builder.RootHelp(spec, spec.get("edits") or {}, as_root())
+                    root = builder.RootHelp(spec, spec.get("edits") or {})
                 job["build"] = b = builder.Build(spec, self.hosts[URI], root, lambda t: job.update(text=t))
 
                 def on_step(step, state):
@@ -511,6 +543,8 @@ class BuildPages:
                     root.close()
                 job["running"] = False
                 GLib.idle_add(lambda: self.poll() and False)
+                if job["error"]:
+                    GLib.idle_add(lambda: self.build_stopped(spec, job) and False)
         threading.Thread(target=work, daemon=True).start()
         self.go(f"building|{spec['uuid']}")
 
@@ -520,7 +554,29 @@ class BuildPages:
             if spec["done"] and spec["uuid"] not in self.builds and "card" in spec["done"]:
                 self.run_build(spec)
                 return
-        return
+        # virtual-virtman was closed while a system installed itself. Nothing goes on by itself then, because the next step needs the password, so the VM would stay without its card
+        # and nobody would know why
+        for spec in builder.unfinished():
+            if spec["done"] and spec["uuid"] not in self.builds and (builder.half_installed(spec) or builder.lacks_hardware(spec)):
+                GLib.idle_add(lambda spec=spec: self.ask_go_on(spec) and False)
+                return
+
+    def ask_go_on(self, spec, text="virtual-virtman was closed before it was finished.", other=""):
+        """Say that a VM does not have its hardware yet, and go on with its build if the person agrees. Returns the answer, see App.ask()."""
+        half = builder.half_installed(spec)
+        said = self.ask(f"{spec['settings']['name']} {'is not fully installed yet' if half else 'does not have its hardware yet'}.", ("Its desktop can be missing. " if builder.without_desktop(spec) else "") + f"{text} What is left: " + ", ".join(t for k, t in builder.steps(spec) if k not in spec["done"]) + ".",
+                        "Go on with it", other=other)
+        if said is True:
+            self.run_build(spec)
+        return said
+
+    def build_stopped(self, spec, job):
+        """A build ended with an error. Its own page shows that, but the person may look at something else, such as the VM's screen, and would take the VM for finished."""
+        if self.current == f"building|{spec['uuid']}" or job["build"] and job["build"].stop:
+            return
+        lacks = " It does not have the hardware that you chose." if builder.lacks_hardware(spec) else ""
+        if self.ask(f"{spec['settings']['name']} is not finished.", f"{job['error']}{lacks}", "Show what to do"):
+            self.go(f"building|{spec['uuid']}")
 
     def page_building(self, uuid):
         """How far a build is, with what can be done now. It also works for a build from before a restart, from the file that was kept."""
@@ -542,13 +598,13 @@ class BuildPages:
         fixes = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
         screen = button("Show its screen", lambda: self.go(f"screen|{URI}|{uuid}"))
         on = button("Go on", lambda: self.run_build(spec), "suggested-action")
-        restart = button("Restart this computer now", lambda: self.offer_restart("Open Virt Menu again after the restart. It carries on by itself."),
+        restart = button("Restart this computer now", lambda: self.offer_restart("Open virtual-virtman again after the restart. It carries on by itself."),
                          "suggested-action")
         stop = button("Stop", lambda: job and job.get("build") and setattr(job["build"], "stop", True))
         away = button("Give up and delete it", lambda: self.drop_build(spec), "destructive-action")
         p.add_row(row(screen, on, restart, stop, away))
         p.add_row(label(f"{s['vcpus']} processor threads, {s['memory'] // 1024} GiB memory, " + (f"the drive {builder.real_drive(spec)}" if builder.real_drive(spec) else f"{s['size']} GiB disk") +
-                        (", with its own graphics card" if spec.get("card") else "") + ". You can use other pages meanwhile. Keep Virt Menu open.", "dim-label"))
+                        (", with its own graphics card" if spec.get("card") else "") + ". You can use other pages meanwhile. Keep virtual-virtman open.", "dim-label"))
 
         def look():
             if not lines.get_parent():
@@ -587,6 +643,8 @@ class BuildPages:
                 shown.append(True)
                 self.made_rows(result, URI, uuid, dict(s, cards=[*(spec.get("cards") or []), *(spec.get("devices") or [])], usb=spec.get("usb") or []))
             return True
+        # Everything that is needed to find a fault, from the page where it shows
+        p.add_row(row(*self.report_buttons(lambda: (uuid,), lambda app, at: new_hardware.report(app, at, uuid, {**s, **spec}))))
         p.after_show = [look, read_back]
         self.every(0.5, look)
         self.every(1, read_back)
@@ -658,6 +716,8 @@ class BuildPages:
                 self.data[URI] = h.snapshot()
                 self.rebuild_tree()
                 self.after_mac(uuid, a["cards"] + a["devices"])
+                if new_hardware.chosen(dict(a, usb=[])):
+                    self.mac_hardware(uuid, a)
             self.bg(add, added, "Adding the VM")
         self.bg(work, show, "Working out the plan")
 
@@ -668,6 +728,22 @@ class BuildPages:
         self.drop_draft("ai")
         self.picked_cards = cards
         self.go(f"gpu|{URI}|{uuid}" if cards else f"vm|{URI}|{uuid}")
+
+
+    def mac_hardware(self, uuid, a):
+        """Go straight on to the approval of the hardware that was chosen for a new VM for macOS. Its page is open below, with the same choices, for whoever wants to change something first."""
+        name = self.vm(URI, uuid)["name"]
+        spec = dict(new_hardware.spec_of(dict(a, usb=[], name=name, uuid=uuid)))
+
+        def show(got):
+            plan, notes = got
+            if self.take_risks(notes):
+                self.approve_setup(plan, notes)
+
+        def work():
+            plan = builder.card_plan(spec)
+            return plan, gpu.review(plan)[2]
+        self.bg(work, show, "Working out the changes", lambda e: self.message(f"{name} does not have the hardware that you chose.", str(e)))
 
 
 def mac_xml(h, a, cfg):

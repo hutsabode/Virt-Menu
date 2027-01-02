@@ -534,7 +534,7 @@ def cards_in(dev):
 
 
 def no_way_back(dev, found):
-    """How to get the connection back by hand after this bridge is removed, or "" when Virt Menu sees to that itself.
+    """How to get the connection back by hand after this bridge is removed, or "" when virtual-virtman sees to that itself.
 
     It can't when the bridge holds a network card and its settings are in the files of another program or in some script. That is no reason
     to refuse: the person is told what happens, and decides."""

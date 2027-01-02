@@ -7,7 +7,7 @@ Nothing in the VM takes part, so it needs neither our helper nor RDP, and it wor
     pictures    What libvirt's screenshots give, fetched again and again. That works with every VM that has an emulated screen, at once and also on another computer, but it is
                 slower. QEMU halts the VM's devices while it packs a picture, so this way never takes more than a third of the time
 
-A Feed is one VM's screen. QEMU gives the line to one program only and drops the one before, so everything in Virt Menu that shows this VM shares one Feed: the main window, the
+A Feed is one VM's screen. QEMU gives the line to one program only and drops the one before, so everything in virtual-virtman that shows this VM shares one Feed: the main window, the
 monitors that got the VM in Arrange, and the monitors at other VMs' cards. A Feed has a thread of its own, so none of them waits for another one."""
 import collections
 import ctypes
@@ -18,6 +18,7 @@ import socket
 import struct
 import threading
 import time
+import zlib
 
 import cairo
 import gi
@@ -45,6 +46,7 @@ FASTEST, REST, STILL = 0.04, 2, 0.25            # pictures: seconds between two 
 WAKE = 1.0                                      # seconds after a key or a click in which no longer pause is made, because an answer is expected
 
 PATIENCE = 5                                    # seconds that QEMU gets for each answer, and for the first picture. It answers at once unless something is wrong
+DOZE = 10                                       # seconds without anybody who looks, until QEMU sends no more pictures. See Feed._doze()
 HOPELESS = 20                                   # seconds without any picture, over the line and as single ones, until a display says that nothing comes
 FIRST_CALL = 0x7fffffff                         # the number of the message that register() writes. GLib counts its own from 1
 
@@ -139,12 +141,14 @@ class Feed:
         self.vm_name, self.dom, self.index = name, dom, index
         self.size, self.count, self.pixels, self.lock = (0, 0), 0, None, threading.Lock()   # count: how often the picture changed. 0: there is none yet
         self.shape, self.at, self.seen = (0, b"", 0, 0, 0, 0), (0, 0), True      # the VM's own pointer: (number, pixels, its middle, its size), where it is, whether it shows
+        self.spot = 0, 0, 0, False              # what the VM itself said last about its pointer: (how often it did, x, y, whether it is on this screen), see aim.py
         self.absolute = True                    # whether the VM's mouse takes places. If not, it only hears how far the mouse went, as from a real one
         self.smooth = False                     # whether the line is there
         self.over, self.why = False, ""         # it has ended, and why
         self.watchers = {}                      # {function: whether somebody looks at it now}, see watch()
         self.closed, self.poke, self.woken = False, threading.Event(), 0.0
         self.jobs, self.console, self.context, self.loop = queue.Queue(), None, None, None
+        self.dozing, self.packed, self.wish = False, None, None     # dozing: the line is closed, because nobody looks. packed: the last picture meanwhile. wish: the size to ask for with the next line
         self.thread = threading.Thread(target=self._run, daemon=True, name=f"QEMU screen {name}")
         self.thread.start()
 
@@ -154,10 +158,14 @@ class Feed:
         """fn(area) is called in the feed's thread after each change. area: (x, y, width, height), or None for everything, also when the size changed or the feed ended.
         looks: whether the picture is to be seen now. While nobody looks, no pictures are fetched."""
         self.watchers = {**self.watchers, fn: looks}
+        if looks:
+            self.unpack()                       # before it is drawn, or the page would be empty for a moment
         self.poke.set()
+        self._mind()
 
     def leave(self, fn):
         self.watchers = {f: x for f, x in self.watchers.items() if f != fn}
+        self._mind()
 
     def _tell(self, area=None):
         for fn in self.watchers:
@@ -198,7 +206,9 @@ class Feed:
 
     def resize(self, w, h):
         """Ask the VM for a screen of this size. Its system decides, and needs a driver for its emulated chip that can do this. Only the line can ask."""
-        if self.smooth and 0 < w <= BIGGEST and 0 < h <= BIGGEST:
+        if self.dozing:                         # a window that shows the VM again asks for its size before the new line is there
+            self.wish = w, h
+        elif self.smooth and 0 < w <= BIGGEST and 0 < h <= BIGGEST:
             self._send(CONSOLE, "SetUIInfo", "(qqiiuu)", (round(w * 0.2646), round(h * 0.2646), 0, 0, w, h), None)      # the first two: millimetres, at 96 dots per inch
 
     def _send(self, interface, method, types, values, events):
@@ -221,9 +231,13 @@ class Feed:
             if self.index is not None:
                 try:
                     self._by_line()
+                    while self.dozing and not self.closed:
+                        self._doze()
+                        if not self.closed:
+                            self._by_line()
                 except (OSError, ValueError, GLib.Error, libvirt.libvirtError) as e:
                     log.warning("QEMU's own line to the screen of %s can't be used, so single pictures have to do: %s", self.vm_name, getattr(e, "message", None) or e)
-                self.console, self.smooth = None, False
+                self.console, self.smooth, self.dozing = None, False, False
             if not self.closed:
                 self._by_pictures()
         except libvirt.libvirtError as e:
@@ -244,6 +258,49 @@ class Feed:
             return bool(self.dom().isActive())
         except libvirt.libvirtError:
             return False
+
+    def _mind(self):
+        """Somebody began to look, or stopped. Once nobody has looked for a while, the line is closed, see _doze(). In whatever thread that happens."""
+        context = self.context
+        if context and not any(self.watchers.values()):
+            wait = GLib.timeout_source_new(round(DOZE * 1000))
+            began = self.idle = object()        # only the newest wait counts. Anybody who looks meanwhile makes the older ones void
+
+            def enough(*_):
+                if self.idle is began and not any(self.watchers.values()) and self.loop and not self.closed and self.count:
+                    self.dozing = True
+                    self.loop.quit()
+                return False
+            wait.set_callback(enough)
+            wait.attach(context)
+        else:
+            self.idle = None
+
+    idle = None
+
+    def _doze(self):
+        """Wait until somebody looks again, without a line to QEMU.
+
+        QEMU sends every change of the screen, whether somebody sees it or not. For a VM whose screen was opened once and is hidden now, that was up to 30 MB of memory and a good part of
+        a processor core, until the VM went off. Without the line it sends nothing. The last picture stays, packed, so that it is there at once when the VM is shown again. A new line
+        brings the present one about 0.2 seconds later. Sound and clipboard have a line of their own, which goes on, see displays.Beside."""
+        start = self.dom().ID()                 # libvirt gives a VM a new number at each start
+        log.info("The screen of %s: nobody looks, so QEMU sends nothing until somebody does", self.vm_name)
+        with self.lock:
+            self.packed, self.pixels = zlib.compress(self.pixels, 1), None
+        while not self.closed and not any(self.watchers.values()):
+            if self.dom().ID() != start:        # who shows the VM is told now, as with a line, and not only when somebody looks
+                raise Ended("The VM is off, or was started again.")
+            self.poke.clear()
+            if not any(self.watchers.values()):         # watch() may have come just before clear()
+                self.poke.wait(3)
+
+    def unpack(self):
+        """Have the last picture back, when it was put away."""
+        with self.lock:
+            if self.packed is not None:
+                w, h = self.size
+                self.pixels, self.packed = (ctypes.c_char * (w * h * 4)).from_buffer(bytearray(zlib.decompress(self.packed))), None
 
     def _by_line(self):
         """Show what QEMU tells, until the connection ends. It does when the VM goes off, and when another program takes the line."""
@@ -272,8 +329,12 @@ class Feed:
                                             lambda *_: (self._ask_mouse(console), self._ask_size(console)))
             undo.append(lambda: console.signal_unsubscribe(news))
             self._ask_mouse(console)
-            self.smooth, self.console, self.failed = True, console, None
+            self.smooth, self.console, self.failed, self.dozing = True, console, None, False
             pictures.start_message_processing()
+            if self.wish:
+                (w, h), self.wish = self.wish, None
+                self.resize(w, h)
+            self._mind()                        # whoever opened it may have gone on already
             log.info("The screen of %s comes straight from QEMU", self.vm_name)
             late = GLib.timeout_source_new(PATIENCE * 1000)
             late.set_callback(lambda *_: self._no_picture() and False)
@@ -358,6 +419,7 @@ class Feed:
             elif method == "MouseSet":
                 x, y, on = numbers
                 self.seen = bool(on)
+                self.spot = self.spot[0] + 1, x, y, self.seen
                 if not self.absolute and on:    # otherwise the hand is ahead of what comes back from the VM
                     self.at = x, y
             elif method == "CursorDefine":

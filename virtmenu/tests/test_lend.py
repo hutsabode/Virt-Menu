@@ -1,15 +1,17 @@
 """A VM lends a monitor: virtmenu/lend.py with a stand-in for the helper, and a small VNC server as the picture."""
+import ctypes
 import socket
 import struct
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from virtmenu import lend  # noqa: E402
+from virtmenu import blit, lend  # noqa: E402
 from virtmenu.picture_memory import ADAPTER, BUTTON, KEY, MOVE_TO, WHEEL  # noqa: E402
 
 A = 30                                          # Linux's number and the PC's scan code of the key A are the same
@@ -200,6 +202,69 @@ def test_other_monitors_end_the_loan_but_another_resolution_does_not(room):
     assert "other monitors" in why[0]
 
 
+def test_a_loan_stays_while_other_monitors_of_the_vm_come_and_go(room):
+    """Opening the screen of a VM takes its simulated monitor away. All its other ones left this computer's desktop for that, and came back seconds later."""
+    vm, vnc, why = room.helper(names=("one", "two", "simulated")), Vnc(), []
+    loan = room.guest().lend(1, lambda: lend.FromVnc(vnc.connect), why.append)
+    until(lambda: loan.pictures)
+
+    def has(*names, last=0.0):
+        vm.monitors(*names)
+        until(lambda: [m.name for m in room.guest().monitors] == list(names))
+        time.sleep(last)
+        return loan.on and not why
+    assert has("one", "two", last=lend.BACK + 1)            # the simulated one goes
+    assert has("one", "two", "simulated")
+    assert has("one", last=0.5) and has("one", "two", last=lend.BACK + 1)       # Windows arranges them, and it is away for a moment
+    assert has("simulated", "one", "two")                   # it has another number now
+    until(lambda: why)
+    assert "other monitors" in why[0]
+
+
+def test_a_loan_goes_along_when_its_monitor_gets_another_number(room):
+    """The screen of a Linux VM was opened, and its real monitor was number 1 instead of 2 from then on. This computer's programs on it must not notice."""
+    vm, why, moved, closed = room.helper(names=("simulated", "real")), [], [], []
+
+    class Source:
+        pixels = (ctypes.c_char * (64 * 32 * 4))(*b"\x07" * (64 * 32 * 4))
+        state = lambda self, _now: (1, 64, 32, ctypes.addressof(self.pixels))
+        screens = lambda self: (0, None)
+        pointer = lambda self: ((0,) * 8, lambda: b"")
+        times = lambda self: {}
+        close = lambda self: closed.append(1)
+    guest = room.guest()
+    loan = guest.lend(1, Source, why.append)
+    loan.moved = moved.append
+    until(lambda: loan.pictures)
+    since = len(vm.got)
+    vm.monitors("real", "simulated")
+    until(lambda: moved == [0] and any(m[:2] == (lend.NOW, 0) for m in vm.got[since:]))
+    kinds = [m[:2] for m in vm.got[since:] if m[0] in (lend.TAKE, lend.GIVE)]
+    assert kinds == [(lend.GIVE, 1), (lend.TAKE, 0)]        # the monitor that has the old number now is the VM's own, and the real one gets the whole picture
+    assert guest.loans == {0: loan} and loan.on and not why and not closed
+    until(lambda: loan.pictures == 2 and not loan.sent_at)     # the VM's answers still count
+    other = guest.lend(1, Source, [].append)
+    other.moved = [].append
+    until(lambda: other.pictures)
+    vm.monitors("simulated", "real")            # both change places
+    until(lambda: guest.loans == {0: other, 1: loan} and loan.monitor == 1 and other.monitor == 0)
+    time.sleep(lend.BACK + 1)
+    assert loan.on and other.on and not why
+    loan.stop("enough")
+    until(lambda: closed)
+    assert why == ["enough"] and guest.loans == {0: other}
+    until(lambda: [m[:2] for m in vm.got if m[0] == lend.GIVE][-1] == (lend.GIVE, 1))
+
+
+def test_one_of_two_monitors_that_look_the_same_goes(room):
+    """Nobody can say which one is left, so its picture could be on the wrong one."""
+    vm, vnc, why = room.helper(names=("same", "same")), Vnc(), []
+    room.guest().lend(0, lambda: lend.FromVnc(vnc.connect), why.append)
+    vm.monitors("same")
+    until(lambda: why)
+    assert "other monitors" in why[0]
+
+
 def test_a_picture_that_cannot_be_opened_gives_the_reason(room):
     vm, why = room.helper(), []
 
@@ -281,11 +346,39 @@ def test_pictures_go_packed_to_a_helper_that_can_unpack_them():
     pixels, at = memoryview(data).cast("B"), lend.ctypes.addressof(data)
     for can in (lend.CAN_ICON | lend.CAN_UNPACK, lend.CAN_ICON):
         loan.guest = type("Guest", (), dict(can=can, say=lambda _self, *a: said.append(a)))()
-        loan._pixels(64, 32, pixels, at)
+        loan._pixels(64, 32, pixels, at, bool(can & lend.CAN_UNPACK))
     (kind, monitor, first, rows, small), plain = said
     assert (kind, monitor, first, rows) == (lend.PACKED, 1, 64, 32) and len(small) < len(pixels) / 50
     assert plain[0] == lend.ROWS_ARE and len(plain[4]) == len(pixels)
     assert "MB of pictures" in loan.times.text()
+
+
+def drawn(packing, cost, n, now=0.0):
+    """n large pictures are drawn, a sixtieth of a second apart. cost: {packed or not: the time of each}. Returns how they went, and the time after them."""
+    went = []
+    for _ in range(n):
+        went.append(packing.on)
+        now += 1 / 60
+        packing.heard(packing.on, cost[packing.on], now)
+    return went, now
+
+
+def test_pictures_go_unpacked_where_packing_only_costs_time():
+    packing = lend.Packing()
+    went, now = drawn(packing, {True: 16, False: 12}, 600)
+    assert went[0] and not packing.on and went.count(True) < 40          # it tries the packed way again now and then, for a few pictures
+    went, _ = drawn(packing, {True: 12, False: 100}, 36000, now)          # and goes back when that has become the quicker one
+    assert packing.on
+
+
+def test_a_slow_card_is_hardly_ever_bothered_with_unpacked_pictures():
+    went, _ = drawn(lend.Packing(), {True: 15, False: 100}, 60 * 3600)    # an hour of film
+    assert went.count(False) < 50
+
+
+def test_equal_ways_do_not_take_turns():
+    went, _ = drawn(lend.Packing(), {True: 15, False: 14.5}, 60 * 60)
+    assert went.count(False) < 40
 
 
 # ---- two VMs that show each other ----
@@ -398,3 +491,107 @@ def test_the_keys_for_the_next_vm_at_a_card():
     assert not press(0x57, 1) and not press(0x57, 0)                        # F11 alone ends it elsewhere
     assert not press(0x1d, 1) and press(0x57, 1) and press(0x57, 0) and not press(0x1d, 0)
     assert not loan.held and not loan.taken
+
+
+class Desk:
+    """A monitor of this computer that programs are moved to, with one of them there."""
+
+    def __init__(self):
+        self.last, self.heard, self.to_front = True, [], None
+        self.memory = ctypes.create_string_buffer(8 * 40 * 4)
+
+    def state(self, _now):
+        return 1, 8, 40, ctypes.addressof(self.memory)
+
+    def screens(self):
+        return 0, None
+
+    def times(self):
+        return {}
+
+    def pointer(self):
+        return (0, 0, 0, 0, 0, 0, 0, 0), lambda: b""
+
+    def turns_front(self):
+        return self.last
+
+    def covered(self, behind, places):
+        self.heard.append((behind, places))
+
+    def close(self):
+        pass
+
+
+def test_the_vm_hears_what_shall_be_in_front_and_says_what_is(room):
+    helper = room.helper(answers=False)
+    guest = room.guest()
+    front = lambda: [(m[2], m[3]) for m in helper.got if m[0] == lend.FRONT]
+    helper.say(lend.MONITORS, 0, 1, lend.CAN_TURN, lend.PLACE.pack(0, 0, 1920, 1080, 1, b"DP-1"))
+    until(lambda: guest.can & lend.CAN_TURN)
+    desk = Desk()
+    loan = guest.lend(0, lambda *_a: desk, lambda *_a: None)
+    until(lambda: front() == [(0, 1)])          # what was clicked last
+    desk.to_front()                             # somebody chose a program on this computer
+    until(lambda: front() == [(0, 1), (1, 1)])
+    helper.say(lend.COVERS, 0, 1, 0, struct.pack("<8i", 1, 2, 3, 4, 5, 6, 7, 8))
+    helper.say(lend.COVERS, 0, 0, 0)
+    until(lambda: desk.heard == [(True, [(1, 2, 3, 4), (5, 6, 7, 8)]), (False, [])])
+    desk.last = False                           # always the programs
+    until(lambda: front()[2:] == [(0, 0)])
+    desk.to_front()                             # they are in front, so there is nothing to say
+    loan.stop()
+    until(lambda: lend.GIVE in helper.kinds())
+    assert len(front()) == 3
+
+
+def test_a_helper_that_cannot_turn_is_not_told(room):
+    helper = room.helper(answers=False)
+    loan = room.guest().lend(0, lambda *_a: Desk(), lambda *_a: None)
+    until(lambda: lend.TAKE in helper.kinds())
+    time.sleep(0.1)
+    loan.stop()
+    assert lend.FRONT not in helper.kinds()
+
+
+def test_a_window_that_moved_is_found_by_its_number():
+    """Which program is at another place, also with a part of it beyond the monitor's edge. Several changes at once are no move."""
+    a, b = (1, (10, 10, 300, 200), 0, "A"), (2, (100, 50, 300, 200), 0, "B")
+    to = lambda one, x, y: (one[0], (x, y, *one[1][2:]), *one[2:])
+    assert blit.went([a, b], [a, b], 1000, 800) is None
+    assert blit.went([a, b], [a, to(b, 108, 54)], 1000, 800)[:6] == (100, 50, 300, 200, 108, 54)
+    assert blit.went([a, b], [to(a, 0, 0), to(b, 108, 54)], 1000, 800) is False
+    assert blit.went([a, b], [a, to(b, 800, 50)], 1000, 800)[:6] == (100, 50, 200, 200, 800, 50)
+    assert blit.went([a, b], [a, (2, (100, 50, 310, 200), 0, "B")], 1000, 800) is False
+
+
+def test_the_picture_says_which_of_the_last_places_it_shows():
+    """GNOME says a window's new place a moment before a picture shows it. Moving it too early sent nearly the whole window twice for each step of a drag."""
+    import ctypes
+    import numpy as np
+    w, h = 400, 300
+    rng = np.random.default_rng(1)
+    look, desk = rng.integers(1, 1 << 24, (100, 200), np.uint32), np.zeros((h, w), np.uint32)
+
+    def picture(x, y):
+        p = desk.copy()
+        p[y:y + 100, x:x + 200] = look
+        return p
+    at = lambda x, y: [(7, (x, y, 200, 100), 0, "A")]
+    source, said, moved = types.SimpleNamespace(now=at(50, 50)), [], []
+    source.programs = lambda: source.now
+    loan = object.__new__(lend.Loan)
+    loan.source, loan.monitor = source, 0
+    loan.guest = types.SimpleNamespace(say=lambda *m: said.append(m[0]))
+    loan.pieces = types.SimpleNamespace(moved=moved.append)
+    have = (ctypes.c_char * (w * h * 4)).from_buffer(picture(50, 50))
+
+    def look_at(p, now):
+        got = loan._in_picture((1, w, h, p.ctypes.data), have, False, now)
+        return got[0], got[1][0][1][:2]
+    assert look_at(picture(50, 50), 1.0) == (False, (50, 50))
+    source.now = at(58, 54)                     # told already, but the picture is from before
+    assert look_at(picture(50, 50), 1.02) == (False, (50, 50)) and not said
+    new = picture(58, 54)
+    assert look_at(new, 1.04) == (True, (58, 54)) and said == [lend.MOVE] and len(moved) == 1
+    assert loan.there == (58, 54, 200, 100) and sorted(loan.left) == [(50, 50, 200, 4), (50, 54, 8, 96)]
+    assert (np.frombuffer(have, np.uint32).reshape(h, w)[54:154, 58:258] == look).all()

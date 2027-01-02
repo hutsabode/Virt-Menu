@@ -1,4 +1,6 @@
 """Any screen on any monitor: which monitors there are, where they stand, and what goes where. See virtmenu/wall.py."""
+import types
+
 import pytest
 
 try:                                            # before anything loads GTK 4, which is on Ubuntu as well
@@ -169,7 +171,7 @@ def test_what_one_vm_has_under_arrange():
     assert told({lg: vm(0), benq: vm(1), hp: vm(0, "other"), "away": vm(2), "off@AMD": vm(3)}) == ({"HDMI-1": 0}, {benq: 1, "off@AMD": 3})
     assert told({lg: vm(), hp: vm(1)}) == ({"HDMI-1": None, "DP-1": 1}, {})
     assert told({lg: vm()}) == ({}, {})                 # just its place, and full screen shows there what the person looks at
-    assert told({lg: vm(), hp: vm(1)}, auto=[lg, vm()]) == ({"DP-1": 1}, {})     # Virt Menu's own suggestion isn't a choice
+    assert told({lg: vm(), hp: vm(1)}, auto=[lg, vm()]) == ({"DP-1": 1}, {})     # virtual-virtman's own suggestion isn't a choice
     assert told({}) == ({}, {})
 
 
@@ -306,19 +308,66 @@ def test_the_monitors_of_a_real_desk():
     assert [p.number for p in wall.pieces(own, marks, {"u": both}, kept) if p.owner] == [0, 1, 2]
 
 
-def test_the_cards_stay_known_while_libvirt_is_busy(monkeypatch):
-    """A VM with a graphics card starts, and libvirt answers nobody for some seconds. The monitors on the page must not vanish, and its clock must go on."""
+def cards_page(monkeypatch, data, before=None):
+    """The part of the page that knows the cards, with work that runs only when the test says so."""
     pytest.importorskip("gi")
     pages = pytest.importorskip("virtmenu.wall_pages")
+    page, jobs = pages.WallPages.__new__(pages.WallPages), []
+    page.wall_cards, page.data = (-100, before or {}), {pages.gpu.URI: data}
+    page.gpu_plans, page.bg = dict, lambda work, done, failed: jobs.append((work, done, failed))
+    monkeypatch.setattr(pages.gpu, "scan", lambda: pytest.fail("the window's thread reads the devices"))
+    return pages, page, jobs
 
-    def busy(*_):
-        raise pages.patient.Busy(None)
-    page = pages.WallPages.__new__(pages.WallPages)
+
+def test_the_window_never_waits_for_the_cards(monkeypatch):
+    """Reading the devices held the window for a second each time, and once for 33, while a VM with a card crashed."""
+    pages, page, jobs = cards_page(monkeypatch, {"vms": [{"uuid": "a", "state": "running"}, {"uuid": "b", "state": "shut off"}]})
+    xml = "<domain><devices><hostdev type='pci'><source><address domain='0' bus='1' slot='0' function='0'/></source></hostdev></devices></domain>"
+    root = pages.ET.fromstring(xml)
+    page.hosts = {pages.gpu.URI: types.SimpleNamespace(xml=lambda _u: root, dom=lambda _u: types.SimpleNamespace(XMLDesc=lambda _f: xml))}
+    assert page.cards_of_vms() == {} and page.cards_of_vms() == {} and len(jobs) == 1, "asked once, and not again while that is under way"
+    work, done, failed = jobs.pop()
+    card = types.SimpleNamespace(addr="0000:01:00.0", name="RTX 3050", is_gpu=True, driver="vfio-pci")
+    monkeypatch.setattr(pages.gpu, "scan", lambda: {card.addr: card})
+    done(work())
+    assert page.cards_of_vms() == {card.addr: ("RTX 3050", "a")} and not jobs, "the VM that runs has it"
+    page.wall_cards = -100, page.wall_cards[1]
+    page.cards_of_vms()
+    jobs.pop()[2](OSError("busy"))
+    assert page.cards_of_vms() == {card.addr: ("RTX 3050", "a")}, "what was known stays"
+
+
+@pytest.mark.parametrize("data", ["libvirt does not answer", None])
+def test_a_connection_with_an_error_takes_no_cards_away(monkeypatch, data):
+    """There is a text in place of the lists then. The page with the arranged screens failed on it."""
     before = {"0000:01:00.0": ("RTX 3050", "a")}
-    page.wall_cards, page.data = (-100, before), {pages.gpu.URI: {"vms": [{"uuid": "a", "state": "running"}]}}
-    page.hosts, page.gpu_plans, page.vm_gpus = {pages.gpu.URI: object()}, dict, busy
-    monkeypatch.setattr(pages.gpu, "scan", dict)
-    assert page.cards_of_vms() == before
+    pages, page, jobs = cards_page(monkeypatch, data, before)
+    page.hosts = {pages.gpu.URI: object()}
+    assert page.cards_of_vms() == before and not jobs
+    assert not pages.core.listed(page.data, pages.gpu.URI) and not pages.core.listed({}, "other", "nets")
+
+
+def test_devices_are_known_without_waiting(monkeypatch):
+    import threading
+
+    from virtmenu import gpu
+    go, looks = threading.Event(), []
+
+    def scan():
+        looks.append(threading.current_thread().name)
+        if len(looks) > 1:
+            go.wait(5)
+        return {"n": len(looks)}
+    monkeypatch.setattr(gpu, "ROOT", "")
+    monkeypatch.setattr(gpu, "scan", scan)
+    monkeypatch.setattr(gpu, "kept", gpu._Kept())
+    assert gpu.known() == {"n": 1} == gpu.known() and looks == ["devices"]
+    gpu.kept.at -= 100                          # it is old now, and the next look hangs
+    assert gpu.known() == {"n": 1} == gpu.known()
+    job = gpu.kept.job
+    go.set()
+    job.join(5)
+    assert gpu.known() == {"n": 2} and looks == ["devices"] * 2
 
 
 def test_a_monitor_goes_with_the_card_to_the_vm_that_runs():
@@ -376,3 +425,19 @@ def test_where_a_vm_is_already():
     now = {"a": "here", "b": wall.vm_source("u", "one", 2), "c": wall.mesh_source("s", "one")}
     assert wall.placed_at(now, "u", "one") == "b"
     assert wall.placed_at(now, "u", "two") is None and wall.placed_at({}, "u", "one") is None
+
+
+def test_a_monitor_that_a_windows_and_a_linux_vm_take_turns_with_is_there_once():
+    """The helper in Linux names no card. Then the Radeon's monitor stood on the page twice, and the one of the Windows VM that was off took no window."""
+    marks, radeon = ("4975010b00000000", "100012590"), "Advanced Micro Devices, Inc. Navi 21 [Radeon RX 6800 XT]"
+    kept = {"places": {"4975010b00000000@AMD": [1920, 1080]}, "seen": {
+        "4975010b00000000@AMD": {"name": "100012590", "size": [1920, 1080], "owner": "win", "card": "AMD Radeon RX 6800 XT"},
+        "4975010b00000000": {"name": "100012590", "size": [1920, 1080], "owner": "ubuntu", "card": ""}}}
+    off = [p for p in wall.pieces(OWN, MARKS, {}, kept) if not p.mine]
+    assert [p.key for p in off] == ["4975010b00000000@AMD"], "also while both are off"
+    told = [at(marks), lend.Monitor(1920, 0, 1280, 800, False, "Virtual-1")]
+    guests = {"ubuntu": wall.at_card(told, [radeon])}
+    assert guests["ubuntu"][1] == told[1], "a simulated monitor has no card"
+    there = [p for p in wall.pieces(OWN, MARKS, guests, kept) if not p.mine]
+    assert [(p.key, p.owner, p.number, p.where) for p in there] == [("4975010b00000000@AMD", "ubuntu", 0, (1920, 1080))]
+    assert wall.at_card(told, [radeon, "NVIDIA GeForce RTX 3050"]) == told == wall.at_card(told, []), "nobody knows which"

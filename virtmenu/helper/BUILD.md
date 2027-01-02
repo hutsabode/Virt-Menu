@@ -10,7 +10,7 @@ the finished one does not start.
 ## Linux, inside the VM
 Copy this folder from the disc to your home folder, open a terminal in the copy, and run:
 
-    sudo apt install gcc libc6-dev linux-libc-dev libegl-dev libgles-dev libxrandr-dev libxcursor-dev    # Ubuntu and Debian
+    sudo apt install gcc libc6-dev linux-libc-dev libegl-dev libgles-dev libxrandr-dev libxcursor-dev libxext-dev    # Ubuntu and Debian
     sh build-here.sh
     sudo ./virtmenu-helper install
 
@@ -45,8 +45,17 @@ SmartScreen or Defender may ask about it.
 | `version.h`, `version.c` | The version, and finding it in a file |
 | `share.c`, `share_linux.c`, `share_windows.c` | The computer's mouse and keyboard crossing over, and copied text |
 | `linux.c` | Linux: screen copying (DRM, EGL), mouse and keyboard (uinput), service (systemd) |
+| `plain.h` | Linux: pictures that lie in memory row by row, and their colours |
 | `capture.c`, `stills_windows.c` | Windows: screen copying (desktop duplication), mouse and keyboard (SendInput) |
 | `repeat_windows.c`, `repeat.h` | Windows: drawing the card's picture on the virtual screen when Windows does not duplicate it there |
+| `show.c`, `show_windows.c`, `show_linux.c`, `show_card.c` | Showing pictures from the computer on this VM's monitors |
+| `show_programs.c`, `show_programs_linux.h` | A window of its own for each of the computer's programs, in Windows and in Linux |
+| `stay_on.h` | Keeps a Linux VM's screen on while it shows programs |
+| `unseen.h` | What such a window shows where another one covers it |
+| `jpeg.c`, `rfx.c` | Undoing films that come as JPEG pictures or in the format of Remote Desktop |
+| `stb_image.h` | The JPEG decoder of Sean Barrett and others, version 2.34, unchanged and in the public domain (github.com/nothings/stb) |
+| `far.c`, `far_linux.c`, `far_windows.c` | The encrypted line to another computer, see below |
+| `drives.c`, `drives_linux.c`, `drives_windows.c` | Giving that computer the files of the person who is signed in here, and the bar and the question about it |
 | `tools.c`, `tools_ids.h` | Windows: the jobs of Red Hat's guest tools, whose packages lie in the folder `tools`, and the window with the choice |
 | `main.c` | Windows: installing, service, finding the shared memory |
 
@@ -58,3 +67,15 @@ used there, but somebody would first have to write these parts for that system:
 2. Reading where the mouse pointer is and what it looks like.
 3. Moving the mouse and pressing keys.
 4. Starting when the system starts, with the rights that these need.
+
+## The encrypted line to another computer
+
+`far.c` shows a computer's programs on a real computer over an ordinary network, so it needs TLS. All three ways of building get [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) 3.6.6 (Apache 2.0) for that,
+through `tls/build.sh`: it downloads the source once, checks its SHA-256, and builds only what `tls/config.h` names. The library becomes a part of the helper. Without a network, give the file by hand:
+`sh tls/build.sh FOLDER mbedtls-3.6.6.tar.bz2`, and then set `TLS=FOLDER` for the build.
+
+## The drives
+
+`drives.c` speaks version 3 of SFTP, the protocol that `sshfs` uses on the other side, over an encrypted line of its own. Only the wish that virtual-virtman sends over the line for the windows opens it. The files are
+opened by a process with the rights of the person who is signed in, never by the service. `drives_linux.c` and `drives_windows.c` hold what differs: opening, listing, links, and the places at the top, such as `Home`
+and `C:`. Look only is decided here, at the top of each request that could change something.

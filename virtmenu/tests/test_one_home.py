@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-from virtmenu import details, devices, gpu_pages, jobs, menu, virtual_screen
+from virtmenu import details, gpu_pages, jobs, menu, virtual_screen, vm_hardware
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CARD, SECOND = "0000:01:00.0", "0000:02:00.0"
@@ -59,17 +59,17 @@ def test_a_setup_made_again_keeps_the_usb_devices_that_the_vm_has(cards):
 def test_no_text_or_page_leads_to_one_that_is_gone():
     for path in glob.glob(os.path.join(HERE, "virtmenu", "*.py")):
         text = open(path, encoding="utf-8").read()
-        assert not re.search(r'f"(media|devxml|hardware)\|', text), path
+        assert not re.search(r'f"(media|devxml|hw|more|add|performance)\|', text), path
         assert "Discs, floppies, sticks" not in text, path
 
 
 def test_what_leads_elsewhere_leads_to_a_page():
-    """The pages that Add hardware and the AI's jobs name exist."""
+    """The pages that the AI's jobs name exist."""
     known = set(menu.VM_NODES)
-    for node in [x[0] for x in devices.ELSEWHERE.values()] + [j[1] for j in jobs.JOBS.values()]:
+    for node in [j[1] for j in jobs.JOBS.values()]:
         kind, _at, *rest = node.split("|")
         assert kind in known, node
-        assert kind != "group" or rest[0] in details.KINDS, node
+        assert kind != "hardware" or rest[0] in (*(k for k, _t, _i in vm_hardware.TOP), *vm_hardware.WITHOUT, "firmware"), node
 
 
 @pytest.mark.parametrize("flag, group", [("disk", "disks"), ("interface", "network"), ("hostdev", "cards"), ("sound", "look"), ("filesystem", "other"), ("tpm", "other"), ("watchdog", "")])

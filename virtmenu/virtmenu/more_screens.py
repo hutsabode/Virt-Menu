@@ -42,14 +42,14 @@ class MoreScreens:
         """Whatever is the next step for this VM. Everything can be tried. What may not work is said before."""
         name, root = self.vm(uri, uuid)["name"], self.hosts[uri].xml(uuid)
         if not self.sends_main(uri, uuid) and not self.ask(
-                f"Add a screen to {name} without Direct Access?", f"{name} gets the screen, but Virt Menu can show only the first one over SPICE and VNC. For more of them, the VM needs its "
+                f"Add a screen to {name} without Direct Access?", f"{name} gets the screen, but virtual-virtman can show only the first one over SPICE and VNC. For more of them, the VM needs its "
                 "own graphics card and Direct Access.", "Add it anyway"):
             return
         if self.vm_gpus(uri, uuid) and virtual_screen.state(root) == virtual_screen.ON and uuid not in self.cfg.get("both_screens", []):
             self.use_virtual_too(uri, uuid)
             return
         if virtual(root) >= HEADS - 1:
-            self.message(f"{name} has all the screens that Virt Menu can show.", f"The helper sends up to {HEADS}. You can still add video cards under Display and sound.", Gtk.MessageType.INFO)
+            self.message(f"{name} has all the screens that virtual-virtman can show.", f"The helper sends up to {HEADS}. You can still add video cards under Display and sound.", Gtk.MessageType.INFO)
             return
 
         def saved(*_):

@@ -208,3 +208,66 @@ def test_windows_shows_on_its_screen_after_the_bios_also_after_a_visit_to_the_se
     assert shows_text(windows, 1) and not shows_text(windows, 5)
     assert shows_text(setup, 5) and not shows_text(setup + windows, 5)
     assert not shows_text(b"", 1)               # its start is not kept: the picture at once
+
+
+# From the start of a real VM with Ubuntu 26.04, which had come up without a fault but for the network
+UBUNTU_2604 = """[    0.000000] Linux version 7.0.0-56-generic (x)
+Booting initrd of Ubuntu 26.04.1 LTS dracut-110-11ubuntu0.1 (Initramfs).
+[DEPEND] Dependency failed for sssd-nss.soc… SSSD NSS Service responder socket.
+[DEPEND] Dependency failed for sssd-sudo.so…SSSD Sudo Service responder socket.
+""".splitlines()
+
+
+def test_a_healthy_start_with_dracut_and_sssd_is_no_fault():
+    """The advice for a missing disk would have the person change a VM that works."""
+    assert bootlog.found(UBUNTU_2604) == ([], [])
+
+
+@pytest.mark.parametrize("line", ["(initramfs) ", "ALERT!  UUID=1 does not exist.  Dropping to a shell!", "Gave up waiting for root file system device."])
+def test_a_missing_disk_is_still_found(line):
+    assert [x["title"] for x in bootlog.found([*UBUNTU_2604, line])[0]] == ["Linux cannot find its own disk"]
+
+
+def test_waiting_for_the_network_is_explained_once():
+    lines = ["[FAILED] Failed to start NetworkManager-wai…vice - Network Manager Wait Online.",
+             "[   67.027835] systemd[1]: Failed to start NetworkManager-wait-online.service - Network Manager Wait Online."]
+    known = bootlog.found([*UBUNTU_2604, *lines])[0]
+    assert [x["title"] for x in known] == ["The start waited for the network until it gave up"]
+    assert "Something did not start" in [x["title"] for x in bootlog.found(["[FAILED] Failed to start sssd.service - System Security Services Daemon."])[0]]
+
+
+def test_messages_from_another_computer(tmp_path, monkeypatch):
+    """The program that runs there, without SSH: a shell stands in for it."""
+    import time
+    log = tmp_path / "boot.log"
+    monkeypatch.setattr(bootlog, "path_for", lambda _u: str(log))
+    ssh = tmp_path / "ssh"
+    ssh.write_text('#!/bin/sh\nfor last; do :; done\nexec sh -c "exec $last"\n')
+    ssh.chmod(0o755)
+
+    def until(what):
+        end = time.monotonic() + 10
+        while not what():
+            assert time.monotonic() < end, far.problem
+            time.sleep(0.05)
+    far = bootlog.There(U, [str(ssh), "host"], {})
+    try:
+        until(lambda: far.problem == bootlog.NOT_YET)
+        with pytest.raises(OSError) as e:
+            far.read()
+        assert e.value.strerror == bootlog.NOT_YET
+        log.write_bytes(b"first\n")
+        until(lambda: far.which())
+        until(lambda: far.read()[0] == b"first\n")
+        with open(log, "ab") as f:
+            f.write(b"second\n")
+        until(lambda: far.read(6) == (b"second\n", 13))
+        was = far.which()
+        (tmp_path / "new").write_bytes(b"again\n")
+        os.replace(tmp_path / "new", log)       # the VM starts again, and the hook makes a new file
+        until(lambda: far.which() != was and far.read(13) == (b"again\n", 6))
+        far.child.kill()
+        until(lambda: "ended" in far.problem)
+        assert far.read()[0] == b"again\n"      # what came stays
+    finally:
+        far.close()

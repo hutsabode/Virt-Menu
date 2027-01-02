@@ -1,3 +1,4 @@
+#pragma once                                    /* the still pictures need show.h besides stills.h, and both bring this along */
 /* The memory that the VM and the Virt Menu window share. virtmenu/picture.py reads the same layout.
  * All numbers are little-endian. The guest writes GUEST fields, the window writes HOST fields. */
 #include <stdint.h>

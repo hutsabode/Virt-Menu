@@ -14,7 +14,7 @@ HOW = ("1.  On the other computer or VM, open Deskflow, Barrier or Input Leap an
        "3.  With TLS, it shows a fingerprint. If it is the one below, trust it.\n"
        "4.  It appears on this page. Click Allow.")
 
-ASK_HINT = ("Ubuntu 26.04 cannot remember your answer to its question, so it asks after every sign-in and every update of Virt Menu. With this, Virt Menu takes the mouse from GNOME "
+ASK_HINT = ("Ubuntu 26.04 cannot remember your answer to its question, so it asks after every sign-in and every update of virtual-virtman. With this, virtual-virtman takes the mouse from GNOME "
             "directly. It works only in GNOME. Super+Shift+Escape still brings the mouse back.")
 TEXT_HINT = "Works with Windows and with KDE, such as Ubuntu Studio. GNOME inside a VM does not let programs do this. A screen gets the text when the mouse goes there."
 
@@ -70,15 +70,18 @@ def square_for(empty, square=""):
 
 def unplaced(status, config):
     """The addresses on the private network of VMs whose helper is connected, but which have no square. They are here because their screen is open
-    in Virt Menu, for copy and paste. The mouse can never reach them, and nothing would say why."""
+    in virtual-virtman, for copy and paste. The mouse can never reach them, and nothing would say why."""
     known = {v["address"] for v in config["vms"].values()}
     return sorted(u for u in status.get("vms") or {} if u.startswith(tuple(gpu.LINK_WAYS.values())) and u not in known)
+# What the switch for all sharing does, for the page under Settings
+SWITCH_HINT = ("Off stops the program that watches the edges of the screen, for VMs and for computers with Deskflow or Barrier. The grid and every VM's setup stay as they are, and "
+               "work again when you turn it on. While it is off, copied text goes only to and from the VM whose screen is open here.")
 
 
 def summary(status, config):
     """What decides how the page looks. When it changes, the page is made again."""
     others = status.get("others") or {}
-    return (config["others"], config["port"], bool(status), status.get("state"), bool(status.get("home")), tuple(unplaced(status, config)), others.get("trouble"), tuple(sorted((others.get("away") or {}).items())),
+    return (config["off"], config["others"], config["port"], bool(status), status.get("state"), bool(status.get("home")), tuple(unplaced(status, config)), others.get("trouble"), tuple(sorted((others.get("away") or {}).items())),
             tuple(sorted((w["key"], w["name"], w["address"]) for w in others.get("waiting", ()))),
             tuple(sorted((u, now.get("mac", "")) for u, now in (others.get("here") or {}).items())),
             tuple(sorted((u, v["name"], v.get("vm", ""), u in (status.get("vms") or {})) for u, v in config["vms"].items())))
@@ -147,6 +150,37 @@ class ShareOthersPages:
         if home:
             p.add_row(label("!  The mouse is locked to this computer now, so it goes to no other screen.", "caution"))
 
+    def page_sharing(self):
+        """One switch for everything on the page Share Mouse. It counts at once, as the switches there do."""
+        p = Page("Mouse sharing", "Whether this computer's mouse and keyboard go to other screens at all.")
+        config, status = share.load(), share.running()
+        shown = summary(status, config)
+        self.every(1, lambda: summary(share.running(), share.load()) == shown or bool(self.go(self.current)))
+        f = p.add_row(Form())
+        f.check("on", "Share this computer's mouse and keyboard", not config["off"], hint=SWITCH_HINT).connect("toggled", lambda b: self.turn_sharing(b.get_active()))
+        if config["off"]:
+            p.add_row(label("Off. The mouse and keyboard stay on this computer, also after the next sign-in."))
+        elif not share.wanted(config):
+            p.add_row(label("On, but there is nothing to share with yet. Add a VM or computer under Share Mouse."))
+        elif status.get("state") == "ready":
+            p.add_row(label("✓  On.", "good"))
+        else:
+            self.state_rows(p, status)
+        p.add_row(row(button("Share Mouse…", lambda: self.go("others"), tip="Where the screens stand, and all other settings of this")))
+        return p
+
+    def turn_sharing(self, on):
+        """The switch was clicked, here or on a page that says that sharing is off."""
+        share.turn(on, __version__)
+        if on:                                  # one that is still on its way out counts as running, so look again when it is gone
+            GLib.timeout_add(1500, lambda: share.keep_running(__version__) and False)
+        self.go(self.current)
+
+    def off_rows(self, p):
+        """Everything on this page can be set while sharing is off, but none of it has an effect. So say that, and offer the way back."""
+        p.add_row(label("!  Mouse sharing is turned off, so the mouse goes to no other screen. What you change here is kept for when it is on again.", "caution"))
+        p.add_row(row(button("Turn on mouse sharing", lambda: self.turn_sharing(True), "suggested-action")))
+
     def lock_home(self):
         """The program in the background turns the lock over when this number changes. It knows how it stands, and the page follows its status."""
         config = share.load()
@@ -165,7 +199,9 @@ class ShareOthersPages:
         p = Page("Mouse and keyboard", "One mouse and keyboard for this computer, its VMs, and other computers.")
         shown = summary(status, config)
         self.every(1, lambda: summary(share.running(), share.load()) == shown or bool(self.go(self.current)))
-        if share.wanted(config):
+        if config["off"]:
+            self.off_rows(p)
+        elif share.wanted(config):
             self.state_rows(p, status)
         if config["others"]:                    # whoever asks to join comes first, or nobody would see it below the grid
             self.waiting_rows(p, others)
@@ -176,8 +212,8 @@ class ShareOthersPages:
         self.grid_rows(p, chosen)
         self.text_row(p, config)
         p.heading("Deskflow and Barrier")
-        p.add_row(label("Computers and VMs without Virt Menu's helper can join with Deskflow, Barrier or Input Leap on them. Virt Menu takes the place of the server."))
-        if not self.others_ready(p, config, others, "This is off. VMs with Virt Menu's helper do not need it."):
+        p.add_row(label("Computers and VMs without virtual-virtman's helper can join with Deskflow, Barrier or Input Leap on them. virtual-virtman takes the place of the server."))
+        if not self.others_ready(p, config, others, "This is off. VMs with virtual-virtman's helper do not need it."):
             return p
         known = {u: v for u, v in config["vms"].items() if u.startswith("other:")}
         for key, v in known.items():
@@ -245,7 +281,9 @@ class ShareOthersPages:
                 self.by_disc = None
                 if self.current == f"screen|{gpu.URI}|{self.fresh}" and not share.filled():     # nobody is torn out of anything else
                     self.show_in_grid(self.fresh)
-            self.say(f"{' and '.join(name for _u, name, _a in found)} can use the mouse and keyboard now. See Input under All VMs")
+            names = " and ".join(name for _u, name, _a in found)
+            self.say(f"{names} came into the grid, but mouse sharing is off. See Settings, Mouse sharing" if config["off"] else
+                     f"{names} can use the mouse and keyboard now. See Share Mouse under All VMs")
         return True
 
     fresh = ""                                  # the VM that Add Deskflow brought into the grid last. The page with the grid says so
@@ -289,6 +327,21 @@ class ShareOthersPages:
             log.info("Sharing the mouse: no address of %s: %s", uuid, e)
             return ""
 
+    links_asked, links_known = set(), {}        # the VMs that are being asked right now, and the last answers, for link_known()
+
+    def link_known(self, uuid):
+        """The same as link_address(), for what is asked every few moments on the window's own thread: the last answer, at once, while a new one is fetched in the background. None: none came yet.
+
+        libvirt can be busy for seconds, for example while it changes a CD, and the whole window stood still for that long."""
+        if uuid not in self.links_asked:
+            self.links_asked.add(uuid)
+
+            def came(address):
+                self.links_asked.discard(uuid)
+                self.links_known[uuid] = address
+            self.bg(lambda: self.link_address(uuid), came, failed=lambda _e: self.links_asked.discard(uuid))
+        return self.links_known.get(uuid)
+
     def unplaced_rows(self, p, config, status):
         """Offer the VMs that the person took out of the grid. All others come in by themselves, see place_new()."""
         for uuid, name, address in self.unplaced_vms(config, status):
@@ -308,7 +361,7 @@ class ShareOthersPages:
         """A VM that has our helper and runs Deskflow too has two squares. Nothing is wrong with that, but one of them does nothing."""
         for u in sorted(share.doubles(config["vms"], status.get("vms") or {})):
             helper = config["vms"][config["vms"][u]["vm"]]["name"]
-            p.add_row(label(f"!  {config['vms'][u]['name']} is the same screen as {helper}. It joined twice: with Virt Menu's helper and with Deskflow or Barrier. "
+            p.add_row(label(f"!  {config['vms'][u]['name']} is the same screen as {helper}. It joined twice: with virtual-virtman's helper and with Deskflow or Barrier. "
                             "The pointer uses the helper and passes over the other square. You can quit Deskflow or Barrier in that VM and remove this square.", "caution"))
             p.add_row(row(button(f"Remove {config['vms'][u]['name']}", lambda u=u: self.remove_screen(u))))
 
@@ -338,11 +391,11 @@ class ShareOthersPages:
         self.every(1, lambda: summary(share.running(), share.load()) == shown or bool(self.go(f"square|{square}")))
         p.heading("A VM on this computer")
         free = [(uuid, name) for uuid, name, *_ in self.vm_list(gpu.URI) or () if uuid not in config["vms"]]
-        p.add_row(label("Virt Menu puts its own helper into the VM. Choose the VM, and its page Mouse and keyboard opens." if free else "All VMs on this computer are in the grid already."))
+        p.add_row(label("virtual-virtman puts its own helper into the VM. Choose the VM, and its page Mouse and keyboard opens." if free else "All VMs on this computer are in the grid already."))
         for uuid, name in free:
             p.add_row(row(button(name, lambda uuid=uuid, name=name: self.square_vm(square, uuid, name)), *([label("chosen for this square, not set up yet", "caution")] if uuid == mine["for"] else [])))
         p.heading("A computer or VM with Deskflow or Barrier")
-        if not self.others_ready(p, config, others, "Another computer joins with the program Deskflow, Barrier or Input Leap on it. Virt Menu takes the place of the server. This is off now."):
+        if not self.others_ready(p, config, others, "Another computer joins with the program Deskflow, Barrier or Input Leap on it. virtual-virtman takes the place of the server. This is off now."):
             return p
         if others.get("waiting"):
             p.add_row(label("The one that you allow here takes this square."))
@@ -389,7 +442,7 @@ class ShareOthersPages:
                             f"✗  {HOST} does not hand over the mouse: " + (status.get("trouble") or "no reason was given"), "caution" if state == "refused" else "bad"))
             p.add_row(row(button("Ask again", self.ask_desktop_again, "suggested-action")))
         elif state == "asking":
-            p.add_row(label(f"!  {HOST} asks for your permission now. Turn on the switch in its window, then click Share. To never see it again, tick Start without {HOST}'s question below.", "caution"))
+            p.add_row(label(f"!  {HOST} asks for your permission now. Turn on the switch in its window, then click Share. To never see it again, turn on Start without {HOST}'s question below.", "caution"))
 
     def waiting_rows(self, p, others, square=""):
         """Computers that knocked and were not let in yet. The person decides, and the fingerprint shows whether it is really the one that they
@@ -398,7 +451,7 @@ class ShareOthersPages:
         for w in others.get("waiting", ()):
             uuid, vm = owners.get(w.get("mac"), ("", ""))
             if uuid in sharing:                 # letting it in would only give the same screen a second square
-                p.add_row(label(f"{vm} asks to join with Deskflow or Barrier, but it is in the grid already through Virt Menu's helper. You can quit Deskflow or Barrier in that VM.", "dim-label"))
+                p.add_row(label(f"{vm} asks to join with Deskflow or Barrier, but it is in the grid already through virtual-virtman's helper. You can quit Deskflow or Barrier in that VM.", "dim-label"))
                 continue
             w = dict(w, shown=f"{w['name']} (your VM {vm})" if vm and vm != w["name"] else w["name"])
             if w.get("plain"):
@@ -463,7 +516,7 @@ class ShareOthersPages:
         """Turn it on after the person agreed. This opens a port to the network, unlike everything else here, so it says first what that means. The
         firewall is asked for a hole only when it is on, because that needs the password."""
         port = share.load()["port"]
-        text = (f"Virt Menu then listens on port {port}, so other computers in your network can ask to join. They get nothing until you allow them here. "
+        text = (f"virtual-virtman then listens on port {port}, so other computers in your network can ask to join. They get nothing until you allow them here. "
                 "Encrypted computers are known by their certificate. One without encryption can ask too, and the page says so.\n\n"
                 "Quit Deskflow, Barrier or Input Leap on this computer first, because they use the same port.")
         if not self.ask("Let Deskflow and Barrier join?", text, "Turn on"):

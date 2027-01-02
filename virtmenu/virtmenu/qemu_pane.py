@@ -1,6 +1,6 @@
 """The display that shows a VM's screen straight from QEMU, with mouse and keys. See qemu_screen.py for where the picture comes from.
 
-The mouse goes in and out freely when the VM has a tablet, which every VM made by Virt Menu has. Before the VM's system uses that, and in VMs without one, the VM's mouse only hears how
+The mouse goes in and out freely when the VM has a tablet, which every VM made by virtual-virtman has. Before the VM's system uses that, and in VMs without one, the VM's mouse only hears how
 far it was moved. Then a click into the picture holds the mouse there, and Ctrl+Alt lets it go, as in SPICE and VNC."""
 import cairo
 import gi
@@ -46,6 +46,14 @@ class QemuPane(Beside):
         self.feed.watch(self._news)             # it counts as seen until the first picture is there, because the area is only shown then
         self._news(None)                        # another view may have it already
         self.patience = GLib.timeout_add_seconds(qemu.HOPELESS, self._hopeless)      # an empty page without a word is the worst answer
+
+    def aim_with(self, aim):
+        """This display asks it itself, because it only counts while the VM takes places, see _aimed()."""
+        self.aim = aim
+
+    def _aimed(self, way, e):
+        """Whether aim.py took this movement or click, because the VM has more screens than this one. way: "motion", "button" or "scroll"."""
+        return bool(self.aim and self.feed.absolute and not self.locked and getattr(self.aim, way)(self.area, e))
 
     # -- the picture
 
@@ -180,6 +188,7 @@ class QemuPane(Beside):
         return False
 
     def screenshot(self):
+        self.feed.unpack()                      # a hidden screen has its last picture put away
         with self.feed.lock:
             pixels, (w, h) = self.feed.pixels, self.feed.size
             if pixels is None:
@@ -195,6 +204,8 @@ class QemuPane(Beside):
         return (e.x - x) / k, (e.y - y) / k
 
     def _button(self, _w, e):
+        if self._aimed("button", e):
+            return True
         if e.type not in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE):        # a double click comes a third time, as one of its own
             return True
         down, number = e.type == Gdk.EventType.BUTTON_PRESS, BUTTONS.get(e.button)
@@ -211,6 +222,8 @@ class QemuPane(Beside):
         return True
 
     def _motion(self, _w, e):
+        if self._aimed("motion", e):
+            return False                        # HoldKeys looks at it, too
         if self.locked:
             if self.feed.absolute:              # the VM's system has come up and takes places now, so nothing needs to be held any more
                 self._let_go()
@@ -224,6 +237,8 @@ class QemuPane(Beside):
         return False                            # HoldKeys looks at it, too
 
     def _scroll(self, _w, e):
+        if self._aimed("scroll", e):
+            return True
         if e.direction in WHEEL:
             self.feed.click(WHEEL[e.direction])
             return True
@@ -241,14 +256,21 @@ class QemuPane(Beside):
         self.keys.release()
         got = e.device.get_seat().grab(self.area.get_window(), Gdk.SeatCapabilities.ALL_POINTING | Gdk.SeatCapabilities.KEYBOARD, True, Gdk.Cursor.new_from_name(self.get_display(), "none"), None, None)
         if got == Gdk.GrabStatus.SUCCESS:
-            self.locked, self.back, self.drawn_shape = True, (round(e.x_root), round(e.y_root)), None
+            self._holds(True)
+            self.back, self.drawn_shape = (round(e.x_root), round(e.y_root)), None
             self._dress_pointer()
         else:
             self.keys.pause = False
 
+    def lock(self, on):
+        """Let the mouse go. Only a click takes it."""
+        if not on:
+            self._let_go()
+
     def _let_go(self):
         if self.locked:
-            self.locked, self.drawn_shape = False, None
+            self._holds(False)
+            self.drawn_shape = None
             self.get_display().get_default_seat().ungrab()
             self._dress_pointer()
             self.keys.pause = False
@@ -271,6 +293,8 @@ class QemuPane(Beside):
             self.feed.key(code, False)
         for number in self.pressed:
             self.feed.button(number, False)
+        if self.aim:
+            self.aim.let_go()
         self.held, self.pressed = set(), set()
         self._let_go()
         return False

@@ -34,7 +34,7 @@ def key_of(node):
     kind, *args = node.split("|")
     if kind in (HERE, "herenotes"):
         return HERE
-    if kind in ("mesh", "meshnotes") and len(args) == 2:
+    if kind in ("mesh", "meshnotes", "meshsee", "meshterm", "meshdrives") and len(args) >= 2:
         return f"mesh:{args[1]}"
     return f"vm:{args[1]}" if kind in ("vm", "screen", "notes") and len(args) >= 2 else None
 
@@ -79,7 +79,7 @@ def read():
 def _change():
     """Change the notes: gives what the file has now, and writes it when the block ends well.
 
-    A second Virt Menu can be open on the monitors of a VM, so the file is locked from reading to writing. The lock is on a file of its own, because the real one is
+    A second virtual-virtman can be open on the monitors of a VM, so the file is locked from reading to writing. The lock is on a file of its own, because the real one is
     exchanged for a new one each time, which also means that a crash never leaves half a file. Only the person's own account can read it."""
     os.makedirs(os.path.dirname(FILE), exist_ok=True)
     with open(os.open(FILE + ".lock", os.O_CREAT | os.O_RDWR, 0o600), "w") as lock:

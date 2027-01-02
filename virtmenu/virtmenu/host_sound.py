@@ -13,6 +13,7 @@ import subprocess
 
 from .gpu import GpuError, P, in_vm, log, read, write
 from .sound import libjack
+from .sound_graph import objects_in
 
 MEMORY = "/etc/virtmenu/sound.json"
 WANTED = "pipewire-audio"                       # Ubuntu's package for the whole sound system: it brings all the parts and takes PulseAudio's place
@@ -26,14 +27,14 @@ AFTER_BACK = ["systemctl --user daemon-reload", "systemctl --user disable --now 
               "systemctl --user unmask pulseaudio.socket pulseaudio.service", "systemctl --user enable --now pulseaudio.socket pulseaudio.service"]
 # In a VM, PipeWire and WirePlumber wait for 1024 + 2048 samples, 64 thousandths of a second at 48000 a second. These files ask for 256 + 512, which is 16.
 QUICK = {
-    "~/.config/pipewire/pipewire.conf.d/90-virtmenu-vm.conf": """# Written by Virt Menu: less delay for the sound in this VM. Delete this file to undo it.
+    "~/.config/pipewire/pipewire.conf.d/90-virtmenu-vm.conf": """# Written by virtual-virtman: less delay for the sound in this VM. Delete this file to undo it.
 context.properties.rules = [
     { matches = [ { cpu.vm.name = !null } ]
       actions = { update-props = { default.clock.min-quantum = 256 } }
     }
 ]
 """,
-    "~/.config/wireplumber/wireplumber.conf.d/90-virtmenu-vm.conf": """# Written by Virt Menu: less delay for the sound in this VM. Delete this file to undo it.
+    "~/.config/wireplumber/wireplumber.conf.d/90-virtmenu-vm.conf": """# Written by virtual-virtman: less delay for the sound in this VM. Delete this file to undo it.
 monitor.alsa.rules = [
   { matches = [
       { node.name = "~alsa_input.pci.*", cpu.vm.name = "~.*" }
@@ -61,7 +62,7 @@ def mine(names):
 def outputs():
     """The names of the sound outputs that PipeWire has, or None when it cannot be asked."""
     try:
-        nodes = json.loads(subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=8).stdout)
+        nodes = objects_in(subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=8).stdout).values()
         props = [((n.get("info") or {}).get("props") or {}) for n in nodes]
     except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
         return None
@@ -108,7 +109,7 @@ def look():
     """dict(rows=[(level, title, detail)], fix=…). fix: "" when nothing needs doing, "switch", "start" or "again". jack: whether JACK can still be set up.
     quick: in a VM, whether the shorter delay can be turned "on" or "off"."""
     if os.getuid() == 0:
-        return dict(rows=[("note", "Sound", "Virt Menu runs as root now. Open it from your own account to check the sound.")], fix="", jack="", quick="")
+        return dict(rows=[("note", "Sound", "virtual-virtman runs as root now. Open it from your own account to check the sound.")], fix="", jack="", quick="")
     rows, fix = [], ""
     run = mine([*PARTS, "pulseaudio", "jackd", "jackdbus"])
     apt = bool(shutil.which("apt-get"))
@@ -131,11 +132,11 @@ def look():
             f"{PARTS[p]} is {'not installed' if p in absent else 'not running'}" for p in missing) + "."))
         fix = "switch" if absent else "start"
     if not cards and in_vm():
-        rows.append(("note", "Sound outputs", "This VM has no sound card. On the computer outside, shut it down, select it in Virt Menu, choose Add hardware, Sound, and take ICH9."))
+        rows.append(("note", "Sound outputs", "This VM has no sound card. On the computer outside, shut it down, select it in virtual-virtman, choose Add Hardware, Sound, and take ICH9."))
     elif in_vm() and not fix:
         rows.append(("note", "Sound inside this VM", "The sound of VMs inside this VM goes through this VM's sound card to the computer outside. " + (
             "The shorter delay is set, about 16 thousandths of a second here." if is_quick() else
-            "Linux waits about 64 thousandths of a second in a VM, so that nothing crackles. Virt Menu can bring that down to about 16.")))
+            "Linux waits about 64 thousandths of a second in a VM, so that nothing crackles. virtual-virtman can bring that down to about 16.")))
     elif not cards:
         rows.append(("note", "Sound outputs", "Linux sees no sound device here. A device that is reserved for a VM does not count."))
     jack = "" if missing or run["pulseaudio"] or libjack() == "pipewire" else "jack"
@@ -144,7 +145,7 @@ def look():
     elif jack:
         rows.append(("note", "JACK", "Music programs that need JACK don't find PipeWire yet. One line in the settings changes that. Without such programs you don't need it."))
     if fix == "switch" and not apt:
-        rows.append(("note", "Installing", "Virt Menu can install PipeWire only on Ubuntu and its relatives. Use your system's own way."))
+        rows.append(("note", "Installing", "virtual-virtman can install PipeWire only on Ubuntu and its relatives. Use your system's own way."))
         fix = ""
     return dict(rows=rows, fix=fix, jack=jack and apt, quick=("off" if is_quick() else "on") if cards and in_vm() and not fix else "")
 
@@ -164,7 +165,7 @@ def switch_plan():
     plan = apt_plan(WANTED)
     other = [n for n in plan["remove"] if not MAY_GO.match(n)]
     if other:
-        raise GpuError(f"Installing PipeWire would also remove {', '.join(other)}. Virt Menu does not do that. Nothing was changed.")
+        raise GpuError(f"Installing PipeWire would also remove {', '.join(other)}. virtual-virtman does not do that. Nothing was changed.")
     return plan
 
 
@@ -182,7 +183,7 @@ def back_plan(old):
     plan = apt_plan(*old["remove"], *(f"{n}-" for n in old["add"]))
     other = [n for n in plan["remove"] if n not in old["add"]]
     if other:
-        raise GpuError(f"Going back would also remove {', '.join(other)}. Virt Menu does not do that. Nothing was changed.")
+        raise GpuError(f"Going back would also remove {', '.join(other)}. virtual-virtman does not do that. Nothing was changed.")
     return plan
 
 
@@ -190,7 +191,7 @@ def change(way):
     """Root: "on" installs PipeWire's sound system, "off" brings back what was there before."""
     old = before()
     if way == "off" and not old.get("remove"):
-        raise GpuError("Virt Menu has not replaced a sound system here.")
+        raise GpuError("virtual-virtman has not replaced a sound system here.")
     plan = switch_plan() if way == "on" else back_plan(old)
     what = [WANTED] if way == "on" else [*old["remove"], *(f"{n}-" for n in old["add"])]
     if plan["add"] or plan["remove"]:

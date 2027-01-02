@@ -17,6 +17,35 @@ ANSWER = 100            # Linux itself gives a sleeping card about 65 seconds
 STUCK = ("{name} does not answer any more, so a reset can't help and could make this computer hang. Shut the computer down, "
          "turn off its power supply for half a minute, and start it again.")
 
+# What the person reads before such a card is used again, see note_failed(). It happened on 1 January 2027: a Radeon RX 6800 XT whose driver had given up was reset and handed to a VM once more, and half a
+# minute later the whole computer reset itself ("data fabric sync flood"). That the card did it is very likely and not proven, so the words say "can"
+CRASH = "Giving this card to a VM again, or resetting it, can crash the whole computer. Unsaved work here and in all VMs would be lost, and files can be damaged."
+# The same Radeon ran in a Windows VM three hours after that crash, and the computer had only restarted in between. So a restart can be enough. That was seen once, and the words don't promise it
+SAFE = ("The safe way: save your work, shut down all VMs and then {computer}, take its power away for about a minute, and start it again. A restart alone may help, but it is less sure, because the card keeps its power.")
+
+
+def safe_way():
+    """SAFE for this computer. In a VM, turning that VM off changes nothing for the card, so it names the one outside."""
+    return SAFE.format(computer="the real computer, outside this VM" if gpu.in_vm() else "this computer")
+
+
+def boot():
+    """What is different after each start of this computer."""
+    return gpu.read("/proc/sys/kernel/random/boot_id").strip()
+
+
+def failed(known, addr):
+    """{"vm", "error"} when a VM's driver could not start this card since this computer was started, else None. known: cfg["cards_failed"].
+    Linux can't tell a restart from a full power-off. So the note ends with either, and safe_way() says which one helps."""
+    found = known.get(addr)
+    return found if found and found.get("boot") == boot() else None
+
+
+def note_failed(known, addrs, vm, error):
+    """cfg["cards_failed"] with these cards in it. It is about the card and not about the VM, so it counts for every VM that has the card. Notes from before the last start drop out."""
+    now = boot()
+    return {**{a: n for a, n in known.items() if n.get("boot") == now}, **{a: {"boot": now, "vm": vm, "error": error} for a in addrs}}
+
 
 def whole(addr):
     """All functions of the card, such as its picture and its sound."""

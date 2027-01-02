@@ -1,9 +1,9 @@
 """Copy and paste between this computer and a VM.
 
-SPICE can do this, but only with SPICE's own agent inside the VM, and a new Windows does not have that. Virt Menu's helper is in the VM
+SPICE can do this, but only with SPICE's own agent inside the VM, and a new Windows does not have that. virtual-virtman's helper is in the VM
 anyway, and has a connection for the mouse and keyboard (helper/share.c) that also takes and gives copied text. So that connection is used
 here, whichever display is open. When SPICE's agent is there it does the work, because it can copy pictures as well, and two at once would
-only get in each other's way. Remote Desktop has its own way.
+only get in each other's way. Remote Desktop has its own way. Other computers over VNC and MeshCentral carry the text themselves, see screen_text.py.
 
 The text goes over when the VM gets the keyboard, and comes back when it loses it. So a VM only gets to see what was copied while someone
 works in it, and it cannot change what was copied here at any other time.
@@ -12,6 +12,7 @@ import json
 import os
 import socket
 import time
+import weakref
 
 import gi
 
@@ -19,7 +20,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
-from . import core, gpu, patient, share  # noqa: E402
+from . import core, gpu, patient, screen_text, share  # noqa: E402
 from .debug import log  # noqa: E402
 from .names import ADD_HELPER, HELPER_DISC
 
@@ -59,7 +60,9 @@ class Copies:
 
     def send(self, guest, text):
         """Nothing goes over twice: that would replace what was copied in the VM since."""
-        if text and len(data := text.encode("utf-8", "replace")) <= share.MOST_TEXT and self.texts.get(guest.uuid) != text:
+        if not text:
+            getattr(guest, "nothing", lambda: None)()
+        elif len(data := text.encode("utf-8", "replace")) <= share.MOST_TEXT and self.texts.get(guest.uuid) != text:
             self.texts[guest.uuid] = text
             guest.text(data)
 
@@ -90,8 +93,11 @@ class Doorkeeper:
     def __init__(self, app):
         self.app, self.guests, self.doors, self.known = app, {}, {}, {}
         self.turn, self.shared, self.said = 0, False, ""
+        self.carriers = {}                      # an open display -> what carries its text, see screen_text()
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD) if Gdk.Display.get_default() else None
         self.copies = Copies(self.guests.get, clipboard, {})
+        # The same for screens that carry the text themselves. Those are their own address
+        self.direct = Copies(lambda screen: screen, clipboard, weakref.WeakKeyDictionary())
         self.timer = GLib.timeout_add(250, patient.keep_on(self.tick))
         app.connect("notify::is-active", lambda *_: self.look())        # at once: the person may paste in the next moment
 
@@ -118,6 +124,7 @@ class Doorkeeper:
 
     def look(self):
         """Has a VM the keyboard now? The keys go to it if this window is in front and the cursor is in the VM's screen."""
+        self.look_direct()
         address = self.shown()
         front = address if address and self.app.is_active() and self.app.typing_in_vm() else ""
         if self.shared:
@@ -125,6 +132,37 @@ class Doorkeeper:
         else:
             self.copies.look(front)
         return address
+
+    @staticmethod
+    def pane_in_use():
+        """The display that has the keyboard now, in whichever of the program's windows it is, also one on another monitor. None when it is somewhere else."""
+        w = next((top.get_focus() for top in Gtk.Window.list_toplevels() if top.is_active()), None)
+        while w and not hasattr(w, "carrier"):
+            w = w.get_parent()
+        return w
+
+    def screen_text(self, pane):
+        """What carries copied text for this display by itself, or None. A VM's own display leaves that to the helper."""
+        if not pane or pane.ended:
+            return None
+        if pane not in self.carriers:
+            self.carriers[pane] = pane.carrier(self.came_from, self.app.say)
+        return self.carriers[pane]
+
+    def came_from(self, screen, text, only_note=False):
+        """A screen gives what was copied there. only_note: it was there before, so it is not new."""
+        if only_note:
+            self.direct.texts[screen] = text
+        else:
+            self.direct.take(screen, text)
+
+    def look_direct(self):
+        """The same as look() for screens that carry the text themselves."""
+        for screen in [s for s in self.direct.left if not s.alive()]:
+            del self.direct.left[screen]        # it closed before it answered
+        for pane in [p for p in self.carriers if p.ended]:
+            del self.carriers[pane]
+        self.direct.look(self.screen_text(self.pane_in_use()) or "")
 
     # -- the connections
 
@@ -184,7 +222,7 @@ class Doorkeeper:
     def shut(self):
         """Close all connections and doors. The helpers then call whoever opens the next one."""
         for guest in list(self.guests.values()):
-            guest.close("Virt Menu lets go")
+            guest.close("virtual-virtman lets go")
         for door, source in self.doors.values():
             GLib.source_remove(source)
             door.close()
@@ -231,11 +269,16 @@ class Doorkeeper:
 
     def state(self, view):
         """Whether copy and paste works in this display, in words."""
-        kind, uri, uuid = view.node.split("view|")[0], view.desk.uri, view.desk.uuid
-        if kind == "rdp":
-            return "It works. Remote Desktop does it by itself."
+        kind, pane = view.node.split("view|")[0], view.pane
+        if kind == "rdp" or getattr(pane, "copies_itself", False):
+            return ("Remote Desktop does it by itself, in both directions. If nothing comes over, the other side has it turned off: in Windows, look for “Do not allow Clipboard redirection” in "
+                    "its policies, and restart the program rdpclip there.")
         if spice_agent(view.pane):
             return "It works, for text and pictures. SPICE's agent in the VM does it."
+        if not view.desk or kind not in KINDS:
+            self.screen_text(pane)              # so that it is known what kind this is, also before the first click into it
+            return self.state_there(pane)
+        uri, uuid = view.desk.uri, view.desk.uuid
         # The same sentence for every VM in which nothing takes the text yet, because then the same thing helps everywhere. See typist.py.
         typed = ("Until then, Ctrl+V in the VM's screen types the copied text as key presses. That also works in Windows Setup, an installer and at a sign-in.\n\n")
         agent = (f"Or install SPICE's agent in the VM. Windows and Ubuntu: press {HELPER_DISC} below the screen, which installs it, too.")
@@ -244,14 +287,35 @@ class Doorkeeper:
             return "It does not work yet. This VM is on another computer, and there it needs SPICE's agent in the VM.\n\n" + agent
         address = self.address(uuid)
         if not address:
-            return f"It does not work yet. The VM has no private network card, which Virt Menu's helper needs for this. Press {ADD_HELPER} below the screen.\n\n" + agent
+            return f"It does not work yet. The VM has no private network card, which virtual-virtman's helper needs for this. Press {ADD_HELPER} below the screen.\n\n" + agent
         guest = self.guests.get(address)
         if self.shared or guest and guest.alive():
-            return ("It works, for text. Virt Menu's helper in the VM does it: copy here, click into the VM's screen, and paste there. The other way "
+            return ("It works, for text. virtual-virtman's helper in the VM does it: copy here, click into the VM's screen, and paste there. The other way "
                     "round, copy in the VM and click outside its screen.\n\nA Linux VM with GNOME does not let the helper do this. It needs "
                     "SPICE's agent: sudo apt install spice-vdagent")
-        return (f"It does not work yet. Virt Menu's helper in the VM does not answer. The VM may still be starting. If it is up, press {ADD_HELPER} "
+        return (f"It does not work yet. virtual-virtman's helper in the VM does not answer. The VM may still be starting. If it is up, press {ADD_HELPER} "
                 "below the screen.\n\n" + agent)
+
+
+    def state_there(self, pane):
+        """The same for another computer, which has no helper of ours for this."""
+        how = "Copy here, click into the screen, and paste there. The other way round, copy there and click outside the screen."
+        from . import displays                  # not for the program that shares the mouse, which uses this file without any display
+        carrier = self.carriers.get(pane)
+        if isinstance(carrier, screen_text.Mesh):
+            trouble = f"The last text did not go over: {carrier.trouble}\n\n" if carrier.trouble else ""
+            return (f"{trouble}MeshCentral's agent there does it, for text. {how}\n\nA Linux computer needs a program for that: sudo apt install xclip, or with a Wayland desktop: sudo apt install wl-clipboard\n\n"
+                    "Where it doesn't work, such as at a sign-in, choose “Type the copied text” under More.")
+        if isinstance(pane, displays.VncPane) and pane.takes_text:
+            return (f"The VNC server there does it, for text, if it has that turned on. {how}\n\nMost VNC servers know only the letters of western Europe this way. Others become question marks or similar "
+                    "ones. “Type the copied text” under More works without the server's help.")
+        if isinstance(pane, displays.VncPane):
+            return ("It does not work over this connection, because virtual-virtman's program there works outside of the desktop and can't reach its copied text. “Type the copied text” under More types it "
+                    "as key presses. To copy in both directions, open the computer over Remote Desktop, MeshCentral or a VNC server of its desktop.")
+        if isinstance(pane, displays.RealRdpPane):
+            return ("It does not work over this connection. Choose VNC for this screen: there, “Type the copied text” under More types it as key presses. To copy in both directions, open the computer over "
+                    "its own Remote Desktop or MeshCentral.")
+        return "It does not work yet. SPICE needs its agent there: install spice-vdagent on Linux, or the SPICE guest tools on Windows."
 
 
 def spice_agent(pane):

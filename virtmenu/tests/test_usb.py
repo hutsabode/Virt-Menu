@@ -85,13 +85,15 @@ def test_what_is_free_comes_first():
     assert usb.counted(rows) == "5 plugged in, 2 free, 2 for this VM" and usb.can_add(rows[3])
 
 
-def test_a_device_of_a_running_vm_is_asked_about():
+def test_only_a_drive_that_a_running_vm_uses_is_asked_about():
     all_ = vms()
     all_["other"]["now"] = [LIVE]
     r = one(all_)
-    assert usb.state(r) == "win11 has it" and usb.can_add(r) and not usb.stays(r) and "currently in use by win11" in usb.question([r])[0]
+    assert usb.state(r) == "win11 has it" and usb.can_add(r) and not usb.stays(r) and usb.question([r]) is None
+    drive = dict(r, kinds=["storage"])
+    assert "currently in use by win11" in usb.question([r, drive])[0] and "damaged" in usb.question([drive])[0]
     all_["me"]["on"] = False                    # nothing is taken now, so there is nothing to ask
-    assert usb.question([one(all_)]) is None
+    assert usb.question([dict(one(all_), kinds=["storage"])]) is None
     all_["me"]["on"] = True
     all_["other"].update(now=[], disks={"sdb"})
     stick = one(all_, kinds=["storage"], drives=dict(names=["sdb"], mounted=[], deep=False))
@@ -224,7 +226,7 @@ def test_why_a_vm_did_not_start(text, has):
 
 
 def test_the_list_of_this_computer(monkeypatch):
-    """It says which VM has each device or gets it. Add is for what is or goes elsewhere, Remove for what no running VM has."""
+    """It says which VM has each device or gets it. Add is for what is or goes elsewhere, Remove for what this computer has, and to take it from a VM."""
     class Host:
         local = True
     there = [dict(D, product=str(n) * 4, port=f"1-{n}", dev=n) for n in range(1, 4)]
@@ -232,7 +234,7 @@ def test_the_list_of_this_computer(monkeypatch):
     monkeypatch.setattr(usb, "plugged", lambda: there)
     monkeypatch.setattr(usb, "all_vms", lambda _host: both)
     rows = usb.look_here(Host)[0]
-    assert [(usb.state_here(r), usb.can_come(r), usb.can_go(r)) for r in rows] == [("me has it", True, False), ("goes to win11", True, True), ("free", False, True)]
+    assert [(usb.state_here(r), usb.can_come(r), usb.can_go(r)) for r in rows] == [("me has it", True, True), ("goes to win11", True, True), ("free", False, True)]
     assert usb.counted_here(rows) == "3 plugged in, 1 in VMs"
 
 
@@ -242,9 +244,99 @@ def test_a_device_that_comes_back_leaves_every_vm(monkeypatch):
     all_["other"]["then"] = [SAVED]
     monkeypatch.setattr(usb, "plugged", lambda: [D])
     monkeypatch.setattr(usb, "all_vms", lambda _host: all_)
-    monkeypatch.setattr(usb, "remove", lambda _host, uuid, _r: gone.append(uuid) or "")
+    monkeypatch.setattr(usb, "remove", lambda _host, uuid, _r, _rest: gone.append(uuid) or "")
     host = type("Host", (), dict(local=True))
     row = usb.look_here(host)[0][0]
     with pytest.raises(usb.UsbError, match="began to use it"):
         usb.bring_back(host, "", dict(row, other=""))
     assert not gone and usb.bring_back(host, "", row) == "" and gone == ["me", "other"]
+
+
+class Dom:
+    """A VM as far as USB devices go. now, then: lists of (vendor, product, bus, dev)."""
+    def __init__(self, name, now=(), then=(), on=True):
+        self.id, self.on, self.now, self.then = name, on, list(now), list(then)
+
+    name = UUIDString = lambda self: self.id
+    isActive = lambda self: self.on
+
+    def XMLDesc(self, flags):
+        have = self.then if flags & usb.libvirt.VIR_DOMAIN_XML_INACTIVE else self.now
+        at = lambda b, d: f'<address bus="{b}" device="{d}"/>' if d else ""
+        return "<domain><devices>" + "".join(f'<hostdev type="usb"><source><vendor id="0x{v}"/><product id="0x{p}"/>{at(b, d)}</source></hostdev>' for v, p, b, d in have) + "</devices></domain>"
+
+    def change(self, xml, flags, gone):
+        import xml.etree.ElementTree as T
+        have = self.then if flags & usb.libvirt.VIR_DOMAIN_AFFECT_CONFIG else self.now
+        e, = usb.entries(T.fromstring(f"<domain><devices>{xml}</devices></domain>"))
+        have.remove(e[:4]) if gone else have.append(e[:4])
+
+    attachDeviceFlags = lambda self, xml, flags: self.change(xml, flags, False)
+    detachDeviceFlags = lambda self, xml, flags: self.change(xml, flags, True)
+
+
+class Doms:
+    """The computer with these VMs."""
+    local = True
+    refuse_plugging = lambda *_a: None
+
+    def __init__(self, *doms):
+        self.doms = doms
+
+    open = lambda self: self
+    listAllDomains = lambda self, *_a: self.doms
+    dom = lambda self, uuid: next(d for d in self.doms if d.id == uuid)
+
+
+@pytest.fixture
+def moving(monkeypatch):
+    """Two running VMs, of which win11 has the pedal. Nothing is asked of the root service."""
+    monkeypatch.setattr(usb, "plugged", lambda *_a: [dict(D)])
+    monkeypatch.setattr(usb, "door", lambda *_a: {})
+    monkeypatch.setattr(usb, "programs", lambda *_a: [])
+    return Doms(Dom("me"), Dom("win11", [("84ef", "0011", 1, 5)], [("84ef", "0011", 0, 0)]))
+
+
+def test_add_alone_moves_a_device(moving):
+    """Without Remove: the VM that has it gives it up, also in its settings, so that both don't want it at their next start."""
+    me, other = moving.doms
+    usb.add(moving, "me", usb.look(moving, "me")[0])
+    assert me.now == [("84ef", "0011", 1, 5)] and me.then == [("84ef", "0011", 0, 0)] and not other.now and not other.then
+
+
+def test_the_settings_keep_an_equal_device_that_did_not_move(moving):
+    other = moving.doms[1]
+    other.now.append(("84ef", "0011", 1, 8))
+    usb.take_from_vm(moving, usb.look(moving, "me")[0])
+    usb.forget(moving, "win11", D)
+    assert other.now == [("84ef", "0011", 1, 8)] and len(other.then) == 1
+
+
+def test_a_device_that_does_not_get_in_goes_back(moving, monkeypatch):
+    def full(_host, _uuid, _r):
+        raise usb.UsbError("no")
+    monkeypatch.setattr(usb, "plug", full)
+    with pytest.raises(usb.UsbError):
+        usb.add(moving, "me", usb.look(moving, "me")[0])
+    assert moving.doms[1].now == [("84ef", "0011", 1, 5)] and moving.doms[1].then
+
+
+def test_who_has_it_may_change_unless_it_is_a_drive(moving, monkeypatch):
+    seen = dict(usb.look(moving, "me")[0], other="", other_id="")
+    monkeypatch.setattr(usb, "plugged", lambda *_a: [dict(D, kinds=["storage"])])
+    with pytest.raises(usb.UsbError, match="win11 began"):
+        usb.add(moving, "me", seen)
+    monkeypatch.setattr(usb, "plugged", lambda *_a: [dict(D)])
+    usb.add(moving, "me", seen)
+    assert moving.doms[0].now and not moving.doms[1].now
+
+
+def test_a_device_that_is_gone_for_a_moment_is_still_in_every_list():
+    r, equal = one(vms()), dict(one(vms()), port="1-2")
+    seen = {}
+    assert usb.missing(seen, [r, equal], 0, 15) == []
+    gone, = usb.missing(seen, [equal], 5, 15)           # an equal one that was there before is not the one that is missing
+    assert gone["port"] == "1-1" and usb.state(gone) == "away for a moment" and usb.can_add(gone)
+    assert usb.missing(seen, [equal], 15, 15) == []
+    usb.missing(seen, [r, equal], 20, 15)
+    assert usb.missing(seen, [equal, dict(r, port="1-7")], 25, 15) == []        # it is back in another port

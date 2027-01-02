@@ -1,4 +1,4 @@
-"""Reading and writing the program's own files, in one place for all parts of it. No GTK, no libvirt and nothing else of Virt Menu here, so that
+"""Reading and writing the program's own files, in one place for all parts of it. No GTK, no libvirt and nothing else of virtual-virtman here, so that
 everything can use it, also the parts that run as root or in the background."""
 import hashlib
 import json

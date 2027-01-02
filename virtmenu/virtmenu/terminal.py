@@ -521,7 +521,7 @@ class TerminalPages:
                 return
             who = found[0]
             if not self.ask(f"Turn on the SSH server in {name}?",
-                            "It is a part of Windows, made by Microsoft, and it gives you a full command prompt here. Virt Menu does this in the VM:\n\n"
+                            "It is a part of Windows, made by Microsoft, and it gives you a full command prompt here. virtual-virtman does this in the VM:\n\n"
                             "1. Installs OpenSSH Server if it is not there. Windows downloads it from Microsoft, which can take some minutes.\n"
                             "2. Starts it now and with Windows.\n"
                             "3. Lets only this computer reach it through the VM's firewall.\n"
@@ -564,7 +564,7 @@ class TerminalPages:
         desk.put_page("terminal", self.terminal_help(uri, uuid, desk, name, root, chosen=True))
 
     def terminal_help(self, uri, uuid, desk, name, root, chosen=False, helper=None):
-        """The ways to a command line in a VM that has no guest agent running. helper: the version of Virt Menu's helper in it, None without one."""
+        """The ways to a command line in a VM that has no guest agent running. helper: the version of virtual-virtman's helper in it, None without one."""
         h, old = self.hosts[uri], old_machine(root)
         again = lambda *_: self.show_terminal(uri, uuid, desk, name)
         what = "It is the small program that opens a terminal without a screen, a network or a password."
@@ -582,7 +582,7 @@ class TerminalPages:
             p.add_row(row(button("Add it…", lambda: self.approve_settings(uri, uuid, "Guest agent", add_channel), "suggested-action")))
         p.heading("With the guest agent" if chosen else "Update the helper" if outdated else "Install the guest agent")
         if not chosen and h.local and not old:
-            p.add_row(label("Virt Menu puts its CD into the VM and shows you what to press there. It installs the guest agent" + (" and the new helper." if outdated else " and Virt Menu's helper.")))
+            p.add_row(label("virtual-virtman puts its CD into the VM and shows you what to press there. It installs the guest agent" + (" and the new helper." if outdated else " and virtual-virtman's helper.")))
             p.add_row(row(button(HELPER_DISC, lambda: self.helper_disc(uri, uuid), "suggested-action")))
         if not chosen:
             p.add_row(label("Or only the guest agent, in Ubuntu and Debian:"))
@@ -605,7 +605,7 @@ class TerminalPages:
                 bar.append(button("Bring the DOS prompt here", dos))
             p.add_row(row(*bar))
             if old:
-                p.add_row(label("DOS: Virt Menu types ctty com1 into the VM, which moves the prompt from its screen to this window. It has to stand at the prompt. "
+                p.add_row(label("DOS: virtual-virtman types ctty com1 into the VM, which moves the prompt from its screen to this window. It has to stand at the prompt. "
                                 "ctty con moves it back.", "dim-label"))
         p.heading("Over the network, with SSH")
         f = p.add_row(Form())
@@ -633,7 +633,7 @@ class TerminalPages:
             a = f.answers()
             if not a["host"] or not a["user"]:
                 missing = " and ".join(w for k, w in (("host", "the VM's address"), ("user", "your user name in the VM")) if not a[k])
-                self.message(f"Type {missing} first.", "" if a["host"] else "Virt Menu fills the address in by itself when it finds it. Windows shows it under Settings, Network and internet.",
+                self.message(f"Type {missing} first.", "" if a["host"] else "virtual-virtman fills the address in by itself when it finds it. Windows shows it under Settings, Network and internet.",
                              Gtk.MessageType.INFO)
                 return
             self.cfg.setdefault("ssh", {})[uuid] = a

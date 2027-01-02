@@ -24,7 +24,7 @@ def home(tmp_path, monkeypatch):
 
 def test_nothing_is_chosen_at_first_and_a_damaged_file_does_no_harm(home):
     from virtmenu import share_options
-    empty = {"options": share_options.ALL, "own": {}, "freed": 0, "text": True, "asked": 0, "others": False, "port": 24800, "unasked": False, "vms": {}, "empty": {}, "out": []}
+    empty = {"off": False, "options": share_options.ALL, "own": {}, "freed": 0, "text": True, "asked": 0, "others": False, "port": 24800, "unasked": False, "vms": {}, "empty": {}, "out": []}
     assert share.load() == empty
     for text in ("", "[]", '{"vms": 3}', '{"vms": {"a": {"side": "up", "address": "10.213.77.2"}, "b": {"side": "left", "address": "1.2.3.4"}}}'):
         share.write(share.config_path(), text)
@@ -76,6 +76,30 @@ def test_the_program_runs_only_while_a_vm_is_chosen(home, monkeypatch):
     share.save(share.load() | {"vms": {}})
     share.keep_running("1")
     assert len(started) == 1 and not os.path.exists(share.autostart_path())
+
+
+def test_the_switch_for_all_sharing(home, monkeypatch):
+    """Off ends the program and keeps it from the next sign-in, but nothing of what was set up is lost. Settings from before there was a switch count as on."""
+    started, killed = [], []
+    monkeypatch.setattr(share.subprocess, "Popen", lambda args, **_kw: started.append(args))
+    monkeypatch.setattr(share.os, "kill", lambda pid, _signal: killed.append(pid))
+    config = share.load()
+    assert config["off"] is False
+    share.place(config, "a", "One", "10.213.77.2", [2, 1])
+    config["others"] = True
+    share.save(config)
+    share.keep_running("1")
+    assert len(started) == 1 and os.path.exists(share.autostart_path())
+    monkeypatch.setattr(share, "running", lambda: {"pid": 7, "version": "1"})
+    share.turn(False, "1")
+    now = share.load()
+    assert killed == [7] and not os.path.exists(share.autostart_path()) and not share.wanted(now)
+    assert now["vms"] == config["vms"] and now["others"]
+    monkeypatch.setattr(share, "running", dict)
+    share.keep_running("1")                     # virtual-virtman starts, or a VM gets the helper
+    assert len(started) == 1
+    share.turn(True, "1")
+    assert len(started) == 2 and os.path.exists(share.autostart_path()) and share.load() == config
 
 
 def test_another_program_is_never_stopped(home):
@@ -232,6 +256,13 @@ def agent(home, monkeypatch):
         def release(self, side=None, along=0.0, at=None):
             self.released, self.back = (side, along), at
 
+        dropped = 0
+
+        def drop(self):
+            self.dropped += 1
+            return self.droppable
+        droppable = False
+
         def use(self, sides, full=(), corners=None, desk=()):
             self.sides, self.full, self.corners, self.desk = set(sides), set(full), corners, desk
     monkeypatch.setattr(share_agent.Gdk.Display, "get_default", staticmethod(lambda: None))
@@ -364,6 +395,42 @@ def test_without_the_question_and_with_it_when_the_desktop_has_no_other_way(agen
     assert type(made[-1]).__name__ == "Asks" and agent.state == "refused"       # a no stays a no
 
 
+def test_an_edge_on_no_monitor_never_reaches_the_desktop():
+    """GNOME ended with every open program when it got one. It happened when an extra monitor made it put all others in a row while a VM's monitor stood beside the lower one."""
+    above, below = (1920, 1080, 0, 0), (1920, 1080, 0, 1080)
+    beside = (0, 1080, 0, 2159)                 # the left edge of the lower one
+    assert share.on_a_screen(beside, [above, below])
+    row = [above, (1920, 1080, 1920, 0), (1920, 1080, 3840, 0)]
+    assert not share.on_a_screen(beside, row)
+    assert not share.on_a_screen((0, 1000, 0, 1500), row), "nor one that goes beyond its end"
+    for side in share.SIDES:
+        for zones in ([above, below], row):
+            assert all(share.on_a_screen(p, zones) for p in share.edge(zones, side)[0]), "the edges of the grid always lie on one"
+    from virtmenu import share_input
+    c = share_input.Direct.__new__(share_input.Direct)
+    c.zones, c.sides, c.full, c.corners, c.corner, c.desk = [above, below], {"right"}, set(), None, 0, (("left", beside),)
+    assert (("desk", "left"), beside) in c.pieces()
+    c.zones = row
+    assert [side for side, _p in c.pieces()] == ["right"]
+
+
+def test_edges_go_with_the_number_of_the_monitors_they_were_made_for():
+    """New monitors can arrive between two edges. Then GNOME must be able to refuse the old ones, and it only can by the number."""
+    from virtmenu import share_input
+    c, sent = share_input.Direct.__new__(share_input.Direct), []
+    c.zones, c.zone_set, c.sides, c.full, c.corners, c.corner, c.desk = [(1920, 1080, 0, 0)], 7, {"left", "right"}, set(), None, 0, ()
+    c.session, c.setting, c._ways_set = "/s", True, lambda *_: None
+    c._command = lambda _method, then: then()
+
+    def call(method, args, then, *_rest):
+        sent.append((method, args.unpack()[0]))
+        c.zones, c.zone_set = [(800, 600, 0, 0)], 8                       # what _zones() does when the monitors change
+        then((len(sent),), None)
+    c._call = call
+    c._send_ways()
+    assert sent == [("AddBarrier", 7)] * 2
+
+
 def test_all_edges_stay_closed_in_full_screen(home, monkeypatch):
     left, right = (1920, 1080, 0, 0), (1920, 1080, 1920, 0)
     outer = share.edge([left, right], "right")[0]
@@ -378,7 +445,7 @@ def test_all_edges_stay_closed_in_full_screen(home, monkeypatch):
     full_screen.say([list(left)])
     real, asked = open, []
     monkeypatch.setattr("builtins.open", lambda p, *a, **k: (asked.append(p), real(os.devnull, "rb"))[1] if str(p).startswith("/proc/") else real(p, *a, **k))
-    assert share.filled() == set() and asked, "a killed Virt Menu does not count"
+    assert share.filled() == set() and asked, "a killed virtual-virtman does not count"
     monkeypatch.undo()
 
 
@@ -778,3 +845,82 @@ def test_where_the_window_that_hides_the_pointer_goes():
     assert middle((1919, 1500), zones, [(0, 0, 1920, 1080), (0, 1080, 1920, 1080)]) == (1919, 1500)
     assert middle((960, 540), zones, [(0, 0, 3840, 2160), (0, 2160, 3840, 2160)]) == (1920, 1080)
     assert middle((-100, 0), [(1000, 500, -1000, 0)], [(0, 0, 1000, 500)]) == (900, 0)
+
+
+def test_a_vm_that_is_gone_gives_the_mouse_back_without_a_release(agent):
+    """GNOME can end when an edge is taken away right after a release, see share_input.Capture._when_calm()."""
+    agent.capture.droppable = True
+    agent.enter(agent.guests["a"], "left", 0.5)
+    agent.lost(agent.guests["a"])
+    assert agent.inside is None and agent.capture.dropped == 1 and agent.capture.released is None and "a" not in agent.guests
+    agent.capture.droppable = False             # when that isn't possible at this moment, it comes back the other way
+    agent.enter(agent.guests["b"], "left", 0.5)
+    agent.lost(agent.guests["b"])
+    assert agent.inside is None and agent.capture.dropped == 2 and agent.capture.released
+
+
+@pytest.fixture
+def edges(monkeypatch):
+    """GNOME's own way of watching the edges, with a pretended GNOME. did: what it was told. later: what waits for its time."""
+    from virtmenu import share_input
+    c = share_input.Direct.__new__(share_input.Direct)
+    c.now, c.did, c.later = 100.0, [], []
+    monkeypatch.setattr(share_input.time, "monotonic", lambda: c.now)
+    monkeypatch.setattr(share_input.GLib, "timeout_add", lambda ms, f: c.later.append((c.now + ms / 1000, f)) or 1)
+    c.session, c.activation, c.armed, c.setting, c.stopping, c.paused, c.sent = "s", 7, True, False, False, False, None
+    c.zones, c.zone_set, c.sides, c.full, c.corners, c.corner, c.desk, c.ways, c.barriers = [(1920, 1080, 0, 0)], 1, {"right"}, set(), None, 0, (), {}, {}
+
+    def command(method, then=lambda *_: None, options=None):
+        c.did.append(method)
+        then()
+    c._command, c._call = command, lambda method, _args, then, *_: (c.did.append(method), then((len(c.did),), None))
+
+    def wait(seconds):
+        c.now += seconds
+        due, c.later = [f for at, f in c.later if at <= c.now], [x for x in c.later if x[0] > c.now]
+        for f in due:
+            f()
+    c.wait = wait
+    c.sent = c._basis()
+    return c
+
+
+def test_the_edges_stay_for_a_moment_after_a_release(edges):
+    edges.release("right", 0.5)
+    edges.use(set())                            # nothing stands there any more
+    assert edges.did == ["Release"], "GNOME would read news about an edge that is gone"
+    edges.wait(0.1)
+    assert edges.did == ["Release"]
+    edges.wait(0.3)
+    assert edges.did == ["Release", "Disable", "ClearBarriers"]
+
+
+def test_a_pause_waits_for_that_moment_too(edges):
+    done = []
+    edges.release("right", 0.5)
+    edges.pause(lambda: done.append(1))
+    assert edges.did == ["Release"] and not done, "the monitors must not change yet"
+    edges.wait(0.4)
+    assert edges.did == ["Release", "Disable"] and done
+
+
+def test_the_mouse_goes_out_again_while_the_edges_wait(edges):
+    edges.release("right", 0.5)
+    edges.use({"right", "left"})
+    edges.now += 0.1
+    edges.activation = 8                        # the hand was quick
+    edges.wait(0.3)
+    assert edges.did == ["Release"], "they don't change under the mouse"
+    edges.release("right", 0.5)
+    edges.wait(0.4)
+    assert edges.did == ["Release", "Release", "Disable", "ClearBarriers", "AddBarrier", "AddBarrier", "Enable"]
+
+
+def test_a_drop_is_one_order(edges):
+    assert edges.drop() and edges.activation is None
+    assert edges.did[0] == "Disable" and "Release" not in edges.did
+    edges.release("right", 0.5)
+    assert "Release" not in edges.did, "it is back already"
+    edges.wait(1)
+    edges.activation, edges.released = 9, edges.now
+    assert not edges.drop() and edges.activation == 9, "right after a release, the other way is the safe one"

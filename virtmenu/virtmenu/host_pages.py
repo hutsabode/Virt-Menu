@@ -5,18 +5,18 @@ import xml.etree.ElementTree as ET
 
 from gi.repository import Gtk
 
-from . import bridge, core, distro, gpu
+from . import bridge, connect, core, distro, gpu, usb
 from .cards import ask_card, yes_or_cancel
 from .distro import HOST
 from .graphs import Graphs, host_sampler
-from .ui import Form, Page, Table, XmlEditor, XmlPage, beside, button, label, row
+from .ui import Form, Page, Table, OnOff, XmlEditor, XmlPage, beside, button, label, narrow, row
 
 
 class HostPages:
     """The pages that are about a computer and not about one VM."""
     def page_home(self):
         """The first page for someone new: the things most people come for."""
-        p = Page("Virt Menu", "Pick something in the menu. Right-click a VM there to run, suspend, clone, move or delete it. A running VM's screen opens right here and "
+        p = Page("virtual-virtman", "Pick something in the menu. Right-click a VM there to run, suspend, clone, move or delete it. A running VM's screen opens right here and "
                  "resizes with this window.")
         uri = next(iter(self.hosts), None)
         if uri:
@@ -24,6 +24,7 @@ class HostPages:
         if "qemu:///system" in self.hosts:
             p.add_row(button("Set up GPU passthrough automatically", lambda: self.go("gpu-auto"))
                       ).set_halign(Gtk.Align.START)
+        p.add_row(button("Connect to other computers with VMs", lambda: self.go("connect"))).set_halign(Gtk.Align.START)
         p.add_row(button("Connect to a remote desktop", lambda: self.go("newremote"))).set_halign(Gtk.Align.START)
         if uri:
             p.add_row(button("See what this computer has", lambda: self.go(f"host|{uri}"))).set_halign(Gtk.Align.START)
@@ -46,12 +47,18 @@ class HostPages:
             elif self.ask(f"Remove {self.hosts[u].label} from the menu?", "Nothing on that computer changes.",
                               "Remove"):
                 self.set_connections([x for x in self.cfg["connections"] if x != u])
-        p.add_row(beside(table, button("Remove", remove)))
+        def wrong():
+            self.go(f"connfault|{table.selected}") if table.selected else self.message("Select a connection in the list first.")
+        p.add_row(table)
+        p.add_row(row(button("Remove", remove), button("Find what's wrong", wrong)))
+        p.add_row(row(button("Find computers on the network…", lambda: self.go("connect"), "suggested-action", tip="The page Connect: one login, and virtual-virtman sets up the rest"),
+                      button("New SSH key…", self.renew_key, tip="Replaces the key with which this computer logs in to the others"),
+                      button("Stop sharing…", self.stop_sharing, tip="Removes the account with which other computers manage the VMs of this one")))
         p.heading("Add a connection")
         f = p.add_row(Form())
         kind = f.combo("kind", "Type", [("ssh", "Another computer over SSH"), ("system", "This computer"),
                                         ("session", "This computer, user session"), ("uri", "Custom libvirt address")])
-        f.entry("target", "User and computer", "", "Example: root@192.168.1.20. Needs SSH key login.")
+        f.entry("target", "User and computer", "", "Example: root@192.168.1.20. This needs a key that works already. Find computers on the network, above, sets one up.")
         f.entry("uri", "Address", "", "Example: qemu+tls://server/system")
         p.after_show = [lambda: kind_changed()]
 
@@ -71,24 +78,33 @@ class HostPages:
         p.add_row(row(button("Add", add, "suggested-action")))
         return p
 
-    def set_connections(self, uris):
-        """Use these computers from now on. The displays of the ones that went are closed first, because they still use their connections. The
+    def name_hosts(self):
+        """Tell the connections what their computers call themselves, as far as that is known."""
+        for uri, h in self.hosts.items():
+            h.name = self.cfg["computers"].get(uri, "")
+
+    def set_connections(self, uris, page="connections"):
+        """Use these computers from now on, and open that page, if there is one. The displays of the ones that went are closed first, because they still use their connections. The
         computers that stay keep theirs, so that open displays go on."""
         for n, pane in list(self.panes.items()):
-            if n.split("|")[1] not in uris and not n.startswith(("remote|", "mesh|")):
+            if n.split("|")[1] not in uris and not n.startswith(("remote|", "mesh|", "meshterm|", "dos|")):
                 pane.shut()
         for n, desk in list(self.desks.items()):
             if n.split("|")[0] not in uris:
                 del self.desks[n]
                 desk.destroy()
         self.cfg["connections"] = uris
+        for k in ("computers", "logins"):       # what is known about those that went
+            self.cfg[k] = {u: x for u, x in self.cfg[k].items() if u in uris}
         self.save()
         for u in set(self.hosts) - set(uris):
             self.data.pop(u, None)
         self.hosts = {u: self.hosts.get(u) or core.Host(u) for u in uris}
+        self.name_hosts()
         self.rebuild_tree()
-        self.poll()
-        self.go("connections")
+        self.poll_now()
+        if page:
+            self.go(page)
 
     def page_hosterr(self, uri):
         """Shown in place of a page whose computer is not connected. For this computer the reason is nearly always the missing group, so the
@@ -96,6 +112,11 @@ class HostPages:
         err = self.data.get(uri)
         if err is None:                         # the first second after the start
             return Page("Virtual machines", "Connecting…")
+        if isinstance(err, str) and connect.target_of(uri) and (why := connect.in_words(err, "", "")).kind == "changed":
+            # libvirt passes on ssh's whole warning, which frightens and doesn't say what to do. Nothing is trusted here without net_trust()'s question
+            p = Page(f"{self.hosts[uri].label} isn't connected", str(why))
+            p.add_row(narrow(row(button("Trust its new key", lambda: self.net_trust(uri), "suggested-action"), button("Try again", self.poll_now))))
+            return p
         p = Page("Not connected", err if isinstance(err, str) else "Still connecting.")
         if uri == "qemu:///system":
             # libvirt's own words tell the two reasons apart. The wrong command would only cost the person time.
@@ -105,7 +126,7 @@ class HostPages:
             cmd = label(f"sudo systemctl start {'libvirtd' if distro.family() == 'debian' else 'virtqemud.socket virtnetworkd.socket virtstoraged.socket virtnodedevd.socket'}" if stopped else "sudo usermod -aG libvirt,kvm $USER")
             cmd.set_selectable(True)
             p.add_row(cmd)
-        p.add_row(row(button("Try again", self.poll, "suggested-action")))
+        p.add_row(row(button("Try again", self.poll_now, "suggested-action"), button("Find what's wrong", lambda: self.go(f"connfault|{uri}"))))
         return p
 
     def page_host(self, uri):
@@ -167,7 +188,7 @@ class HostPages:
                                [("Changes apply after the pool is stopped and started.", "dim-label")], back=f"pool|{uri}|{name}")
 
     def autostart_check(self, value, setter, text):
-        c = Gtk.CheckButton(label=text, active=value)
+        c = OnOff(text, value)
         c.connect("toggled", lambda w: self.do("Saving", lambda v=w.get_active(): setter(v)))
         return c
 
@@ -195,7 +216,8 @@ class HostPages:
         p = Page("Storage", "Places where disk images and ISO files live.")
         table = Table(["Name", "State"], [((n["name"], "active" if n["active"] else "stopped"), n["name"]) for n in self.data[uri]["pools"]],
                       on_open=lambda n: self.go(f"pool|{uri}|{n}"))
-        p.add_row(beside(table, button("Add a storage pool", lambda: self.go(f"newpool|{uri}"), "suggested-action")))
+        p.add_row(beside(table, button("Add a storage pool", lambda: self.go(f"newpool|{uri}"), "suggested-action"),
+                         *([button("Convert disk images…", lambda: self.go(f"convert|{uri}"))] if self.hosts[uri].local else [])))
         return p
 
     def page_pool(self, uri, name):
@@ -282,6 +304,7 @@ class HostPages:
             Gtk.Clipboard.get_default(self.get_display()).set_text(v.path(), -1)
             self.say(f"Copied: {v.path()}")
         p.add_row(beside(table, button("Copy", with_volume(clone)), button("Resize", with_volume(resize)),
+                         *([button("Convert…", with_volume(lambda v: self.go(f"convert|{uri}|{v.path()}")), tip="Make a copy in another format, such as VDI for VirtualBox")] if h.local else []),
                          button("Copy path", with_volume(show_path)), button("Show XML", with_volume(lambda v: volume_xml(v))),
                          button("Delete", with_volume(delete), "destructive-action")))
         def volume_xml(v):
@@ -377,7 +400,7 @@ class HostPages:
 
     def page_prefs(self):
         """How the program looks, and what a new VM starts with. Existing VMs are not changed by it."""
-        p = Page("Preferences")
+        p = Page("General")
         f = p.add_row(Form())
         c = self.cfg
         f.combo("firmware", "Firmware for new VMs", [("uefi", "UEFI"), ("secure", "UEFI with Secure Boot"), ("bios", "BIOS")],
@@ -387,13 +410,22 @@ class HostPages:
                                                  ("host-model", "Close match (easier to migrate)")], c["cpu"])
         f.combo("disk_format", "Format for new disks", [("qcow2", "qcow2 (grows as needed, snapshots)"),
                                                         ("raw", "raw (slightly faster)")], c["disk_format"])
-        f.spin("text_size", "Text size", c["text_size"], -2, 12, 1, f"Sizes above {HOST}'s own text. Virt Menu starts with 2. Ctrl and + or - does the same on every page. "
-               "On top of that, text grows by itself on monitors with very small dots.")
+        f.spin("text_size", "Text size", c["text_size"], -2, 12, 1, f"Sizes above {HOST}'s own text. virtual-virtman starts with 2. Ctrl and + or - does the same on every page.")
+        f.check("text_follows", "Text grows with the window", c["text_follows"],
+                hint="The size above then counts for every window up to 1500 x 800, and a larger one gets larger text. In a small window, columns and buttons fold away instead. All this can be set under Settings, Colours and sizes.")
         f.spin("interval", "Refresh every (seconds)", c["interval"], 1, 60)
         f.check("confirm", "Ask before forcing a VM off, resetting or suspending it", c["confirm"])
+        f.check("bt_pairings", "Take Bluetooth pairings along when an adapter moves", bool(c.get("bt_pairings")),
+                hint="Reads the pairing keys of this computer and of running VMs, and replaces older ones there, so that a headset needs no new pairing. When it is off, the noted keys are deleted.")
 
         def save():
-            c.update(f.answers())
+            new, before = f.answers(), c.get("bt_pairings")
+            if before is None and not new["bt_pairings"]:
+                del new["bt_pairings"]          # nobody has answered that yet, and saving something else is no answer
+            c.update(new)
+            if (now := c.get("bt_pairings")) != before:         # at once, because a no also deletes what was noted
+                for h in list(self.hosts.values()):
+                    self.bg(lambda h=h: usb.carry(h, now), lambda _r: None, failed=lambda _e: None)
             self.save()
             from gi.repository import GLib
             GLib.source_remove(self.poll_id)

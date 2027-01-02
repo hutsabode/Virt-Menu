@@ -156,7 +156,7 @@ def test_a_new_vm_has_pipewire_before_anything_was_tried(monkeypatch):
 def test_a_vm_without_a_word_about_sound_gets_pipewire_here(monkeypatch):
     from virtmenu import core
     monkeypatch.setattr(sound, "look", lambda *_a: ("", ""))
-    monkeypatch.setattr(core.Host, "virtio_display", lambda *_a: False)
+    monkeypatch.setattr(core.Host, "chip_for", lambda *_a: "")
     monkeypatch.setattr(core.Host, "offers_line", lambda *_a: False)
     nobody = types.SimpleNamespace(listAllDomains=lambda *_a: [], getDomainCapabilities=lambda *_a: "<domainCapabilities/>")      # a computer without VMs, so that no libvirt has to run
     monkeypatch.setattr(core.Host, "open", lambda _s: nobody)

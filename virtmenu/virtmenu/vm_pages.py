@@ -10,18 +10,19 @@ import xml.etree.ElementTree as ET
 from gi.repository import GLib, Gtk
 
 from . import assistant as ai
-from . import bootlog, bridge, builder, core, debug, devices, discs, disk_use, drivers, firmware, gpu, in_vm, made, networks, possible, qemu_line, room, share, sound, virtual_screen
+from . import boot_files, bootlog, bridge, builder, core, debug, discs, drivers, firmware, gpu, in_vm, made, networks, new_hardware, possible, qemu_line, room, share, sound, virtual_screen
 from .advice import better, from_records, tip
-from .cards import ask_card, yes_or_cancel
-from .details import device_keys, kind_of, mib, put_mib, put_part, system_of, take_part, thread_count
+from .cards import Card, ask_card, yes_or_cancel
+from .details import device_keys, mib, put_part, system_of, take_part, thread_count
 from .distro import HOST
+from .dos_pages import SYSTEM as DOSBOX
 from .draft import OVERVIEW, Draft, driver_tick
 from .gpu_pages import UsbPicker
-from .graphs import VM_GRAPHS, Graphs, vm_sampler
 from .host_pages import MACS, isos
+from .later import put
 from .pick_drive import DrivePicker
 from .pick_hardware import HardwarePicker
-from .ui import Facts, Form, Lines, Options, Page, Scroll, Sunken, Table, XmlEditor, XmlPage, add_line, beside, button, clear, edit_title, label, menu_button, row
+from .ui import EDGE, BETWEEN, Facts, Form, Options, Page, Scroll, Sunken, Table, OnOff, XmlEditor, XmlPage, add_line, beside, button, clear, edit_title, label, menu_button, row
 
 
 # The XML that belongs to a part of a new VM: elements of the definition, and kinds of devices.
@@ -58,6 +59,28 @@ def free_name(taken):
     return next(n for n in (f"snapshot{i}" for i in range(1, len(taken) + 2)) if n not in taken)
 
 
+def as_it_was(rows, value, text, said="as in VirtualBox"):
+    """Possibilities for Options with the one marked that a machine had in VirtualBox. It is added when it is not among them. said: why that one."""
+    out = [(v, t, said if v == value else why, v == value) for v, t, why, _best in rows]
+    if value not in [x[0] for x in out]:
+        out.insert(sum(isinstance(x[0], int) and x[0] < value for x in out) if isinstance(value, int) else 0, (value, text, said, True))
+    return out
+
+
+def take_rows(there, local):
+    """What can be done with the disks of a machine of VirtualBox. QEMU can work with the files themselves only when each disk is a single file on this computer."""
+    out = [("copy", "Copy it", "into virtual-virtman's storage. The original is only read and stays as it is", True)]
+    return out + [("itself", "Use the file itself", "saves time and room, but the VM changes the original", False)] if there and there["direct"] and local else out
+
+
+def vbox_words(there, a):
+    """The disks of such a machine in one line for the overview."""
+    if not there:
+        return ""
+    n = len(there["disks"])
+    return (f"{n} disks" if n > 1 else there["disks"][0]["name"]) + f", {made.BUSES[a['bus']]}, " + ("used where they are" if n > 1 and a["take"] == "itself" else "used where it is" if a["take"] == "itself" else "copied")
+
+
 class VmPages:
     # -- power -----------------------------------------------------------
 
@@ -70,7 +93,16 @@ class VmPages:
         warn = {"reset": "The VM restarts at once, as if you pressed the reset button. Unsaved work in it is lost.",
                 "off": "The VM stops at once, as if you pulled the plug. Unsaved work in it is lost.",
                 "pause": "The VM freezes until you resume it."}
-        if action in warn and self.cfg["confirm"] and not self.ask(
+        # Turned off now, a system that is installing itself is left half done, and nothing on its screen says that it isn't finished yet
+        if action in ("shutdown", "reboot", "reset", "off") and self.installs_itself(uri, v["uuid"]):
+            if not self.ask(f"{v['name']} is still installing itself", f"It turns itself off when it is done, so there is nothing to do. The page \"Building {v['name']}\" shows how far it is.\n\nIf it stops "
+                            "now, the installation stays half done and the system can't be used. \"Go on\" on that page starts it again.", "Stop it anyway", danger=True):
+                return
+        elif action in ("shutdown", "reboot", "reset", "off") and uri == gpu.URI and builder.gets_driver(v["uuid"]):
+            if not self.ask(f"{v['name']} may still be installing its graphics driver", "That happens at its first start with the card, and can take many minutes without a word on its screen. If it stops now, "
+                            f"its desktop may not come up. The page \"Building {v['name']}\" shows when it is done.", "Stop it anyway", danger=True):
+                return
+        elif action in warn and self.cfg["confirm"] and not self.ask(
                 f"{ {'reset': 'Reset', 'off': 'Force off', 'pause': 'Suspend'}[action]} {v['name']}?", warn[action],
                 {"reset": "Reset", "off": "Force off", "pause": "Suspend"}[action], danger=action != "pause"):
             return
@@ -82,6 +114,12 @@ class VmPages:
         if action == "forget" and not self.ask("Discard the saved state?", "The VM will start fresh. Work that was open "
                                                "in it is lost.", "Discard", danger=True):
             return
+        # The build gives the VM its hardware after the installation. Started by hand before that, it runs without it, and nothing on its screen says why
+        if action == "start" and v["state"] == "shut off" and uri == gpu.URI and not (self.builds.get(v["uuid"]) or {}).get("running"):
+            spec = next((s for s in builder.unfinished() if s["uuid"] == v["uuid"] and (builder.half_installed(s) or "install" in s["done"] and builder.lacks_hardware(s))), None)
+            if spec and self.ask_go_on(spec, "The installation was cut off." if builder.half_installed(spec) else "Its system is installed, but the last steps were not done.",
+                                       "Start it anyway" if builder.half_installed(spec) else "Start without it") != "other":
+                return
         if action == "start" and v["state"] != "paused" and not self.confirm_hand_over(uri, v, lambda: self.power(uri, self.vm(uri, v["uuid"]) or v, "start")):
             return
         if action == "start" and v["state"] != "paused":
@@ -89,6 +127,10 @@ class VmPages:
             return
         self.do(f"{words[action]} {v['name']}", lambda: self.hosts[uri].power(v["uuid"], action),
                 "reload" if action == "forget" else None)
+
+    def installs_itself(self, uri, uuid):
+        """Whether this VM is one that virtual-virtman makes, in the middle of its installation."""
+        return uri == gpu.URI and bool(builder.cut_off(uuid))
 
     def power_buttons(self, uri, v):
         """The buttons that fit the VM's state. While it starts, Run is grey, so that nobody starts it twice."""
@@ -125,7 +167,7 @@ class VmPages:
         has = h.dom(uuid).info()[1] // 1024 if on else 0
         if 0 < has < now["memory"]:
             p.add_row(label(f"It runs with {room.gib(has)} of memory now. Its setting is {room.gib(now['memory'])}, which counts again from the next start.", "caution"))
-        p.add_row(Facts([(what, text, (lambda k=key: self.go(f"{k}|{uri}|{uuid}" if k in ("gpu", "virtual") else f"hw|{uri}|{uuid}|{k}")) if key else None, False)
+        p.add_row(Facts([(what, text, (lambda k=key: self.go(f"{k}|{uri}|{uuid}" if k in ("gpu", "virtual") else f"hardware|{uri}|{uuid}|{k}")) if key else None, False)
                          for what, text, key in lines]))
         p.add_row(label("Click a part, here or in the menu, to see what is possible and change it. You approve every change before it is saved.", "dim-label"))
         self.next_start_note(p, uri, uuid)
@@ -209,11 +251,32 @@ class VmPages:
         if self.current == f"screen|{uri}|{uuid}" and v and v["state"] != "running":
             self.go(self.current)               # the page that says that the VM is off begins with its title
 
-    def boot_with(self, uri, vms, on):
-        """Let these VMs start with the computer, or not."""
-        change = [v["uuid"] for v in vms if bool(v.get("boot")) != on]
-        if change:
-            self.do("Saving", lambda: self.hosts[uri].start_with_computer(change, on))
+    def boot_with(self, uri, vms, on, undoing=False):
+        """Let these VMs start with the computer, or not. The box is easily hit by accident, and a VM that then starts by itself takes its card and disks. So a short message says what
+        changed, with a button that takes it back, and the log names the VM. undoing: this is that button, so it needs no message of its own."""
+        change = [v for v in vms if bool(v.get("boot")) != on]
+        if not change:
+            return
+        names = ", ".join(v["name"] for v in change)
+        what = f"{names}: " + ("starts with the computer" if on else "no longer starts with the computer")
+        self.do(f"Boot box {'on' if on else 'off'} for {names}", lambda: self.hosts[uri].start_with_computer([v["uuid"] for v in change], on),
+                None if undoing else lambda _r: self.say_boot(what, lambda: self.boot_with(uri, [dict(v, boot=on) for v in change], not on, True)))
+
+    def say_boot(self, what, undo):
+        """Say in large letters what the Boot box just did. It does not wait for an answer, so nothing else stops."""
+        debug.log.info("%s", what)
+        card = Card(what, self)
+        card.get_content_area().add(label("The box Boot in the list was switched. Undo puts it back."))
+        card.add_button("Undo", Gtk.ResponseType.REJECT)
+        card.add_button("Keep", Gtk.ResponseType.CLOSE)
+        card.set_default_response(Gtk.ResponseType.CLOSE)
+
+        def answered(d, answer):
+            d.destroy()
+            if answer == Gtk.ResponseType.REJECT:
+                undo()
+        card.connect("response", answered)
+        card.show_all()
 
     # -- creating --------------------------------------------------------
 
@@ -248,10 +311,14 @@ class VmPages:
         name.get_accessible().set_name("Name")
         wrong = label("", "caution")
         wrong.set_no_show_all(True)
-        top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=28, margin_end=28, margin_top=28)
+        top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN, margin_start=EDGE, margin_end=EDGE, margin_top=EDGE)
         first = row(label("Create a virtual machine", "page-title"))
         first.pack_end(arrow, False, False, 0)
-        for w in (first, row(label("Name"), name, spacing=12), wrong):
+        # What the person has already comes before the list of systems, and stays in sight while that scrolls: at the end of a long list nobody finds it.
+        # Converting only makes a copy of an image and no VM, but this is where people look for it. It works on this computer's own files, so not for another host
+        have = row(label("Already have one?"), button("Import from VirtualBox…", lambda: go_on("vbox"), tip="Take over a machine, an .ova export or a single disk, with its settings"),
+                   *([button("Convert disk images…", lambda: self.go(f"convert|{uri}"), tip="Copy an image into another format, such as VDI to qcow2")] if self.hosts[uri].local else []))
+        for w in (first, row(label("Name"), name, spacing=12), wrong, have):
             top.pack_start(w, False, False, 0)
         p = Page("System", "Everything else is filled in for the system you choose. You can change any of it on the next page, before anything is made.")
         p.box.set_margin_top(18)
@@ -277,12 +344,15 @@ class VmPages:
         rows = [(k, ai.SYSTEMS[k][0], why.get(k, own), k == order[0]) for k in order]
         if here:
             rows += [(k, t, "from your own files", False) for k, t in MACS]
+        if here and self.dos_on():
+            rows.append((DOSBOX, "DOSBox", "DOS programs and games, and the import of disk images, folders and DOSBox setups", False))
         rows.append(("other", "Another system", own, False))
+        rows.append(("vbox", "A VirtualBox machine", "or an .ova export, with its disks and settings. The original stays as it is", False))
         system = p.add_row(Options(rows))
         state = dict(auto="")
 
         def free_name():
-            base = {"windows11": "win11", "windows10": "win10", "other": "vm"}.get(system.value, re.sub(r"[^a-z0-9.]+", "-", system.value))
+            base = {"windows11": "win11", "windows10": "win10", "other": "vm", "vbox": "vm"}.get(system.value, re.sub(r"[^a-z0-9.]+", "-", system.value))
             return next(n for n in (base, *(f"{base}-{i}" for i in range(2, 999))) if n not in names)
 
         def fill():
@@ -291,14 +361,20 @@ class VmPages:
                 name.set_text(state["auto"])
                 name.grab_focus()               # selected, so that typing replaces it
 
-        def go_on(*_):
+        def go_on(chosen):
+            """chosen: a key from the list of systems. The button for VirtualBox gives its own, whatever is marked in the list."""
             wrong.set_text(self.name_problem(name.get_text().strip(), names))
             wrong.set_visible(bool(wrong.get_text()))
-            if not wrong.get_text():
-                self.new_vm(uri, system.value, name.get_text().strip())
+            if wrong.get_text():
+                return
+            if chosen == DOSBOX:                # no VM, so nothing that follows here is about it
+                self.go("newdos" if name.get_text() == state["auto"] else f"newdos|{name.get_text().strip()}")      # a name that nobody typed gives way to that of the import
+            else:
+                # A machine of VirtualBox has a name already. It counts unless the person typed another one
+                self.new_vm(uri, chosen, "" if chosen == "vbox" and name.get_text() == state["auto"] else name.get_text().strip())
         system.picked = fill
-        name.connect("activate", go_on)
-        arrow.connect("clicked", go_on)
+        name.connect("activate", lambda _w: go_on(system.value))
+        arrow.connect("clicked", lambda _w: go_on(system.value))
         fill()
         return whole
 
@@ -319,7 +395,9 @@ class VmPages:
             if which in self.drafts:
                 self.keep_draft(self.drafts[which])
             self.drop_draft(which)
-        if uri == gpu.URI and (builder.can_build(system) or system in dict(MACS)):
+        if system == "vbox":
+            self.go(f"virtualbox|{uri}|{name}")
+        elif uri == gpu.URI and (builder.can_build(system) or system in dict(MACS)):
             self.start_draft(self.build_draft(dict(system=system, name=name)))
             self.after_filling("ai", OVERVIEW)
         else:
@@ -353,6 +431,9 @@ class VmPages:
 
     def own_installer(self, uri, given, said=""):
         """The build screen for a system that the person installs from its own installer."""
+        if given.get("vbox"):                   # kept for later. Its files are read again, because they may have changed
+            self.open_virtualbox(uri, given["vbox"], given, said)
+            return
         title, _os, *_rest, site = ai.SYSTEMS[given["system"]]
         win11 = given["system"] == "windows11"
 
@@ -400,11 +481,14 @@ class VmPages:
         memory, threads = ai.memory_here(), os.cpu_count() or 2
         names = {v["real"] for v in self.data[uri]["vms"]}
         nets = self.network_choices(uri)
+        there = given.get("machine_of")         # a machine of VirtualBox that becomes a VM, see virtualbox.read(). Its settings are the suggestions for each part
         pools = [("", "Default storage", "", True)] + [(q["name"], q["name"], "", False) for q in self.data[uri]["pools"] if q["active"] and q["name"] != "default"]
+        if folder := boot_files.kept_folder(given):
+            pools.append((folder, folder, "", False))
         d = Draft(self, uri, f"create|{uri}", "Build a virtual machine", lambda: (self.drop_draft(uri), self.go(f"create|{uri}")))
         state = dict(last=None, xml={}, uuid=given.get("uuid") or str(uuids.uuid4()), editor=None, busy=False)
         forms = {}
-        custom = Gtk.CheckButton(label="Do not start it yet. I want to change its hardware first.")
+        custom = OnOff("Do not start it yet. I want to change its hardware first.")
         more = []
         if uri == gpu.URI and builder.can_build(given.get("system", "")) and not given.get("foreign"):
             more.append(row(button("Install it for me instead", lambda: self.build_from(self.as_settings(given["system"], answers()), part=OVERVIEW))))
@@ -412,7 +496,8 @@ class VmPages:
         def xml_tab(key):
             return lambda page: self.with_xml(d, key, page, state, lambda: answers(), lambda a, edits: edited_xml(h, a, edits))
         who = ai.SYSTEMS[given["system"]][0] if given.get("system", "other") != "other" and not given.get("foreign") else "The system on your disc"
-        d.add_overview(f"This is your VM, filled in and ready. {who} has its own installer, which you click through once on the VM's screen. "
+        d.add_overview("This is the machine from VirtualBox as a VM, with the settings that it had there. Click a part to change it. Nothing has been created yet." if there else
+                       f"This is your VM, filled in and ready. {who} has its own installer, which you click through once on the VM's screen. "
                        "Click a part to change it. Nothing has been created yet.", custom, *more, wrap=xml_tab(OVERVIEW))
 
         def part(key, icon, title, question):
@@ -426,19 +511,20 @@ class VmPages:
         self.bg(h.os_list, lambda found: d.alive and [osbox.append(n, n) for n in found], failed=lambda e: None)
         inst = part("disc", "media-optical-symbolic", "Install from", "Where does the system come from?")
         inst.options("method", "Install from", [("iso", "A disc, floppy or USB stick image", "", True), ("url", "An internet address", "for Linux installers", False),
-                                                ("import", "A disk image or hard drive that has a system on it", "", False), ("pxe", "The network (PXE)", "", False),
-                                                ("manual", "Nothing yet", "saves the VM now, you add an installer later", False)])
+                                                ("import", "A disk image or hard drive that has a system on it", "", False),
+                                                ("vbox", "A VirtualBox machine or image", "its .vbox file, an .ova or .ovf export, or a single disk", False), ("pxe", "The network (PXE)", "", False),
+                                                ("manual", "Nothing yet", "saves the VM now, you add an installer later", False)], "vbox" if there else given.get("method"))
         source = inst.path("source", "Disc file", given.get("source", ""), browse=h.local)
         found = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         inst.attach(found, 1, 40, 1, 1)
         if given.get("site"):
             found.pack_start(row(button(f"Open the download page of {given['title']}", lambda: self.open_site(given["site"]))), False, False, 0)
-        if h.local and not given.get("source"):
+        if h.local and not given.get("source") and not there:
             self.discs_for(given.get("system", "other"), d, found, lambda p, asked: (asked or not source.entry.get_text()) and source.entry.set_text(p))
         inst.entry("kernel_args", "Installer options", "", "Optional kernel arguments.")
         drives = row(button("Hard drives of this computer…", lambda: self.pick_drive(source.entry.set_text)))        # shown for a system that is there already
         inst.attach(drives, 1, 41, 1, 1)
-        found.pack_start(label("A disc, a floppy or an image for a USB stick. Virt Menu sees which one it is.", "dim-label"), False, False, 0)
+        found.pack_start(label("A disc, a floppy or an image for a USB stick. virtual-virtman sees which one it is.", "dim-label"), False, False, 0)
         ram = part("memory", "media-flash-symbolic", "Memory", "How much memory should the VM get while it runs?" + (
             f" This computer has {memory} GiB." if h.local else "")).options("memory", "Memory", (), given.get("memory"), "GiB", 1024, 1, memory if h.local else 4096)
         vcpus = part("cpu", "application-x-firmware-symbolic", "Processor", "How much of the processor may the VM use?" + (
@@ -447,16 +533,19 @@ class VmPages:
         disk.options("disk", "Disk", [("new", "Create a new disk", "it starts small and grows when it is used", True), ("existing", "Use a disk image that is here already", "", False),
                                       *([("drive", "Use a hard drive of this computer", "the drive or partition itself, not a file on it. No snapshots", False)] if h.local else []),
                                       ("none", "No disk", "", False)], given.get("disk"))
+        panes = boot_files.BootFiles(self, uri, disk, lambda what, path: use(what, path)) if h.local else None
         picker = disk.drive("drive", "Hard drive", DrivePicker(self, given.get("drive", ""), lambda: refresh(True))) if h.local else None
         bus = disk.options("bus", "Disk type", (), given.get("bus"))
         disc_tick = driver_tick(disk, given)
+        disk.options("take", "VirtualBox's disk", take_rows(there, h.local), given.get("take"))
         size = disk.options("size", "Size", (), given.get("size"), "GiB", 1, 1, 65536)
         disk.options("pool", "Kept in", pools, given.get("pool"))
-        disk.path("disk_path", "Disk image", "", browse=h.local)
+        bus.least = size.least = 190            # or in a small window, the folder pane at the right would be cut off
+        disk.path("disk_path", "Disk image", given.get("disk_path", "") if given.get("disk") == "existing" else "", browse=h.local)
         network = part("network", "network-wired-symbolic", "Network", "How is the VM connected?").options("network", "Network", (), given.get("network"))
         d.networks = networks.add_to(forms["network"], self, uri, network, nets, lambda: refresh(True))
-        disp = part("display", "video-display-symbolic", "Screen", "How is the VM's screen shown in Virt Menu? A graphics card can be added after the VM is created.")
-        disp.options("graphics", "Screen", [("both", "SPICE and VNC", "beside QEMU Screen, which every VM has. SPICE adds copy and paste and USB, VNC has a port of its own", True),
+        disp = part("display", "video-display-symbolic", "Screen", "How is the VM's screen shown in virtual-virtman? A graphics card of its own is chosen under Graphics card and hardware.")
+        disp.options("graphics", "Screen", [("both", "SPICE and VNC", "beside QEMU Screen, which every VM has. SPICE adds copy and paste and USB, VNC is for other programs, too", True),
                                             ("vnc", "VNC", "simple, works with every system", False), ("spice", "SPICE", "fits its size to the window, shares the clipboard and sound", False),
                                             ("none", "None", "only a text console", False)], self.cfg["screens"])
         voice = part("sound", "audio-card-symbolic", "Sound", "How does the VM's sound reach you?").options("sound", "Sound", sound.rows() if uri == gpu.URI else [r for r in sound.rows() if r[0] == "spice"], given.get("sound"))
@@ -478,14 +567,45 @@ class VmPages:
         if uri == gpu.URI:
             devs, held = gpu.scan(), self.using(uri)
             hardware = HardwarePicker(devs, [*(given.get("cards") or ()), *(given.get("devices") or ())], held["cards"])
-            d.add_part("card", "video-display-symbolic", "Graphics card and hardware", "Tick one, several or all. What the motherboard wires together always goes together. The system is "
-                       f"installed on the virtual screen first. The last page then offers to pass the hardware through, because that also changes files of {HOST}.", hardware)
+            d.add_part("card", "video-display-symbolic", "Graphics card and hardware", "Tick one, several or all. What the motherboard wires together always goes together. It goes into "
+                       f"the VM when you create it. You see first what that changes on {HOST}. An installer still runs on the virtual screen, and the VM has the hardware when it starts after that.", hardware)
             usb = UsbPicker(given.get("usb") or (), held=held["usb"])
             d.add_part("usb", "media-removable-symbolic", "USB devices", "Tick what belongs to the VM while it runs.", usb)
         go = d.finish("Create this VM", lambda: make())
 
+        def use(what, path):
+            """What the person chose in the folder panes."""
+            name = os.path.basename(path)
+            if what in ("disc", "system", "vbox"):
+                put(inst, "method", {"disc": "iso", "system": "import"}.get(what, what))
+                put(inst, "source", path)
+                d.say({"disc": f"The VM starts from the disc {name}.", "system": f"The VM starts the system on {name}. You can change that under Install from.", "vbox": f"Reading {name}…"}[what])
+                return
+            d.say(f"The VM's disk is {name}. Its system comes from an installer, which you choose under Install from." if what == "disk" else "")       # what was said about another choice is over
+            if inst["method"] in ("import", "vbox"):        # the disk came with that. Now it is another one, so an installer is needed
+                put(inst, "source", "")
+                put(inst, "method", "iso")
+            if what == "drive":
+                put(disk, "disk", "drive")
+                picker.choose(path)
+            elif what == "disk":
+                put(disk, "disk", "existing")
+                put(disk, "disk_path", path)
+
         def by_disc():
             """What the disc needs decides the kind of computer, until the person picks one."""
+            if there and inst["method"] == "vbox":
+                era.suggest(there["hardware"])
+                firm.suggest(there["firmware"] if era.value == "current" else "bios")
+                # Disks on IDE need the older chipset, which is also the one that VirtualBox has unless it is told otherwise
+                chips.suggest("pc" if era.value != "current" or bus.value == "ide" else "q35")
+                if ram.unit != ("GiB" if era.value == "current" else "MB"):
+                    ram.unit, ram.factor, ram.high = ("GiB", 1024, memory if h.local else 4096) if era.value == "current" else ("MB", 1, 3584)
+                return
+            image = source.entry.get_text().strip() if inst["method"] == "import" else ""
+            if h.local and state.get("image") != image:             # a system that is there already can't be asked which firmware it was installed for, but its disk shows it
+                state.update(image=image, on_it=boot_files.look_at(image) if os.path.isfile(image) else None)
+            on_it = state.get("on_it") or {}
             path = source.entry.get_text().strip() if inst["method"] == "iso" else ""
             if h.local and state.get("looked") != path:
                 state.update(looked=path, kind=discs.medium(path), starts=discs.starts_with(path) if path and os.path.isfile(path) else None,
@@ -494,10 +614,10 @@ class VmPages:
                     chip.set_active(True)
             starts = state.get("starts")
             key = given.get("system")
-            old = key if key in ai.OLD else "dos" if state.get("kind") == "floppy" else "older" if starts == {"bios"} else "current"
+            old = on_it["hardware"] if on_it else key if key in ai.OLD else "dos" if state.get("kind") == "floppy" else "older" if starts == {"bios"} else "current"
             era.suggest(old)
             now = era.value
-            firm.suggest("bios" if now != "current" or starts == {"bios"} else "secure" if state.get("holds") == "win11" else given.get("firmware", self.cfg["firmware"]))
+            firm.suggest("bios" if now != "current" or starts == {"bios"} or on_it.get("bios") else "secure" if state.get("holds") == "win11" else given.get("firmware", self.cfg["firmware"]))
             chips.suggest("q35" if now == "current" else "pc")
             unit = ("GiB", 1024, memory if h.local else 4096) if now == "current" else ("MB", 1, 3584)
             if ram.unit != unit[0]:
@@ -514,7 +634,7 @@ class VmPages:
                 a["disk_path"] = a["drive"]
             a.update(cpu=self.cfg["cpu"], format=self.cfg["disk_format"], virt="auto", uuid=state["uuid"], customize=custom.get_active(),
                      cards=hardware.cards() if hardware else [], devices=hardware.others() if hardware else [], usb=usb.chosen() if usb else [],
-                     extra_iso=[a["drivers"]] if a["drivers"] else [],
+                     extra_iso=[a["drivers"]] if a["drivers"] else [], machine_of=there,
                      os="" if a["os"] == "Detect automatically" or given.get("foreign") and a["hardware"] != "current" else a["os"])
             return a
 
@@ -528,14 +648,20 @@ class VmPages:
                 out.append(("disc", "This file is not there."))
             elif a["method"] in ("iso", "import") and h.local and os.path.isdir(a["source"]):
                 out.append(("disc", "This is a folder. Choose the disc file in it."))
+            if a["method"] == "vbox" and (not there or os.path.realpath(a["source"]) != there["path"]):
+                out.append(("disc", state.get("bad") or "Choose the .vbox, .ova or .ovf file, or the disk image."))
+            if a["method"] == "vbox" and a["bus"] == "ide" and a["machine"] == "q35":
+                out.append(("firmware", "This machine starts from an IDE disk, and the Q35 chipset has no IDE. Choose i440FX here, or SATA under Disk."))
             if a["firmware"] == "secure" and a["machine"] == "pc":
                 out.append(("firmware", "Secure Boot works only with the Q35 chipset. Choose Q35, or another firmware."))
             out += [("extras", f"{a[k]} is not there.") for k in ("drivers", "floppy", "stick") if a[k] and h.local and not os.path.exists(a[k])]
-            if a["method"] != "import" and a["disk"] == "existing" and a["disk_path"] and h.local and not os.path.exists(a["disk_path"]):
+            if a["method"] not in ("import", "vbox") and h.local and boot_files.gone(a):
+                out.append(("disk", boot_files.gone(a)))
+            if a["method"] not in ("import", "vbox") and a["disk"] == "existing" and a["disk_path"] and h.local and not os.path.exists(a["disk_path"]):
                 out.append(("disk", "This disk image is not there."))
-            if a["method"] != "import" and a["disk"] == "drive" and not (a["disk_path"] and os.path.exists(a["disk_path"])):
+            if a["method"] not in ("import", "vbox") and a["disk"] == "drive" and not (a["disk_path"] and os.path.exists(a["disk_path"])):
                 out.append(("disk", "This hard drive is not there." if a["disk_path"] else "Choose the hard drive."))
-            if a["method"] != "import" and a["disk"] == "existing" and not a["disk_path"]:
+            if a["method"] not in ("import", "vbox") and a["disk"] == "existing" and not a["disk_path"]:
                 out.append(("disk", "Choose the disk image."))
             return out
 
@@ -546,13 +672,26 @@ class VmPages:
             key = given.get("system") if given.get("system") in ai.SYSTEMS else next((k for k, s in ai.SYSTEMS.items() if s[1] and s[1] == sysf["os"]), "other")
             facts = dict(memory=memory if h.local else 128, threads=threads if h.local else 64, disk=65536, **self.free_now(uri))
             s = dict(system=key, title="" if key != "other" else "a system", source="disc", hardware=era.value, cards=[], size=size.value or 0, memory=ram.value or 0, vcpus=vcpus.value or 0)
+            came = there if inst["method"] == "vbox" else None
             for k, _title, rows, _unit in possible.choices(s, facts, nets):
+                if came and came.get(k):        # what it had in VirtualBox is recommended, also when that is less or more than what is usual
+                    rows = as_it_was(rows, came[k], f"{came[k] / 1024:.4g} GiB" if era.value == "current" and k == "memory" else f"{came[k]} MB" if k == "memory" else str(came[k]),
+                                     "fits the system on the disk" if came["bare"] else "as in VirtualBox")
                 dict(vcpus=vcpus, memory=ram, size=size, network=network)[k].fill(rows)
             holds = state.get("holds", "") if inst["method"] == "iso" else ""
             named = "" if given.get("foreign") or sysf["os"] == "Detect automatically" else sysf["os"]
-            bus.fill(possible.disk_types("other" if given.get("foreign") else key, named or holds, era.value, h.local and bool(drivers.disc())))
-            disc_tick.suggest(h.local and bus.value == "virtio")
+            types = possible.disk_types("other" if given.get("foreign") else key, named or holds, era.value, h.local and bool(drivers.disc()))
+            if came:                            # the system in the disk has the driver for what it had. Whether it has another one, nobody can see from here
+                first = came["disks"][0]
+                was = first["bus"] if first["known"] else "ide" if era.value != "current" else "sata"           # when the file doesn't say it, it follows the kind of computer
+                types = as_it_was([t for t in types if t[0] != "sata" or era.value == "current"], was, made.BUSES[was], "as in VirtualBox" if first["known"] else "every system from this time can start from it")
+            bus.fill(types)
+            disc_tick.suggest(h.local and bus.value == "virtio" and not came)
             a = answers()
+            only = bool(a["cards"]) and len(gpu.gpus(devs)) == len(a["cards"])
+            if usb:                             # with the last graphics card, the desktop closes, and the VM needs the keyboard and the mouse
+                usb.suggest(only)
+                a["usb"] = usb.chosen()
             now = {k: v for k, v in a.items() if k != "customize"}
             if now == state["last"] and not force:
                 return True
@@ -560,27 +699,35 @@ class VmPages:
                 self.settings_changed(d, state, {k for k, f in forms.items() if any(now[x] != state["last"][x] for x in f.fields)})
             state["last"] = now
             m = a["method"]
-            inst.show_rows(m in ("iso", "url", "import"), "source")
-            inst.rows["source"][0].set_text({"url": "Address", "import": "Disk image"}.get(m, "Disc file"))
+            if m == "vbox" and a["source"] and os.path.realpath(a["source"]) not in ((there or {}).get("path"), state.get("tried")) and os.path.isfile(a["source"]):
+                state["tried"] = os.path.realpath(a["source"])      # once, or a file that can't be read would be tried again and again
+                self.open_virtualbox(uri, a["source"], dict(name=a["name"] if a["name"] != given.get("name") else ""), wrong=lambda text: d.alive and (state.update(bad=text), refresh(True)))
+            inst.show_rows(m in ("iso", "url", "import", "vbox"), "source")
+            inst.rows["source"][0].set_text({"url": "Address", "import": "Disk image", "vbox": "VirtualBox file"}.get(m, "Disc file"))
             found.set_visible(m == "iso")
             inst.show_rows(m == "url", "kernel_args")
-            disk.show_rows(m != "import", "disk")
-            disk.show_rows(m != "import" and a["disk"] == "new", "size")
-            disk.show_rows(m != "import" and a["disk"] == "new" and len(pools) > 1, "pool")
-            disk.show_rows(m != "import" and a["disk"] == "existing", "disk_path")
-            disk.show_rows(m != "import" and a["disk"] == "drive", "drive")
+            whole = m in ("import", "vbox")     # the disk comes with the system on it
+            disk.show_rows(not whole, "disk")
+            disk.show_rows(m == "vbox" and bool(there), "take")
+            disk.show_rows(not whole and a["disk"] == "new", "size")
+            disk.show_rows((m == "vbox" and a["take"] != "itself" or not whole and a["disk"] == "new") and len(disk.rows["pool"][1].rows) > 1, "pool")
+            disk.show_rows(m == "import" or not whole and a["disk"] in ("new", "existing"), "files")
+            disk.show_rows(not whole and a["disk"] == "existing", "disk_path")
+            disk.show_rows(not whole and a["disk"] == "drive", "drive")
             drives.set_no_show_all(True)
             drives.set_visible(m == "import" and h.local)
-            disk.show_rows(m == "import" or a["disk"] != "none", "bus")
+            disk.show_rows(whole or a["disk"] != "none", "bus")
             disk.show_rows(h.local, "driver_disc")
+            if panes:
+                panes.tell(a)
             wrong = problems(a)
             go.set_sensitive(not wrong)
             (d.next.get_style_context().add_class if wrong else d.next.get_style_context().remove_class)("suggested-action")
             d.set("system", a["name"] + (f": {given['title']}" if given.get("title") and a["os"] == given.get("os", "") else f": {a['os']}" if a["os"] else ""))
-            d.set("disc", {"iso": os.path.basename(a["source"]), "url": a["source"], "import": os.path.basename(a["source"]), "pxe": "the network", "manual": "nothing yet"}[m])
+            d.set("disc", {"iso": os.path.basename(a["source"]), "url": a["source"], "import": os.path.basename(a["source"]), "vbox": f"VirtualBox: {os.path.basename(a['source'])}", "pxe": "the network", "manual": "nothing yet"}[m])
             d.set("memory", f"{a['memory'] / 1024:.4g} GiB" if a["memory"] >= 1024 else f"{a['memory']} MB")
             d.set("cpu", thread_count(a["vcpus"]))
-            d.set("disk", os.path.basename(a["source"]) if m == "import" else {"new": f"{a['size']} GiB, {made.BUSES[a['bus']]}", "existing": os.path.basename(a["disk_path"]), "drive": picker.about() if picker else "", "none": "none"}[a["disk"]])
+            d.set("disk", os.path.basename(a["source"]) if m == "import" else vbox_words(there, a) if m == "vbox" else {"new": f"{a['size']} GiB, {made.BUSES[a['bus']]}{boot_files.where(a)}", "existing": os.path.basename(a["disk_path"]), "drive": picker.about() if picker else "", "none": "none"}[a["disk"]])
             d.set("network", dict(nets).get(a["network"], a["network"]).split(": ")[-1])
             d.set("display", {"both": "SPICE and VNC", "spice": "SPICE", "vnc": "VNC"}.get(a["graphics"], "none"))
             d.set("sound", sound.NAMES[a["sound"]])
@@ -593,13 +740,18 @@ class VmPages:
                 d.set(k, (d.parts[k]["value"] + ", XML edited").lstrip(", "))
             tips = [t for w, what in ((vcpus, "Processor threads"), (ram, "Memory"), (size, "Disk")) for t in better(w, what)]
             tips += self.tight(uri, a["memory"] / 1024, a["cards"] + a["devices"], devs)
-            if m != "import" and a["disk"] == "drive":
+            if not whole and a["disk"] == "drive":
                 tips += picker.tips(f"part|{uri}|disk")
             if h.local and not os.path.exists("/dev/kvm"):
                 tips.append(tip("bad", "Hardware virtualization is off, so VMs will be very slow. " + (gpu.NO_SVM if gpu.in_vm() else "Turn on VT-x or SVM in the BIOS setup.")))
+            if m == "vbox" and there:
+                tips += self.vbox_tips(uri, there, a)
             starts = state.get("starts") if m == "iso" else None
+            if m == "import" and state.get("on_it") and state["on_it"]["bios"]:
+                tips.append(tip("note" if a["firmware"] == "bios" else "caution", "The system on this image was installed for BIOS" + (", so the VM has that." if a["firmware"] == "bios" else ", and you chose UEFI. It will probably not start."),
+                                f"part|{uri}|firmware", "Firmware"))
             if starts == set():
-                tips.append(tip("caution", "No computer can start from this image, as far as Virt Menu can see. The VM is created all the same.", f"part|{uri}|disc", "Install from"))
+                tips.append(tip("caution", "No computer can start from this image, as far as virtual-virtman can see. The VM is created all the same.", f"part|{uri}|disc", "Install from"))
             elif starts == {"bios"} and a["firmware"] != "bios":
                 tips.append(tip("caution", "This disc only starts with BIOS, and you chose UEFI.", f"part|{uri}|firmware", "Firmware"))
             elif starts == {"uefi"} and a["firmware"] == "bios":
@@ -612,7 +764,11 @@ class VmPages:
             if a["firmware"] == "secure":
                 tips.append(tip("note", "Secure Boot only starts systems that are signed for it. If the disc does not start, choose UEFI or BIOS.", f"part|{uri}|firmware", "Firmware"))
             if a["cards"] or a["devices"]:
-                tips.append(tip("note", "The system is installed on the virtual screen first. After that you pass the hardware through."))
+                tips.append(tip("note", "The hardware goes into the VM when you create it. " + (
+                    "The installer runs on the virtual screen first, and the VM has the hardware when it starts after that." if m in new_hardware.INSTALLERS else "The VM has it from its first start on.")))
+                tips += [tip("bad", t, f"part|{uri}|card", "Graphics card") for t in gpu.along(devs, a["cards"] + a["devices"])[1]]
+            if only:
+                tips.append(tip("caution", ("That is every graphics card" if len(a["cards"]) > 1 else "This is the only graphics card") + f", so {HOST}'s desktop closes while the VM runs with it."))
             if a["cards"]:
                 tips += from_records(a["cards"], key)
             if hardware:
@@ -624,36 +780,48 @@ class VmPages:
         def make():
             a, edits = answers(), dict(state["xml"])
 
-            def work():
+            if a["method"] == "vbox":
+                self.take_over(d, a, edits, go)
+                return
+
+            def new_vm(a):
                 return h.create_vm(a, ET.tostring(edited_xml(h, a, edits), encoding="unicode") if edits else None)
 
             def failed(e):
                 go.set_sensitive(True)
                 self.message("The VM was not created.", str(e))
 
-            def done(new):
+            def done(got):
+                new, result = got
                 self.sound_way_chosen(new, a["sound"])     # it was chosen in the form just now
                 self.data[uri] = h.snapshot()
                 self.forget_kept(state["uuid"])
                 self.drop_draft(uri)
                 self.rebuild_tree()
                 # From here on it is all hardware to hand over, and the page for that tells graphics cards from the rest by itself
-                self.wanted[new] = dict(a, cards=a["cards"] + a["devices"])
+                self.wanted[new] = dict(a, cards=a["cards"] + a["devices"], hardware_result=result)
                 self.go(f"made|{uri}|{new}")
+                if result and a["method"] == "import" and not a["customize"]:
+                    self.start_with_hardware(uri, new, result)
 
             main = a["source"] if a["method"] == "import" else a["disk_path"] if a["disk"] in ("existing", "drive") else ""      # the disk, where it is there already
 
             def begin(may_start):
                 a["customize"] = a["customize"] or not may_start        # this computer still uses its drive, so its first start would be refused
+                self.approve_hardware(uri, a, lambda: ET.tostring(edited_xml(h, a, edits), encoding="unicode"), build, go)
+
+            def build(spec):
+                """spec: the approved plan for the hardware, or None. A system that is there already starts only after it got the hardware, and an installer starts at once."""
                 go.set_sensitive(False)
-                self.bg(work, done, f"Creating {a['name']}", failed)
+                how = dict(a, customize=a["customize"] or spec is not None and a["method"] == "import")
+                self.bg(lambda: new_hardware.create(h, a, spec, lambda: new_vm(how)) if spec else (new_vm(how), None), done, f"Creating {a['name']}", failed)
 
             def ask():
                 if h.local:
                     self.ask_drive(main, a["name"], begin)
                 else:
                     begin(True)
-            self.with_access(uri, [a["source"] if a["method"] in ("iso", "import") else "", a["disk_path"], a["drivers"], a["floppy"], a["stick"]], lambda: self.ask_second(uri, "", main, ask))
+            self.with_access(uri, [a["source"] if a["method"] in ("iso", "import") else "", a["disk_path"], a["drivers"], a["floppy"], a["stick"], boot_files.closed(a) if a["method"] not in ("import", "vbox") else ""], lambda: self.ask_second(uri, "", main, ask))
         d.answers, d.refresh, d.forms, d.edits, d.custom = answers, refresh, forms, state["xml"], custom
         d.uuid, d.uri, d.given = state["uuid"], uri, given
         d.say(said)
@@ -725,10 +893,27 @@ class VmPages:
     def page_made(self, uri, uuid):
         """After creating: what the VM really has, read back from it."""
         v = self.vm(uri, uuid)
-        p = Page(f"{v['name']} is created", "It was started, and its installer is on its screen." if v["state"] == "running" else "It is not started yet.")
+        p = Page(f"{v['name']} is created", ("It was started. " + ("The system from VirtualBox" if (self.wanted.get(uuid) or {}).get("method") == "vbox" else "Its installer") + " is on its screen.") if v["state"] == "running" else "It is not started yet.")
         show = button("Show its screen", lambda: self.go(f"screen|{uri}|{uuid}"), "suggested-action") if v["state"] == "running" else self.power_row(uri, v)
-        p.add_row(row(show, button("Its hardware", lambda: self.go(f"hw|{uri}|{uuid}|overview"))))
-        self.made_rows(p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)), uri, uuid, self.wanted.get(uuid))
+        p.add_row(row(show, button("Its hardware", lambda: self.go(f"hardware|{uri}|{uuid}|overview"))))
+        want = self.wanted.get(uuid)
+        result = (want or {}).get("hardware_result")
+        if result:
+            try:                                # read now, because the page also opens again later, when the installer is done
+                dom = self.hosts[uri].dom(uuid)
+                lines = new_hardware.words(result, self.hosts[uri].xml(uuid), ET.fromstring(dom.XMLDesc(0)) if dom.isActive() else None)
+            except core.libvirt.libvirtError as e:
+                lines = [(f"The VM could not be read: {e}", "caution")]
+            for text, kind in lines:
+                p.add_row(label(text, kind))
+            if result["restart"] and v["state"] != "running":
+                p.add_row(row(button("Restart this computer now", lambda: self.offer_restart(f"{HOST} uses the card until then. After the restart it leaves the card alone, and the VM can start while "
+                                                                                            "your desktop stays open."))))
+        self.made_rows(p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)), uri, uuid, want)
+        if want and want.get("method") == "vbox":
+            self.after_virtualbox(p, uri, uuid, want)
+        if uri == gpu.URI:
+            p.add_row(row(*self.report_buttons(lambda: (uuid,), lambda app, at: new_hardware.report(app, at, uuid, want))))
         return p
 
     def made_rows(self, box, uri, uuid, want):
@@ -755,7 +940,7 @@ class VmPages:
                     self.go(f"gpu|{uri}|{uuid}")
                 line.pack_start(button("Pass them through now", cards), False, False, 0)
             elif not ok:
-                line.pack_start(button("Look at it", lambda part=part: self.go(f"hw|{uri}|{uuid}|{part}")), False, False, 0)
+                line.pack_start(button("Look at it", lambda part=part: self.go(f"hardware|{uri}|{uuid}|{part}")), False, False, 0)
             box.pack_start(line, False, False, 0)
         box.show_all()
 
@@ -780,51 +965,6 @@ class VmPages:
             return []
         return [("This VM is on. Changes here apply after it is fully shut down and started again.", "caution")]
 
-    def page_overview(self, uri, uuid):
-        """The VM's name, description and basic facts."""
-        h, v = self.hosts[uri], self.vm(uri, uuid)
-        root, d = h.xml(uuid), h.dom(uuid)
-        p = Page(v["name"])
-        f = p.add_row(Form())
-        f.entry("name", "Name", v["real"], "" if v["state"] == "shut off" else "Shut the VM down to rename it.")
-        f.rows["name"][1].set_sensitive(v["state"] == "shut off")
-        f.entry("title", "Title", root.findtext("title"))
-        f.entry("description", "Description", root.findtext("description"), width=60)
-        t = root.find("os/type")
-        info = ["ID: " + uuid, f"Chipset: {'Q35' if 'q35' in t.get('machine', '') else 'i440FX' if 'i440fx' in t.get('machine', '') else t.get('machine')}",
-                f"Firmware: {firmware.NAMES[firmware.kind(root)]}", f"Architecture: {t.get('arch')}",
-                f"Type: {'KVM (fast)' if root.get('type') == 'kvm' else root.get('type') + ' (software emulation)'}"]
-        meta = next((e.get("id") for e in root.iter() if e.tag.endswith("}os") and e.get("id")), None)
-        if meta:
-            info.append(f"Operating system: {meta}")
-
-        def save():
-            a = f.answers()
-
-            def work():
-                x = h.xml(uuid)
-                for tag in ("title", "description"):
-                    el = x.find(tag)
-                    if a[tag]:
-                        if el is None:
-                            el = ET.Element(tag)
-                            x.insert(2, el)
-                        el.text = a[tag]
-                    elif el is not None:
-                        x.remove(el)
-                h.define(x)
-                if a["name"] != v["real"]:
-                    h.rename(uuid, a["name"])
-            self.do("Saving", work, "reload")
-        p.add_row(row(button("Save", save, "suggested-action")))
-        # The tick boxes for this are in the list of all VMs, where one sees at once which VMs start together.
-        p.add_row(row(button("Change it under All VMs", lambda: self.go(f"vms|{uri}")),
-                      label("This VM starts with the computer." if d.autostart() else "This VM does not start with the computer."), spacing=14))
-        p.heading("Details")
-        lab = p.add_row(label("\n".join(info)))
-        lab.set_selectable(True)
-        return p
-
     def size_choices(self, uri, root):
         """{"vcpus" or "memory": the possible sizes for this VM on this computer, the best one marked}"""
         local = self.hosts[uri].local
@@ -834,428 +974,6 @@ class VmPages:
         cards = [h for h in root.findall("devices/hostdev") if h.get("type") == "pci"]
         s = dict(system=key, title=title or "a system", source="disc", cards=cards, size=0, memory=mib(root), vcpus=int(root.findtext("vcpu")))
         return facts, {k: rows for k, _title, rows, _unit in possible.choices(s, facts)}
-
-    def page_cpu(self, uri, uuid):
-        """The VM's processor: how many threads, which model, and how they are divided."""
-        h = self.hosts[uri]
-        x = h.xml(uuid)
-        facts, rows = self.size_choices(uri, x)
-        p = Page("Processor", f"How much of the processor may the VM use? This computer has {facts['threads']} threads." if h.local else "")
-        self.next_start_note(p, uri, uuid)
-        f = p.add_row(Form())
-        vc, cpu = x.find("vcpu"), x.find("cpu")
-        most = int(vc.text)
-        now = int(vc.get("current", most))
-        f.options("now", "Processor threads", rows["vcpus"], now, "threads", 1, 1, max(facts["threads"], now))
-        f.spin("max", "Most it can grow to", most, 1, 1024, hint="While it runs. It is never less than the number above.")
-        cur = "" if cpu is None else cpu.get("mode") if cpu.get("mode") != "custom" else cpu.findtext("model") or ""
-        box = f.combo("model", "Processor model", [("host-passthrough", "Same as this computer (fastest)"),
-                                                   ("host-model", "Close match (easier to migrate)"), ("", "Hypervisor default")], cur)
-        self.bg(lambda: h.open().getCPUModelNames("x86_64", 0),
-                lambda names: box.get_parent() and [box.append(n, n) for n in names if n != cur], failed=lambda e: None)
-        topo = cpu.find("topology") if cpu is not None else None
-        f.check("topology", "Set sockets, cores and threads by hand", topo is not None,
-                "Helps Windows Home, which only uses one socket.")
-        for k in ("sockets", "cores", "threads"):
-            f.spin(k, k.capitalize(), int(topo.get(k, 1)) if topo is not None else most if k == "cores" else 1, 1, 1024)
-
-        def save():
-            a = f.answers()
-            if a["max"] == most and most == now:    # it could not grow before, so it follows the number that was chosen
-                a["max"] = a["now"]
-            a["max"] = max(a["max"], a["now"])
-            if a["topology"]:
-                product = a["sockets"] * a["cores"] * a["threads"]
-                if product != a["max"] and a["now"] != now:
-                    self.message("The numbers do not fit together.", f"{a['sockets']} sockets with {a['cores']} cores and {a['threads']} threads each make "
-                                 f"{product}, not {a['now']}. Change them, or take the tick away.")
-                    return
-                a["max"] = product
-                a["now"] = min(a["now"], a["max"]) if a["now"] != most else a["max"]
-
-            def alter(r):
-                e = r.find("vcpu")
-                e.text = str(a["max"])
-                e.attrib.pop("current", None)
-                if a["now"] != a["max"]:
-                    e.set("current", str(a["now"]))
-                set_cpu(r, a, cur)
-            self.approve_settings(uri, uuid, "Processor", alter)
-        p.add_row(row(button("Save", save, "suggested-action")))
-        return p
-
-    def page_memory(self, uri, uuid):
-        """The VM's memory. A limit that was the same as the memory stays the same, so that the VM does not get one it did not have."""
-        h = self.hosts[uri]
-        x = h.xml(uuid)
-        facts, rows = self.size_choices(uri, x)
-        p = Page("Memory", f"How much memory should the VM get while it runs? This computer has {facts['memory']} GiB." if h.local else "")
-        self.next_start_note(p, uri, uuid)
-        f = p.add_row(Form())
-        now, most = mib(x, "currentMemory"), mib(x)
-        listed = [q for q in rows["memory"] if q[0] % 1024 == 0]
-        if now not in [q[0] for q in listed]:
-            listed = sorted([*listed, (now, f"{now / 1024:g} GiB", "what it has now", False)])
-        f.options("mem", "Memory", listed, now, "GiB", 1024, 1, max(facts["memory"], now // 1024))
-        f.spin("memmax", "Most it can grow to (MiB)", most, 64, 16777216, 256, "While it runs. It is never less than the memory above.")
-        back = x.find("memoryBacking")
-        f.check("shared", "Share memory (needed for shared folders)",
-                back is not None and back.find("access") is not None and back.find("access").get("mode") == "shared")
-
-        def save():
-            a = f.answers()
-            if a["memmax"] == most and most == now:
-                a["memmax"] = a["mem"]
-            a["memmax"] = max(a["memmax"], a["mem"])
-
-            def alter(r):
-                for tag, val in (("memory", a["memmax"]), ("currentMemory", a["mem"])):
-                    put_mib(r, tag, val)
-                set_shared_memory(r, a["shared"])
-            self.approve_settings(uri, uuid, "Memory", alter)
-        p.add_row(row(button("Save", save, "suggested-action")))
-        return p
-
-    def page_boot(self, uri, uuid):
-        """The order in which the VM tries its devices at the start."""
-        h = self.hosts[uri]
-        x = h.xml(uuid)
-        devs = x.find("devices")
-        p = Page("Boot options", "The VM starts from the ticked devices, and tries them from top to bottom. Tick as many as you like. Click a line to highlight it, then move it up or down.")
-        self.next_start_note(p, uri, uuid)
-        items = boot_items(x)
-        lines = Lines(Gtk.SelectionMode.BROWSE, "Devices to start from")
-        box = lines.list
-        for i, on in items:
-            tick, turn = Gtk.CheckButton(active=on), label("")
-            turn.set_size_request(28, -1)
-            name = core.device_label(devs[i])
-            tick.get_accessible().set_name(f"Start from {name}")
-            text = label(name)
-            text.set_selectable(False)
-            line = add_line(box, row(tick, turn, text, spacing=10), opens=True)      # only the box ticks, the rest of the line highlights it
-            line.index, line.tick, line.turn = i, tick, turn
-            tick.connect("toggled", lambda _w, line=line: (box.select_row(line), show_turns()))
-
-        def show_turns():
-            n, at, lines = 0, box.get_selected_row(), box.get_children()
-            for line in lines:
-                n += line.tick.get_active()
-                line.turn.set_text(f"{n}." if line.tick.get_active() else "")
-            up.set_sensitive(bool(at) and at.get_index() > 0)
-            down.set_sensitive(bool(at) and at.get_index() < len(lines) - 1)
-
-        def move(step):
-            line = box.get_selected_row()
-            at = line.get_index() + step
-            box.unselect_row(line)      # GTK would go on calling a removed line selected, and never select it again
-            box.remove(line)
-            box.insert(line, at)
-            box.select_row(line)
-            show_turns()
-        up, down = button("Move up", lambda: move(-1)), button("Move down", lambda: move(1))
-        p.add_row(beside(lines, up, down))
-        box.connect("row-selected", lambda *_: show_turns())
-        box.select_row(box.get_row_at_index(0))
-        show_turns()
-        f = p.add_row(Form())
-        osel = x.find("os")
-        bm = osel.find("bootmenu")
-        f.check("menu", "Show a boot menu when the VM starts", bm is not None and bm.get("enable") == "yes")
-        for k, t in (("kernel", "Kernel file"), ("initrd", "Initrd file")):
-            f.path(k, t, osel.findtext(k) or "", "Optional: start a kernel directly." if k == "kernel" else "", browse=h.local)
-        f.entry("cmdline", "Kernel options", osel.findtext("cmdline") or "", width=50)
-
-        def save():
-            a = f.answers()
-            order = [line.index for line in box.get_children() if line.tick.get_active()]
-            self.approve_settings(uri, uuid, "Boot options", lambda r: set_boot(r, order, a))
-        p.add_row(row(button("Save", save, "suggested-action")))
-        return p
-
-    # -- hardware --------------------------------------------------------
-
-    def device_box(self, uri, uuid, devs, i, alone=True):
-        """The settings of one device, with buttons to save and to remove it. alone: nothing else is on the page, so there is room for more."""
-        h, d = self.hosts[uri], devs[i]
-        slot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        f = Form()
-        slot.pack_start(f, False, False, 0)
-        nic = self.nic_rows(f, uri, d) if d.tag == "interface" else None
-        media = d.tag == "disk" and d.get("device") in ("cdrom", "floppy")
-        # On this computer, a drive or a stick shows what is in it, with buttons to change that at once. The files of another computer can't be
-        # shown here, so there the path is typed.
-        medium = next((m for m in h.media(uuid) if m["target"] == d.find("target").get("dev")), None) if h.local and d.tag == "disk" else None
-        if medium:
-            slot.pack_start(self.medium_box(uri, uuid, medium), False, False, 0)
-            slot.reorder_child(f, -1)
-            media = False
-        if media:
-            src = d.find("source")
-            f.path("media", "Disc or image", next(iter(src.attrib.values()), "") if src is not None else "",
-                   "Changes at once, also while the VM is on. Empty means no disc.", browse=h.local)
-        paths = []
-        for text, path, choices in devices.FIELDS.get(d.tag, []):
-            if d.tag == "hostdev" and d.get("type") != "pci":
-                continue
-            if d.tag == "controller":
-                choices = [("", "Default")] + devices.CONTROLLERS.get(d.get("type"), [])
-            value = devices.get(d, path)
-            if d.tag == "graphics" and path == "@port" and d.get("autoport") == "yes":
-                value = ""
-            if path.endswith("?"):
-                f.check(path, text, value)
-            elif isinstance(choices, list):
-                f.combo(path, text, choices, value)
-            else:
-                f.entry(path, text, value, secret=path == "@passwd")
-            paths.append(path)
-
-        def save(i, f, paths, nic, media):
-            a = f.answers()
-            old = devs[i]
-
-            before = next(iter(old.find("source").attrib.values()), "") if media and old.find("source") is not None else ""
-
-            def work():
-                if media and a["media"] != before:              # like putting a disc into a drive
-                    h.change_media(uuid, old.find("target").get("dev"), a["media"])
-                fresh = h.xml(uuid).find("devices")
-                d = copy.deepcopy(fresh[i])
-                if d.tag != old.tag:
-                    raise core.HostError("The hardware list changed in the meantime. Open this page again.")
-                if nic:
-                    nic(d, a)
-                devices.edit(d, {k: a[k] for k in paths}, list(fresh)[:i] + list(fresh)[i + 1:])
-                return fresh[i], d
-
-            def got(x):
-                if media and a["media"] != before and ET.tostring(x[0]) == ET.tostring(x[1]):
-                    self.poll()
-                    self.go(self.current)
-                    return
-                self.approve(core.device_label(old), *x, lambda new: h.update_device(uuid, i, new))
-            self.with_access(uri, [a["media"]] if media and a["media"] != before else [], lambda: self.bg(work, got, "Working out the change"))
-
-        def remove(i):
-            d = devs[i]
-            if self.ask(f"Remove {core.device_label(d)}?", "Disk files stay where they are. If the VM is on, the device is "
-                        "unplugged now when possible.", "Remove", danger=True):
-                self.do("Removing", lambda: h.remove_device(uuid, i, True), lambda _r: self.go(f"hw|{uri}|{uuid}|overview" if alone else self.current))
-
-        save_b = button("Save", lambda: save(i, f, paths, nic, media), "suggested-action")
-        # A stick has its own way out, which waits until the VM has let go of it.
-        rm = [] if medium and medium["kind"] == "stick" else [button("Remove the drive" if medium else "Remove", lambda: remove(i), "destructive-action")]
-        acts = [save_b] if paths or nic or media else []
-        if d.tag in ("sound", "audio"):
-            slot.pack_end(self.sound_box(uri, uuid, h.xml(uuid)), False, False, 0)
-        if media and d.find("source") is not None:
-            acts.append(button("Eject", lambda: self.do(f"Taking {os.path.basename(next(iter(d.find('source').attrib.values()), '')) or 'the disc'} out of {self.vm(uri, uuid)['name']}", lambda: h.change_media(uuid, d.find("target").get("dev"), ""), lambda _r: self.go(self.current))))
-        if d.tag == "disk" and d.get("device", "disk") in ("disk", "lun") and (at := disk_use.source(d)):
-            slot.pack_start(self.shared_note(uri, uuid, at), False, False, 0)
-        if d.tag in ("graphics", "video") and alone:
-            slot.pack_start(row(button("Turn the virtual screen on or off", lambda: self.go(f"virtual|{uri}|{uuid}"))), False, False, 0)
-        if nic and alone:
-            def use(choice):
-                w = f.rows["nic_source"][1]
-                if not w.set_active_id(choice):
-                    w.append(choice, dict(self.network_choices(uri)).get(choice, choice))
-                    w.set_active_id(choice)
-                self.say("Chosen. Click Save to use it.")
-            here = d.find("source")
-            now = f"net:{here.get('network')}" if here is not None and here.get("network") else "br0" if here is not None and here.get("bridge") == "br0" else ""
-            below = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=12)
-            below.pack_start(label("Networks on this computer" if h.local else "Networks on that computer", "section"), False, False, 0)
-            self.network_panel = networks.NetworkPanel(self, uri, now, use)
-            below.pack_start(self.network_panel, False, False, 0)
-            GLib.idle_add(lambda: slot.pack_start(below, False, False, 0) or below.show_all() or False)
-        slot.pack_start(row(*acts, *rm), False, False, 0)
-        return slot
-
-    def device_definer(self, uri, uuid, i, old):
-        """A function that saves an edited device as number i, if the list is still the same."""
-        h = self.hosts[uri]
-
-        def define(text):
-            new = ET.fromstring(text)
-            if new.tag != old.tag:
-                raise core.HostError(f"Keep the outer <{old.tag}> element. To swap it for another kind of device, remove it and add "
-                                     "the new one.")
-            fresh = h.xml(uuid).find("devices")
-            if i >= len(fresh) or ET.tostring(fresh[i]) != ET.tostring(old):
-                raise core.HostError("The hardware list changed in the meantime. Open this page again.")
-            h.update_device(uuid, i, new)
-        return define
-
-    def nic_rows(self, f, uri, d):
-        """Rows for where a network card plugs in. Returns fn(element, answers)."""
-        cur, choices = "", [c for c in self.network_choices(uri) if c[0] not in ("none", "passt")] if uri in self.data else []
-        src = d.find("source") if d is not None else None
-        if src is not None:
-            cur = {"network": f"network={src.get('network')}", "bridge": f"bridge={src.get('bridge')}",
-                   "direct": f"type=direct,source={src.get('dev')},source.mode=bridge"}.get(d.get("type"), "")
-            if cur and cur not in [c[0] for c in choices]:
-                choices.append((cur, cur))
-        f.combo("nic_source", "Connected to", choices or [("", "Unchanged")], cur or None)
-
-        def store(el, a):
-            s = a["nic_source"]
-            if s and s != cur:
-                kind, _, name = s.partition("=")
-                if kind == "type":
-                    kind, name = "direct", s.split("source=")[1].split(",")[0]
-                devices.set_nic_source(el, kind, name)
-        return store
-
-    def page_add(self, uri, uuid, first="Disk"):
-        """Add a device. The fields follow the chosen kind. first: the kind that is chosen when the page opens."""
-        h = self.hosts[uri]
-        best = possible.disk_type_for(h.xml(uuid), drivers.seen().get(uuid) if h.local else None)
-        p = Page("Add hardware")
-        top = p.add_row(Form())
-        kind = top.combo("kind", "Type", [*list(devices.ADD)[:1], *devices.ELSEWHERE, *list(devices.ADD)[1:]], first)
-        slot = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12))
-        on = self.vm(uri, uuid)["state"] != "shut off"
-        state = {}
-
-        def show(*_):
-            clear(slot)
-            elsewhere = devices.ELSEWHERE.get(top["kind"])
-            add_it.set_visible(not elsewhere)
-            if elsewhere:
-                node, text, why = elsewhere
-                slot.pack_start(label(why), False, False, 0)
-                slot.pack_start(row(button(text, lambda: self.go(node.format(at=f"{uri}|{uuid}")), "suggested-action")), False, False, 0)
-                slot.show_all()
-                return
-            flag, spec, hint = devices.ADD[top["kind"]]
-            f = state["form"] = Form()
-            if hint:
-                slot.pack_start(label(hint, "dim-label"), False, False, 0)
-            slot.pack_start(f, False, False, 0)
-            if flag == "disk":
-                dev = f.combo("device", "Kind", [("disk", "Disk"), ("lun", "Physical disk (LUN)")])
-                src = f.combo("source", "Storage", [("new", "Create a new disk"), ("path", "Use an existing image or device"),
-                                                       *([("drive", "Use a hard drive of this computer")] if h.local else [])])
-                f.combo("pool", "Pool", [q["name"] for q in self.data[uri]["pools"] if q["active"]] or [("", "Default")])
-                f.spin("size", "Size (GiB)", 20, 1, 65536)
-                f.path("path", "Path", "", browse=h.local)
-                if h.local:
-                    f.drive("drive", "Hard drive", DrivePicker(self))
-                f.combo("bus", "Connection", [(b, made.BUSES[b] + (", the fastest that this VM is known to have a driver for" if b == best else ""))
-                                              for b in dict.fromkeys([best, *(("ide", "virtio") if best == "ide" else ("virtio", "sata", "scsi", "usb"))])],
-                        hint="" if best == "virtio" else "VirtIO is faster, but only for a system that has its driver. Windows gets it from the driver disc.")
-
-                def swap(*_):
-                    real = f["device"] == "disk"
-                    f.show_rows(real, "source")
-                    new = real and f["source"] == "new"
-                    f.show_rows(new, "pool", "size")
-                    f.show_rows(real and f["source"] == "drive", "drive")
-                    f.show_rows(not real or f["source"] == "path", "path")
-                dev.connect("changed", lambda *_: (f.rows["bus"][1].set_active_id("scsi" if f["device"] == "lun" else best), swap()))
-                src.connect("changed", swap)
-                state["after"] = swap
-            elif flag == "network":
-                f.combo("net", "Connected to", [c for c in self.network_choices(uri) if c[0] != "none"])
-                f.combo("model", "Card model", devices.NIC_MODELS)
-                f.entry("mac", "MAC address", "", "Leave empty for a random one.")
-            elif spec == "pci":
-                state["pci"] = self.add_pci_part(uri, uuid, slot)
-            elif isinstance(spec, str):
-                box = f.combo("dev", "Device", [("", "Loading…")])
-
-                def loaded(found):
-                    box.remove_all()
-                    for val, text in found:
-                        box.append(val, text)
-                    if not found:
-                        box.append("", "None found")
-                    box.set_active(0)
-                self.bg(lambda: h.node_devices(spec), loaded)
-            else:
-                for key, text, val in spec:
-                    if isinstance(val, list):
-                        f.combo(key, text, val)
-                    else:
-                        f.entry(key, text, val, secret=key == "password")
-            slot.show_all()
-            state.pop("after", lambda: None)()
-
-        def add():
-            flag, spec, _ = devices.ADD[top["kind"]]
-            if spec == "pci":                   # it has questions of its own, see add_pci.py
-                state["pci"]()
-                return
-            a = state["form"].answers()         # read here, because GTK belongs to this thread
-            if flag == "disk" and a["device"] == "disk" and a["source"] == "drive":
-                a["path"] = a["drive"]          # from here on it is a path like any other
-
-            def work():
-                made = None
-                if flag == "disk":
-                    o = dict(device=a["device"], bus=a["bus"])
-                    if a["device"] == "disk" and a["source"] == "new":
-                        pool = a["pool"] or h.pool_for_new_disks().name()
-                        fmt = self.cfg["disk_format"]
-                        name = h.dom(uuid).name()
-                        have = {v.name() for v in h.open().storagePoolLookupByName(pool).listAllVolumes()}
-                        fname = next(f"{name}-{i}.{fmt}" for i in range(1, 9999) if f"{name}-{i}.{fmt}" not in have)
-                        made = h.create_volume(pool, fname, a["size"], fmt)
-                        o["vol"] = f"{pool}/{fname}"
-                    elif a["path"]:
-                        o["path"] = a["path"]
-                    else:
-                        raise core.HostError("Choose the image or device first.")
-                    value = core.opts(o)
-                elif flag == "network":
-                    value = a["net"] + "," + core.opts({"model": a["model"], "mac": a["mac"]})
-                elif isinstance(spec, str):
-                    if not a["dev"]:
-                        raise core.HostError("Choose a device first.")
-                    value = a["dev"]
-                else:
-                    if flag == "graphics" and a["type"] in {g.get("type") for g in h.xml(uuid).findall("devices/graphics")}:
-                        raise core.HostError(f"This VM has a {a['type'].upper()} screen already. QEMU allows one of each kind, and does not start a VM with two. "
-                                             "SPICE, VNC, RDP and Direct Access can all be there together.")
-                    value = core.opts(a)
-                if flag == "filesystem":
-                    value += ",driver.type=virtiofs"
-                    x = h.xml(uuid)
-                    set_shared_memory(x, True)
-                    h.define(x)
-                if flag == "channel" and a["type"] == "unix":
-                    value += ",target.type=virtio"
-                try:
-                    h.add_device(uuid, flag, value, on)
-                except core.HostError as e:
-                    if made is not None:
-                        made.delete()
-                    if not on:
-                        raise
-                    # Not everything can be plugged in while running.
-                    if made is not None:
-                        h.create_volume(pool, fname, a["size"], fmt)
-                    h.add_device(uuid, flag, value, False)
-                    return str(e) if isinstance(e, core.DiskHeld) else "later"
-                return "now"
-
-            def done(when):
-                if when == "later":
-                    self.message("Added for the next start.", "This device cannot be plugged into a running VM. Shut the VM "
-                                 "down fully and start it again.", Gtk.MessageType.INFO)
-                elif when != "now":             # why the running VM did not get it: another one has it
-                    self.message("Added for the next start only.", when, Gtk.MessageType.INFO)
-                # On to the page where the new device is, with its settings and not its XML.
-                self.detail_xml, group = False, kind_of({"network": "interface"}.get(flag, flag))
-                self.go(f"group|{uri}|{uuid}|{group}" if group else f"more|{uri}|{uuid}")
-            # Another VM may have this disk already. Both can then never be on at once, so that is said before, not at a start weeks later
-            self.ask_second(uri, uuid, a["path"] if flag == "disk" and not (a["device"] == "disk" and a["source"] == "new") else "", lambda: self.do("Adding hardware", work, done))
-        kind.connect("changed", show)
-        p.after_show = [show]
-        add_it = button("Add", add, "suggested-action")
-        p.add_row(row(add_it))
-        return p
 
     # -- snapshots -------------------------------------------------------
 
@@ -1322,15 +1040,6 @@ class VmPages:
                 flags = core.libvirt.VIR_DOMAIN_SNAPSHOT_CREATE_DISK_ONLY | core.libvirt.VIR_DOMAIN_SNAPSHOT_CREATE_ATOMIC
             self.do("Taking the snapshot", lambda: d.snapshotCreateXML(ET.tostring(x, encoding="unicode"), flags), "reload")
         p.add_row(row(button("Take snapshot", take, "suggested-action")))
-        return p
-
-    def page_performance(self, uri, uuid):
-        """Graphs of what the VM uses. They stop when the page is left."""
-        p = Page("Performance", self.vm(uri, uuid)["name"])
-        g = p.add_row(Graphs(VM_GRAPHS))
-        sample = vm_sampler(self.hosts[uri], uuid)
-        self.sample_into(g, sample)
-        self.every(self.cfg["interval"], lambda: self.sample_into(g, sample))
         return p
 
     # -- clone, move, delete --------------------------------------------
@@ -1503,7 +1212,7 @@ class VmPages:
         return p
 
     def clone_rows(self, p, uri, uuid):
-        """The part for a copy. The copy gets a VNC port and a log file of its own, since two running VMs cannot share them."""
+        """The part for a copy. The copy gets an automatic VNC port and a log file of its own, since two running VMs cannot share them."""
         h, v = self.hosts[uri], self.vm(uri, uuid)
         p.heading("Clone")
         f = p.add_row(Form())
@@ -1528,7 +1237,7 @@ class VmPages:
                 if title is not None:           # the lists show the title, and two VMs that look the same there would be mixed up
                     root.remove(title)
                 if any(g.get("type") == "vnc" for g in root.findall("devices/graphics")):    # two VMs can't share a port
-                    h.define(core.set_vnc(root, h.free_port(copy_)))
+                    h.define(core.set_vnc(root, h.new_port(copy_)))
                 elif own_log or title is not None:
                     h.define(root)
             self.do(f"Cloning {v['name']}", work)
@@ -1571,80 +1280,3 @@ class VmPages:
 
 
 # ---------------------------------------------------- definition helpers
-
-def set_cpu(root, a, before):
-    """Put the processor from the form into the VM's XML. The part is only made anew when the model changed, so that details set by hand in the XML
-    stay."""
-    cpu = root.find("cpu")
-    if a["model"] != before:
-        if cpu is not None:
-            root.remove(cpu)
-        cpu = None
-        if a["model"] in ("host-passthrough", "host-model"):
-            cpu = ET.SubElement(root, "cpu", mode=a["model"], check="none" if a["model"] == "host-passthrough" else "partial")
-        elif a["model"]:
-            cpu = ET.SubElement(root, "cpu", mode="custom", match="exact")
-            ET.SubElement(cpu, "model", fallback="allow").text = a["model"]
-    if cpu is None and a["topology"]:
-        cpu = ET.SubElement(root, "cpu")
-    if cpu is not None:
-        for t in cpu.findall("topology"):
-            cpu.remove(t)
-        if a["topology"]:
-            ET.SubElement(cpu, "topology", {k: str(a[k]) for k in ("sockets", "cores", "threads")})
-
-
-def set_shared_memory(root, on):
-    """Let the VM share its memory with programs here, or not. Shared folders need it."""
-    back = root.find("memoryBacking")
-    if on:
-        if back is None:
-            back = ET.SubElement(root, "memoryBacking")
-        if back.find("source") is None and back.find("hugepages") is None:
-            ET.SubElement(back, "source", type="memfd")
-        acc = back.find("access")
-        (acc if acc is not None else ET.SubElement(back, "access")).set("mode", "shared")
-    elif back is not None:
-        for t in ("access", "source"):
-            for e in back.findall(t):
-                back.remove(e)
-        if not len(back):
-            root.remove(back)
-
-
-def boot_items(root):
-    """[(device index, ticked)] in boot order, from either style of definition."""
-    devs = root.find("devices")
-    can = [i for i, d in enumerate(devs) if d.tag in ("disk", "interface") or (d.tag == "hostdev" and d.get("type") != "mdev")
-           or d.tag == "redirdev"]
-    order = {i: int(devs[i].find("boot").get("order")) for i in can if devs[i].find("boot") is not None}
-    if not order:
-        kinds = [b.get("dev") for b in root.findall("os/boot")] or ["hd"]
-        for i in can:
-            d = devs[i]
-            k = "network" if d.tag == "interface" else {"disk": "hd", "cdrom": "cdrom", "floppy": "fd"}.get(
-                d.get("device", "disk")) if d.tag == "disk" else None
-            if k in kinds:
-                order[i] = kinds.index(k) * 1000 + i
-    return [(i, i in order) for i in sorted(can, key=lambda i: (order.get(i, 10 ** 9), i))]
-
-
-def set_boot(root, order, a):
-    """Write the start order. order: places among the devices. The old way with <boot dev> goes away, because libvirt refuses both together."""
-    osel, devs = root.find("os"), root.find("devices")
-    for tag in ("boot", "bootmenu", "kernel", "initrd", "cmdline"):
-        for e in osel.findall(tag):
-            osel.remove(e)
-    for d in devs:
-        for e in d.findall("boot"):
-            d.remove(e)
-    for n, i in enumerate(order, 1):
-        ET.SubElement(devs[i], "boot", order=str(n))
-    if a["menu"]:
-        ET.SubElement(osel, "bootmenu", enable="yes")
-    for tag in ("kernel", "initrd", "cmdline"):
-        if a[tag]:
-            ET.SubElement(osel, tag).text = a[tag]
-    return root
-
-

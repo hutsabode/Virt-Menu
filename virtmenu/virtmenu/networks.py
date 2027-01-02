@@ -11,7 +11,7 @@ from gi.repository import GLib, Gtk, Pango
 from . import bridge, compare, core, gpu, net_change, patient, wifi
 from .cards import ask_card, yes_or_cancel
 from .distro import HOST
-from .ui import Form, Lines, Page, Table, add_line, beside, button, label, pretty, row
+from .ui import BETWEEN, Form, Lines, Page, Table, OnOff, add_line, beside, button, label, pretty, row
 
 MODES = [("nat", "NAT: internet through this computer"), ("isolated", "Isolated: only VMs and this computer"), ("bridge", "Bridge: join your home network"),
          ("route", "Routed: through routing"), ("open", "Open: routed, no firewall rules"), ("hostdev", "SR-IOV: part of a network card")]
@@ -25,7 +25,7 @@ def is_wifi(dev):
 
 # networks that a program made: what they are for
 MADE_FOR = {gpu.LINK_NET: "Carries the pictures of graphics cards, and serves the helper and All Shot. It ends inside this computer.",
-            "allshot": "All Shot had this network for itself before version 1.3. Now it shares virtmenu-picture with Virt Menu, so a network that no VM uses any more can go."}
+            "allshot": "All Shot had this network for itself before version 1.3. Now it shares virtmenu-picture with virtual-virtman, so a network that no VM uses any more can go."}
 LINK_LOST = "The helper in each VM looks for this computer at its address, so {} Direct Access and All Shot's pictures from VMs stop working."
 
 
@@ -63,7 +63,7 @@ class Rows(Gtk.Box):
     """The right side: like a page, but without scrolling on its own."""
 
     def __init__(self):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN)
 
     def add_row(self, w, expand=False):
         self.pack_start(w, expand, expand, 0)
@@ -80,7 +80,7 @@ class NetworkPanel(Gtk.Box):
         """app: the window. uri: the computer. pick: the network to begin with. use: called to take a network for a VM, where that makes sense.
         changed: called after a change.
 
-        It looks for changes every 2.5 seconds, since networks can also be changed outside of Virt Menu."""
+        It looks for changes every 2.5 seconds, since networks can also be changed outside of virtual-virtman."""
         super().__init__(spacing=18)
         self.app, self.uri, self.use, self.changed, self.alive, self.shape = app, uri, use, changed, True, None
         self.connect("destroy", lambda *_: setattr(self, "alive", False))
@@ -223,7 +223,7 @@ class NetworkPanel(Gtk.Box):
         """Ask and restart. vms: the running VMs on it. old: the definition before a change, which is put back when the new one does not start.
         asked: it follows a change that was just saved."""
         local = self.uri == gpu.URI
-        text = (f"{', '.join(vms)} {'are' if len(vms) > 1 else 'is'} on it now. " + ("The connection stops for a moment, and Virt Menu plugs it in again."
+        text = (f"{', '.join(vms)} {'are' if len(vms) > 1 else 'is'} on it now. " + ("The connection stops for a moment, and virtual-virtman plugs it in again."
                 if local else "The connection is gone until the VM is started again.")) if vms else "No VM that is on uses it now."
         if not self.app.ask(f"Restart the network {name}?" if not asked else f"Saved. Restart {name} now?", ("The new settings count after a restart. " if asked else "") + text, "Restart it"):
             self.again(f"net:{name}")
@@ -329,7 +329,7 @@ class NetworkPanel(Gtk.Box):
     def about_drop(self, dev):
         vms = self.running_on(bridge=dev)
         own = bridge.default_route()[0] == dev
-        return " ".join(x for x in (f"{', '.join(vms)} {'are' if len(vms) > 1 else 'is'} on it now, and Virt Menu plugs {'them' if len(vms) > 1 else 'it'} in again." if vms else "",
+        return " ".join(x for x in (f"{', '.join(vms)} {'are' if len(vms) > 1 else 'is'} on it now, and virtual-virtman plugs {'them' if len(vms) > 1 else 'it'} in again." if vms else "",
                                     "This computer's own connection runs through it, so downloads and calls break off for a few seconds." if own else "") if x) or "Nothing uses it now."
 
     def restart_dev(self, dev, key):
@@ -453,7 +453,7 @@ class NetworkPanel(Gtk.Box):
         text = MADE_FOR.get(name) or about.get(kind)
         if text:
             p.add_row(label(text, "dim-label"))
-        c = p.add_row(Gtk.CheckButton(label="Start this network with the computer", active=auto))
+        c = p.add_row(OnOff("Start this network with the computer", auto))
         c.connect("toggled", lambda w: self.app.do("Saving", lambda v=w.get_active(): n.setAutostart(int(v))))
         if self.use and name != gpu.LINK_NET:
             p.add_row(row(*self.offer(f"network={name}")))
@@ -465,7 +465,7 @@ class NetworkPanel(Gtk.Box):
     def other(self, p, name):
         p.heading(name)
         self.device_acts(p, name, f"dev:{name}")
-        p.add_row(label("A bridge that was not made by Virt Menu. VMs on it join the network that it belongs to."))
+        p.add_row(label("A bridge that was not made by virtual-virtman. VMs on it join the network that it belongs to."))
         p.add_row(row(*self.offer(f"bridge={name}")))
 
     def card(self, p, name):
@@ -580,14 +580,14 @@ class NetworkPanel(Gtk.Box):
                 return
             ours = key == "br0" and os.path.exists(gpu.P(bridge.STATE))
             by_hand = "" if ours else net_change.no_way_back(dev, x)
-            text = " ".join(x for x in (f"It is used by {', '.join(users)}. {'They' if len(users) > 1 else 'It'} won't start without it, until you choose another network." if users else "Nothing that Virt Menu knows of uses it.",
+            text = " ".join(x for x in (f"It is used by {', '.join(users)}. {'They' if len(users) > 1 else 'It'} won't start without it, until you choose another network." if users else "Nothing that virtual-virtman knows of uses it.",
                                         "This computer's own connection runs through it. The network stops for a few seconds. " +
                                         ("Then the wired connection from before the bridge is back." if ours else
                                          "Then the network card connects by itself, with an address from the router. Servers here may no longer be found at a new address.") if own and not by_hand else "",
                                         f"It belongs to {who}. What runs there loses its network, and {who} may make it again." if who else "") if x)
             if by_hand:                         # never refused: what may happen, how to get out of it, and the person decides
-                text = (f"This computer will probably lose its network, because its network card is part of {dev}, and Virt Menu can't put the old settings back. If you work on this computer from "
-                        f"somewhere else, you can't reach it any more.\n\nVirt Menu tries to connect the card by itself afterwards. If that fails, run this in a terminal on this computer:\n\n{by_hand}\n\n"
+                text = (f"This computer will probably lose its network, because its network card is part of {dev}, and virtual-virtman can't put the old settings back. If you work on this computer from "
+                        f"somewhere else, you can't reach it any more.\n\nvirtual-virtman tries to connect the card by itself afterwards. If that fails, run this in a terminal on this computer:\n\n{by_hand}\n\n"
                         "If that does not help, restart the computer. Write this down first.\n\n") + text
             if self.app.ask(f"Remove {dev}?", text, "Remove anyway" if by_hand else "Remove", danger=True):
                 # br0 is undone with what was written down when it was made, which brings the earlier settings back
@@ -637,8 +637,8 @@ class NetworkPanel(Gtk.Box):
             p.add_row(label("This computer has no Wi-Fi card, or its driver is missing."))
             return
         top = Gtk.Box(spacing=10)
-        switch = Gtk.Switch(active=w.on, valign=Gtk.Align.CENTER)
-        switch.connect("notify::active", lambda s, _p: s.get_active() != w.on and w.turn(s.get_active()))
+        switch = OnOff("Wi-Fi", w.on)
+        switch.connect("toggled", lambda s: s.get_active() != w.on and w.turn(s.get_active()))
         self.air_switch = switch
         top.pack_start(switch, False, False, 0)
         top.pack_start(self.air_said, True, True, 0)
@@ -736,6 +736,7 @@ class NetworkPanel(Gtk.Box):
         show = f.check("show", "Show the password")
         entry = f.rows["password"][1]
         entry.set_activates_default(True)
+        entry.get_style_context().add_class("private")      # in no report, also while it shows
         show.connect("toggled", lambda c: entry.set_visibility(c.get_active()))
         wrong = label("", "caution")
         area.pack_start(wrong, False, False, 0)
@@ -779,7 +780,7 @@ def add_to(form, app, uri, options, networks, refresh):
         changed()
         options.choose(choice)
         app.say("Chosen for this VM.")
-    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=12)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN, margin_top=12)
     box.pack_start(label("Networks on this computer" if uri == gpu.URI else "Networks on that computer", "section"), False, False, 0)
     panel = NetworkPanel(app, uri, "br0" if uri == gpu.URI else "", use, changed)
     box.pack_start(panel, False, False, 0)

@@ -1,5 +1,5 @@
-"""Notes that Virt Menu keeps in a VM's own definition, below <metadata>: what a VM had before a change, so that the change can be taken back. They are
-there and not in Virt Menu's settings, so that they go along when the VM is cloned or moved.
+"""Notes that virtual-virtman keeps in a VM's own definition, below <metadata>: what a VM had before a change, so that the change can be taken back. They are
+there and not in virtual-virtman's settings, so that they go along when the VM is cloned or moved.
 
 Every note needs an XML namespace of its own. libvirt keeps only one element for each namespace and silently drops the others. Up to 1.69.0, the notes of
 the virtual screen and of the virtual IOMMU shared one, so the second of them was lost, and with it the way back."""
@@ -8,7 +8,8 @@ import xml.etree.ElementTree as ET
 BASE = "https://virtmenu.invalid/"
 SHARED = BASE + "screen"                                    # the namespace that all notes had up to 1.69.0. The virtual screen's note stays in it
 SCREEN, INSIDE, HYPERV = "screen", "inside", "hyperv"       # virtual_screen.py, and the two choices in nested.py
-for _name, _prefix in ((SCREEN, "virtmenu"), (INSIDE, "virtmenu-inside"), (HYPERV, "virtmenu-hyperv")):
+CORES = "cores"                                             # cores.py: what the VM had before it got cores of its own
+for _name, _prefix in ((SCREEN, "virtmenu"), (INSIDE, "virtmenu-inside"), (HYPERV, "virtmenu-hyperv"), (CORES, "virtmenu-cores")):
     ET.register_namespace(_prefix, BASE + _name)            # else ElementTree would call them ns0, ns1 and so on
 
 

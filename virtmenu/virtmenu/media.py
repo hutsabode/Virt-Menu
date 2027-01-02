@@ -6,7 +6,6 @@ import struct
 from . import core, discs
 
 FOLDER = os.path.expanduser("~/virtmenu-media")
-FLOPPY = {"720": "720 KB", "1440": "1.44 MB", "2880": "2.88 MB"}
 STICK = {"64": "64 MB", "512": "512 MB", "2000": "2 GB", "16000": "16 GB", "32000": "32 GB"}
 START = 1 << 20             # where the partition of a new stick begins
 # openSUSE has set mtools to write DOS names in small letters. A name shall look the same on every system, and as DOS itself shows it.

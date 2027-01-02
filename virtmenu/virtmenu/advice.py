@@ -1,4 +1,4 @@
-"""What the fixed checks say: what to watch out for with what is chosen, and what could be better. It is on the page behind the button Warnings. The
+"""What the fixed checks say: what to watch out for with what is chosen, and what could be better. It is on the page behind the button Messages. The
 functions for asking the AI are here, too, because it gets these findings."""
 import os
 import re
@@ -10,12 +10,14 @@ from . import backup, boards, compat, compendium, core, gpu, guest, host_sound, 
 from .distro import HOST
 from .debug import log
 from .details import system_of
-from .names import ADD_HELPER, HELPER_DISC, WARNINGS
-from .ui import Scroll, button, clear, label, row
+from .names import ADD_HELPER, HELPER_DISC, WARNINGS, WIDEST
+from .vital import listed
+from .ui import EDGE, Scroll, button, clear, label, narrow, row
 
 # level: (mark, style, how several are counted). In the order in which they are shown.
 LEVELS = {"bad": ("✗", "bad", "problem"), "todo": ("▸", "caution", "thing to do"), "caution": ("!", "caution", "warning"),
           "tip": ("★", "", "suggestion"), "known": ("•", "", "known issue"), "good": ("✓", "good", "check passed"), "note": ("•", "dim-label", "")}
+STRONG = ("bad", "todo", "caution")             # worth reading at once, the worst first
 QUIET = ("known", "good", "note")               # nothing to do about them
 NOTICED = f"What this VM would take away from {HOST}"        # stands in the place of the question above a warning by itself
 KEPT = 100                      # how many questions about one VM stay on the AI's page
@@ -85,21 +87,21 @@ def about_vm(h, uuid, local, free_memory, threads):
         # a folder that this account may not look into says nothing about the file
         if path and os.access(os.path.dirname(path), os.X_OK) and not os.path.exists(path):
             what = "installation disc" if d.get("device") == "cdrom" else "disk"
-            out.append(tip("bad", f"The {what} {path} is not there, so the VM will not start.", f"hw|{at}|disk-{d.find('target').get('dev')}"))
+            out.append(tip("bad", f"The {what} {path} is not there, so the VM will not start.", f"hardware|{at}|disk-{d.find('target').get('dev')}"))
     kinds = [g.get("type") for g in root.findall("devices/graphics")]
     for kind in sorted({k for k in kinds if kinds.count(k) > 1}):
-        out.append(tip("bad", f"It has {kinds.count(kind)} {kind.upper()} screens. QEMU allows one of each kind, so the VM will not start. Remove one.", f"hw|{at}|graphics-{len(kinds)}"))
+        out.append(tip("bad", f"It has {kinds.count(kind)} {kind.upper()} screens. QEMU allows one of each kind, so the VM will not start. Remove one.", f"hardware|{at}|graphics-{len(kinds)}"))
     if now["memory"] > (free_memory - 2) * 1024:
-        out.append(tip("caution", f"It takes {now['memory'] / 1024:g} GiB, and this computer has {free_memory}. {HOST} needs about 2 GiB itself.", f"memory|{at}"))
+        out.append(tip("caution", f"It takes {now['memory'] / 1024:g} GiB, and this computer has {free_memory}. {HOST} needs about 2 GiB itself.", f"hardware|{at}|memory"))
     if now["vcpus"] > threads:
-        out.append(tip("caution", f"It has more processor threads than this computer ({threads}), which makes it slower.", f"cpu|{at}"))
+        out.append(tip("caution", f"It has more processor threads than this computer ({threads}), which makes it slower.", f"hardware|{at}|cpu"))
     if key == "windows11" and not now["tpm"]:
-        out.append(tip("caution", "Windows 11 asks for a TPM 2.0, and this VM has none.", f"firmware|{at}", "Firmware and TPM"))
+        out.append(tip("caution", "Windows 11 asks for a TPM 2.0, and this VM has none.", f"addhardware|{at}|tpm", "Add one"))
     if key == "windows11" and now["firmware"] != "secure":
-        out.append(tip("caution", "Windows 11 asks for UEFI with Secure Boot, and this VM starts without it.", f"firmware|{at}", "Firmware and TPM"))
+        out.append(tip("caution", "Windows 11 asks for UEFI with Secure Boot, and this VM starts without it.", f"hardware|{at}|firmware", "Firmware and TPM"))
     low = ai.SYSTEMS[key][2]
     if key != "other" and now["memory"] < low * 1024:
-        out.append(tip("caution", f"{title} needs {low} GiB of memory, and this VM has {now['memory'] / 1024:g}.", f"memory|{at}"))
+        out.append(tip("caution", f"{title} needs {low} GiB of memory, and this VM has {now['memory'] / 1024:g}.", f"hardware|{at}|memory"))
     if h.uri != gpu.URI:
         return out
     level, words = backup.state_of(uuid)
@@ -108,13 +110,13 @@ def about_vm(h, uuid, local, free_memory, threads):
     way = sound.current(root)
     trouble, _fix = sound.look(way)
     if trouble:
-        out.append(tip("bad", f"Its sound is set to {sound.NAMES[way]}, but that does not work now, so the VM may not start. {trouble}", f"hw|{at}|sound", "Sound"))
+        out.append(tip("bad", f"Its sound is set to {sound.NAMES[way]}, but that does not work now, so the VM may not start. {trouble}", f"hardware|{at}|sound", "Sound"))
     elif (other := sound.elsewhere(root)) and sound.found.get("pipewire", (False,))[0]:      # stays here for those who said no to offer_pipewire()
-        out.append(tip("tip", f"Its sound {sound.ELSEWHERE[other]}. PipeWire works on this computer, and with it you hear the VM whenever it runs.", f"hw|{at}|sound", "Sound"))
+        out.append(tip("tip", f"Its sound {sound.ELSEWHERE[other]}. PipeWire works on this computer, and with it you hear the VM whenever it runs.", f"hardware|{at}|sound", "Sound"))
     elif root.find("devices/sound") is None and not now["cards"]:       # a graphics card brings its own sound
-        out.append(tip("tip", "It has no sound card, so it is silent. You can add one, model ICH9.", f"add|{at}", "Add one"))
+        out.append(tip("tip", "It has no sound card, so it is silent. You can add one, model ICH9.", f"addhardware|{at}|sound", "Add one"))
     for wrong in sound.faults(root):            # stays here for those who said no to the question of ask_about_sound()
-        out.append(tip("caution", sound.FAULTS[wrong] + " To correct it, open Sound, choose PipeWire and press Use this way. Nothing changes before you approve it.", f"hw|{at}|sound", "Sound"))
+        out.append(tip("caution", sound.FAULTS[wrong] + " To correct it, open Sound, choose PipeWire and press Use this way. Nothing changes before you approve it.", f"hardware|{at}|sound", "Sound"))
     devs = gpu.scan()
     cards = [devs[a] for a in now["cards"] if a in devs and devs[a].is_gpu]
     for a in now["cards"]:
@@ -124,7 +126,7 @@ def about_vm(h, uuid, local, free_memory, threads):
         out += from_check(compat.check(key, cards, free_memory, threads, 1 << 20)[1], ("Free disk", "Memory", "Processor threads"))
     plan = gpu.load_plans().get(uuid)
     if plan:
-        # The plan is only what was ticked in Virt Menu. A card can also have come with the XML editor or virt-manager, and what the VM has is what counts.
+        # The plan is only what was ticked in virtual-virtman. A card can also have come with the XML editor or virt-manager, and what the VM has is what counts.
         # Without this, the advice said that no card is ticked, right beside a list of hardware that names one.
         has = [*plan["devices"], *(a for a in now["cards"] if a in devs and a not in plan["devices"])]
         _all, wrong, warnings = gpu.review({**plan, "devices": has}, devs)
@@ -138,10 +140,15 @@ def about_vm(h, uuid, local, free_memory, threads):
                            more=f"libvirt tries to take the card away from {HOST} when the VM starts. With a graphics card that often fails or freezes the desktop. "
                                 f"After the setup, {HOST} leaves the card alone from its next start, and any VM can take it."))
     out += [tip(*x) for x in nested.advice(root, at, now["cards"])]
+    if link := gpu.slow_link(root):
+        out.append(tip("tip", f"Its card on the private network is a simulated {link[1]}, which slows down what other screens and Move Programs show on this VM's monitors. virtio is much faster.", f"fast-card|{at}" if local else f"hardware|{at}|interface-{link[0]}", "Make it fast" if local else "Card model",
+                       more="This card only connects the VM with virtual-virtman. Programs with little movement are fine with it, but films and fast scrolling are not. The button looks whether the VM has the driver for it and asks you before it changes anything. "
+                            "By hand it is the card model of this card in the VM's hardware. Afterwards the VM has to be shut down completely and started again. Windows needs the driver NetKVM first, which Add Drivers on the page Windows drivers puts in. Without the driver the private card doesn't work, and with it neither do this VM's picture here and its monitors for "
+                            "other screens, until you choose the old model again. Linux has the driver already."))
     if cards:
         out += about_picture(h, uuid, root, plan, at)
         # Of the two things that it can say, only the firmware can be changed in a VM that exists
-        out += [tip("caution", t, f"firmware|{at}" if "BIOS" in t else None, "Firmware and TPM") for t in gpu.vm_advice(core.ET.tostring(root, encoding="unicode"))]
+        out += [tip("caution", t, f"hardware|{at}|firmware" if "BIOS" in t else None, "Firmware and TPM") for t in gpu.vm_advice(core.ET.tostring(root, encoding="unicode"))]
         out += about_sleep(devs) + about_options(True) + from_records([d.addr for d in cards], key)
     return out
 
@@ -154,13 +161,13 @@ def about_picture(h, uuid, root, plan, at):
             said = virtual_screen.look_inside(dom)
             out += [tip(level, text) for level, text in said]
             if not said and not guest.Agent(dom).system():
-                out.append(tip("note", "Virt Menu can't ask this VM how its card is doing, because no guest agent answers in it.",
+                out.append(tip("note", "virtual-virtman can't ask this VM how its card is doing, because no guest agent answers in it.",
                                more="The guest agent is a small program that answers questions from this computer. In an Ubuntu VM: sudo apt install qemu-guest-agent. "
-                                    f"In Windows, {HELPER_DISC} below the VM's screen brings it. The VM also needs the channel org.qemu.guest_agent.0, which VMs made by Virt Menu and virt-manager have."))
+                                    f"In Windows, {HELPER_DISC} below the VM's screen brings it. The VM also needs the channel org.qemu.guest_agent.0, which VMs made by virtual-virtman and virt-manager have."))
         except (core.libvirt.libvirtError, gpu.GpuError, KeyError, ValueError) as e:
             log.info("The VM could not be asked about its card: %s", e)
     window = (plan or {}).get("window")
-    # The running helper knows best. Virt Menu's note is only about helpers that Virt Menu itself put there.
+    # The running helper knows best. virtual-virtman's note is only about helpers that virtual-virtman itself put there.
     have = window and ((guest.answers(dom) if dom.isActive() else None) or (tuple(plan.get("helper_version", ())) if plan.get("helper") else None))
     if window and have is not None and have < guest.PICTURE_NEEDS[guest.likely_system(dom)]:
         out.append(tip("caution", f"This VM has an older helper. The new one has fixes, so give it to the VM with {ADD_HELPER}.", f"picture|{at}", ADD_HELPER,
@@ -180,14 +187,14 @@ def about_picture(h, uuid, root, plan, at):
 MORE = {
     "Processor virtualization": "The processor has a part that runs VMs at full speed. AMD calls it SVM, Intel calls it VT-x. The BIOS can switch it off.",
     "IOMMU": "The IOMMU decides which memory a device may use. It keeps a card inside the VM that has it. Without it no hardware can go to a VM.",
-    "VM start/stop hook": f"libvirt runs this small program of Virt Menu whenever a VM starts or stops. It takes the VM's hardware from {HOST}, and gives it "
+    "VM start/stop hook": f"libvirt runs this small program of virtual-virtman whenever a VM starts or stops. It takes the VM's hardware from {HOST}, and gives it "
                           "back afterwards.",
     "UEFI firmware for VMs": "VMs with a passed-through card need UEFI, as a real computer has. It comes with the package ovmf.",
     "Cards for VMs": "At startup, udev marks these places in the computer for vfio-pci, before any graphics driver runs. vfio-pci does nothing with a card but wait for a VM. "
                      f"The card belongs to none of them until one starts. Without this, {HOST}'s desktop would open the card and have to close whenever a VM takes it. "
                      "This line looks at which driver each part really has now.",
     "driverctl": "driverctl writes your setting to /etc/driverctl.d. A udev rule should read it at every start. Ubuntu 26.04's package (0.115-2build1) has that rule in /rules.d, "
-                 "where udev does not look. Virt Menu looks for the rule on this computer, so this line changes when the package is repaired.",
+                 "where udev does not look. virtual-virtman looks for the rule on this computer, so this line changes when the package is repaired.",
 }
 
 
@@ -207,6 +214,23 @@ def about_spare(devs):
     host, cards = intent.spare(devs)
     return [tip("tip", f"{d.name} can go to VMs: {HOST}'s desktop runs on {host.name}. Now {HOST}'s driver {d.driver} has it. Give it to a VM if you want.", "gpu-home", "Show how",
                 more=f"Nothing on this computer says yet that this card is for VMs. If you want {HOST} to use it, for example for a second monitor or for computing, leave it as it is.") for d in cards]
+
+
+def about_shown(found):
+    """The advice on several VMs whose monitors show programs of this computer, each with the name of its VM. found: [(host, uuid, what about_vm() says)]. A slow card between this computer and
+    the VM is a suggestion elsewhere. Here it is what makes the mouse and the pictures late, so it comes first, as a warning."""
+    slow, rest = [], []
+    for h, uuid, tips in found:
+        root = h.xml(uuid)
+        link = gpu.slow_link(root)
+        for t in tips:
+            first = link and t["go"] == f"fast-card|{h.uri}|{uuid}"
+            (slow if first else rest).append({**t, "text": f"{root.findtext('name')}: {t['text']}", **({"level": "caution"} if first else {})})
+        # h.xml() is the VM as it starts the next time. A card that was changed meanwhile is still the old one until then
+        if not link and h.dom(uuid).isActive() and (runs := gpu.slow_link(core.ET.fromstring(h.dom(uuid).XMLDesc(0)))):
+            slow.append(tip("caution", f"{root.findtext('name')}: Its card on the private network is virtio from the next start, but now it is still the simulated {runs[1]}, which makes the mouse and the "
+                            "pictures late. Shut the VM down completely and start it again. A restart inside the VM is not enough."))
+    return slow + rest
 
 
 def about_sleep(devs):
@@ -235,16 +259,20 @@ def explain(line, link, full):
 
 
 class WarningsPage(Gtk.Box):
-    """The page behind the button Warnings: what the fixed checks say about the VM that has the cursor in the list, about a new VM, or about this
-    computer. It has the whole left window, like the page of the AI, and is kept while other pages are open.
+    """All messages in one place, behind the button Messages: what there is to say about the VM's display with the buttons for it, what the fixed checks say, and what the AI has answered. They are
+    about the VM that has the cursor in the list, about a new VM, or about this computer. It covers the left window with the VM's screen and the USB devices, and leaves the columns beside it
+    alone. "Return to normal" brings back what was there. It is kept while other pages are open.
 
-    Nothing of it shows elsewhere, because the room belongs to the VMs' screens. Only the word on the buttons that lead here takes the colour of the
-    worst finding, so that a problem is not missed."""
+    Nothing of it shows elsewhere, because the room belongs to the VMs' screens, and a text that comes and goes would move what is below it. The buttons that lead here have the number of
+    messages, and they light up while one of these has not been read. They always have the same width."""
 
     def __init__(self, app):
         """Build the page. The texts scroll, so that no number of them can make the window larger."""
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=16, margin_start=28, margin_end=28)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=16, margin_start=EDGE, margin_end=EDGE)
         self.app, self.tips, self.doors = app, [], []
+        self.screen, self.talk = ("", ()), ()   # what shows now about the display, see VmDesk.say(), and of the AI: its questions and answers
+        self.waiting = False                    # another VM was chosen, and the checks have not answered about it yet. Until then the buttons keep what they say
+        self.read = {}                          # {whom it is about: the texts that were in sight here}, for the time that the program runs
         top = Gtk.Box(spacing=8)
         self.about = label("")                  # whom it is about
         self.about.set_line_wrap(False)
@@ -253,16 +281,19 @@ class WarningsPage(Gtk.Box):
         top.pack_start(label(WARNINGS, "page-title"), False, False, 0)
         top.pack_start(self.about, True, True, 0)
         report = button("Debug report", app.open_debug, tip="Collect what matters when something does not work")
-        report.set_valign(Gtk.Align.CENTER)
-        top.pack_end(report, False, False, 0)
+        # The way back is at the top right, where it is in sight however long the texts are
+        self.normal = button("Return to normal", app.close_warnings, "suggested-action", tip="Back to what was here before (Esc)")
+        for w in (self.normal, report):
+            w.set_valign(Gtk.Align.CENTER)
+            top.pack_end(w, False, False, 0)
         self.pack_start(top, False, False, 0)
-        self.head = label("", "dim-label")      # how many there are of each kind
+        self.head = label("", "dim-label")      # how many warnings there are of each kind
         self.pack_start(self.head, False, False, 0)
         self.said = label("")
         self.said.set_selectable(True)
-        self.lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        both = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_end=12)
-        for w in (self.said, self.lines):
+        self.lines, self.of_screen, self.of_ai = (Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6) for _ in range(3))
+        both = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_end=12)
+        for w in (self.said, self.of_screen, self.lines, self.of_ai):
             both.pack_start(w, False, False, 0)
         self.scroll = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER)
         self.scroll.add(both)
@@ -270,22 +301,86 @@ class WarningsPage(Gtk.Box):
         self.show_all()
         self.said.hide()
         self.said.set_no_show_all(True)
+        self.connect("map", lambda _w: self.news())     # what is in sight counts as read
 
     def door(self):
         """A new button that opens this page. Each VM's row of buttons has one, and so has the line below all other pages. All of them look the same."""
         b = button(WARNINGS, self.app.open_warnings)
+        b.get_child().set_width_chars(len(WIDEST) - 1)     # a character counts as wider than most of these are
         self.doors.append(b)
         b.connect("destroy", self.doors.remove)
         self.mark(b)
         return b
 
+    def news(self):
+        """Bring the texts about the display and those of the AI up to date, and the buttons that lead here. Called whenever one of them can have changed."""
+        app, about = self.app, self.app.advised or ("computer",)
+        desk = app.desks.get("|".join(about[1:])) if about[0] == "vm" and not app.warned_vms() else None
+        screen, talk = desk.said if desk else ("", ()), () if app.warned_vms() else tuple(app.talk_about(about))
+        names = lambda said: (said[0], [name for name, _fn in said[1]])
+        old, self.screen = self.screen, screen  # the functions can be new although the words are the same
+        if names(old) != names(screen):         # otherwise a text that is being read or copied would vanish
+            clear(self.of_screen)
+            if screen[0]:
+                text = label(screen[0])
+                text.set_selectable(True)
+                for w in (self.heading("About the VM's screen"), text, *([narrow(row(*(button(name, lambda i=i: self.act_on_screen(i)) for i, (name, _fn) in enumerate(screen[1]))))] if screen[1] else [])):
+                    self.of_screen.pack_start(w, False, False, 0)
+            self.of_screen.show_all()
+        if talk != self.talk:
+            self.talk = talk
+            clear(self.of_ai)
+            for question, answer in reversed(talk):     # the newest first, because the page opens at its top
+                q, a = label(""), label(answer if answer is not None else "…")
+                q.set_markup(f"<b>{GLib.markup_escape_text(question)}</b>")
+                for w in (q, a):
+                    w.set_selectable(True)
+                    self.of_ai.pack_start(w, False, False, 0)
+            if talk:
+                self.of_ai.pack_start(row(button("Ask the AI…", lambda: app.go("|".join(("ask", *about[1:])) if about[0] == "draft" else "ask"))), False, False, 0)
+                title = self.heading("From the AI")
+                self.of_ai.pack_start(title, False, False, 0)
+                self.of_ai.reorder_child(title, 0)
+            self.of_ai.show_all()
+        if self.waiting:
+            return
+        if self.get_mapped():
+            self.read[about] = self.read.get(about, frozenset()) | set(self.texts())
+        elif app.on_ask():                      # the AI's own page shows its answers, too
+            self.read[about] = self.read.get(about, frozenset()) | {a for _q, a in talk}
+        for b in self.doors:
+            self.mark(b)
+
+    @staticmethod
+    def heading(text):
+        w = label("")
+        w.set_markup(f"<b><big>{GLib.markup_escape_text(text)}</big></b>")
+        return w
+
+    def act_on_screen(self, i):
+        """One of the buttons about the display. What it does is to be seen there, so the page makes way first."""
+        act = self.screen[1][i][1]
+        self.app.close_warnings()
+        act()
+
+    def texts(self):
+        """The messages that should be read: about the display, from the AI, and of the checks those that say that something is wrong or to be done."""
+        return [*filter(None, (self.screen[0], *(a for _q, a in self.talk))), *(t["text"] for t in self.tips if t["level"] in STRONG)]
+
     def mark(self, b):
-        """Colour the word on a button: red for a problem, orange for a warning or something to do, and as all others without any of these."""
-        style = next((LEVELS[level][1] for level in ("bad", "todo", "caution") if any(t["level"] == level for t in self.tips)), "")
-        look = b.get_child().get_style_context()
+        """What a button that leads here looks like: the number of messages, and the word red for a problem and orange for a warning or something to do. It is filled with the desktop's colour
+        while there is a message that was not in sight yet."""
+        style = next((LEVELS[level][1] for level in STRONG if any(t["level"] == level for t in self.tips)), "")
+        texts = self.texts()
+        new = [t for t in texts if t not in self.read.get(self.app.advised or ("computer",), ())]
+        words, look = b.get_child(), b.get_child().get_style_context()
+        text = f"{WARNINGS} {len(texts) if len(texts) < 10 else "9+"}" if texts else WARNINGS
+        if words.get_text() != text:
+            words.set_text(text)
         for name in ("bad", "caution"):
-            (look.add_class if name == style else look.remove_class)(name)
-        b.set_tooltip_text(f"What the checks say: {counted(self.tips)}")
+            (look.add_class if name == style and not new else look.remove_class)(name)
+        (b.get_style_context().add_class if new else b.get_style_context().remove_class)("news")
+        b.set_tooltip_text((f"{len(new)} new. " if new else "") + f"What the checks say: {counted(self.tips)}")
 
     def say(self, text):
         """What a new VM still needs, or what was changed. It stays until the next text or another VM."""
@@ -301,11 +396,13 @@ class WarningsPage(Gtk.Box):
         same = [(t["level"], t["text"], bool(t["go"])) for t in tips] == [(t["level"], t["text"], bool(t["go"])) for t in self.tips]
         self.tips = tips
         self.head.set_text(counted(tips).capitalize())
-        for b in self.doors:
-            self.mark(b)
+        self.waiting = False
+        self.news()
         if same:
             return
         clear(self.lines)
+        if tips:
+            self.lines.pack_start(self.heading("What the checks say"), False, False, 0)
         rest = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)     # nothing to do about these, so they do not crowd out the others
         quiet = [t for t in tips if t["level"] in QUIET]
         fold = bool(quiet) and len(quiet) < len(tips) and len(tips) > 3
@@ -343,11 +440,14 @@ class WarningsPage(Gtk.Box):
             self.lines.pack_start(rest, False, False, 0)
         self.lines.show_all()
 
-    unfolded = False
+    unfolded = True                             # who opens this page wants all of the text
 
     def act(self, i):
         go = self.tips[i]["go"]
-        self.app.go(go) if isinstance(go, str) else go()
+        if isinstance(go, str) and go.startswith("fast-card|"):        # no page, but a question, see DriverPages.fast_card()
+            self.app.fast_card(*go.split("|")[1:3])
+        else:
+            self.app.go(go) if isinstance(go, str) else go()
 
 
 class AdvicePages:
@@ -369,23 +469,46 @@ class AdvicePages:
         node = self.chosen() or ""
         return ("vm", *node.split("|")[1:3]) if node.startswith("vm|") else ("computer",)
 
+    def warned_vms(self):
+        """The VMs that the warnings are about on Move Programs, and on the page of the warnings when it was opened from there: those that take part. () elsewhere: then they are about
+        advice_subject(). The cursor in the list says nothing there, because it stays on the VM that was open before."""
+        kind, *args = (self.current or "home").split("|")
+        return self.programs_vms() if kind == "programs" or (kind, args) == ("warnings", ["programs"]) else ()
+
     def place_warnings(self):
-        """The button Warnings is in the row below every screen. Where that row is not, such as below a page or a terminal, a line in the same place has it. Full screen, the page of
+        """The button Messages is in the row below every screen. Where that row is not, such as below a page or a terminal, a line in the same place has it. Full screen, the page of
         the AI and the warnings themselves need none. The USB devices of this computer are below its own screen only."""
         desk = self.stack.get_visible_child()
+        if self.stack.get_visible_child_name() == "page":       # the page itself knows whether it has the button
+            desk = next(iter(self.page_slot.get_children()), desk)
         has_row = getattr(desk, "note", None) is not None and desk.note.get_visible() or getattr(desk, "warns", False)
         if self.here_usb:
             self.here_usb.set_visible(desk is self.panes.get("desk") and not self.full)
         self.warn_line.set_visible(not self.full and not has_row and desk not in (self.ai_room, self.advice))
 
     def open_warnings(self):
-        """A click on Warnings. From a new VM, they are about that one."""
+        """A click on Messages. From a new VM, they are about that one, and from Move Programs about the VMs that take part."""
+        self.opened_about = self.advised
         subject = self.advice_subject()
-        self.go(f"warnings|{subject[1]}" if subject[0] == "draft" else "warnings")
+        self.go(f"warnings|{subject[1]}" if subject[0] == "draft" else "warnings|programs" if self.warned_vms() else "warnings")
+
+    opened_about = None                         # whom the messages were about when the button was pressed
+
+    def close_warnings(self):
+        """Return to normal: to what was there before. When another VM was chosen in the list meanwhile, to the screen of that one."""
+        if self.advised == self.opened_about:
+            self.go_back()
+        else:
+            self.moving += 1                    # the messages are out of the way then, so the back arrow leads to the screen before them and not to them
+            try:
+                self.close_page()
+            finally:
+                self.moving -= 1
 
     def page_warnings(self, _which=None):
-        """The page places itself, because it is kept. _which: the new VM that it was opened from, if any, see advice_subject()."""
+        """The page places itself, because it is kept. _which: the new VM that it was opened from, see advice_subject(), or "programs", see warned_vms()."""
         self.stack.set_visible_child(self.advice)
+        self.advice.normal.grab_focus()         # so Enter leads back at once
 
     def on_screen(self):
         """Whether the left window has a screen in it: a display, or what stands there while it connects or the VM is off. Everything else is a page, the AI
@@ -409,15 +532,18 @@ class AdvicePages:
         self.place_warnings()
         self.fit_around()
         v = self.vm(*subject[1:]) if subject[0] == "vm" else None
-        self.advice.about.set_text(v["name"] if v else "The new VM" if subject[0] == "draft" else "This computer")
+        several = self.warned_vms()
+        self.advice.about.set_text(listed([self.vm(gpu.URI, u)["name"] for u in several]) if several else v["name"] if v else "The new VM" if subject[0] == "draft" else "This computer")
         if subject != self.advised:
             self.advised = subject
+            self.advice.waiting = True
             self.advice.say("")
+            self.advice.news()
         self.ai_room.follow()
         self.asked += 1
         n = self.asked
         extra = [tip("caution", "Problems were found in the messages of the system.", "problems")] if self.problems else []
-        if subject[0] == "draft":
+        if subject[0] == "draft" and not several:
             d = self.drafts.get(subject[1])
             if d:
                 self.advice.say(d.words)
@@ -427,6 +553,8 @@ class AdvicePages:
         memory, threads = ai.memory_here(), os.cpu_count() or 2
 
         def work():
+            if several:
+                return about_shown([(h := self.hosts[gpu.URI], u, about_vm(h, u, h.local, memory, threads)) for u in several])
             return about_vm(self.hosts[uri], subject[2], self.hosts[uri].local, memory, threads) if uri else about_computer() if gpu.URI in self.hosts else []
 
         def got(tips):

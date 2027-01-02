@@ -209,7 +209,7 @@ class NotebookPages:
             if node:
                 self.go(node)
             else:
-                self.say("That computer is not in Virt Menu any more, or its server is not connected." if d else "Click a line in the list first.")
+                self.say("That computer is not in virtual-virtman any more, or its server is not connected." if d else "Click a line in the list first.")
 
         def copy():
             if rows:
@@ -239,17 +239,17 @@ class NotebookPages:
         fill()
         return p
 
-    def ask_name(self, title, name):
-        """Ask for a name. None when the person cancels."""
+    def ask_name(self, title, name, why="It changes on all computers of this client, and in what was done.", yes="Rename", empty=False):
+        """Ask for a name. None when the person cancels. empty: whether no name is an answer as well."""
         dlg = Card(title, self)
         field = Gtk.Entry(text=name, width_chars=36, activates_default=True)
-        dlg.get_content_area().add(label("It changes on all computers of this client, and in what was done."))
+        dlg.get_content_area().add(label(why))
         dlg.get_content_area().add(field)
-        yes_or_cancel(dlg, "Rename")
+        yes_or_cancel(dlg, yes)
         dlg.show_all()
         said, new = dlg.run(), field.get_text().strip()
         dlg.destroy()
-        return new if said == Gtk.ResponseType.OK and new else None
+        return new if said == Gtk.ResponseType.OK and (new or empty) else None
 
     def save_work(self, rows):
         """Save the list for a spreadsheet, where the person chooses."""

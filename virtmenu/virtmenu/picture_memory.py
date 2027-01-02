@@ -18,11 +18,17 @@ AS_IT_IS, CARD_ONLY, BOTH, CARD_ONLY_NOW, SAME = 0, 1, 2, 3, 4       # what to s
 VIRTUAL = re.compile(r"qxl|virtio|bochs|cirrus|vbox|vmwgfx|vmware|simpledrm|efidrm|vesadrm|hyperv|hyper-v|vkms|evdi|red hat|"
                      r"microsoft basic|remote display|parsec|virtual", re.I)
 
+GONE = ("This VM is running, but the memory for its picture is gone from this computer. Signing out of the desktop here can delete it. "
+        "Shut the VM down fully and start it again. A restart inside the VM isn't enough, because the memory is only made when the VM starts from off.")
+PATIENCE = 6                                    # seconds that a helper has to come over the private network, before GONE counts as the reason
+
 _sending = threading.Lock()                     # two views of one VM may both write to its ring
 
 
 class Memory:
     """The shared memory. Everything the VM wrote is checked before use, because a VM is not trusted."""
+
+    gone = False                                # whether this only stands in for a file that is not there, see or_stand_in()
 
     def __init__(self, path, size=0, look_only=False, part=None):
         """part: (where it starts, how long it is) of one monitor's part, see split()."""
@@ -177,3 +183,24 @@ class Memory:
                 return                          # the VM is not listening
             struct.pack_into("<Iiii", self.map, INPUT + head % INPUTS * 16, kind, a, b, c)
             self.put(IN_HEAD, head + 1)
+
+
+def or_stand_in(path, size, linked):
+    """The memory of a running VM. When its file is gone and the VM can also send over the private network (linked), an empty one that nobody else sees.
+
+    Most helpers send over that network: Windows 11 and Secure Boot don't let them use the shared memory at all. For those the file only had to exist, and a
+    missing one used to keep back a picture that was already on its way. It also kept SPICE black, because the helper is told through the same view to
+    repeat the card's picture there. Where the helper does write into the lost memory, nothing comes, and the views say GONE after PATIENCE seconds."""
+    try:
+        return Memory(path, size)
+    except FileNotFoundError:
+        if not linked:
+            raise
+    fd = os.memfd_create("virtmenu-stand-in", os.MFD_CLOEXEC)
+    try:
+        os.ftruncate(fd, size)                  # takes no room until somebody writes, and nobody does
+        m = Memory(f"/proc/self/fd/{fd}", size)
+    finally:
+        os.close(fd)
+    m.gone = True
+    return m

@@ -215,7 +215,7 @@ def test_the_helper_is_told_which_screens_the_desktop_shall_use(both, can, sent)
     from virtmenu.picture import PicturePane
     got = []
     memory = SimpleNamespace(send=lambda *a: got.append(a), can_only=lambda: can)
-    pane = SimpleNamespace(memory=memory, alone=0, both=lambda: both, repeat=lambda: False, simulated=frozenset({1}), fake_since=10.0)
+    pane = SimpleNamespace(memory=memory, alone=0, both=lambda: both, covered=lambda copied=True: False, repeat=lambda: False, simulated=frozenset({1}), fake_since=10.0)
     PicturePane.ask(pane, 5.0)
     assert got == sent
     assert PicturePane.tidying(pane, 20.0) == (can and not both) and not PicturePane.tidying(pane, 60.0)       # it gets some time, then a line says so
@@ -248,7 +248,7 @@ def test_whether_spice_shows_what_the_card_shows(log, answer):
     (["LG", "HP"], [(0, 0, 1920, 1080), (0, 0, 1920, 1080)], {1: "the same as Screen 1"}),      # Linux goes on listing both
     ([None, None], [None, None], {})])
 def test_screens_with_the_same_picture_say_so(names, places, said):
-    """windows11-AMDGPU showed one screen, and nobody could tell that Windows had duplicated two."""
+    """win-amd showed one screen, and nobody could tell that Windows had duplicated two."""
     pytest.importorskip("gi")
     from types import SimpleNamespace
 

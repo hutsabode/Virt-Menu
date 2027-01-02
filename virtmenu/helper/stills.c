@@ -66,6 +66,9 @@ static int put(const void *data, size_t n)
     return !n;
 }
 
+char link_marks[32];
+int link_beneath;
+
 static int asked(void)
 {
     char ask[8];
@@ -79,7 +82,8 @@ static int asked(void)
         if (put(&m, sizeof m) && put(HELPER_MARK HELPER_VERSION, m.size)) link_end();
         return 0;
     }
-    return !memcmp(ask, LINK_ASK, 8);
+    link_beneath = !memcmp(ask, LINK_BENEATH, 8);
+    return link_beneath || !memcmp(ask, LINK_ASK, 8);
 }
 
 void link_close(void)
@@ -121,7 +125,11 @@ int link_picture(uint32_t index, uint32_t w, uint32_t h, int32_t x, int32_t y, c
 #ifndef _WIN32
     m.desk = link_desk;
 #endif
-    strncpy(m.name, name, sizeof m.name - 1);
+    size_t more = 0;
+    while (more < sizeof link_marks - 1 && link_marks[more]) more += strnlen(link_marks + more, sizeof link_marks - 1 - more) + 1;
+    size_t long_ = strnlen(name, sizeof m.name - 1 - more);         /* a long name gives way, because the marks say more */
+    memcpy(m.name, name, long_);
+    memcpy(m.name + long_ + 1, link_marks, more);
     return put(&m, sizeof m) && put(bgra, (size_t)w * h * 4);
 }
 

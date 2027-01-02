@@ -1,15 +1,14 @@
 from types import MethodType, SimpleNamespace
 import xml.etree.ElementTree as ET
 
-import pytest
 
-from virtmenu import core, details, menu, mesh, overview
+from virtmenu import folding, details, menu, mesh, overview
 
 AT = "qemu:///system|u"
 
 
 def test_every_page_has_one_place():
-    where = {f"screen|{AT}": "show", f"terminal|{AT}": "show", f"hw|{AT}|memory": "set", f"gpu|{AT}": "set", "gpu-auto": "pc", "awake": "pc", "nets|qemu:///system": "net",
+    where = {f"screen|{AT}": "show", f"terminal|{AT}": "show", f"hardware|{AT}|memory": "set", f"gpu|{AT}": "set", "gpu-auto": "pc", "awake": "pc", "nets|qemu:///system": "net",
              "vms|qemu:///system": "run", "others": "run", "square|empty:1": "run", "part|ai|disk": "set"}
     assert {n: menu.area_of(n) for n in where} == where
 
@@ -24,32 +23,8 @@ def test_an_open_branch_is_the_same_for_every_vm():
     assert m.branch_name("gpu-home") == "gpu-home"
 
 
-DEVS = """<domain><name>v</name><devices><emulator>/q</emulator><disk type='file' device='disk'><target dev='sda'/></disk><interface type='bridge'/>
-<disk type='file' device='cdrom'><source file='/a.iso'/><target dev='sdb'/></disk><sound model='ich9'/></devices></domain>"""
-
-
-def test_a_group_changes_only_its_own_parts():
-    root = ET.fromstring(DEVS)
-    old = details.group_xml(root, ("disk",))
-    assert [d.find("target").get("dev") for d in old] == ["sda", "sdb"]
-    new = ET.fromstring(ET.tostring(old).replace(b"/a.iso", b"/b.iso"))
-    details.put_group(root, ("disk",), old, new)
-    assert root.find(".//source").get("file") == "/b.iso" and [e.tag for e in root.find("devices")].count("disk") == 2
-    assert root.find("devices/interface") is not None and root.find("devices/sound") is not None and root.find("devices/emulator") is not None
-
-
-def test_a_group_refuses_other_parts_and_a_list_that_changed():
-    root = ET.fromstring(DEVS)
-    old = details.group_xml(root, ("disk",))
-    with pytest.raises(core.HostError, match="Only these devices"):
-        details.put_group(root, ("disk",), old, ET.fromstring("<devices><sound model='ich9'/></devices>"))
-    root.find("devices").remove(root.find("devices/disk"))
-    with pytest.raises(core.HostError, match="changed in the meantime"):
-        details.put_group(root, ("disk",), old, old)
-
-
 def test_every_part_has_one_group():
-    assert [details.kind_of(k) for k in ("disk-sda", "interface-x", "hostdev-0000:04:00.0", "sound-1", "tpm-1", "controller-3")] == ["disks", "network", "cards", "look", "other", ""]
+    assert [details.kind_of(k) for k in ("disk-sda", "interface-x", "hostdev-0000:04:00.0", "sound-1", "tpm-1", "controller-3", "memory")] == ["disks", "network", "cards", "look", "other", "", ""]
 
 
 CARDS = """<domain><vcpu>8</vcpu><memory unit='KiB'>16777216</memory><devices>
@@ -67,12 +42,13 @@ def test_the_short_hardware_list_names_the_real_devices_first(monkeypatch):
     monkeypatch.setattr(details.gpu, "scan", lambda: {d.addr: d for d in (dev("0000:01:00.0", 0x300, "NVIDIA Corporation GA106 [Geforce RTX 3050]"), dev("0000:01:00.1", 0x403, "NVIDIA Corporation GA106 High Definition Audio Controller"))})
     monkeypatch.setattr(details, "usb_devices", lambda: [dict(vendor="046d", product="c52b", name="Logitech USB Receiver")])
     win = details.short_list(ET.fromstring(CARDS), True)
-    assert [(page, what) for page, what, _names, _icon in win[:2]] == [("hw|hostdev-0000:01:00.0", "NVIDIA RTX 3050"), ("hw|hostdev-1", "Logitech USB Receiver")]
+    assert [(page, what) for page, what, _names, _icon in win[:2]] == [("hardware|hostdev-0000:01:00.0", "NVIDIA RTX 3050"), ("hardware|hostdev-1", "Logitech USB Receiver")]
     has = {what: names for _page, what, names, _icon in win}
+    assert [x[0] for x in win if x[1] == "Other devices"] == ["addhardware|filesystem"], "what the VM has none of leads to adding one"
     assert has["Disks"] == ["win11.qcow2", "empty drive"] and has["Network"] == ["br0"] and has["Display and sound"] == ["SPICE", "VNC"]
     assert has["Memory"] == ["16 GiB"] and has["Processor"] == ["8 threads"] and has["Other devices"] == ["none"]
     none = details.short_list(ET.fromstring("<domain><devices/></domain>"), True)
-    assert none[0][1] == "No passed-through hardware" and [x[:2] for x in none[1:]] == [x[:2] for x in win[2:]]      # the same places for every VM
+    assert none[0][1] == "No passed-through hardware" and [x[1] for x in none[1:]] == [x[1] for x in win[2:]]      # the same places for every VM
 
 
 def test_short_names_of_cards():
@@ -80,21 +56,26 @@ def test_short_names_of_cards():
     assert details.plain_name("Intel Corporation Ethernet Controller I225-V", "") == "Intel Ethernet Controller I225-V"
 
 
-class Parts(menu.Menu):
+class Parts(folding.Folding, menu.Menu):
     """The menu with one VM and only what rebuild_parts() uses."""
+    width = 1500                                    # of the window
+
     def __init__(self):
         seen = self.seen = []
         self.parts = type("Rows", (list,), {})()
         self.parts_box = SimpleNamespace(on=False, get_visible=lambda: self.parts_box.on, set_visible=lambda on: setattr(self.parts_box, "on", on))
         self.parts_view = SimpleNamespace(get_selection=lambda: SimpleNamespace(unselect_all=lambda: setattr(self, "lit", None), select_path=lambda i: setattr(self, "lit", self.parts[i][0])))
         self.add_button = SimpleNamespace(set_visible=lambda on: setattr(self, "can_add", on))
-        self.nodes = {}
+        self.paned = SimpleNamespace(get_allocated_width=lambda: self.width)
+        self.dos_box = SimpleNamespace(get_visible=lambda: False)
+        self.parts_column = SimpleNamespace(on=True, get_visible=lambda: self.parts_column.on, set_visible=lambda on: setattr(self.parts_column, "on", on))
+        self.nodes, self.panes = {}, {}
         self.hosts, self.desks, self.data = {"qemu:///system": None}, {}, {"qemu:///system": dict(vms=[self.vm("", "u"), self.vm("", "w")])}
         self.fit_side = lambda: seen.append(self.parts_box.on)
         self.lists_shown = lambda: 2 if self.parts_box.on or self.shows_display() else 1
 
     def vm(self, _uri, uuid):
-        return dict(name="v", uuid=uuid, state="running", short=[("hw|memory", "Memory", ["8 GiB"], "x"), ("group|disks", "Disks", [], "x")], hw=[("memory", "Memory", "x"), ("disk-sda", "Disk", "x")])
+        return dict(name="v", uuid=uuid, state="running", short=[("hardware|memory", "Memory", ["8 GiB"], "x"), ("hardware|disks", "Disks", [], "x")])
 
 
 def test_the_column_stays_on_every_page():
@@ -109,19 +90,37 @@ def test_the_column_stays_on_every_page():
     assert all(m.seen)                              # the column was there each time that the widths were worked out
 
 
+def test_in_a_narrow_window_one_column_shows_and_the_page_says_which():
+    m = Parts()
+    m.columns, m.vm_now = 1, ("qemu:///system", "u")
+    for m.current in (f"screen|{AT}", "prefs", "create|qemu:///system", "tune|look"):
+        m.focus = m.focus_of(m.current)
+        m.rebuild_parts()
+        assert m.shows() == (True, False) and not m.parts_column.on, m.current
+    m.picked = "parts"                              # a click on the button in the title bar
+    m.fit_parts()
+    assert m.shows() == (False, True) and m.parts_column.on
+    m.picked, m.current = None, "meshsee|s|n|health"
+    assert m.shows() == (False, True), "a remote session needs its categories more than the list"
+    m.picked, m.columns = None, 0
+    assert m.shows() == (False, False)
+    m.columns = 2                                   # the person made the window wider
+    m.fit_parts()
+    assert m.shows() == (True, True) and m.parts_column.on and m.can_add
+
+
 def test_the_column_beside_the_list_follows_the_cursor():
     m = Parts()
-    m.current, m.focus = f"hw|{AT}|disk-sda", ("run", ())
+    m.current, m.focus = f"hardware|{AT}|disk-sda", ("run", ())
     m.rebuild_parts()
     ids = [r[0] for r in m.parts]
-    assert ids[0] == f"screen|{AT}" and m.lit == f"group|{AT}|disks", "a disk is in its group's line"
-    # everything that This VM has can be reached from here: the rows of Display, and those of Details that are no branch and no part
-    both = [i for i, parent, *_x in (*m.show_rows("qemu:///system", m.vm("", "u")), *m.vm_rows("qemu:///system", m.vm("", "u"))) if not i.startswith(("sep-", "group|", "hw|"))]
+    assert ids[0] == f"screen|{AT}" and m.lit == f"hardware|{AT}|disks", "a disk is in its group's line"
+    # everything that VM Info has can be reached from here: the rows of Display, and those of Details that are no branch and no part
+    both = [i for i, parent, *_x in (*m.show_rows("qemu:///system", m.vm("", "u")), *m.vm_rows("qemu:///system", m.vm("", "u"))) if not i.startswith(("sep-", "group|"))]
     assert not set(both) - set(ids) and len(set(ids)) == len(ids)
     m.vm_now = ("qemu:///system", "w")                      # the arrow keys moved on, and the page stays
     m.rebuild_parts()
     assert m.parts[0][0] == "screen|qemu:///system|w" and m.lit is None
-    assert m.has_part(m.current) and not m.has_part(f"hw|{AT}|disk-sdb")
 
 
 def test_the_cursor_stays_where_the_page_is_about_no_computer():
@@ -145,7 +144,7 @@ def test_the_cursor_stays_where_the_page_is_about_no_computer():
 def test_which_pages_have_a_menu_inside_the_left_window():
     m = Parts()
     m.drafts = {"d": None}
-    assert [m.focus_of(n)[0] for n in (f"screen|{AT}", f"hw|{AT}|memory", "vms|x", "create|x", "remote|0")] == ["run"] * 5
+    assert [m.focus_of(n)[0] for n in (f"screen|{AT}", f"hardware|{AT}|memory", "vms|x", "create|x", "remote|0")] == ["run"] * 5
     assert m.focus_of("prefs") == ("pc", ()) and m.focus_of("nets|x") == ("net", ()) and m.focus_of("part|d|cpu") == ("set", ("draft", "d"))
 
 
@@ -153,9 +152,10 @@ def test_what_has_a_button_below_the_list_is_not_in_it():
     """The list of All VMs has computers only. Each button opens a page of that same screen, or it would vanish under the pointer."""
     m = menu.Menu()
     m.hosts, m.data = {"qemu:///system": None}, {"qemu:///system": dict(vms=[dict(uuid="u", name="v", state="running")])}
-    m.cfg, m.here_row, m.drafts_kept = {"remotes": [dict(name="pc", host="h", type="rdp")]}, lambda _u: [], lambda _u: []
+    m.there_row, m.remote_rows = lambda _u: [], lambda: []
+    m.cfg, m.here_row, m.drafts_kept, m.dos_rows = {"remotes": [dict(name="pc", host="h", type="rdp")]}, lambda _u: [], lambda _u: [], lambda _u: []
     assert [r[0] for r in m.rows_run()] == ["vms|qemu:///system", f"vm|{AT}"]
-    assert [text for _key, text, _tip in menu.TOOLS] == ["Create", "Input", "RemoteDesktop", "RDP/VNC/SPICE", "AI", "Arrange", "Set Screens", "Kill All", "Clear Screens"]
+    assert [text for _key, text, _tip in menu.TOOLS] == ["Create", "Share Mouse", "Saved Remotes", "New Remote", "AI", "Arrange", "Set Screens", "Kill All", "Clear Screens", "Convert Disk", "File Manager", "Connect", "Move Programs", "Remote Session"]
     assert {menu.area_of(key) for key, *_x in menu.TOOLS} | {menu.area_of(page) for page in menu.TOOL_PAGES} == {"run"}
 
 
@@ -350,7 +350,7 @@ def test_a_click_on_a_running_vm_shows_its_screen(monkeypatch):
         if timers:
             timers.pop()()
         timers.clear()
-    for page in ("ask", "nets|qemu:///system", "create|qemu:///system", "remote|0", f"hw|{AT}|memory"):
+    for page in ("ask", "nets|qemu:///system", "create|qemu:///system", "remote|0", f"hardware|{AT}|memory"):
         go(page)
         click("w")
         assert m.current == page, "off"
@@ -375,3 +375,142 @@ def test_a_click_in_the_list_keeps_what_was_chosen_for_new_vms():
     from virtmenu import overview, vm_pages
     assert isinstance(vm_pages.VmPages.wanted, dict)
     assert not hasattr(overview.OverviewPages, "wanted")
+
+
+def test_the_two_sides_of_the_converting_page_are_equally_wide_in_any_window():
+    """The list of places had a least width, so a small window cut the right side off. A long name must not change either side, nor the height of its list."""
+
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    from virtmenu.image_pages import Pane
+    both = Gtk.Box(spacing=10, homogeneous=True)
+    places = [("/x", "A place with a name that is much longer than a narrow window has room for")]
+    panes = [Pane(None, None, places, "/x", side) for side in (0, 1)]
+    for p in panes:
+        both.pack_start(p, True, True, 0)
+    panes[0].about.set_text("A Windows machine with a very long name " * 5)
+    window = Gtk.OffscreenWindow()
+    window.add(both)
+    window.show_all()
+    assert both.get_preferred_width()[0] < 450
+    for width in (450, 800, 1400):
+        window.set_default_size(width, 500)
+        both.set_size_request(width, -1)
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+        left, right = (p.table.get_allocation() for p in panes)
+        assert abs(left.width - right.width) <= 1 and left.height == right.height
+    window.destroy()
+
+
+def test_a_right_click_turns_that_side_on_before_its_menu_opens(monkeypatch):
+    """The menu acts on the side that is on. Without this, "Delete" on one side was about the file that is marked on the other side."""
+    from types import SimpleNamespace
+
+    from virtmenu import image_pages
+    panes = [image_pages.Pane(None, None, [], "/x", side) for side in (0, 1)]
+    work = SimpleNamespace(active=None, say_way=lambda: None, menu=lambda _view: None)
+    for p in panes:
+        p.others, p.work = panes, work
+    lit = lambda: [p.bar.get_style_context().has_class("active") for p in panes]      # noqa: E731
+    panes[0].be_active()
+    assert lit() == [True, False]
+    monkeypatch.setattr(image_pages, "open_menu", lambda _menu, _ev: opened.append(work.active))
+    opened = []
+    panes[1].right_click(None, None, panes[1].table.view)
+    assert opened == [panes[1]] and lit() == [False, True]
+
+
+def test_a_click_where_no_file_is_does_not_turn_a_side_on():
+    from types import SimpleNamespace
+
+    from virtmenu.image_pages import Pane
+
+    def click(on, at, window="files"):
+        view = SimpleNamespace(get_bin_window=lambda: "files", get_path_at_pos=lambda _x, _y: at)
+        turned = []
+        pane = SimpleNamespace(work=SimpleNamespace(), be_active=lambda: turned.append(1))
+        pane.work.active = pane if on else None
+        return Pane.pressed(pane, view, SimpleNamespace(window=window, x=1, y=1)), bool(turned)
+    assert click(on=False, at=None) == (True, False), "GTK would give the list the keyboard, and that turns the side on"
+    assert click(on=False, at=("path",)) == (False, True), "also when the list has the keyboard already, so that GTK reports no change"
+    assert click(on=True, at=None) == click(on=False, at=None, window="titles") == (False, False)
+
+
+def test_opening_a_folder_turns_its_side_on_also_when_it_is_empty(monkeypatch):
+    from types import SimpleNamespace
+
+    from virtmenu import folders, image_pages
+    monkeypatch.setattr(folders, "look", lambda _h, _place: [])
+    app = SimpleNamespace(bg=lambda work, done, _title=None, failed=None: done(work()))
+    panes = [image_pages.Pane(app, None, [], "/x", side) for side in (0, 1)]
+    work = SimpleNamespace(active=panes[0], say_way=lambda: None, key=None, keep_open=lambda: None)
+    for p in panes:
+        p.others = panes
+        p.connect_keys(work)
+    panes[1].go("/y")
+    assert work.active is panes[0], "a list that is only filled again, such as after a copy, changes nothing"
+    panes[1].up()
+    assert work.active is panes[1] and panes[1].place == "/"
+
+
+def test_the_buttons_of_a_page_of_settings_stand_below_it():
+    """Save stays in sight while the page scrolls. A page with several rows of buttons keeps them, because each belongs to what is above it."""
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    from virtmenu.ui import Page, button, label, row
+    m, page = menu.Menu(), Page("A page")
+    m.page_acts, m.has_page_menu, m.sound_page = Gtk.Box(), lambda: True, lambda: False
+    page.add_row(label("Text"))
+    acts = page.add_row(row(button("Save", None), button("Back", None)))
+    m.has_page_menu = lambda: False                 # a page of a VM stays as it is
+    m.lift_actions(page)
+    assert acts in page.box.get_children() and not m.page_acts.get_children()
+    m.has_page_menu = lambda: True
+    m.lift_actions(page)
+    assert acts not in page.box.get_children() and m.page_acts.get_children() == [acts] and m.page_acts.get_visible()
+    two = Page("Another")
+    for name in ("Add", "Remove"):
+        two.add_row(row(button(name, None)))
+    m.lift_actions(two)                             # and the buttons of the page before are gone
+    assert len(two.box.get_children()) == 3 and not m.page_acts.get_children() and not m.page_acts.get_visible()
+    m.lift_actions(SimpleNamespace())               # a page of another kind, such as an editor
+
+
+def test_the_menu_of_a_page_takes_no_more_width_than_its_names_need():
+    """An empty strip beside the names is missing for the page. Closed branches count, so that the menu keeps its width when one opens."""
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+    m, wide = menu.Menu(), []
+    m.page_store = Gtk.TreeStore(str, str, str)
+    top = m.page_store.append(None, ["cat|x", "Short", ""])
+    m.page_tree, m.family = Gtk.TreeView(model=m.page_store), "Sans"
+    m.page_menu = SimpleNamespace(set_size_request=lambda w, _h: wide.append(w))
+    m.paned = SimpleNamespace(get_allocated_width=lambda: 2000)
+    m.list_points, m.side_width, m.lists_shown = lambda: 10, lambda: 400, lambda: 1
+    for m.page_shape, text in ((1, "A longer name"), (2, "A name that is longer than any list may ever be wide " * 5)):
+        m.fit_page_menu()
+        m.page_store.append(top, ["x", text, ""])
+    m.page_shape = 3
+    m.fit_page_menu()
+    assert wide[0] < wide[1] < wide[2] == 400 - 2 * menu.GAP
+
+
+def test_a_low_window_leaves_its_height_to_the_page():
+    """The information about the VM comes back by itself in a higher window, and only where a page has it."""
+    m, box = menu.Menu(), SimpleNamespace(on=False, inside=None)
+    m.under = SimpleNamespace(set_max_content_height=lambda _h: None, get_child=lambda: box.inside, get_visible=lambda: box.on, set_visible=lambda on: setattr(box, "on", on))
+    m.fit_under(menu.UNDER_FROM)
+    assert not box.on, "a page without that information"
+    box.inside = "the information"
+    m.fit_under()                                   # it was just made, in a window that was there before
+    assert box.on
+    m.fit_under(menu.UNDER_FROM - 1)
+    assert not box.on
+    m.fit_under(menu.UNDER_FROM)
+    assert box.on

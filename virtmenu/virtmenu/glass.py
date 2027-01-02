@@ -4,8 +4,8 @@ import time
 
 import cairo
 from gi.repository import Gdk, GLib, Gtk
-from OpenGL import GL
 
+from . import unseen_window
 from .arrange import arrange, fit, nearest
 from .beyond import CARD, SHOW, Beyond
 from .debug import log
@@ -13,6 +13,17 @@ from .displays import HoldKeys
 from .distro import HOST
 from .picture_memory import BUTTON, CURSOR_PIXELS, MOVE_BY, MOVE_TO, READING, WHEEL
 from .ui import on_a_monitor
+
+GL = None                                       # PyOpenGL, once something draws with it, see load_gl()
+
+
+def load_gl():
+    """PyOpenGL takes 10 MB and almost 0.1 seconds. Most of the time no VM shows its graphics card's picture, so it is only loaded with the first Glass."""
+    global GL
+    if GL is None:
+        from OpenGL import GL as loaded
+        GL = loaded
+
 
 BUTTONS = {1: 1, 2: 2, 3: 3, 8: 4, 9: 5}
 VERTEX = """#version 150
@@ -70,18 +81,21 @@ class Glass(Gtk.GLArea):
     """
     def __init__(self, pane, heads=(), first=None):
         """first: for a further window of the same view, the area in the main window. That one has the keyboard and the clock for both, see spread.py."""
+        load_gl()
         super().__init__(can_focus=True, hexpand=True, vexpand=True, auto_render=False)
         self.pane, self.heads, self.drawn = pane, list(heads), {}
         self.shape = self.program = self.warped = None      # the pointer that shows, the drawing program, where our own jump goes
         self.laid, self.locked, self.frames, self.uploads, self.error, self.renderer = [], False, 0, 0.0, "", ""
         self.set_required_version(3, 2)
+        self.inside = False                     # whether the mouse is over it
+        self.keeper = None                      # what holds the drawing of the whole window back while nobody can see it, see unseen_window.py
         self.connect("realize", self._gl_start)
         self.connect("unrealize", self._gl_stop)
         self.connect("render", self._render)
         self.connect("resize", lambda *_: self.queue_render())
         E = Gdk.EventMask
         self.add_events(E.POINTER_MOTION_MASK | E.BUTTON_PRESS_MASK | E.BUTTON_RELEASE_MASK | E.SCROLL_MASK | E.SMOOTH_SCROLL_MASK |
-                        E.KEY_PRESS_MASK | E.KEY_RELEASE_MASK | E.FOCUS_CHANGE_MASK | E.ENTER_NOTIFY_MASK)
+                        E.KEY_PRESS_MASK | E.KEY_RELEASE_MASK | E.FOCUS_CHANGE_MASK | E.ENTER_NOTIFY_MASK | E.LEAVE_NOTIFY_MASK)
         self.connect("motion-notify-event", self._motion)
         self.connect("button-press-event", self._button)
         self.connect("button-release-event", self._button)
@@ -89,7 +103,8 @@ class Glass(Gtk.GLArea):
         self.connect("key-press-event", self._key)
         self.connect("key-release-event", self._key)
         self.connect("focus-out-event", self._focus_out)
-        self.connect("enter-notify-event", lambda _w, e: self._show_shape(True, (e.x, e.y)))
+        self.connect("enter-notify-event", self._entered)
+        self.connect("leave-notify-event", self._left)
         self.first, self.only = first, None     # only: which screen a further window shows
         if not first:
             self.add_tick_callback(lambda *_: self.pane.tick())
@@ -99,6 +114,14 @@ class Glass(Gtk.GLArea):
         self.taking = False                     # whether this further window has taken the keyboard from the main one, see lock()
         self.beyond = None                      # while the VM's pointer is on a monitor of the VM's own card, see beyond.py
         self.clicks = 0                         # how many are in the log since the monitors last moved, see _note_click()
+
+    def _entered(self, _w, e):
+        self.inside = True
+        return self._show_shape(True, (e.x, e.y))
+
+    def _left(self, *_):
+        self.inside = False
+        return False
 
     def show_heads(self, heads):
         """Draw these monitors from now on. Called often, so it does nothing when they are the same as before."""
@@ -120,6 +143,7 @@ class Glass(Gtk.GLArea):
         """Prepare the drawing on the graphics card. Runs each time the area gets a new place on the screen to draw on, so nothing from
         before may be expected to be there. What goes wrong is kept in self.error, which the pane then shows to the person."""
         self.make_current()
+        self.keeper = unseen_window.Keeper.of(self.get_toplevel())
         err = self.get_error()
         if err:
             self.error = f"{HOST}'s graphics driver cannot draw this: {err.message}"

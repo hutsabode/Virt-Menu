@@ -1,8 +1,8 @@
 """Which Windows updates are known to break Hyper-V, and whether the Windows in a VM has one of them.
 
 The facts are in hyperv_updates.json, each with its sources and with how sure it is. This module only compares them with the VM. The list comes with each
-release of Virt Menu. It goes out of date, because Microsoft publishes updates every month, so the page says how old it is, and a button gets the newest
-one from Virt Menu's own repository. Nothing here locks anything: the page warns, and the person decides."""
+release of virtual-virtman. It goes out of date, because Microsoft publishes updates every month, so the page says how old it is, and a button gets the newest
+one from virtual-virtman's own repository. Nothing here locks anything: the page warns, and the person decides."""
 import datetime
 import json
 import os
@@ -28,7 +28,7 @@ def newest_file():
 
 
 def valid(data):
-    """Whether this is a list that this version of Virt Menu understands, down to each part that is used. A downloaded one is never trusted unseen."""
+    """Whether this is a list that this version of virtual-virtman understands, down to each part that is used. A downloaded one is never trusted unseen."""
     def number(x):
         return isinstance(x, int) and not isinstance(x, bool)
 
@@ -53,14 +53,14 @@ def load():
 
 
 def get():
-    """Get the newest list from Virt Menu's repository. Returns whether it is newer than the one that was here."""
+    """Get the newest list from virtual-virtman's repository. Returns whether it is newer than the one that was here."""
     try:
         with urllib.request.urlopen(urllib.request.Request(URL, headers={"User-Agent": "virtmenu"}), timeout=20) as r:
             data = json.loads(r.read(LARGEST).decode("utf-8"))
     except (OSError, ValueError) as e:
         raise GpuError(f"The newest list could not be read: {e}") from e
     if not valid(data):
-        raise GpuError("The newest list needs a newer Virt Menu, or it is damaged. The one that is here stays.")
+        raise GpuError("The newest list needs a newer virtual-virtman, or it is damaged. The one that is here stays.")
     if data["looked"] <= load()["looked"]:
         return False
     own_files.write_json(newest_file(), data)

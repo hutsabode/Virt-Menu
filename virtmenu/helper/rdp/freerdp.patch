@@ -1,0 +1,118 @@
+--- a/server/shadow/shadow_client.c	2026-11-10 08:23:35.000000000 +0000
++++ b/server/shadow/shadow_client.c	2026-12-30 09:43:16.172290523 +0000
+@@ -35,6 +35,7 @@
+ #include <freerdp/channels/drdynvc.h>
+ 
+ #include "shadow.h"
++#include "pace.h" /* Virt Menu */
+ #include "shadow_rfx_dirty.h"
+ 
+ #define TAG CLIENT_TAG("shadow")
+@@ -864,6 +865,7 @@
+ 	WINPR_ASSERT(client->encoder);
+ 	client->encoder->lastAckframeId = frameId;
+ 	client->encoder->lastAckTick = GetTickCount64();
++	pace_acked(frameId); /* Virt Menu */
+ 	client->encoder->everAcked = TRUE;
+ }
+ 
+@@ -1526,6 +1528,7 @@
+ 		UINT16 numRects = 0;
+ 		RFX_RECT* rects = nullptr;
+ 
++		(void)pace_budget(); /* Virt Menu */
+ 		if (shadow_rfx_plan_tiles(encoder, pSrcData, nSrcStep, cmd, nWidth, nHeight, &rects,
+ 		                          &numRects) < 0)
+ 		{
+@@ -1550,12 +1553,25 @@
+ 			return TRUE;
+ 		}
+ 
++		/* Virt Menu: how coarse this frame is, and which tiles are coarse over there after it */
++		{
++			UINT32 quants[PACE_QUANTS];
++			pace_quants(quants, numRects);
++			if (!rfx_context_set_quants(encoder->rfx, quants))
++				rc = FALSE;
++			const UINT32 across = (nWidth + 63u) / 64u;
++			const UINT32 all = across * ((nHeight + 63u) / 64u);
++			for (UINT16 i = 0; i < numRects; i++)
++				pace_done(rects[i].y / 64u * across + rects[i].x / 64u, all);
++		}
++
+ 		rc = rfx_compose_message(encoder->rfx, s, rects, numRects, pSrcData, nWidth, nHeight,
+ 		                         nSrcStep);
+ 
+ 		if (rc)
+ 		{
+ 			const size_t pos = Stream_GetPosition(s);
++			pace_sent(cmdstart->frameId, pos, numRects); /* Virt Menu */
+ 			shadow_rfx_commit_tiles(encoder, pSrcData, nSrcStep, rects, numRects,
+ 			                        WINPR_ASSERTING_INT_CAST(UINT32, pos));
+ 		}
+@@ -2780,6 +2796,7 @@
+ 	    !freerdp_settings_get_bool(client->context.settings, FreeRDP_SupportGraphicsPipeline))
+ 		return FALSE;
+ 
++	encoder->maxInFlight = pace_ahead(); /* Virt Menu */
+ 	/* 0 when the client suspended its acknowledgements */
+ 	const UINT32 inFlight = shadow_encoder_inflight_frames(encoder);
+ 	encoder->statsMaxInFlight = MAX(encoder->statsMaxInFlight, inFlight);
+--- a/server/shadow/shadow_rfx_dirty.c	2026-11-10 08:23:35.000000000 +0000
++++ b/server/shadow/shadow_rfx_dirty.c	2026-12-30 09:42:07.711235364 +0000
+@@ -24,6 +24,7 @@
+ #include <freerdp/log.h>
+ 
+ #include "shadow.h"
++#include "pace.h" /* Virt Menu */
+ #include "shadow_encoder.h"
+ #include "shadow_rfx_dirty.h"
+ 
+@@ -209,6 +210,10 @@
+ 				}
+ 			}
+ 
++			/* Virt Menu: a tile that is still coarse over there goes out again, sharp */
++			if (!changed && pace_again(ty * gridW + tx, gridW * gridH))
++				changed = TRUE;
++
+ 			if (changed)
+ 			{
+ 				rects[numRects].x = WINPR_ASSERTING_INT_CAST(UINT16, tileX);
+--- a/libfreerdp/codec/rfx.c	2026-11-10 08:23:35.000000000 +0000
++++ b/libfreerdp/codec/rfx.c	2026-12-30 09:42:07.711892050 +0000
+@@ -2585,3 +2585,22 @@
+ 
+ 	return TRUE;
+ }
++
++/* Virt Menu: how coarse the pictures from now on are. quants: NR_QUANT_VALUES numbers from 6 to 15 */
++BOOL rfx_context_set_quants(RFX_CONTEXT* WINPR_RESTRICT context, const UINT32* WINPR_RESTRICT quants)
++{
++	WINPR_ASSERT(context);
++	WINPR_ASSERT(quants);
++	if (!context->numQuant)
++	{
++		context->quants = (UINT32*)winpr_aligned_calloc(NR_QUANT_VALUES, sizeof(UINT32), 32);
++		if (!context->quants)
++			return FALSE;
++		context->numQuant = 1;
++		context->quantIdxY = 0;
++		context->quantIdxCb = 0;
++		context->quantIdxCr = 0;
++	}
++	CopyMemory(context->quants, quants, NR_QUANT_VALUES * sizeof(UINT32));
++	return TRUE;
++}
+--- a/include/freerdp/codec/rfx.h	2026-11-10 08:23:35.000000000 +0000
++++ b/include/freerdp/codec/rfx.h	2026-12-30 09:42:07.712629972 +0000
+@@ -85,6 +85,9 @@
+ 	WINPR_ATTR_NODISCARD
+ 	FREERDP_API UINT32 rfx_message_get_frame_idx(const RFX_MESSAGE* WINPR_RESTRICT message);
+ 
++	/* Virt Menu */
++	FREERDP_API BOOL rfx_context_set_quants(RFX_CONTEXT* WINPR_RESTRICT context,
++	                                        const UINT32* WINPR_RESTRICT quants);
+ 	WINPR_ATTR_NODISCARD
+ 	FREERDP_API const UINT32* rfx_message_get_quants(const RFX_MESSAGE* WINPR_RESTRICT message,
+ 	                                                 UINT16* WINPR_RESTRICT numQuantVals);

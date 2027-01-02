@@ -157,6 +157,6 @@ def restore(saved):
 
 def remove():
     if not os.path.exists(gpu.P(STATE)):
-        raise GpuError(f"{NAME} was not made by Virt Menu, so it is left alone.")
+        raise GpuError(f"{NAME} was not made by virtual-virtman, so it is left alone.")
     restore(json.loads(gpu.read(STATE)))
     log(f"{NAME} is gone. {HOST} uses the wired connection directly again.")

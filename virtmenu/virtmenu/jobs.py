@@ -11,8 +11,8 @@ from .details import mib, put_mib
 # The model reads only the first text of each job, so that text has to tell the job apart from its neighbours: "bad-sound" and "sound", for example,
 # lead to different pages. The complaints lead to "Find what's wrong", because a fixed answer could only cover the problems we already know.
 JOBS = {
-    "memory": ("how much memory (RAM) the VM has", "hw|{at}|memory", "Here you choose how much memory the VM gets.", False),
-    "processors": ("how many processors, cores or threads the VM has", "hw|{at}|cpu", "Here you choose how many processor threads the VM gets.", False),
+    "memory": ("how much memory (RAM) the VM has", "hardware|{at}|memory", "Here you choose how much memory the VM gets.", False),
+    "processors": ("how many processors, cores or threads the VM has", "hardware|{at}|cpu", "Here you choose how many processor threads the VM gets.", False),
     "dark": ("the monitor or screen of the VM's own graphics card (NVIDIA, AMD) stays dark or does not come up", "virtual|{at}",
              "For a monitor that stays dark: shut the VM down, then press Reset below “The card's own monitor stays dark” on this page, and start the VM again. "
              "If it stays dark, make a Debug report while the VM runs.", True),
@@ -21,19 +21,19 @@ JOBS = {
     "picture": ("show the picture of the VM's graphics card in this window (Direct GPU Access)", "picture|{at}", "This page sets up the picture of the VM's card in this window.", True),
     "share": ("use this computer's mouse and keyboard on the VM's own monitor, or the pointer does not go there", "share|{at}",
               "This page sets up the mouse and keyboard for the VM. Open the grid from there to say where its screen stands.", True),
-    "in-vm": ("show another VM or Virt Menu itself on a monitor that is plugged into this running VM, or give such a monitor back", "invm|{at}", "Here you choose what this VM's monitors show. Read the warning first.", True),
-    "inside": ("nested virtualization: run Virt Menu, Hyper-V, VirtualBox, QEMU/KVM or other VMs inside this VM", "inside|{at}", "This page prepares the VM for running VMs of its own, and says what it still lacks.", True),
+    "in-vm": ("show another VM or virtual-virtman itself on a monitor that is plugged into this running VM, or give such a monitor back", "invm|{at}", "Here you choose what this VM's monitors show. Read the warning first.", True),
+    "inside": ("nested virtualization: run virtual-virtman, Hyper-V, VirtualBox, QEMU/KVM or other VMs inside this VM", "inside|{at}", "This page prepares the VM for running VMs of its own, and says what it still lacks.", True),
     "cards": ("give the VM a graphics card or other real hardware inside this computer, or take it away", "gpu|{at}", "Here you choose the real hardware that the VM gets.", True),
     "usb": ("give the VM a USB device that is plugged into this computer, such as a webcam or headset, or take it away", "screen|{at}",
             "Choose the device in the list below the VM's screen, then press Add or Remove.", True),
     "bad-sound": ("the VM makes sound, but it sounds bad or strange in any way: it crackles, rattles, stutters, is distorted or lags", "wrong|{at}|sound",
-                  "Press Test the sound: Virt Menu plays a sample here and in the VM, and says where it goes wrong. Then choose a VM whose sound is good, and press Compare.", False),
-    "sound": ("the VM has no sound at all, or choose how its sound is played", "group|{at}|look", "The VM's sound is on this page, with the way it reaches you. Find what's wrong, under Tools, plays a test sound and says where it gets lost.", False),
-    "disks": ("the VM's disks, their type or size", "group|{at}|disks", "These are the VM's disks.", False),
-    "discs": ("put in or take out a CD, ISO file, floppy or USB stick", "group|{at}|disks", "Here you put discs, floppies and sticks in and take them out. For a CD, the button Put in a CD below the VM's screen is quicker.", False),
-    "network": ("the VM's network card, or it has no internet", "group|{at}|network", "This is the VM's network card, with the network it is plugged into.", False),
-    "firmware": ("the VM's BIOS, UEFI, Secure Boot or TPM, for example because Windows 11 asks for them", "hw|{at}|firmware", "Here you choose the VM's firmware, Secure Boot and the TPM.", False),
-    "boot-order": ("which disk or disc the VM starts from first", "hw|{at}|boot", "Here you choose what the VM starts from.", False),
+                  "Press Test the sound: virtual-virtman plays a sample here and in the VM, and says where it goes wrong. Then choose a VM whose sound is good, and press Compare.", False),
+    "sound": ("the VM has no sound at all, or choose how its sound is played", "hardware|{at}|sound", "The VM's sound is on this page, with the way it reaches you. Find what's wrong, under Tools, plays a test sound and says where it gets lost.", False),
+    "disks": ("the VM's disks, their type or size", "hardware|{at}|disks", "These are the VM's disks.", False),
+    "discs": ("put in or take out a CD, ISO file, floppy or USB stick", "hardware|{at}|disc", "Here you change what is in this drive. The VM's other drives and sticks are in the list. For a CD, the button Put in a CD below the VM's screen is quicker.", False),
+    "network": ("the VM's network card, or it has no internet", "hardware|{at}|network", "This is the VM's network card, with the network it is plugged into.", False),
+    "firmware": ("the VM's BIOS, UEFI, Secure Boot or TPM, for example because Windows 11 asks for them", "hardware|{at}|firmware", "Here you choose the VM's firmware, Secure Boot and the TPM.", False),
+    "boot-order": ("which disk or disc the VM starts from first", "hardware|{at}|boot", "Here you choose what the VM starts from.", False),
     "drivers": ("Windows drivers from Fedora (VirtIO)", "vmdrivers|{at}", "This page shows the Windows drivers that the VM has.", False),
     "backup": ("back up the VM to another drive, restore it from a backup, or get a deleted file back", "backups|{at}", "Here you make backups of the VM, and get the whole VM or single files back.", True),
     "notes": ("write down whose the VM is, what is good to know about it, or what was done on it", "notes|{at}", "Here you write down whose the VM is, what is good to know, and what you did. I don't read it.", False),
@@ -43,7 +43,7 @@ JOBS = {
     "delete": ("delete or remove the whole VM", "facts|{at}", "I don't delete VMs. To do it yourself, right-click the VM in the list of all VMs and choose Delete. It asks what to erase.", False),
     "copy": ("clone or copy the VM", "clone|{at}", "Here you make a copy of the VM.", False),
     "speed": ("the VM is slow, or stutters or hangs for a moment", "wrong|{at}|speed", "Choose a VM that runs well, and press Compare.", False),
-    "busy": ("show how busy the VM is: its use of processors, memory and disks", "performance|{at}", "This page shows how busy the VM is.", False),
+    "busy": ("show how busy the VM is: its use of processors, memory and disks", "hardware|{at}|performance", "This page shows how busy the VM is.", False),
     "fault": ("the VM crashes, hangs, will not start or does not boot", "wrong|{at}|start",
               "Choose a VM that works, and press Compare. A Debug report collects what the VM, libvirt and the kernel said.", False),
 }
@@ -71,7 +71,7 @@ def schema(local):
 def prompt(now, local):
     """now: what is known about the VM, in one sentence."""
     lines = "\n".join(f"- {k}: {j[0]}" for k, j in available(local).items()) + "\n" + "\n".join(f"- {k}: {t}" for k, t in OTHER.items())
-    return f"""You sort what a person says about one virtual machine (VM) in the program Virt Menu into one job.
+    return f"""You sort what a person says about one virtual machine (VM) in the program virtual-virtman into one job.
 {now}
 
 Jobs:

@@ -10,11 +10,14 @@
 #include <grp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <pwd.h>
 #include <signal.h>
 #include <sys/ipc.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/shm.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -25,9 +28,12 @@
 #include <X11/XKBlib.h>
 #include <X11/extensions/XShm.h>
 #include <X11/extensions/Xrandr.h>
+#include <X11/extensions/shape.h>
 #include <X11/Xcursor/Xcursor.h>
 #include "show.h"
 #include "share.h"
+#include "drives.h"
+#include "far.h"
 
 uid_t person(void);                                 /* share_linux.c: who sits at the screen, or 0 */
 
@@ -37,12 +43,14 @@ uid_t person(void);                                 /* share_linux.c: who sits a
     F(XInternAtom) F(XChangeProperty) F(XSendEvent) F(XSetWMNormalHints) F(XCreateGC) F(XFreeGC) F(XPutImage) F(XCreateImage) F(XDefineCursor) \
     F(XFreeCursor) F(XGrabKeyboard) F(XUngrabKeyboard) F(XSetErrorHandler) F(XLookupKeysym) F(XkbSetDetectableAutoRepeat) F(XSetInputFocus) \
     F(XMoveResizeWindow) F(XStoreName) F(XGetInputFocus) F(XFree) F(XQueryExtension) F(XMatchVisualInfo) \
-    F(XCreateColormap) F(XCreateBitmapFromData) F(XCreatePixmapCursor)
+    F(XCreateColormap) F(XCreateBitmapFromData) F(XCreatePixmapCursor) F(XGetWindowProperty) F(XTranslateCoordinates) F(XUngrabPointer) \
+    F(XRaiseWindow) F(XMapWindow) F(XUnmapWindow) F(XIconifyWindow) F(XSetWMHints)
 #define EXT_ALL(F) F(XShmQueryExtension) F(XShmAttach) F(XShmDetach) F(XShmCreateImage) F(XShmPutImage)
+#define SHAPE_ALL(F) F(XShapeQueryExtension) F(XShapeCombineRectangles)
 #define RANDR_ALL(F) F(XRRGetMonitors) F(XRRFreeMonitors) F(XRRGetOutputProperty) F(XGetAtomName)
 #define CURSOR_ALL(F) F(XcursorImageCreate) F(XcursorImageDestroy) F(XcursorImageLoadCursor)
 #define DECLARE(f) static __typeof__(&f) p##f;
-X_ALL(DECLARE) EXT_ALL(DECLARE) RANDR_ALL(DECLARE) CURSOR_ALL(DECLARE)
+X_ALL(DECLARE) EXT_ALL(DECLARE) SHAPE_ALL(DECLARE) RANDR_ALL(DECLARE) CURSOR_ALL(DECLARE)
 
 static int load(void)
 {
@@ -53,7 +61,7 @@ static int load(void)
 #define FIND_E(f) if (e) p##f = (__typeof__(p##f))dlsym(e, #f);
 #define FIND_R(f) if (!(p##f = (__typeof__(p##f))dlsym(r, #f)) && !(p##f = (__typeof__(p##f))dlsym(x, #f))) return 0;
 #define FIND_C(f) if (c) p##f = (__typeof__(p##f))dlsym(c, #f);
-    X_ALL(FIND_X) EXT_ALL(FIND_E) RANDR_ALL(FIND_R) CURSOR_ALL(FIND_C)
+    X_ALL(FIND_X) EXT_ALL(FIND_E) SHAPE_ALL(FIND_E) RANDR_ALL(FIND_R) CURSOR_ALL(FIND_C)
     return 1;
 }
 
@@ -68,13 +76,76 @@ static Cursor shape_of[SHOWS];
 static uint32_t shape_had[SHOWS];
 static unsigned char held[SHOWS][256];              /* X key codes that are down in the other VM */
 static struct place at[SHOWS], places[SHOWS];
-static int count, wake[2], seen_visible[SHOWS], refused;
+static uint32_t cut_had[SHOWS];                     /* which PARTS a window's shape was made for */
+static int seen_front[SHOWS];                       /* whether that window is there to be seen. With a window for each program it only holds the picture */
+static long long played_at;                         /* when the other computer's mouse was moved here last, in ms. Another thread writes it */
+static int cut_now[SHOWS];                          /* whether it was opened for parts of the monitor */
+static int can_cut;                                 /* the X server knows windows of any shape */
+static int player = -1;                             /* a pipe to the part of the helper that may use the mouse and the keys, see run_show() */
 static pthread_mutex_t listing = PTHREAD_MUTEX_INITIALIZER;
+static int count, wake[2], seen_visible[SHOWS], refused;
 
 static int complain(Display *d, XErrorEvent *e) { (void)d; (void)e; refused = 1; return 0; }       /* a window may be gone already. That is no reason to end */
 
 /* The picture of this VM's screen comes from the kernel, which has only the finished one with every window in it. */
 int show_hides(void) { return 0; }
+
+/* What one thread of show_together() gets. */
+struct errand { void (*job)(void *); void *what; };
+static void *run_errand(void *p) { struct errand *e = p; e->job(e->what); return NULL; }
+
+void show_together(void (*job)(void *), void *each, size_t size, int n)
+{
+    struct errand e[STRIPES];
+    pthread_t t[STRIPES];
+    int there[STRIPES] = {0};
+    for (int i = 0; i < n - 1; i++) {               /* starting a thread takes far less than one strip does */
+        e[i] = (struct errand){job, (char *)each + (size_t)i * size};
+        there[i] = !pthread_create(&t[i], NULL, run_errand, &e[i]);
+        if (!there[i]) job(e[i].what);              /* no thread to be had: then here */
+    }
+    if (n > 0) job((char *)each + (size_t)(n - 1) * size);
+    for (int i = 0; i < n - 1; i++) if (there[i]) pthread_join(t[i], NULL);
+}
+
+int show_windowed(void) { return 1; }                /* see show_programs_linux.h */
+int show_names(void) { return 1; }
+int show_turns_front(void) { return 0; }             /* the one window for all programs isn't managed by the desktop, so it is always in front */
+static void press_key(int n, XKeyEvent *e);
+static void send_button(int n, XButtonEvent *e, int x, int y);
+
+int show_cards(void) { return 0; }                  /* X11 brings the picture to the card by itself, out of memory that both share */
+int show_cuts(void) { return can_cut && player >= 0; }
+
+/* The mouse and the keys of the computer that this VM runs on, for what is seen around its programs. See PLAY in show.h. This process has only the person's rights, and playing
+ * a mouse takes more, so another one does it. */
+int show_play(const struct pic_input *e, int x, int y, int w, int h)
+{
+    struct pic_input f = *e;
+    __atomic_store_n(&played_at, show_clock() / 1000, __ATOMIC_RELAXED);      /* see by_hand() */
+    if ((f.type & 0xffff) == IN_MOVE_TO) {
+        int left = 0, top = 0, right = 1, bottom = 1;
+        if (f.a < 0 || f.b < 0 || f.a >= w || f.b >= h) return 0;
+        pthread_mutex_lock(&listing);
+        for (int i = 0; i < count; i++) {           /* the whole desktop */
+            if (places[i].x < left) left = places[i].x;
+            if (places[i].y < top) top = places[i].y;
+            if (places[i].x + places[i].w > right) right = places[i].x + places[i].w;
+            if (places[i].y + places[i].h > bottom) bottom = places[i].y + places[i].h;
+        }
+        pthread_mutex_unlock(&listing);
+        f.type = IN_MOVE_FAR;                       /* the middle of the pixel */
+        f.a = (int32_t)(((long long)(e->a + x - left) * 2 + 1) * 32768 / (right - left));
+        f.b = (int32_t)(((long long)(e->b + y - top) * 2 + 1) * 32768 / (bottom - top));
+    }
+    return write(player, &f, sizeof f) == sizeof f;
+}
+
+void show_play_end(void)
+{
+    struct pic_input none = {0};                    /* no kind of its own: let go of everything */
+    if (player >= 0 && write(player, &none, sizeof none) < 0) { /* the other one has ended, and lets go by itself */ }
+}
 
 void show_wake(void) { if (write(wake[1], "", 1) < 0) { /* full: it wakes up anyway */ } }
 
@@ -175,6 +246,8 @@ static void set_inside(int n, int inside)
     show_wake();
 }
 
+#include "show_programs_linux.h"
+
 static void drop_image(int n)
 {
     if (!image_of[n]) return;
@@ -220,6 +293,7 @@ static uint32_t *make_image(int n, int w, int h)
 
 static void close_one(int n)
 {
+    close_programs(n);
     if (!front_of[n]) return;
     release_keys(n);
     pXUngrabKeyboard(dpy, CurrentTime);
@@ -235,14 +309,28 @@ static void close_one(int n)
     note("Monitor %d is given back.", n + 1);
 }
 
+/* Gives a window the shape of the host's programs. The X server sends the mouse beside it to what is seen there. */
+static void shape_window(int n, struct show *s)
+{
+    static struct strip strips[STRIPS];
+    static XRectangle r[STRIPS];
+    int k = show_strips(s, strips);
+    cut_had[n] = s->cut_count;
+    for (int i = 0; i < k; i++) r[i] = (XRectangle){(short)strips[i].x, (short)strips[i].y, (unsigned short)strips[i].w, (unsigned short)strips[i].h};
+    pXShapeCombineRectangles(dpy, front_of[n], ShapeBounding, 0, 0, r, k, ShapeSet, Unsorted);
+}
+
 static void open_one(int n)
 {
     struct place *p = &at[n];
+    int cut = cut_now[n] = shows[n].cut;
     Window root = DefaultRootWindow(dpy);
     XSetWindowAttributes a = {.background_pixel = 0, .event_mask = KeyPressMask | KeyReleaseMask | ButtonPressMask | ButtonReleaseMask |
-                              PointerMotionMask | EnterWindowMask | LeaveWindowMask | FocusChangeMask | ExposureMask};
+                              PointerMotionMask | EnterWindowMask | LeaveWindowMask | FocusChangeMask | ExposureMask,
+                              /* For parts of the monitor, the desktop is not asked: a window in full screen would hide its panel, which is to stay in sight */
+                              .override_redirect = cut};
     front_of[n] = pXCreateWindow(dpy, root, p->x, p->y, (unsigned)p->w, (unsigned)p->h, 0, CopyFromParent, InputOutput, CopyFromParent,
-                                 CWBackPixel | CWEventMask, &a);
+                                 CWBackPixel | CWEventMask | CWOverrideRedirect, &a);
     gc_of[n] = pXCreateGC(dpy, front_of[n], 0, NULL);
     pXStoreName(dpy, front_of[n], "Virt Menu");
     XSizeHints size = {.flags = USPosition | USSize | PPosition | PSize, .x = p->x, .y = p->y, .width = p->w, .height = p->h};
@@ -256,16 +344,20 @@ static void open_one(int n)
     show_lock();
     show_fit(&shows[n], out, p->w, p->h);
     show_unlock();
-    pXMapRaised(dpy, front_of[n]);
-    pXFlush(dpy);
+    if (cut) {                                      /* before it is seen, or it would cover everything for a moment */
+        show_lock();
+        shape_window(n, &shows[n]);
+        show_unlock();
+    }
+    seen_front[n] = 0;                              /* look_after() decides whether it is seen */
     shape_had[n] = 0;
     note("Monitor %d (%d x %d) shows another picture now, %u x %u%s.", n + 1, p->w, p->h, shows[n].w, shows[n].h, shared_of[n].shmaddr ? "" : ", without shared memory");
 }
 
-static void set_cursor(int n, struct show *s)       /* this VM's pointer takes the shape of the other one's */
+static void set_cursor(int n, struct show *s, int seen)       /* this VM's pointer takes the shape of the other one's */
 {
     Cursor old = shape_of[n];
-    uint32_t w = s->visible && s->pw ? s->pw : 1, h = s->visible && s->ph ? s->ph : 1;
+    uint32_t w = seen && s->pw ? s->pw : 1, h = seen && s->ph ? s->ph : 1;
     if (!pXcursorImageCreate || !pXcursorImageLoadCursor || !pXcursorImageDestroy) return;
     XcursorImage *i = pXcursorImageCreate((int)w, (int)h);
     if (!i) return;
@@ -274,81 +366,127 @@ static void set_cursor(int n, struct show *s)       /* this VM's pointer takes t
     if (i->xhot >= w) i->xhot = w - 1;
     if (i->yhot >= h) i->yhot = h - 1;
     for (uint32_t k = 0; k < w * h; k++) {          /* X wants the colors already multiplied by how solid they are */
-        uint32_t c = s->visible && s->pw ? s->shape[k] : 0, a = c >> 24;
+        uint32_t c = seen && s->pw ? s->shape[k] : 0, a = c >> 24;
         i->pixels[k] = a << 24 | ((c >> 16 & 255) * a / 255) << 16 | ((c >> 8 & 255) * a / 255) << 8 | (c & 255) * a / 255;
     }
     shape_of[n] = pXcursorImageLoadCursor(dpy, i);
     pXcursorImageDestroy(i);
     pXDefineCursor(dpy, front_of[n], shape_of[n]);
+    for (int k = 0; k < own_count[n]; k++) pXDefineCursor(dpy, own[n][k].w, shape_of[n]);
     if (old) pXFreeCursor(dpy, old);
 }
 
-static void look_after(void)
+#include "stay_on.h"
+
+/* Returns after how many milliseconds a picture is to be drawn that is held back, see hold() in show.c, or -1. */
+static int look_after(void)
 {
+    int next = -1, any = 0;
     for (int i = 0; i < SHOWS; i++) {
         struct show *s = &shows[i];
-        int from, to;
+        struct box b;
         long long began = show_clock();
         show_lock();
         int on = s->on && i < count;
         show_unlock();
         if (!on) { close_one(i); continue; }
+        any = 1;
         if (front_of[i] && memcmp(&at[i], &places[i], 4 * sizeof(int32_t))) close_one(i);      /* another resolution */
+        if (front_of[i] && s->cut != cut_now[i]) close_one(i);
         if (!front_of[i]) { at[i] = places[i]; open_one(i); }
         show_lock();
-        if (s->shape_count != shape_had[i] || s->visible != seen_visible[i]) {
-            shape_had[i] = s->shape_count;
-            seen_visible[i] = s->visible;
-            set_cursor(i, s);
-        }
-        int draw = image_of[i] && show_mix(s, &from, &to), report = s->finished;
+        /* Until the first picture is there with its programs, the window for all of them isn't shown, or it would cover everything for a moment */
+        int each = s->windowed, blank = !s->finished && !each && s->new_windowed;
         show_unlock();
-        if (draw) {
-            if (shared_of[i].shmaddr) pXShmPutImage(dpy, front_of[i], gc_of[i], image_of[i], 0, from, 0, from, (unsigned)s->ow, (unsigned)(to - from), False);
-            else pXPutImage(dpy, front_of[i], gc_of[i], image_of[i], 0, from, 0, from, (unsigned)s->ow, (unsigned)(to - from));
+        if (!blank && seen_front[i] == each) {
+            seen_front[i] = !each;
+            if (each) pXUnmapWindow(dpy, front_of[i]);
+            else { close_programs(i); pXMapRaised(dpy, front_of[i]); }
+            show_lock();
+            show_again(s);
+            show_unlock();
+        }
+        if (each && (settle_programs(i) | guess_programs(i)) && (next < 0 || next > 50)) next = 50;
+        show_lock();
+        int seen = s->visible && (s->inside || !s->both);
+        if (s->shape_count != shape_had[i] || seen != seen_visible[i]) {
+            shape_had[i] = s->shape_count;
+            seen_visible[i] = seen;
+            set_cursor(i, s, seen);
+        }
+        long long wait = show_wait(s, began);
+        if (wait >= 500) {                          /* poll() counts whole milliseconds, so the nearest one has to do */
+            int ms = (int)((wait + 500) / 1000);
+            if (next < 0 || ms < next) next = ms;
+            show_unlock();
+            continue;
+        }
+        if (each && s->front) { show_unlock(); follow_programs(i); dress_programs(); show_lock(); }
+        if (!each && s->cut && s->cut_count != cut_had[i]) {
+            shape_window(i, s);
+            show_again(s);                          /* the X server does not keep what the old shape left out */
+        }
+        int draw = image_of[i] && show_mix(s, &b), report = s->finished;
+        show_unlock();
+        if (draw && each) {
+            draw_programs(i, b);
+            if (guess_programs(i) && (next < 0 || next > 50)) next = 50;
+        }
+        else if (draw) {
+            if (shared_of[i].shmaddr) pXShmPutImage(dpy, front_of[i], gc_of[i], image_of[i], b.x, b.y, b.x, b.y, (unsigned)(b.xx - b.x), (unsigned)(b.yy - b.y), False);
+            else pXPutImage(dpy, front_of[i], gc_of[i], image_of[i], b.x, b.y, b.x, b.y, (unsigned)(b.xx - b.x), (unsigned)(b.yy - b.y));
         }
         if (draw) pXSync(dpy, False);               /* the X server has read the memory, so it may change again */
         if (report) show_drawn(i, began);
     }
+    stay_on(any);
     pXFlush(dpy);
+    return next;
+}
+
+/* A button of this VM's mouse or its wheel. x, y: where the window's corner is on the monitor. */
+static void send_button(int n, XButtonEvent *e, int x, int y)
+{
+    unsigned b = e->button;
+    int down = e->type == ButtonPress;
+    show_mouse(n, e->x + x, e->y + y, 1);
+    if (b >= 4 && b <= 7) {                         /* the wheel. A notch is 120, as everywhere in the helper */
+        if (down) show_input(n, IN_WHEEL, b == 4 ? 120 : b == 5 ? -120 : 0, b == 6 ? -120 : b == 7 ? 120 : 0, 0);
+    } else
+        show_input(n, IN_BUTTON, b > 7 ? (int)b - 4 : (int)b, down, 0);
+}
+
+static void press_key(int n, XKeyEvent *e)
+{
+    if (pXLookupKeysym(e, 0) == XK_Scroll_Lock) {   /* the way out */
+        if (e->type == KeyPress) { release_keys(n); show_leave(n); }
+    } else
+        send_key(n, e->keycode, e->type == KeyPress);
 }
 
 static void event(XEvent *e)
 {
     int n = number_of(e->xany.window);
-    if (n < 0) return;
+    if (program_event(e) || n < 0) return;
     switch (e->type) {
-    case MotionNotify: show_mouse(n, e->xmotion.x, e->xmotion.y); break;
+    case MotionNotify: if (show_mouse(n, e->xmotion.x, e->xmotion.y, 0) && shows[n].both && !shows[n].inside) set_inside(n, 1); break;
     case EnterNotify: case LeaveNotify:
-        if (e->xcrossing.mode == NotifyNormal) set_inside(n, e->type == EnterNotify);
+        if (e->xcrossing.mode == NotifyNormal && (e->type == LeaveNotify || !shows[n].both)) set_inside(n, e->type == EnterNotify);
         break;
-    case ButtonPress: case ButtonRelease: {
-        unsigned b = e->xbutton.button;
-        int down = e->type == ButtonPress;
-        show_mouse(n, e->xbutton.x, e->xbutton.y);
-        if (b >= 4 && b <= 7) {                     /* the wheel. A notch is 120, as everywhere in the helper */
-            if (down) show_input(n, IN_WHEEL, b == 4 ? 120 : b == 5 ? -120 : 0, b == 6 ? -120 : b == 7 ? 120 : 0, 0);
-        } else
-            show_input(n, IN_BUTTON, b > 7 ? (int)b - 4 : (int)b, down, 0);
-        if (down && b < 4) pXSetInputFocus(dpy, front_of[n], RevertToParent, CurrentTime);
+    case ButtonPress: case ButtonRelease:
+        send_button(n, &e->xbutton, 0, 0);
+        if (e->type == ButtonPress && e->xbutton.button < 4) pXSetInputFocus(dpy, front_of[n], RevertToParent, CurrentTime);
         break;
-    }
     case FocusIn:                                   /* also Alt+Tab and the like, where the desktop allows that */
         if (e->xfocus.mode != NotifyGrab && e->xfocus.mode != NotifyUngrab) pXGrabKeyboard(dpy, front_of[n], True, GrabModeAsync, GrabModeAsync, CurrentTime);
         break;
     case FocusOut:
         if (e->xfocus.mode != NotifyGrab && e->xfocus.mode != NotifyUngrab) { release_keys(n); pXUngrabKeyboard(dpy, CurrentTime); }
         break;
-    case KeyPress: case KeyRelease:
-        if (pXLookupKeysym(&e->xkey, 0) == XK_Scroll_Lock) {   /* the way out */
-            if (e->type == KeyPress) { release_keys(n); show_leave(n); }
-        } else
-            send_key(n, e->xkey.keycode, e->type == KeyPress);
-        break;
+    case KeyPress: case KeyRelease: press_key(n, &e->xkey); break;
     case Expose:                                    /* something was in front of it: draw everything again */
         show_lock();
-        shows[n].new_from = 0;
-        shows[n].new_to = shows[n].h;
+        show_again(&shows[n]);
         show_unlock();
         break;
     }
@@ -357,17 +495,22 @@ static void event(XEvent *e)
 int run_windows(void)                               /* as the person whose desktop it is */
 {
     if (!load()) { note("Lending monitors: this system has no X libraries (libX11, libXrandr)."); sleep(60); return 1; }
+    if (far_linked() && !far_first() && !my_address()) far_bar_start();          /* a VM's own windows need no bar */
+    if (far_linked() && (far_first() || !my_address())) drives_start();         /* who sits at a real computer has to know whose windows these are, and who uses the files */
     dpy = pXOpenDisplay(NULL);
     if (!dpy) { note("Lending monitors: the desktop's X server %s does not let us in.", getenv("DISPLAY") ? getenv("DISPLAY") : "(none)"); sleep(5); return 1; }
     if (pipe2(wake, O_CLOEXEC | O_NONBLOCK)) return 1;
     pXSetErrorHandler(complain);
     pXkbSetDetectableAutoRepeat(dpy, True, NULL);   /* a key that is held must not look like many short ones */
+    int first, errors;
+    can_cut = pXShapeQueryExtension && pXShapeCombineRectangles && pXShapeQueryExtension(dpy, &first, &errors);
     list_monitors();
     show_start();
+    int next = -1;
     for (int rounds = 0;; rounds++) {
         struct pollfd p[2] = {{.fd = ConnectionNumber(dpy), .events = POLLIN}, {.fd = wake[0], .events = POLLIN}};
         char drop[256];
-        int quiet = !pXPending(dpy) && !poll(p, 2, 500);
+        int quiet = !pXPending(dpy) && !poll(p, 2, next < 0 ? 500 : next) && next < 0;
         if (p[0].revents & (POLLHUP | POLLERR)) return 0;      /* the person has signed out */
         while (read(wake[0], drop, sizeof drop) > 0) { }
         while (pXPending(dpy)) {
@@ -376,14 +519,14 @@ int run_windows(void)                               /* as the person whose deskt
             event(&e);
         }
         if (quiet || rounds % 64 == 0) list_monitors();
-        look_after();
+        next = look_after();
     }
 }
 
 /* ---- the icon that opens Virt Menu ---- */
 
 /* Writes one file below the person's home and makes the folders on the way. */
-static int put_file(const char *home, const char *name, const char *text, mode_t mode)
+static int put_bytes(const char *home, const char *name, const void *text, size_t n, mode_t mode)
 {
     char path[600];
     if (snprintf(path, sizeof path, "%s/%s", home, name) >= (int)sizeof path) return 0;
@@ -391,13 +534,21 @@ static int put_file(const char *home, const char *name, const char *text, mode_t
         *p = 0;
         if (mkdir(path, 0755) && errno != EEXIST) return 0;
     }
+    /* The same is there already: the desktop reads all of its programs again for each new file */
+    int old = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    char *had = old >= 0 ? malloc(n + 1) : NULL;
+    int same = had && read(old, had, n + 1) == (ssize_t)n && !memcmp(had, text, n);
+    free(had);
+    if (old >= 0) close(old);
+    if (same) return 1;
     unlink(path);
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
-    size_t n = strlen(text);
     int ok = fd >= 0 && write(fd, text, n) == (ssize_t)n;
     if (fd >= 0 && close(fd)) ok = 0;
     return ok;
 }
+
+static int put_file(const char *home, const char *name, const char *text, mode_t mode) { return put_bytes(home, name, text, strlen(text), mode); }
 
 /* Puts it among the programs of the person who is signed in. This part of the helper runs with that person's rights, so everything goes below their
  * home. The names are those of virtmenu/in_vm.py, which puts the same icon there for everybody when the VM has a guest agent. */
@@ -471,6 +622,11 @@ static int become(uid_t uid, const char *display, const char *key)
     setenv("DISPLAY", display, 1);
     setenv("HOME", who->pw_dir, 1);
     if (*key) setenv("XAUTHORITY", key, 1);
+    char folder[64], bus[96];                       /* where the desktop listens for what stay_on.h asks */
+    snprintf(folder, sizeof folder, "/run/user/%u", (unsigned)uid);
+    snprintf(bus, sizeof bus, "unix:path=%s/bus", folder);
+    setenv("XDG_RUNTIME_DIR", folder, 1);
+    setenv("DBUS_SESSION_BUS_ADDRESS", bus, 1);
     return 1;
 }
 
@@ -481,18 +637,41 @@ int run_show(void)
     char display[64], key[256];
     for (;; sleep(2)) {
         uid_t uid = person();
-        if (!uid || !my_address() || !find_desktop(uid, display, key)) continue;
+        if (!uid || !(my_address() || far_linked()) || !find_desktop(uid, display, key)) continue;
+        far_first();
+        far_bar();                                  /* read now, with the system's rights */
+        int ends[2] = {-1, -1};                     /* whole messages, and the child never waits: a mouse that comes late is of no use */
+        /* NetBSD runs this helper through its Linux layer, and has no such pipe. A pair of sockets keeps messages whole as well. Without either, single windows can't be shown, see show_cuts() */
+        if (pipe2(ends, O_CLOEXEC | O_DIRECT | O_NONBLOCK) && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, ends)) ends[0] = ends[1] = -1;
         pid_t parent = getpid(), child = fork();
         if (!child) {
+            player = ends[1];
+            if (ends[0] >= 0) close(ends[0]);
             prctl(PR_SET_PDEATHSIG, SIGTERM);
+            setpriority(PRIO_PROCESS, 0, -10);      /* a film waits for nobody. Only root may do that, so it comes before become() */
             if (getppid() != parent || !become(uid, display, key)) _exit(1);
             prctl(PR_SET_PDEATHSIG, SIGTERM);       /* another account clears it */
             _exit(run_windows());
         }
+        if (ends[1] >= 0) close(ends[1]);
+        int playing = 0;
+        time_t looked = time(NULL);
         while (child > 0 && !waitpid(child, NULL, WNOHANG)) {
-            sleep(1);
+            /* The child has only the person's rights, so what it sends is no more than that person could do with a mouse and a keyboard */
+            struct pollfd p = {.fd = ends[0], .events = POLLIN};
+            struct pic_input e;
+            if (poll(&p, 1, 1000) > 0 && p.revents & (POLLHUP | POLLERR) && !(p.revents & POLLIN)) usleep(100000);
+            while (ends[0] >= 0 && read(ends[0], &e, sizeof e) == sizeof e) {
+                uint32_t type = e.type & 0xffff;
+                if (!type) { if (playing) let_go(); }
+                else if ((type == IN_MOVE_FAR || type == IN_BUTTON || type == IN_WHEEL || type == IN_KEY) && (playing || (playing = start_playing()))) play(&e);
+            }
+            if (time(NULL) == looked) continue;
+            looked = time(NULL);
             if (person() != uid) kill(child, SIGTERM);          /* somebody else sits there now */
         }
+        if (playing) let_go();
+        if (ends[0] >= 0) close(ends[0]);
     }
 }
 

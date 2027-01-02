@@ -36,7 +36,7 @@ class DiskPages:
         mine = in_vm.SHOWN_IN in running        # this window is on a monitor of the VM that has to go off
         if mine:
             text = f"You are looking at this window on a monitor of {running[in_vm.SHOWN_IN]}. It goes away when that VM shuts down.\n\n{text}"
-        # A copy is only offered for one hard disk that is a file. For more, the page Disks has the same button at each of them
+        # A copy is only offered for one hard disk that is a file. For more, the page Hardware has the same button at each of them
         # When something else is in common as well, a copy of the disk would not help
         can_copy = len(both) == 1 and all(u.path in both for u in firm) and not next(iter(both)).startswith("/dev/") and not mine
         dlg = ask_card(title, self)
@@ -98,7 +98,7 @@ class DiskPages:
         def ask(got):
             facts, on = got
             if not facts:
-                self.message(f"{path} can't be copied from here.", "It is not in a storage pool. Add its folder as a pool under Computer, Storage, then try again.")
+                self.message(f"{path} can't be copied from here.", "It is not in a storage pool. Add its folder as a pool under Settings, Storage and files, then try again.")
                 return
             on = {u: (self.vm(uri, u) or {}).get("name", n) for u, n in on.items()}
             names = " and ".join(on.values())

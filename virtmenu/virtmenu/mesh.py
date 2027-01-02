@@ -89,12 +89,9 @@ def address(text):
     return f"https://{host}{f':{port}' if port and port != 443 else ''}/{folder + '/' if folder else ''}", key
 
 
-def dial(url, page, query=None, mark="", headers=()):
-    """Open a WebSocket to a page of the server. mark: the fingerprint of the certificate that the person accepted, or "" to ask the computer's
-    own list of authorities.
-
-    The sign-in is in the very first message, so the certificate has to be checked before that. That is why the encrypted connection is made here
-    and only then handed to the WebSocket library."""
+def safe_line(url, mark=""):
+    """An encrypted connection to the server, with its certificate checked and nothing sent yet. mark: the fingerprint of the certificate that the person accepted, or "" to
+    ask the computer's own list of authorities."""
     parts = urllib.parse.urlsplit(url)
     host, port = parts.hostname, parts.port or 443
     if mark:
@@ -121,6 +118,20 @@ def dial(url, page, query=None, mark="", headers=()):
         raw = safe
         if mark and (now := fingerprint(safe.getpeercert(True))) != mark:
             raise Unknown(now, changed=True)
+        return safe
+    except BaseException:
+        raw.close()
+        raise
+
+
+def dial(url, page, query=None, mark="", headers=()):
+    """Open a WebSocket to a page of the server. mark: see safe_line().
+
+    The sign-in is in the very first message, so the certificate has to be checked before that. That is why the encrypted connection is made first
+    and only then handed to the WebSocket library."""
+    parts, safe = urllib.parse.urlsplit(url), safe_line(url, mark)
+    host = parts.hostname
+    try:
         safe.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)      # a key press must not wait for more to come
         where = f"wss://{parts.netloc}{parts.path}{page}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
         try:
@@ -130,7 +141,7 @@ def dial(url, page, query=None, mark="", headers=()):
         except (websocket.WebSocketException, OSError) as e:
             raise MeshError(f"The server at {host} does not talk like MeshCentral. Is this the right address?") from e
     except BaseException:
-        raw.close()
+        safe.close()
         raise
 
 
@@ -217,14 +228,14 @@ def first_time(url, key, mark, user, password, code=""):
     """Sign in with what the person typed. Returns (name, password, whether they are a token of our own)."""
     ws, _said = sign_in(url, key, mark, user, password, code)
     try:
-        token = None if user.startswith("~t:") else own_token(ws, f"Virt Menu on {socket.gethostname()}")
+        token = None if user.startswith("~t:") else own_token(ws, f"virtual-virtman on {socket.gethostname()}")
     finally:
         ws.close()
     if token:
         return (*token, True)
     if code:
         # The account's password alone would not be enough the next time.
-        raise MeshError("This server gives this account no login tokens, and with a second step Virt Menu can't sign in by itself without one. Whoever runs the server can allow "
+        raise MeshError("This server gives this account no login tokens, and with a second step virtual-virtman can't sign in by itself without one. Whoever runs the server can allow "
                         "them (passwordRequirements, loginTokens).")
     return user, password, user.startswith("~t:")
 
@@ -232,14 +243,15 @@ def first_time(url, key, mark, user, password, code=""):
 class Computer:
     """One computer of a server, as the lists need it."""
 
-    def __init__(self, node, group=""):
-        """node: what the server says about it. group: the name of its device group."""
+    def __init__(self, node, group="", last=0):
+        """node: what the server says about it. group: the name of its device group. last: when its agent last came or went, in seconds, or 0 when the server doesn't know."""
         agent = node.get("agent") or {}
         self.id, self.name, self.group = node["_id"], node.get("name") or "(no name)", group
         self.system, self.kind, self.caps = node.get("osdesc") or "", agent.get("id"), agent.get("caps") or 0
         self.has_agent = bool(agent)
         self.host = (node.get("rname") or "").split(".")[0].lower()     # what the computer calls itself. The name above may be one that a person chose
         self.on = bool((node.get("conn") or 0) & AGENT)
+        self.last = last
 
     @property
     def shows(self):
@@ -268,7 +280,8 @@ class Server:
     def __init__(self, url, key, mark, user, password, changed):
         """changed: called without arguments, from this thread, when there is news in computers or problem."""
         self.url, self.key, self.mark, self.user, self.password, self.changed = url, key, mark, user, password, changed
-        self.computers, self.groups, self.nodes = [], {}, {}
+        self.computers, self.groups, self.kinds, self.nodes = [], {}, {}, {}      # kinds: {group: 2 for computers with an agent, or another number}
+        self.last = {}                          # computer -> when its agent last came or went, in seconds
         self.problem, self.refused, self.connected, self.listed = "", None, False, False       # listed: the list came
         self.ws, self.over, self.wake = None, False, threading.Event()
         self.asked, self.lock = {}, threading.Lock()        # who waits for which answer
@@ -305,10 +318,11 @@ class Server:
                 self.problem, self.refused, self.connected, tries = "", None, True, 0
                 self.send({"action": "meshes"})
                 self.send({"action": "nodes"})
+                self.send({"action": "lastconnects"})         # when each was there last. It tells an old entry from the computer that took its name
                 for m in said:
                     self.heard(m)
                 self.listen()
-                self.problem = "The connection to the server was lost. Virt Menu keeps trying."
+                self.problem = "The connection to the server was lost. virtual-virtman keeps trying."
             except (SignIn, Unknown) as e:
                 self.refused, self.problem = e, str(e)
             except MeshError as e:
@@ -372,6 +386,7 @@ class Server:
                 self.stale, full = 0.0, now
                 self.send({"action": "meshes"})
                 self.send({"action": "nodes"})
+                self.send({"action": "lastconnects"})         # when each was there last. It tells an old entry from the computer that took its name
 
     def send(self, message):
         """One message to the server. False when there is no connection. The library locks, so any thread may."""
@@ -384,14 +399,14 @@ class Server:
             log.info("MeshCentral: could not send: %s", e)
         return False
 
-    def ask(self, message, answer, wait=PATIENCE, silence="The MeshCentral server did not answer."):
+    def ask(self, message, answer, wait=None, silence="The MeshCentral server did not answer."):
         """Send a message and wait for the answer with this action. silence: what to say when none comes. Not from the listening thread, which has to receive it."""
         box = []
         with self.lock:
             self.asked[answer] = box
         if not self.send(message):
             raise MeshError("There is no connection to the MeshCentral server now.")
-        until = time.monotonic() + wait
+        until = time.monotonic() + (PATIENCE if wait is None else wait)
         while not box and time.monotonic() < until:
             time.sleep(.01)
         if not box or box[0] is None:
@@ -413,10 +428,14 @@ class Server:
             self.account = (m.get("userinfo") or {}).get("_id") or ""
         elif what == "meshes":
             self.groups = {g["_id"]: g.get("name") or "" for g in m.get("meshes") or () if "_id" in g}
+            self.kinds = {g["_id"]: g.get("mtype") for g in m.get("meshes") or () if "_id" in g}
             self.tell()
         elif what == "nodes" and isinstance(m.get("nodes"), dict):
             self.listed = True
             self.nodes = {n["_id"]: dict(n, meshid=group) for group, nodes in m["nodes"].items() for n in nodes if "_id" in n}
+            self.tell()
+        elif what == "lastconnects" and isinstance(m.get("lastconnects"), dict):
+            self.last = {node: at / 1000 for node, at in m["lastconnects"].items() if isinstance(at, (int, float))}
             self.tell()
         elif what == "event" and isinstance(m.get("event"), dict):
             self.event(m["event"])
@@ -428,6 +447,7 @@ class Server:
         if what == "nodeconnect" and e.get("nodeid") in self.nodes:
             node = self.nodes[e["nodeid"]]
             node["conn"] = e.get("conn") or 0
+            self.last = {**self.last, e["nodeid"]: time.time()}
             if node["conn"] & AGENT and not (node.get("agent") or {}).get("caps"):
                 self.stale = time.monotonic() + 1       # it is here for the first time, and what it can do is not known yet
             self.tell()
@@ -437,7 +457,7 @@ class Server:
 
     def tell(self):
         """Make the list new, and say so if it is different."""
-        now = sorted((Computer(n, self.groups.get(n.get("meshid"), "")) for n in self.nodes.values()), key=lambda c: (c.group.lower(), c.name.lower(), c.id))
+        now = sorted((Computer(n, self.groups.get(n.get("meshid"), ""), self.last.get(n["_id"], 0)) for n in self.nodes.values()), key=lambda c: (c.group.lower(), c.name.lower(), c.id))
         state = (now, self.problem, self.connected)
         if state != getattr(self, "told", None):
             self.computers, self.told = now, state

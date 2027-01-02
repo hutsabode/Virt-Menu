@@ -5,7 +5,7 @@ from . import core, notebook
 from .graphs import vm_sampler
 from .here import HERE
 from .vm_pages import memory_held
-from .ui import Page, Scroll, button, clear, label, row
+from .ui import EDGE, BETWEEN, Page, Scroll, button, clear, label, row
 
 
 def in_pairs(lines):
@@ -69,15 +69,16 @@ class OverviewPages:
         """A page opened. Under those of Networking and Computer is the information about the chosen VM. It stays while the person goes from
         one of these pages to the next, so that nothing flickers."""
         inside = self.under.get_child()
-        if self.focus[0] not in ("net", "pc"):
+        if self.focus[0] not in ("net", "pc") or (self.current or "").startswith("soundgraph"):     # that drawing needs the whole height
             self.under.hide()
             if inside:
                 inside.destroy()
             return
         if inside:
+            self.fit_under()                    # the setting for it may be another one since the last page
             self.every(self.cfg["interval"], self.measure_chosen)       # each page starts without timers
             return
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=16, margin_start=28, margin_end=28)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN, margin=16, margin_start=EDGE, margin_end=EDGE)
         title = label("", "section")
         box.pack_start(title, False, False, 0)
         places = self.fill_information(box, title)
@@ -87,12 +88,12 @@ class OverviewPages:
         self.under.add(both)
         both.show_all()
         self.under.get_child().show()
-        self.under.show()
+        self.fit_under()                        # shows it, where there is room enough
         self.start_overview(self.under.get_child(), places)
 
     def on_overview(self):
         """Whether the information shows now, on the page of all VMs or under another one. It stays behind a display that opens."""
-        return bool(self.overview) and bool(self.focus) and ((self.current or "").startswith("vms|") or self.focus[0] in ("net", "pc"))
+        return bool(self.overview) and bool(self.focus) and ((self.current or "").startswith("vms|") or self.focus[0] in ("net", "pc") and bool(self.under.get_child()))
 
     def follow_cursor(self):
         """The cursor went to another computer. Wait a moment, because the arrow keys can pass many of them. A screen takes a little longer to come
@@ -106,7 +107,7 @@ class OverviewPages:
             self.soon = 0
             line, self.clicked_line = self.clicked_line, ""
             if line and line == self.chosen():          # else the arrow keys have moved on since the click
-                screen = "desk" if line == HERE else f"screen|{'|'.join(self.vm_of(line))}"
+                screen = "desk" if line == HERE else line if line.startswith(("there|", "remote|")) else f"screen|{'|'.join(self.vm_of(line))}"
                 if self.current != screen:
                     self.show_main(screen)
                     return False
@@ -126,7 +127,7 @@ class OverviewPages:
         on a VM that is off, leave such pages open. node: the line's id, or "" beside the lines."""
         at = self.vm_of(node) if node.startswith("vm|") else None
         v = self.vm(*at) if at else None
-        self.clicked_line = node if v and v["state"] in ("running", "paused") or node == HERE and self.shows_here() else ""
+        self.clicked_line = node if v and v["state"] in ("running", "paused") or node == HERE and self.shows_here() or node.startswith("there|") or node in self.panes else ""
         if self.clicked_line:
             self.follow_cursor()                # opens it after the moment in which a second click would make this a double click
 
@@ -145,6 +146,9 @@ class OverviewPages:
         elif kind == "later":                   # what there is to know about it is on its own page
             o["title"].set_text(self.store[self.nodes[node].get_path()][1])
             o["sample"], read = None, lambda: []
+        elif kind == "dos":
+            o["title"].set_text(self.dos_machine(args[0])[0]["name"])
+            o["sample"], read = None, lambda lines=self.dos_facts(*args): lines
         elif self.listing == "mesh":            # one of MeshCentral's computers, or all of them while none is chosen
             o["title"].set_text(self.store[self.nodes[node].get_path()][1] if node else "MeshCentral computers")
             o["sample"], read = None, lambda lines=self.mesh_lines(node): lines
@@ -158,7 +162,7 @@ class OverviewPages:
             clear(o["about"])
             if lines:
                 o["about"].pack_start(in_pairs(lines), False, False, 0)
-            if kind in ("mesh", "later"):
+            if kind in ("mesh", "later", "dos"):
                 o["about"].pack_start(label("Launch opens it."), False, False, 0)
             o["now"] = label("")
             o["now"].set_no_show_all(True)      # until it is measured, and for as long as the VM is off

@@ -1,6 +1,6 @@
 """Two VMs that have something in common may take turns, but never run at the same time. This finds out what is in common, and who has it now.
 
-THIS IS A FIRM REFUSAL, AND THAT IS ON PURPOSE. Everywhere else Virt Menu only warns and lets the person decide. Here it does not: the owner of this program lost the boot drive of a computer because two systems wrote to it at once, and decided on December 27, 2026 that there must be no way around this check, for disks
+THIS IS A FIRM REFUSAL, AND THAT IS ON PURPOSE. Everywhere else virtual-virtman only warns and lets the person decide. Here it does not: the owner of this program lost the boot drive of a computer because two systems wrote to it at once, and decided on December 27, 2026 that there must be no way around this check, for disks
 and for every other piece of hardware. The same goes for a real drive that this computer itself is using. So please don't add an "anyway" button, a setting or an
 exception for disks marked as shareable. What stays allowed: the same thing in the settings of several VMs, because they take turns, and what nobody writes to,
 such as a CD or a common base image.
@@ -393,7 +393,7 @@ def programs(path, proc="/proc"):
         named = any(same(here, keys(f)) for f in dict.fromkeys(f if isinstance(f, str) else f[0] or f[1] for f in images))
         if opened or named:
             vm = re.sub(r"^guest=|,.*", "", args[args.index("-name") + 1]) if "-name" in args[:-1] else ""
-            out.append((int(pid), f"a backup that Virt Menu makes (process {pid})" if vm.startswith(core.OWN_HELPERS) else f"the VM {vm} (process {pid})" if vm else f"{tool or 'a program'} (process {pid})",
+            out.append((int(pid), f"a backup that virtual-virtman makes (process {pid})" if vm.startswith(core.OWN_HELPERS) else f"the VM {vm} (process {pid})" if vm else f"{tool or 'a program'} (process {pid})",
                         tool.startswith("qemu-system") and not vm.startswith("guestfs-")))
     return out
 
@@ -428,7 +428,7 @@ def plain(uses, me):
     return list(dict.fromkeys(out))
 
 
-NEVER = "Two systems that have the same disk or hardware at the same time can destroy everything on it, so Virt Menu never lets them run together."
+NEVER = "Two systems that have the same disk or hardware at the same time can destroy everything on it, so virtual-virtman never lets them run together."
 
 
 def words(me, uses):
@@ -437,7 +437,7 @@ def words(me, uses):
     text = "\n".join(plain(firm or uses, me)) + "\n\n"
     names = " and ".join(dict.fromkeys(u.name for u in uses if u.how == "runs"))
     if any(u.how == "host" for u in firm):
-        return f"{me} can't start while {HOST} uses its drive", text + "If both wrote to it, that would destroy the files on it, so Virt Menu never lets that happen."
+        return f"{me} can't start while {HOST} uses its drive", text + "If both wrote to it, that would destroy the files on it, so virtual-virtman never lets that happen."
     if names:
         return f"Shut down {names} and start {me}?", text + f"{NEVER} They can take turns. Save your work in {names} first. {me} starts as soon as it is off."
     if firm:
@@ -472,11 +472,11 @@ def gate(root):
         return
     with one_at_a_time():
         plans = gpu.load_plans().get(uuid) or {}
-        # Behind a card or controller that Virt Menu hands over, close_disks() unmounts what the person uses, and refuses where it can't
+        # Behind a card or controller that virtual-virtman hands over, close_disks() unmounts what the person uses, and refuses where it can't
         try:
             uses = [u for u in find(root, uuid, None, running(uuid), True) if u.firm and not (u.planned and u.path in plans.get("devices", ()) and can_unmount(u))]
         except OSError as e:                    # only the look at a real drive ends like this. Not knowing is no reason to risk what is on it
-            raise gpu.GpuError(f"{me} has a real drive, and Virt Menu could not find out whether something else uses it: {e}. Two users at once would destroy the files on it, so the VM does not start. "
+            raise gpu.GpuError(f"{me} has a real drive, and virtual-virtman could not find out whether something else uses it: {e}. Two users at once would destroy the files on it, so the VM does not start. "
                                "Try again, and restart the computer if that doesn't help.") from e
         if uses:
             raise gpu.GpuError(" ".join([*plain(uses, me), NEVER if any(u.how == "runs" for u in uses) else "Both together would destroy the files on it, so the VM does not start."]))
@@ -598,7 +598,7 @@ def sharers(h, uuid, path):
 
 def shared_words(_path=""):
     """What it means that two VMs have one disk."""
-    return "They take turns: Virt Menu never lets both run at the same time. What one changes on the disk, the other one finds there at its next start."
+    return "They take turns: virtual-virtman never lets both run at the same time. What one changes on the disk, the other one finds there at its next start."
 
 
 def list_users(path):

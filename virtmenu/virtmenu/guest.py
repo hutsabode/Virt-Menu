@@ -44,7 +44,7 @@ RestartSec=2
 [Install]
 WantedBy=sysinit.target
 """
-BY_HAND = f"Use the Deskflow CD instead: Virt Menu puts it in the VM's CD drive when you press “{HELPER_DISC}” below the VM's screen."
+BY_HAND = f"Use the Deskflow CD instead: virtual-virtman puts it in the VM's CD drive when you press “{HELPER_DISC}” below the VM's screen."
 
 
 NETS = {"61:73": "10.213.78", "76:6d": "10.213.77", "76:6e": "10.213.79"}     # All Shot's private network, and ours outside and inside a VM
@@ -265,7 +265,11 @@ def agent_put(agent, system, extra, notes=()):
     if system == "linux":
         code, folder = agent.run("/bin/mktemp", "-d", "/root/virtmenu.XXXXXX")
         if code or not folder.startswith("/root/"):
-            raise GpuError("The VM's guest agent did not accept the files. " + folder)
+            # Fedora, AlmaLinux and others run the agent under SELinux, which lets it look at much but install nothing. That is the VM's own protection, so it isn't got round: a person in
+            # the VM may install, and the disc is the way for that. The window with this text has the button for the disc.
+            raise GpuError("This Linux does not let its guest agent install programs. Fedora and its relatives forbid that (SELinux). " + BY_HAND +
+                           " Then open a terminal on that CD in the VM and run: sudo sh install.sh" if "denied" in folder.lower() else
+                           "The VM's guest agent did not accept the files. " + folder)
         exe = f"{folder}/virtmenu-helper"
         agent.put(helper_files(system)["virtmenu-helper"], exe)
         agent.run("/bin/chmod", "755", exe)
@@ -648,6 +652,31 @@ def look(dom):
     log(f"{dom.name()} runs {name}. " + (f"It has virtio drivers of version {drivers.main_release(have)}." if have else
                                         "It has none of Fedora's virtio drivers." if system == "windows" else "It brings its own virtio drivers."))
     return system, name, have
+
+
+def network_driver(dom):
+    """Whether Windows in this VM has the driver for a virtio network card: True, False, or None when nothing can be found out, such as without a guest agent.
+
+    Windows takes the driver for a new card out of its own store, so what counts is whether it is in there. The list of the drivers in use doesn't have it while the VM has only other
+    cards. A driver that was only written to the disk is not in the store before Windows has started once and installed it."""
+    import libvirt
+    from . import drivers
+    try:
+        if dom.isActive():
+            code, out = Agent(dom).run(r"C:\Windows\System32\cmd.exe", "/c", "dir", "/b", r"C:\Windows\System32\DriverStore\FileRepository\netkvm.inf_*", wait=20)
+            found = not code and "netkvm.inf_" in out.lower()
+        else:
+            d = Disk(dom)
+            try:
+                found = d.system == "windows" and "NetKVM" in d.driver_releases()
+            finally:
+                d.close()
+    except (GpuError, RuntimeError, libvirt.libvirtError, KeyError, ValueError) as e:
+        log(f"Whether {dom.name()} has the driver for a virtio network card could not be found out: {e}")
+        return None
+    log(f"Windows in {dom.name()} {'has' if found else 'does not have'} the driver for a virtio network card (NetKVM).")      # also for the Debug report, which has this log
+    drivers.remember(dom.UUIDString(), network=found)
+    return found
 
 
 def put_drivers(dom, version):

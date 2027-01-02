@@ -10,7 +10,7 @@ What was on those monitors stays there, behind the windows, and is back as soon 
 With RDP, FreeRDP fills the chosen monitors with one window of its own, and Windows makes a screen for each of them, see RdpPane.spread_over(). SPICE and VNC
 bring the picture of one screen, so they stay on one monitor.
 
-The person chooses for each VM which of its screens goes on which monitor, or lets Virt Menu do it: the VM then looks as if it ran right on this computer.
+The person chooses for each VM which of its screens goes on which monitor, or lets virtual-virtman do it: the VM then looks as if it ran right on this computer.
 Its screens go where they fit, see like_here.py, and with a helper that can do it, its desktop is arranged like this computer's monitors until full screen
 ends. Monitors at the cards of VMs can take part, too: a VM shows its own screens there by itself, and another VM lends its monitor, see borrow(). Where they stand
 is known from the page "Arrange". A monitor of this computer is remembered by the name of its connector, such as DP-1, because the
@@ -20,7 +20,7 @@ import time
 
 from gi.repository import Gdk, GLib, Gtk
 
-from . import beyond, full_screen, gpu, in_vm, lend, like_here, placement, wall
+from . import beyond, desk_more, full_screen, gpu, in_vm, lend, like_here, placement, wall
 from .debug import log
 from .displays import SpicePane
 from .flip import WHEEL
@@ -48,13 +48,16 @@ def for_vm(choices, uuid, value=None, empty_too=False):
     return {**others, uuid: value} if value or empty_too else others
 
 
-def monitors_of(display):
-    """{name: (number, (x, y, width, height))} of this computer's monitors. Two with the same name, or without one, are told apart by their place."""
+def monitors_of(display, extra=False):
+    """{name: (number, (x, y, width, height))} of this computer's monitors. Two with the same name, or without one, are told apart by their place. Those that desk_more.py added are
+    left out: they are monitors of VMs that show this desktop, and no VM's screen is to go there. extra: with them."""
     out = {}
     for n in range(display.get_n_monitors()):
         m = display.get_monitor(n)
         g = m.get_geometry()
         name = m.get_model() or "Monitor"
+        if name in desk_more.NAMES and not extra:
+            continue
         if name in out:
             name = f"{name} at {g.x}, {g.y}"
         out[name] = n, (g.x, g.y, g.width, g.height)
@@ -91,7 +94,7 @@ class Further(Gtk.Window):
     while the mouse is held here."""
 
     def __init__(self, app, pane, number, area, screen):
-        super().__init__(title="Virt Menu", accept_focus=False, focus_on_map=False, skip_taskbar_hint=True, skip_pager_hint=True, decorated=False)
+        super().__init__(title="virtual-virtman", accept_focus=False, focus_on_map=False, skip_taskbar_hint=True, skip_pager_hint=True, decorated=False)
         self.app, self.pane, self.number, self.area = app, pane, number, area
         self.get_style_context().add_class("vm-full")               # black around the picture, as in the main window
         self.set_default_size(area[2], area[3])
@@ -346,7 +349,7 @@ class Spread:
     def place_of(self, who):
         """The same for (connection, VM) or (server, computer)."""
         kept = self.app.cfg["wall"]
-        if len(who) < 2 or who[0] == "remote":
+        if len(who) < 2 or who[0] in ("remote", "dos"):
             return None
         found = self.app.wall_pieces()
         key = next((k for k, s in wall.shown(kept, found).items() if wall.parsed(s)[1:3] == who and kept.get("auto") != [k, s]), None)
@@ -424,7 +427,7 @@ class Spread:
 
     def arrange(self, at, areas):
         """Have the VM's desktop stand like the monitors that show it. How it stood is kept in the settings and not only here, so that it can be brought back
-        also when Virt Menu ended in between. What is there already stays, because it is from before the first change."""
+        also when virtual-virtman ended in between. What is there already stays, because it is from before the first change."""
         uuid, before = uuid_of(self.view), self.pane.stands()
         if not before:                          # the VM has not said how its screens stand, so nobody could put them back
             log.info("Full screen like this computer: the VM hasn't told how its screens stand, so its desktop stays as it is")
@@ -474,7 +477,7 @@ class Spread:
         self.look()
 
     def now(self, view, fresh=False):
-        """How things are for this display, as placement.py wants to know it. fresh: Virt Menu began to listen for the helpers just now."""
+        """How things are for this display, as placement.py wants to know it. fresh: virtual-virtman began to listen for the helpers just now."""
         app, monitors, uuid, who = self.app, monitors_of(self.app.get_display()), uuid_of(view), self.who(view)
         found, kind, pane = app.wall_pieces(), view.node.split("|")[0], view.pane
         arranged, mesh = wall.shown(app.cfg["wall"], found), kind == "mesh"
@@ -575,11 +578,11 @@ class Spread:
         return True
 
     def fill_main(self, view, meant):
-        """Virt Menu's window becomes the full screen, where it is. meant: the monitor where it should have gone, if that is another one."""
+        """virtual-virtman's window becomes the full screen, where it is. meant: the monitor where it should have gone, if that is another one."""
         self.borrow(view)                       # first, because a question would be hidden behind the full screen
         if meant:
-            log.info("Full screen: this display has no window for another monitor, so it fills the one with Virt Menu's window, which is never moved")
-            self.app.say("This display can't open on another monitor, so it fills this one. Virt Menu's window isn't moved")
+            log.info("Full screen: this display has no window for another monitor, so it fills the one with virtual-virtman's window, which is never moved")
+            self.app.say("This display can't open on another monitor, so it fills this one. virtual-virtman's window isn't moved")
         self.app.fullscreen()
         return True
 
@@ -603,7 +606,7 @@ class Spread:
             return True
         names = " and ".join(p.name for p in own)
         return not self.app.ask(f"{view.title} is on {names} already.", f"{'These monitors are' if len(own) > 1 else 'This monitor is'} at the VM's own graphics card, so the VM fills "
-                                f"{'them' if len(own) > 1 else 'it'} without Virt Menu.\n\nThis computer has no second monitor. You can have the VM here as well, over Virt Menu. To always have it here, "
+                                f"{'them' if len(own) > 1 else 'it'} without virtual-virtman.\n\nThis computer has no second monitor. You can have the VM here as well, over virtual-virtman. To always have it here, "
                                 "choose this monitor in the arrow beside Full screen.", "Full screen here")
 
     @staticmethod
@@ -633,11 +636,11 @@ class Spread:
     @staticmethod
     def single(view):
         """Whether this display can't be shown a second time, because its connection serves one window. Then the display itself goes to the other monitor, see ScreenView.lend()."""
-        return view.node.startswith(("remote|", "spiceview|", "desk")) or hasattr(view.pane, "spread_over") or isinstance(view.pane, SpicePane)
+        return view.node.startswith(("remote|", "there|", "spiceview|", "desk", "dos|")) or hasattr(view.pane, "spread_over") or isinstance(view.pane, SpicePane)
 
     @staticmethod
     def who(view):
-        """(connection, VM), (server, computer), ("remote", its number) for a saved remote desktop, or ("desk", "") for this computer's own screen."""
+        """(connection, VM), (server, computer), ("remote", its number) for a saved remote desktop, ("dos", its uuid) for a DOSBox machine, or ("desk", "") for this computer's own screen."""
         parts = view.node.split("|")
         return tuple(parts[1:3]) if len(parts) > 2 else (parts[0], *(parts[1:] or [""]))
 
@@ -672,7 +675,7 @@ class Spread:
             now = FREE
         names = {p.mine: p.name for p in self.app.wall_pieces() if p.mine}
         return [(text, lambda to=to: pick(to), to == now) for text, to in (
-            ("Full screen on the monitors that it has under Arrange", ARRANGED), ("Full screen where a monitor is free, beside this computer's main one", FREE), ("Full screen on the monitor with Virt Menu's window", STAYS),
+            ("Full screen on the monitors that it has under Arrange", ARRANGED), ("Full screen where a monitor is free, beside this computer's main one", FREE), ("Full screen on the monitor with virtual-virtman's window", STAYS),
             *((f"Full screen on {names[m]} ({m})" if names.get(m, m) != m else f"Full screen on {m}", m) for m in monitors))]
 
     def keep_place(self, uuid, to):
@@ -740,6 +743,19 @@ class Spread:
             self.pane.show_again(self.before)
         self.windows, self.at, self.pane, self.before, self.shown, self.home = {}, {}, None, None, None, None
         self.fitted = None
+
+    def renumbered(self, pane, moves, settings):
+        """The VM has numbered its monitors anew. moves: {old number: new one} since this display opened, None when it has only just learnt them. settings: whether those of the arrangement
+        were changed for it, so that what was begun with them has to begin again."""
+        if self.pane is not pane or pane is None:
+            return
+        new = lambda n: moves.get(n, n)
+        if moves:
+            self.at, self.before, self.shown = {m: new(s) for m, s in self.at.items()}, new(self.before), new(self.shown)
+            self.fitted = None                  # as if the VM ran here: the places are worked out anew
+        elif moves is None and settings:
+            self.drop()                         # look() begins with the new numbers
+        self.known.pop(uuid_of(self.view), None)
 
     def look(self):
         """Compare what is there with what should be there, and correct it. Screens of the VM come and go while it starts, and a monitor can be unplugged."""
@@ -815,7 +831,7 @@ class Spread:
 def card_names():
     """{address: name} of this computer's graphics cards."""
     try:
-        return {a: d.name for a, d in gpu.scan().items() if d.is_gpu}
+        return {a: d.name for a, d in gpu.known().items() if d.is_gpu}
     except OSError:                             # only words for the log depend on it
         return {}
 
@@ -825,7 +841,7 @@ class Elsewhere:
     pages or programs, and several VMs can do it at once."""
 
     def __init__(self, spread, uri, uuid, given=None):
-        """given: {key of a monitor: source} when Virt Menu picked the monitor by itself, see placement.py. Otherwise it goes by what the person chose."""
+        """given: {key of a monitor: source} when virtual-virtman picked the monitor by itself, see placement.py. Otherwise it goes by what the person chose."""
         self.spread, self.app, self.uri, self.uuid, self.given = spread, spread.app, uri, uuid, given
         self.loans, self.over, self.missing = [], {}, {}
         self.timer = GLib.timeout_add_seconds(ASK_AGAIN, self.again)

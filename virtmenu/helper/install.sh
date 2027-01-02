@@ -1,5 +1,5 @@
 #!/bin/sh
-# For Linux VMs with systemd, such as Ubuntu 26.04. Run it from the disc: sudo sh install.sh
+# For Linux VMs with systemd, such as Ubuntu, Fedora, Debian, openSUSE or Arch. Run it from the disc: sudo sh install.sh
 # It installs the same parts as virtmenu-helper.exe does in Windows: Virt Menu's helper, the guest agent and SPICE's agent.
 # The VirtIO drivers are part of Linux. To choose, name the parts: sudo sh install.sh helper agent spice
 set -e
@@ -21,8 +21,9 @@ failed=
 packages=
 for part in $want; do
     case $part in
-        agent) packages="$packages qemu-guest-agent";;
-        spice) packages="$packages spice-vdagent";;
+        # Most systems bring them already, such as Fedora. Then nothing has to be fetched, and it also works without the internet
+        agent) command -v qemu-ga >/dev/null || packages="$packages qemu-guest-agent";;
+        spice) command -v spice-vdagent >/dev/null || packages="$packages spice-vdagent";;
     esac
 done
 if [ -n "$packages" ]; then
@@ -43,9 +44,9 @@ if [ -n "$packages" ]; then
         echo "This system's package manager is not known here. Install these yourself:$packages"
         failed="$failed$packages"
     fi
-    # It starts by itself at the next start of the VM. This is for now, and fails when the VM has no channel for the agent.
-    case $packages in *qemu-guest-agent*) systemctl start qemu-guest-agent 2>/dev/null || true;; esac
 fi
+# It starts by itself at the next start of the VM. This is for now, and fails when the VM has no channel for the agent.
+case " $want " in *" agent "*) systemctl start qemu-guest-agent 2>/dev/null || true;; esac
 
 # The helper goes last, so that a problem with it can't keep the agents out.
 case " $want " in *" helper "*)
@@ -65,3 +66,9 @@ if [ -n "$failed" ]; then
     echo "Not installed:$failed. The reason is above."
     exit 1
 fi
+# A VM inside a VM has two computers above it, and only the one that runs it reaches it with this helper. Without these words nobody can know why the other one's programs don't come
+case " $want " in *" helper "*)
+    echo
+    echo "Done. This VM belongs to the virtual-virtman on the computer that runs it."
+    echo "To show another computer's programs here, open virtual-virtman there: Move Programs, Mesh, Connect.";;
+esac

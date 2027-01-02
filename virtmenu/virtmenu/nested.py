@@ -13,13 +13,13 @@ SHORTCUTS = ("relaxed", "vapic", "tlbflush", "ipi", "evmcs", "emsr_bitmap")
 # Linux allows 65535 pieces of memory for each card, and a VM with a virtual IOMMU can need more
 LIMIT, PIECES = "/sys/module/vfio_iommu_type1/parameters/dma_entry_limit", 4000000
 CONF = "/etc/modprobe.d/virtmenu-inside.conf"
-TEXT = f"""# Written by Virt Menu, for VMs that hand their graphics card on to a VM inside them.
+TEXT = f"""# Written by virtual-virtman, for VMs that hand their graphics card on to a VM inside them.
 options vfio_iommu_type1 dma_entry_limit={PIECES}
 """
 ASK = re.compile(r"\bnest|(vm|machine)s?\b[^?.]{0,40}\b(in|inside|within)\b[^?.]{0,20}\b(vm|machine)|guest[^?.]{0,20}guest", re.I)
-KNOWN = ("A VM can run VMs of its own and hand its passed-through graphics card on to one of them. On the real computer, in Virt Menu, shut the VM down, select it and open "
-         "Nested Virtualization. There, turn the virtual IOMMU on. It is a part of the VM's hardware, so nothing inside the VM can add it, not even Virt Menu's helper. Then start the VM, "
-         "install Virt Menu inside it and set up passthrough there as usual. The VM needs the chipset Q35 and the processor setting host-passthrough, and gets them with the same step. The card's HDMI sound stays behind, because devices of one group cannot share a virtual IOMMU. Only one VM at a time can use the card. "
+KNOWN = ("A VM can run VMs of its own and hand its passed-through graphics card on to one of them. On the real computer, in virtual-virtman, shut the VM down, select it and open "
+         "Nested Virtualization. There, turn the virtual IOMMU on. It is a part of the VM's hardware, so nothing inside the VM can add it, not even virtual-virtman's helper. Then start the VM, "
+         "install virtual-virtman inside it and set up passthrough there as usual. The VM needs the chipset Q35 and the processor setting host-passthrough, and gets them with the same step. The card's HDMI sound stays behind, because devices of one group cannot share a virtual IOMMU. Only one VM at a time can use the card. "
          "Windows VMs are different: they use Hyper-V for VMs of their own. For that, the same page has the choice Hyper-V in Windows, which needs no virtual IOMMU. It is not certain "
          "to work, so make a backup first. Home editions of Windows have no Hyper-V, and Hyper-V in Windows 10 and 11 cannot hand a graphics card on. "
          "This worked with a real Radeon card on a Ryzen 9 7900X with Ubuntu 26.04 and QEMU 10.2.1. It was not tried with an NVIDIA card yet.")
@@ -109,7 +109,7 @@ def windows_note(found):
     VirtualBox is named only as something to try. It brings its own hypervisor and needs just the real processor, but we found no report of it in a Windows
     VM on KVM, neither good nor bad. When Hyper-V runs in Windows, VirtualBox has to go through that, which its makers call slower and experimental."""
     if not found:
-        return [("note", "A Linux VM runs VMs of its own with QEMU/KVM, for example in Virt Menu. For that it needs the real processor, and to hand a card on also the virtual IOMMU.")]
+        return [("note", "A Linux VM runs VMs of its own with QEMU/KVM, for example in virtual-virtman. For that it needs the real processor, and to hand a card on also the virtual IOMMU.")]
     name, has = found
     box = " VirtualBox may work without Hyper-V, but that was not tried yet. It needs only the real processor, so leave Hyper-V in Windows on Off for it."
     if has is False:
@@ -120,7 +120,7 @@ def windows_note(found):
     if "Server" not in name:
         text += " Hyper-V can't hand a graphics card on to a VM inside. Microsoft offers that only in Windows Server."
     if has is None:
-        text += " A Home edition has no Hyper-V at all. Virt Menu sees the edition while the VM runs with the guest agent in it."
+        text += " A Home edition has no Hyper-V at all. virtual-virtman sees the edition while the VM runs with the guest agent in it."
     return [("caution", text)]
 
 
@@ -142,6 +142,17 @@ def hyperv_kept(root):
 def _keep_hyperv(root, old):
     """Write what hyperv_off() needs into the definition. None takes it out."""
     notes.write(root, notes.HYPERV, None if old is None else json.dumps(old))
+
+
+def _old_cpu(text, now):
+    """The processor from before, for the definition. Its division into cores is the one that the VM has now, because the number of threads may have changed
+    since, and libvirt refuses a division that doesn't fit it."""
+    cpu = ET.fromstring(text)
+    for t in cpu.findall("topology"):
+        cpu.remove(t)
+    if now is not None:
+        cpu.extend(now.findall("topology"))
+    return cpu
 
 
 def hyperv_on(root):
@@ -216,7 +227,7 @@ def hyperv_off(root):
         if cpu is not None:
             root.remove(cpu)
         if old["cpu"]:
-            root.insert(at, ET.fromstring(old["cpu"]))
+            root.insert(at, _old_cpu(old["cpu"], cpu))
     elif cpu is not None:
         for name, before in old["policies"].items():
             for f in cpu.findall("feature"):
@@ -266,8 +277,10 @@ def hyperv_warnings(root, on, found):
         out.append(("bad", f"{HOST}'s KVM does not allow VMs inside VMs. Its option \"nested\" is off, so Hyper-V can't work."))
     if not hyperv(root):
         out.append(("bad", "Hyper-V in a VM is not certain to work. With some processors, Windows no longer starts once Hyper-V is turned on in it. "
+                    "Windows 11 may also start its hypervisor by itself, for Memory integrity. "
+                    "In December 2026, several Windows 11 VMs no longer started after choices on this page were turned on. Try it with one VM first. "
                     "On an AMD server, Windows stopped starting with this choice alone after the updates of January 2026. "
-                    f"This was not tried with a real Windows yet. Make a backup of the VM first. {RESCUE}"))
+                    f"We know of no real Windows where it worked with virtual-virtman. Make a backup of the VM first. {RESCUE}"))
         out.append(("note", "Windows then takes the VM for a real computer. It can run a little slower, and may ask to be activated again."))
     return out
 
@@ -404,14 +417,19 @@ def on_sata(root):
     return bool(sata(root)) or old_chipset(root) and any(d.find("target").get("bus") == "ide" for d in root.findall("devices/disk"))
 
 
-def warnings(root, on, move):
-    """[(level, text)] about what is chosen on the page: on, whether the VM gets the virtual IOMMU, and move, whether its disks leave SATA.
+def warnings(root, on, move, to_sata=True):
+    """[(level, text)] about what is chosen on the page: on, whether the VM gets the virtual IOMMU, and move, whether its disks leave SATA. to_sata: see
+    change().
     What is "bad" can keep the VM from starting. The person is asked about that, and decides."""
     out = []
     if not on:
         if root.find("devices/iommu") is not None:
             out.append(("note", "The VM loses its virtual IOMMU. A VM inside it that has the card won't start any more." +
-                        ("" if kept(root) is not None else " Virt Menu did not add this one, so only the IOMMU goes. The other settings stay as they are.")))
+                        ("" if kept(root) is not None else " What the VM had before is not known, so only the IOMMU goes. The other settings stay as they are."
+                         if not left_behind(root) else "")))
+        if left_behind(root):
+            out.append(("note", "The disks go back to SATA, from where Windows can always start. Nothing on them changes." if to_sata else
+                        "The disks stay on VirtIO. If Windows then stops with INACCESSIBLE BOOT DEVICE, open Disks and choose the connection sata for them."))
         return out
     windows = is_windows(root)
     if windows and not iommu(root):
@@ -436,17 +454,46 @@ def warnings(root, on, move):
     return out
 
 
-def change(root, devs, on, move=True):
-    """What the page does after the approval. on: with a virtual IOMMU or without. move: take the disks off SATA."""
+def left_behind(root):
+    """The disks and discs of a Windows VM that virtual-virtman may have moved to VirtIO without a way back, or [].
+
+    Up to 1.69.0, the note about what a VM had before could get lost (see notes.py). Off then took out only the IOMMU and left the disks on VirtIO, and
+    Windows stops there with INACCESSIBLE BOOT DEVICE when it has not used that driver before. Such a VM can be told by the setting "ioapic qemu", which
+    turn_on() makes and which nothing else in virtual-virtman does. Linux has the driver, so its disks may stay."""
+    ioapic = root.find("features/ioapic")
+    if kept(root) is not None or not is_windows(root) or ioapic is None or ioapic.get("driver") != "qemu":
+        return []
+    ours = {c.get("index", "0") for c in root.findall("devices/controller") if c.get("type") == "scsi" and c.get("model") == "virtio-scsi"}
+    found = [d for d in root.findall("devices/disk") if d.find("target").get("bus") == "scsi" and (d.find("address") is None or d.find("address").get("controller", "0") in ours)]
+    return found if any(d.get("device", "disk") == "disk" for d in found) else []
+
+
+def bring_back(root, to_sata=True):
+    """Repair what left_behind() finds. to_sata=False leaves the disks where they are, for a Windows that starts from there. Both take out the setting by
+    which such a VM is told, so that nobody is asked twice. libvirt gives the disks their new places."""
+    found = left_behind(root)
+    for d in found if to_sata else ():
+        d.find("target").set("bus", "sata")
+        if d.find("address") is not None:
+            d.remove(d.find("address"))
+    if found:
+        features = root.find("features")
+        features.remove(features.find("ioapic"))        # only a virtual IOMMU needs it
+    return root
+
+
+def change(root, devs, on, move=True, to_sata=True):
+    """What the page does after the approval. on: with a virtual IOMMU or without. move: take the disks off SATA. to_sata: with Off, bring disks back
+    to SATA that an older version left on VirtIO."""
     if not on:
-        return turn_off(root) if kept(root) is not None else remove(root)
+        return turn_off(root) if kept(root) is not None else bring_back(remove(root), to_sata)
     if iommu(root):                             # also one that somebody else added: only the disks can be missing
         return to_virtio(root) if move else root
     return turn_on(root, devs, move)
 
 
 def remove(root):
-    """Take out a virtual IOMMU that Virt Menu did not add. What the VM had before it is not known, so nothing else changes."""
+    """Take out a virtual IOMMU that virtual-virtman did not add. What the VM had before it is not known, so nothing else changes."""
     for i in root.findall("devices/iommu"):
         root.find("devices").remove(i)
     return root
@@ -558,7 +605,7 @@ def turn_off(root):
             at = list(root).index(c)
             root.remove(c)
             if old["cpu"]:
-                root.insert(at, ET.fromstring(old["cpu"]))
+                root.insert(at, _old_cpu(old["cpu"], c))
     if old.get("chipset"):                      # last, when all devices are there again
         from_q35(root, old["chipset"])
     notes.write(root, notes.INSIDE, None)
@@ -576,6 +623,9 @@ def limit(on):
 
 def advice(root, at, cards):
     """[(level, text, page, button)] for a VM on this computer."""
+    if left_behind(root) and not iommu(root):
+        return [("bad", "An older version of virtual-virtman moved this VM's disks to VirtIO and did not bring them back. If Windows stops with INACCESSIBLE BOOT DEVICE, that is why.",
+                 f"inside|{at}", "Fix it")]
     if iommu(root) and sata(root):
         return [("bad", "This VM has a virtual IOMMU and a disk or disc drive on SATA. QEMU crashes with that, mostly while the system starts. " +
                  ("Turn the virtual IOMMU off." if is_windows(root) else "Move them to VirtIO first."), f"inside|{at}", "Fix it")]

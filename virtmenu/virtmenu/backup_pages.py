@@ -8,11 +8,10 @@ import time
 
 from gi.repository import GLib, Gtk
 
-from . import backup, core, debug, gpu
+from . import backup, core, debug, gpu, permission
 from .distro import HOST
 from .cards import ask_card, choose_path, yes_or_cancel
-from .gpu_pages import as_root
-from .ui import Form, Page, Table, beside, button, label, row
+from .ui import Form, Page, Table, OnOff, beside, button, label, row
 
 NAMES = {"backup": "Backing up", "restore": "Bringing back"}
 
@@ -33,7 +32,7 @@ class Looker:
     def __init__(self, folder, answer):
         """answer: a function for each answer. It also gets {"error": …} when the program ends by itself."""
         self.answer, self.over = answer, False
-        self.child = subprocess.Popen([*as_root(), gpu.TOOL, "look-in", folder], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.child = permission.popen("look-in", folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         threading.Thread(target=self._listen, daemon=True).start()
 
     def _listen(self):
@@ -79,7 +78,7 @@ class BackupPages:
         p = Page(f"Backups of {v['name']}", "A backup is a copy of the whole VM in another place. You can make one while the VM runs. "
                  "A snapshot is quicker, but it is inside the VM's own disk and is lost together with it.")
         if uri != gpu.URI:
-            p.add_row(label("This VM is on another computer. Virt Menu can only back up the VMs of the computer that it runs on, so open Virt Menu there.", "caution"))
+            p.add_row(label("This VM is on another computer. virtual-virtman can only back up the VMs of the computer that it runs on, so open virtual-virtman there.", "caution"))
             return p
         s, mine = backup.settings(), backup.of_vm(uuid)
         level, words = backup.state_of(uuid)
@@ -93,13 +92,13 @@ class BackupPages:
         f = p.add_row(Form())
         f.combo("days", "Make one", [(str(d), t) for d, t in backup.PERIODS], str(mine["days"]))
         f.combo("hour", "From", [(str(h), f"{h:02}:00") for h in range(24)], str(mine["hour"]),
-                hint="One that was missed is made up for within an hour, when the computer is on, you are signed in and the drive is there. Virt Menu's window need not be open.")
+                hint="One that was missed is made up for within an hour, when the computer is on, you are signed in and the drive is there. virtual-virtman's window need not be open.")
         f.spin("keep", "Keep the newest", mine["keep"], 1, 999, 1, "Older automatic ones are deleted after a new one has worked. Those that you make yourself always stay.")
         ticks = {}
         for t, d in backup.disks_of(self.hosts[uri].xml(uuid)):
             ticks[t] = f.check(f"disk-{t}", f"Copy the disk {t}: {backup.place_of(d)}", t not in mine["skip"],
-                               "This is a whole drive or partition. All of it that isn't empty is copied." if backup.real_drive(d) else "")
-        f.check("remind", "Remind me under Warnings when this VM has no recent backup", not mine["quiet"])
+                               "This is a whole drive or partition. All of it that isn't empty is copied." if backup.real_drive(d) else "", of_many=True)
+        f.check("remind", "Remind me under Messages when this VM has no recent backup", not mine["quiet"])
 
         def save():
             a = f.answers()
@@ -289,8 +288,8 @@ class BackupPages:
         box.set_spacing(10)
         beside_it = Gtk.RadioButton.new_with_label_from_widget(None, "As a new VM beside it" if v else "As a new VM")
         instead = Gtk.RadioButton.new_with_label_from_widget(beside_it, "In place of the present one" if v else "As the VM that it was, with its old name and identity")
-        drop = Gtk.CheckButton(label="Then delete the disks that it has now")
-        bare = Gtk.CheckButton(label="Leave out its real hardware, such as graphics cards and USB devices")
+        drop = OnOff("Then delete the disks that it has now")
+        bare = OnOff("Leave out its real hardware, such as graphics cards and USB devices")
         if v:
             notes = ["The present VM does not change. The new one gets a name, a network address and an identity of its own, so Windows may ask to be activated again.",
                      f"{v['name']} becomes what it was then: its disks, its settings, its firmware's memory and its TPM. Everything that changed in it since then is no longer there. Its list of snapshots is emptied, and a saved state, from which it would have gone on, is deleted."
@@ -356,11 +355,14 @@ class BackupPages:
         p.heading("All backups")
         self.backup_list(p, lambda _b: True, 220, names=True)
         p.heading("How they are made")
-        check = Gtk.CheckButton(label="Compare every backup with the VM's disk when it is done", active=s["verify"])
+        check = OnOff("Compare every backup with the VM's disk when it is done", active=s["verify"])
         check.connect("toggled", lambda w: backup.keep_settings(verify=w.get_active()))
         p.add_row(check)
         p.add_row(label("That takes about as long again, and finds a drive that stores wrong data. Without it, you would find out on the day when you need the backup.", "dim-label"))
         p.add_row(row(button("Add a folder that has backups…", self.add_backup_folder, tip="For example from an old computer, or a drive whose name has changed")))
+        p.heading("Settings")
+        p.add_row(label("The settings of virtual-virtman, passthrough and the definitions of all VMs have a small backup of their own, without the disks.", "dim-label"))
+        p.add_row(row(button("Back up or restore all settings", lambda: self.go("stored"))))
         return p
 
     def add_backup_folder(self):

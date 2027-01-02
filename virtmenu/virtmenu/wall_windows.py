@@ -23,6 +23,7 @@ from .spread import monitors_of, now_of  # noqa: E402
 from .ui import button, label  # noqa: E402
 
 LOOK, STEP = 300, 40                            # milliseconds between two looks at whether all is right, and at where the pointer is
+ASTRAY = 1.5, 5                                 # seconds that a window has to get to its monitor, and how often it is sent there anew, see WallWindow.stay()
 AGAIN = 5, 60                                   # seconds until a display that ended is opened again: at first, and at most
 EDGE, WIDER, SPREAD = 8, 16, 0.2                # how near the upper edge the pointer calls the bar, the same where a monitor above lets it run on, and how far from the middle, as a part of the width
 
@@ -35,7 +36,7 @@ class WallWindow(Gtk.Window):
     """One monitor. It holds either a display of its own (view), or an area that draws another screen of a display in another window (glass)."""
 
     def __init__(self, owner, monitor, number, area, source):
-        super().__init__(title="Virt Menu", decorated=False, skip_taskbar_hint=True, skip_pager_hint=True)
+        super().__init__(title="virtual-virtman", decorated=False, skip_taskbar_hint=True, skip_pager_hint=True)
         self.owner, self.app, self.monitor, self.number, self.area, self.source = owner, owner.app, monitor, number, area, source
         self.view = self.glass = self.leader = None
         self.guest = self.brought = None        # the main window's view whose display is here for now, and that display, see bring()
@@ -54,9 +55,30 @@ class WallWindow(Gtk.Window):
 
     def come(self):
         """Fill the monitor."""
+        self.sent = time.monotonic()
         self.show_all()
         self.move(*self.area[:2])
         self.fullscreen_on_monitor(self.get_screen(), self.number)
+
+    sent, resent = 0.0, 0                       # when it was sent to its monitor last, and how often it had to be sent there anew
+
+    def stay(self):
+        """Send the window to its monitor again when it is on another one.
+
+        The desktop is only told the monitor's number. Show can also take a monitor back from Move Programs, which happens in another thread, and then GNOME counts its monitors anew while this
+        window is on its way. So it can end up on a monitor that nobody chose, and afterwards numbers and places are as before, so that Wall.look() sees nothing wrong. This looks where
+        the window really is. It gives up after a few times, because a desktop that wants it elsewhere would make it jump for ever."""
+        if self.resent >= ASTRAY[1] or time.monotonic() - self.sent < ASTRAY[0] or not self.get_mapped() or not self.get_window():
+            return
+        _x, x, y = self.get_window().get_origin()
+        w, h = self.get_size()
+        if wall.holds(self.area, x + w // 2, y + h // 2):
+            self.resent = 0
+            return
+        self.resent += 1
+        log.info("Arranged screens: the window for %s at %s is at %d, %d instead, %d x %d, so it is sent there again", self.monitor, self.area, x, y, w, h)
+        self.unfullscreen()                     # a window in full screen doesn't let itself be moved
+        self.come()
 
     def _key(self, _w, e):
         """F11 is the way out from everywhere. Escape is one only while there is no display, since a VM needs that key itself. The keys for the next VM work as in the main window."""
@@ -261,6 +283,16 @@ class Wall:
         self.asks = full_screen.Upward()        # whether the pointer is still over a window that the X server knows
         self.frozen, self.began = None, 0.0     # the main window's surface while it must not draw, see rest_main(), and when this showing began
 
+    def renumbered(self, uuid, moves):
+        """The VM has numbered its monitors anew. What shows goes on, and is only known by its new number. A loan finds the monitor by itself, see lend.FromHelper."""
+        new = lambda source: wall.renumbered(source, uuid, moves)
+        self.wanted, self.under = new(self.wanted), new(self.under)
+        for w in self.windows.values():
+            w.source = new(w.source)
+        self.lent = {at: (new(source), loan) for at, (source, loan) in self.lent.items()}
+        self.aside = {(m, new(s)) for m, s in self.aside}
+        self.extra, self.guests, self.there = {(m, new(s)): v for (m, s), v in self.extra.items()}, {(m, new(s)): v for (m, s), v in self.guests.items()}, {new(s): v for s, v in self.there.items()}
+
     @property
     def on(self):
         return bool(self.wanted or self.hopes or any(loan.on for loan in self.loans))
@@ -415,7 +447,7 @@ class Wall:
             return None, f"{self.title_of(source)} is not running here, so the monitor of {name} stays as it is."
         return self.app.lend_now(owner, name, number, guest.monitors[number], uuid, screen, again, told=True), ""
 
-    def end(self, quiet=False, why="Virt Menu closes", stay=()):
+    def end(self, quiet=False, why="virtual-virtman closes", stay=()):
         """Close all of it. What was on the monitors is there again. why: for the log, because a showing that ended by itself would look the same there. stay: the monitors whose windows go on."""
         was = self.on
         for t in self.timers:
@@ -501,6 +533,8 @@ class Wall:
             if m in monitors and m not in self.windows:
                 w = self.windows[m] = WallWindow(self, m, *monitors[m], source)
                 w.come()
+        for w in self.windows.values():
+            w.stay()
         leaders = {}
         for m, source in self.wanted:
             w = self.windows.get(m)

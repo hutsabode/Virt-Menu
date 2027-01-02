@@ -2,7 +2,6 @@
 
 Set VIRTMENU_TEST_URI (for example qemu:///system) and VIRTMENU_TEST_ISO to run.
 """
-import copy
 import os
 import sys
 import xml.etree.ElementTree as ET
@@ -16,7 +15,8 @@ if not URI:
 import gi  # noqa: E402
 
 gi.require_version("Gtk", "3.0")
-from virtmenu import core, devices, firmware, vm_pages  # noqa: E402
+from virtmenu import core, devices, firmware  # noqa: E402
+from virtmenu import vm_hardware as hw  # noqa: E402
 
 BASE = dict(memory=256, vcpus=1, virt="auto", cpu="host-model", method="iso", source=ISO or "", os="", firmware="uefi",
             machine="q35", tpm=False, network="network=default", graphics="spice", disk="new", size=1, format="qcow2",
@@ -42,7 +42,7 @@ def vm(host, request):
     yield make
     there = {d.UUIDString() for d in host.open().listAllDomains()}
     for u in (u for u in made if u in there):           # a test can delete its VM itself
-        assert host.delete(u, [p for p, _, _ in host.disks(u)]) == []
+        assert host.delete(u, [p for p, ro, _ in host.disks(u) if not ro]) == []        # the disc image is the tester's own, and stays
 
 
 @pytest.mark.parametrize("fw,secure", [("uefi", "no"), ("secure", "yes"), ("bios", None)])
@@ -98,72 +98,51 @@ def test_failed_creation_leaves_nothing(host, vm):
     assert not any(v.startswith(name) for v in vols), vols
 
 
-def first(kind):
-    spec = devices.ADD[kind][1]
-    out = {}
-    for key, _text, val in spec:
-        v = val[0] if isinstance(val, list) else val
-        out[key] = v[0] if isinstance(v, tuple) else v
-    return out
-
-
-SIMPLE = [k for k, (_f, s, _h) in devices.ADD.items() if isinstance(s, list) and k not in
-          ("Smartcard", "Shared folder")]
+# One of every kind that Add Hardware offers and that needs no real hardware
+NEW = ["<input type='tablet' bus='usb'/>", "<graphics type='vnc' port='-1' autoport='yes'/>", "<sound model='ich9'/>", "<serial type='pty'/>", "<parallel type='pty'/>",
+       "<console type='pty'><target type='virtio'/></console>", "<channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0'/></channel>",
+       "<controller type='scsi' model='virtio-scsi'/>", "<video><model type='virtio'/></video>", "<watchdog model='i6300esb' action='reset'/>", "<redirdev bus='usb' type='spicevmc'/>",
+       "<rng model='virtio'><backend model='random'>/dev/urandom</backend></rng>", "<panic model='pvpanic'/>", "<vsock model='virtio'><cid auto='yes'/></vsock>"]
 
 
 @pytest.mark.parametrize("batch", range(4))
 def test_every_kind_of_hardware_can_be_added(host, vm, batch):
     u = vm()
-    for kind in SIMPLE[batch::4]:
-        flag = devices.ADD[kind][0]
-        a = first(kind)
-        value = core.opts(a) + (",target.type=virtio" if flag == "channel" else "")
-        tag = {"network": "interface"}.get(flag, flag)
-        before = len(host.xml(u).findall("devices/" + tag))
-        host.add_device(u, flag, value, False)
-        assert len(host.xml(u).findall("devices/" + tag)) > 0 and (
-            flag in ("watchdog", "rng", "console", "tpm", "vsock", "input", "controller") or
-            len(host.xml(u).findall("devices/" + tag)) == before + 1), kind
+    for text in NEW[batch::4]:
+        new = ET.fromstring(text)
+        hw.add(host, u, [new])
+        assert host.xml(u).find("devices/" + new.tag) is not None, new.tag
 
 
 def test_shared_folder(host, vm, tmp_path):
     u = vm()
-    x = host.xml(u)
-    vm_pages.set_shared_memory(x, True)
-    host.define(x)
-    host.add_device(u, "filesystem", core.opts({"source.dir": str(tmp_path), "target.dir": "shared"}) +
-                    ",driver.type=virtiofs", False)
-    assert host.xml(u).find("devices/filesystem/driver").get("type") == "virtiofs"
+    hw.add(host, u, [ET.fromstring(f"<filesystem type='mount'><driver type='virtiofs'/><source dir='{tmp_path}'/><target dir='shared'/></filesystem>")])
+    assert host.xml(u).find("devices/filesystem/driver").get("type") == "virtiofs" and hw.shares_memory(host.xml(u))
 
 
-@pytest.mark.parametrize("tag,path,value", [
-    ("disk", "target/@bus", "virtio"), ("disk", "driver/@cache", "none"), ("disk", "serial/#", "ABC123"),
-    ("interface", "model/@type", "e1000e"), ("interface", "link/@state", "down"),
-    ("graphics", "@type", "vnc"), ("graphics", "@port", "5999"), ("graphics", "@listen", "0.0.0.0"),
-    ("graphics", "@passwd", "secret"), ("video", "model/@type", "virtio"), ("sound", "@model", "ac97")])
-def test_edit_hardware(host, vm, tag, path, value):
+@pytest.mark.parametrize("tag, change, value, path, want", [
+    ("disk", hw.set_bus, "sata", "target/@bus", "sata"), ("disk", hw.set_at("driver/@cache"), "none", "driver/@cache", "none"), ("disk", hw.set_at("serial/#"), "ABC123", "serial/#", "ABC123"),
+    ("interface", hw.set_model("model/@type"), "e1000e", "model/@type", "e1000e"), ("interface", hw.set_link, False, "link/@state", "down"),
+    ("graphics", hw.set_screen, "vnc", "@type", "vnc"), ("graphics", hw.set_port, 5999, "@port", "5999"), ("graphics", hw.set_listen, "0.0.0.0", "@listen", "0.0.0.0"),
+    ("video", hw.set_video, "vga", "model/@type", "vga"), ("sound", hw.set_model("@model"), "ac97", "@model", "ac97")])
+def test_edit_hardware(host, vm, tag, change, value, path, want):
     u = vm(graphics="spice")
-    if tag == "sound" and host.xml(u).find("devices/sound") is None:
-        host.add_device(u, "sound", "ich9", False)
-    devs = host.xml(u).find("devices")
-    i = next(i for i, d in enumerate(devs) if d.tag == tag)
-    d = devices.edit(copy.deepcopy(devs[i]), {path: value}, [x for j, x in enumerate(devs) if j != i])
-    host.update_device(u, i, d)
-    found = [x for x in host.xml(u).find("devices") if x.tag == tag]
-    assert any(devices.get(x, path) == value for x in found)
+    if host.xml(u).find("devices/" + tag) is None:
+        hw.add(host, u, [ET.fromstring(f"<{tag} model='ich9'/>")])
+    x = host.xml(u)
+    key = next(k for k, _t, _i in hw.rows(x) if k.startswith(tag + "-") and hw.find(x, k).find("readonly") is None)      # not the disc image
+    first = [(hw.set_listen, "127.0.0.1")] if tag == "graphics" else []          # the display of a new VM has no port, and so none to change
+    hw.save(host, u, key, hw.find(x, key), [*first, (change, value)])
+    assert any(devices.get(d, path) == want for d in host.xml(u).findall("devices/" + tag))
 
 
 def test_cpu_memory_and_boot(host, vm):
     u = vm()
-    x = host.xml(u)
-    vm_pages.set_cpu(x, dict(model="host-model", topology=True, sockets=1, cores=2, threads=2), "other")
-    x.find("vcpu").text = "4"
-    vm_pages.set_boot(x, [vm_pages.boot_items(x)[-1][0], vm_pages.boot_items(x)[0][0]],
-                      dict(menu=True, kernel="", initrd="", cmdline=""))
-    host.define(x)
+    keys = [r[0] for r in hw.boot_order(host.xml(u))]
+    hw.save(host, u, "cpu", None, [(hw.set_vcpus, (2, 4)), (hw.set_topology, (1, 2, 2)), (hw.set_boot_menu, True), (hw.set_boot_order, keys[:2])])
     y = host.xml(u)
-    assert y.find("cpu/topology").get("cores") == "2" and y.find("os/bootmenu").get("enable") == "yes"
-    assert [on for _, on in vm_pages.boot_items(y)][:3] == [True, True, False]
+    assert y.find("cpu/topology").get("cores") == "2" and y.find("os/bootmenu").get("enable") == "yes" and (y.findtext("vcpu"), y.find("vcpu").get("current")) == ("4", "2")
+    assert [r[-1] for r in hw.boot_order(y)][:3] == [True, True, False]
 
 
 def test_live_hardware_media_and_power(host, vm):

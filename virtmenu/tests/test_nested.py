@@ -133,7 +133,7 @@ def inside(pc, flags="hypervisor svm"):  # noqa: F811
 
 
 def test_nobody_is_sent_to_the_bios_of_a_vm(pc):  # noqa: F811
-    """The person ran Virt Menu in a VM and was told to turn on SVM in the BIOS."""
+    """The person ran virtual-virtman in a VM and was told to turn on SVM in the BIOS."""
     inside(pc)
     for flags in ("hypervisor svm", "hypervisor"):
         inside(pc, flags)
@@ -341,3 +341,42 @@ def test_hyperv_warns_and_says_the_way_back(pc):  # noqa: F811
     assert nested.hyperv_warnings(root, False, None) == []
     nested.hyperv_on(root)
     assert "bcdedit" in nested.hyperv_warnings(root, False, None)[0][1]
+
+
+def test_off_brings_disks_back_that_an_old_version_left_on_virtio(pc):  # noqa: F811
+    """Up to 1.69.0 libvirt could drop the note about what the VM had. Off then left Windows on VirtIO, where it does not start."""
+    groups(pc, 15, 15)
+    windows = '<metadata><l:libosinfo xmlns:l="http://libosinfo.org/xmlns/libvirt/domain/1.0"><l:os id="http://microsoft.com/win/11"/></l:libosinfo></metadata>'
+    disks = ('<disk type="file" device="disk"><target dev="sda" bus="sata"/><address type="drive" controller="0" bus="0" target="0" unit="0"/></disk>'
+             '<disk type="file" device="cdrom"><target dev="sdb" bus="sata"/><address type="drive" controller="0" bus="0" target="0" unit="1"/></disk></devices>')
+
+    def lost(system=windows):
+        root = ET.fromstring(VM.format(system + "<features/>").replace("</devices>", disks))
+        nested.turn_on(root, gpu.scan())
+        meta = root.find("metadata")                                    # what libvirt did: the note goes, the rest stays
+        for el in list(meta):
+            if "virtmenu" in el.tag:
+                meta.remove(el)
+        return root
+
+    def buses(root):
+        return [d.find("target").get("bus") for d in root.findall("devices/disk")]
+    root = lost()
+    assert nested.kept(root) is None and buses(root) == ["scsi", "scsi"] and len(nested.left_behind(root)) == 2
+    assert "back to SATA" in " ".join(t for _l, t in nested.warnings(root, False, True))
+    nested.change(root, gpu.scan(), False)
+    assert buses(root) == ["sata", "sata"] and root.find("devices/iommu") is None and not nested.left_behind(root)
+    # Off was already pressed with the old version: the IOMMU is gone, the disks are still there
+    root = lost()
+    nested.remove(root)
+    assert nested.advice(root, "x", [])[0][0] == "bad"
+    nested.change(root, gpu.scan(), False)
+    assert buses(root) == ["sata", "sata"] and nested.advice(root, "x", []) == []
+    # The person decides that they stay, and is not asked again
+    root = lost()
+    nested.change(root, gpu.scan(), False, to_sata=False)
+    assert buses(root) == ["scsi", "scsi"] and not nested.left_behind(root)
+    # Linux starts from VirtIO, and a Windows VM with its own SCSI disk was never changed by us
+    assert not nested.left_behind(lost("<metadata><a xmlns='urn:x'/></metadata>"))
+    own = ET.fromstring(VM.format(windows).replace("</devices>", disks.replace('bus="sata"', 'bus="scsi"')))
+    assert not nested.left_behind(own)

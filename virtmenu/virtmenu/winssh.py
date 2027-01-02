@@ -23,7 +23,7 @@ if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
 Set-Service sshd -StartupType Automatic
 Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
 Remove-NetFirewallRule -Name 'VirtMenu-SSH' -ErrorAction SilentlyContinue
-New-NetFirewallRule -Name 'VirtMenu-SSH' -DisplayName 'SSH for Virt Menu' -Direction Inbound -Protocol TCP -LocalPort 22 -RemoteAddress $From -Action Allow | Out-Null
+New-NetFirewallRule -Name 'VirtMenu-SSH' -DisplayName 'SSH for virtual-virtman' -Direction Inbound -Protocol TCP -LocalPort 22 -RemoteAddress $From -Action Allow | Out-Null
 Start-Service sshd
 $folder = Join-Path $env:ProgramData 'ssh'
 $file = Join-Path $folder 'administrators_authorized_keys'

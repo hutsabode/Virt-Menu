@@ -6,21 +6,26 @@
  *   drivers.msi   VirtIO disk, network, memory, input, display and shared folders, with their services
  *   display.msi   the driver for a QXL display, which older VMs have
  *   agent.msi     QEMU's guest agent: Virt Menu can run commands, copy files, and freeze the disks for a backup
- *   spice.msi     SPICE's agent: copy and paste, and a screen that follows the size of the window */
+ *   spice.msi     SPICE's agent: copy and paste, and a screen that follows the size of the window
+ *   usbshare.msi  usbshare (USB Device Share), which shares USB devices between computers. It is no guest tool. It is here so that
+ *                 one installation is enough, also on a real computer with Windows */
 #include "tools.h"
 #include <msi.h>
 #include <msiquery.h>
+#include <setupapi.h>
 #include <stdio.h>
 #include "tools_ids.h"
 
 BOOL tools_restart;
 
-/* In the order of installation: the agents talk over a device that needs one of the drivers. */
-static const struct { unsigned part; const wchar_t *file, *name; } PACKAGES[] = {
-    {PART_DRIVERS, L"drivers", L"VirtIO drivers"},
-    {PART_DRIVERS, L"display", L"QXL display driver"},
-    {PART_AGENT, L"agent", L"Guest agent"},
-    {PART_SPICE, L"spice", L"SPICE tools"},
+/* from: the package of Ubuntu or Fedora that brings the file onto the CD.
+ * In the order of installation: the agents talk over a device that needs one of the drivers. */
+static const struct { unsigned part; const wchar_t *file, *name, *from; } PACKAGES[] = {
+    {PART_DRIVERS, L"drivers", L"VirtIO drivers", L"virtmenu-drivers"},
+    {PART_DRIVERS, L"display", L"QXL display driver", L"virtmenu-drivers"},
+    {PART_AGENT, L"agent", L"Guest agent", L"virtmenu-drivers"},
+    {PART_SPICE, L"spice", L"SPICE tools", L"virtmenu-drivers"},
+    {PART_USBSHARE, L"usbshare", L"USB Device Share", L"virtmenu-usbshare"},
 };
 enum { PACKAGES_N = sizeof PACKAGES / sizeof *PACKAGES };
 
@@ -32,6 +37,26 @@ static BOOL exists(const wchar_t *path)
 static void package_path(wchar_t *path, const wchar_t *dir, int i)
 {
     swprintf(path, MAX_PATH, L"%ls\\tools\\%ls.msi", dir, PACKAGES[i].file);
+}
+
+/* A device that QEMU makes: 1af4 is VirtIO, 1b36 are QEMU's own parts, 1234 is its simple screen. Windows itself can't be asked whether it is
+ * in a VM, because on many real computers it runs above its own hypervisor and then looks like one. The name of the computer doesn't tell
+ * either, because Virt Menu can give a VM the name of a real one. */
+BOOL in_a_vm(void)
+{
+    static const wchar_t *makers[] = {L"VEN_1AF4", L"VEN_1B36", L"VEN_1234"};
+    HDEVINFO set = SetupDiGetClassDevsW(NULL, L"PCI", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    SP_DEVINFO_DATA d = {.cbSize = sizeof d};
+    wchar_t id[300];
+    BOOL found = FALSE;
+    if (set == INVALID_HANDLE_VALUE)
+        return FALSE;
+    for (DWORD i = 0; !found && SetupDiEnumDeviceInfo(set, i, &d); i++)
+        if (SetupDiGetDeviceInstanceIdW(set, &d, id, 300, NULL))
+            for (int k = 0; k < 3; k++)
+                found |= wcsstr(_wcsupr(id), makers[k]) != NULL;
+    SetupDiDestroyDeviceInfoList(set);
+    return found;
 }
 
 BOOL tools_here(const wchar_t *dir)
@@ -48,7 +73,8 @@ BOOL tools_here(const wchar_t *dir)
 unsigned parts_in(const wchar_t *words)
 {
     static const struct { const wchar_t *word; unsigned part; } names[] = {
-        {L"drivers", PART_DRIVERS}, {L"agent", PART_AGENT}, {L"spice", PART_SPICE}, {L"helper", PART_HELPER}, {L"all", PART_ALL}};
+        {L"drivers", PART_DRIVERS}, {L"agent", PART_AGENT}, {L"spice", PART_SPICE}, {L"helper", PART_HELPER},
+        {L"usbshare", PART_USBSHARE}, {L"all", PART_ALL}};
     unsigned parts = 0;
     while (*words) {
         size_t n = wcscspn(words, L",");
@@ -104,16 +130,12 @@ static BOOL present(const wchar_t *msi, wchar_t *have, DWORD size)
     return enough;
 }
 
-/* Run Windows Installer without its own windows. It never restarts Windows by itself: that is the person's decision. */
-static DWORD msiexec(const wchar_t *msi, const wchar_t *log)
+/* Run a program without a window and wait for its result. */
+static DWORD run_quiet(const wchar_t *exe, wchar_t *cmd)
 {
-    wchar_t exe[MAX_PATH], cmd[MAX_PATH * 4];
     STARTUPINFOW si = {.cb = sizeof si};
     PROCESS_INFORMATION pi;
     DWORD code;
-    GetSystemDirectoryW(exe, MAX_PATH - 20);
-    wcscat(exe, L"\\msiexec.exe");
-    swprintf(cmd, MAX_PATH * 4, L"\"%ls\" /i \"%ls\" /qn /norestart /liwe \"%ls\"", exe, msi, log);
     if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
         return GetLastError();
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -122,6 +144,31 @@ static DWORD msiexec(const wchar_t *msi, const wchar_t *log)
     CloseHandle(pi.hThread);
     return code;
 }
+
+/* Run Windows Installer without its own windows. It never restarts Windows by itself: that is the person's decision. */
+static DWORD msiexec(const wchar_t *msi, const wchar_t *log)
+{
+    wchar_t exe[MAX_PATH], cmd[MAX_PATH * 4];
+    GetSystemDirectoryW(exe, MAX_PATH - 20);
+    wcscat(exe, L"\\msiexec.exe");
+    swprintf(cmd, MAX_PATH * 4, L"\"%ls\" /i \"%ls\" /qn /norestart /liwe \"%ls\"", exe, msi, log);
+    return run_quiet(exe, cmd);
+}
+
+/* Is usbshare's USB driver in Windows? Its installer goes on without a word when Windows refuses the driver, so it is asked here. The command
+ * is usbshare's own: it does nothing when the driver is there, and tries again when it is not. */
+static BOOL usb_driver(void)
+{
+    wchar_t exe[MAX_PATH], cmd[MAX_PATH + 40];
+    if (!GetEnvironmentVariableW(L"ProgramW6432", exe, MAX_PATH - 60))
+        GetEnvironmentVariableW(L"ProgramFiles", exe, MAX_PATH - 60);
+    wcscat(exe, L"\\USB Device Share\\bin\\usbshare.exe");
+    swprintf(cmd, MAX_PATH + 40, L"\"%ls\" winsetup driver", exe);
+    return !run_quiet(exe, cmd);
+}
+
+static const wchar_t NO_USB_DRIVER[] =
+    L"USB Device Share: Windows did not take its USB driver. This computer can't use the devices of others until it does. Install this part again to retry.";
 
 /* Install the chosen parts from dir\tools. One that fails does not stop the others. logs: the folder for Windows Installer's reports. */
 unsigned add_tools(const wchar_t *dir, unsigned parts, const wchar_t *logs, tell_fn tell)
@@ -135,7 +182,7 @@ unsigned add_tools(const wchar_t *dir, unsigned parts, const wchar_t *logs, tell
         if (!exists(path)) {
             if (!wcscmp(PACKAGES[i].file, L"display"))
                 continue;                           /* an extra. The part itself is reported by its main package */
-            swprintf(line, MAX_PATH + 200, L"%ls: not on this CD. Install virtmenu-drivers on the computer that runs this VM, then insert the CD again.", PACKAGES[i].name);
+            swprintf(line, MAX_PATH + 200, L"%ls: not on this CD. Install the package %ls where Virt Menu runs, then make or insert the CD again.", PACKAGES[i].name, PACKAGES[i].from);
             tell(line);
             failed |= PACKAGES[i].part;
             continue;
@@ -143,6 +190,11 @@ unsigned add_tools(const wchar_t *dir, unsigned parts, const wchar_t *logs, tell
         if (present(path, have, 40)) {
             swprintf(line, MAX_PATH + 200, L"%ls: there already, version %ls.", PACKAGES[i].name, have);
             tell(line);
+            /* usbshare can be there without its driver, if Windows refused it. Running this again is how somebody tries to repair that. */
+            if (PACKAGES[i].part == PART_USBSHARE && !usb_driver()) {
+                failed |= PART_USBSHARE;
+                tell(NO_USB_DRIVER);
+            }
             continue;
         }
         swprintf(line, MAX_PATH + 200, L"%ls: installing\x2026", PACKAGES[i].name);
@@ -163,6 +215,11 @@ unsigned add_tools(const wchar_t *dir, unsigned parts, const wchar_t *logs, tell
             tell(line);
             continue;
         }
+        if (PACKAGES[i].part == PART_USBSHARE && !usb_driver()) {
+            failed |= PART_USBSHARE;
+            tell(NO_USB_DRIVER);
+            continue;
+        }
         swprintf(line, MAX_PATH + 200, L"%ls: installed.", PACKAGES[i].name);
         tell(line);
     }
@@ -171,7 +228,7 @@ unsigned add_tools(const wchar_t *dir, unsigned parts, const wchar_t *logs, tell
 
 /* ---- the window with the choice ---- */
 
-static struct { HWND box; unsigned parts; int (*helper)(void); const wchar_t *(*why)(void); const wchar_t *dir, *logs; BOOL busy; int result; } w;
+static struct { HWND box; unsigned parts; int (*helper)(void); const wchar_t *(*why)(void); const wchar_t *dir, *logs; BOOL busy, vm; int result; } w;
 
 /* Called by the thread that installs. Only the window's own thread may change it, and SendMessage goes there. */
 static void show_line(const wchar_t *line)
@@ -205,7 +262,27 @@ static DWORD WINAPI work(void *unused)
 }
 
 static const struct { int id; unsigned part; } BOXES[] = {
-    {ID_DRIVERS, PART_DRIVERS}, {ID_AGENT, PART_AGENT}, {ID_SPICE, PART_SPICE}, {ID_HELPER, PART_HELPER}};
+    {ID_DRIVERS, PART_DRIVERS}, {ID_AGENT, PART_AGENT}, {ID_SPICE, PART_SPICE}, {ID_HELPER, PART_HELPER}, {ID_USBSHARE, PART_USBSHARE}};
+enum { BOXES_N = sizeof BOXES / sizeof *BOXES };
+
+/* What there is to know about the ticks as they are now. It changes with them, so a part is only explained to somebody who wants it. */
+static void explain(HWND box)
+{
+    BOOL usb = IsDlgButtonChecked(box, ID_USBSHARE) == BST_CHECKED, for_vms = FALSE;
+    for (int i = 0; i < BOXES_N; i++)
+        for_vms |= BOXES[i].id != ID_USBSHARE && IsDlgButtonChecked(box, BOXES[i].id) == BST_CHECKED;
+    SetDlgItemTextW(box, ID_TEXT, L"");
+    if (!w.vm)
+        show_line(for_vms ? L"This is a real computer and not a VM. The first four parts have no use here, and the guest agent and the helper add services that run all the time.\r\n"
+                          : L"This is a real computer and not a VM, so the parts for VMs are not ticked.\r\n");
+    if (usb)
+        show_line(L"USB Device Share changes this in Windows:\r\n"
+                  L"- It adds a USB driver (usbip-win2, signed by Microsoft).\r\n"
+                  L"- It opens the ports TCP 3240 and UDP 3241 in Windows' firewall, on every network, public ones too.\r\n"
+                  L"- It runs in the background from every start.\r\n\r\n"
+                  L"Set a password in its Settings before you share a device. Without one, any computer that reaches this one can take what you share. "
+                  L"To share a device of this computer, it needs the WinUSB driver first (Zadig sets it), and Windows itself can't use it until you undo that.");
+}
 
 static INT_PTR CALLBACK dialog(HWND box, UINT message, WPARAM wp, LPARAM lp)
 {
@@ -213,8 +290,12 @@ static INT_PTR CALLBACK dialog(HWND box, UINT message, WPARAM wp, LPARAM lp)
     switch (message) {
     case WM_INITDIALOG:
         w.box = box;
-        for (int i = 0; i < 4; i++)
-            CheckDlgButton(box, BOXES[i].id, BST_CHECKED);
+        /* A beginning that fits. Every tick can be changed, on every computer. In a VM, Virt Menu plugs USB devices in by itself, so
+         * usbshare would only add a driver and open ports there. A real computer has no use for the other parts. */
+        w.vm = in_a_vm();
+        for (int i = 0; i < BOXES_N; i++)
+            CheckDlgButton(box, BOXES[i].id, w.vm == (BOXES[i].id != ID_USBSHARE) ? BST_CHECKED : BST_UNCHECKED);
+        explain(box);
         SendMessageW(box, WM_SETICON, ICON_BIG, (LPARAM)LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1)));
         return TRUE;
     case WM_APP:                                    /* finished. The person may choose something else and go again */
@@ -223,9 +304,12 @@ static INT_PTR CALLBACK dialog(HWND box, UINT message, WPARAM wp, LPARAM lp)
         SendMessageW(box, WM_NEXTDLGCTL, (WPARAM)GetDlgItem(box, IDCANCEL), TRUE);
         return TRUE;
     case WM_COMMAND:
+        for (int i = 0; i < BOXES_N; i++)
+            if (LOWORD(wp) == BOXES[i].id && HIWORD(wp) == BN_CLICKED && !w.busy)      /* what an installation says is not wiped away */
+                explain(box);
         if (LOWORD(wp) == IDOK && !w.busy) {
             w.parts = 0;
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < BOXES_N; i++)
                 if (IsDlgButtonChecked(box, BOXES[i].id) == BST_CHECKED)
                     w.parts |= BOXES[i].part;
             SetDlgItemTextW(box, ID_TEXT, L"");

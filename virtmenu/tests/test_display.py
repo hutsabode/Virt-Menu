@@ -20,13 +20,15 @@ def test_systems_with_a_driver_and_unknown_ones_get_virtio(name):
 @pytest.mark.parametrize("name", [
     "win7", "winxp", "winvista", "win2k8r2", "win2k3", "win98", "winnt4.0", "Microsoft Windows 7", "Microsoft Windows Server 2008 R2", "http://microsoft.com/win/7",
     "msdos6.22", "freedos1.3", "macosx10.7", "ubuntu14.04", "http://ubuntu.com/ubuntu/14.04", "debian8", "fedora20", "Fedora Core 6", "centos7.0", "rhel6.10",
-    "Red Hat Enterprise Linux 6.5", "opensuse13.2", "opensuse42.1", "sles11sp4", "sles12sp1", "freebsd13.4", "openbsd7.3", "netbsd10.0", "solaris11", "haikur1beta4"])
+    "Red Hat Enterprise Linux 6.5", "opensuse13.2", "opensuse42.1", "sles11sp4", "sles12sp1", "freebsd13.4", "openbsd7.3", "netbsd10.0", "netbsd11.0", "netbsd11.1", "NetBSD 11.1", "solaris11", "haikur1beta4"])
 def test_systems_without_a_driver(name):
     assert not display.supports_virtio(name)
 
 
 def test_what_qemu_can_make():
     caps = "<domainCapabilities><devices><video supported='yes'><enum name='modelType'>{}</enum></video></devices></domainCapabilities>"
+    assert display.for_text_only(caps.format("<value>vga</value><value>vmvga</value>")) == "vmvga"
+    assert display.for_text_only(caps.format("<value>vga</value>")) == display.for_text_only(None) == "vga"
     assert display.offered(caps.format("<value>vga</value><value>virtio</value>")) and not display.offered(caps.format("<value>vga</value>"))
     assert display.offered("<domainCapabilities/>")                 # an old libvirt says nothing about it
 
@@ -58,7 +60,7 @@ FORM = dict(memory=1024, vcpus=1, virt="auto", cpu="host-model", firmware="uefi"
 @pytest.mark.skipif("VIRTMENU_TEST_URI" not in os.environ, reason="needs VIRTMENU_TEST_URI")
 @pytest.mark.parametrize("change,want", [
     (dict(os="win11"), "virtio"), (dict(os="win10"), "virtio"), (dict(os="ubuntu24.04"), "virtio"), (dict(os="ubuntu22.04"), "virtio"), (dict(), "virtio"),
-    (dict(os="win11", graphics="vnc"), "virtio"), (dict(os="win11", graphics="spice", firmware="bios"), "virtio"),
+    (dict(os="win11", graphics="vnc"), "virtio"), (dict(os="netbsd10.0"), "vmvga vga"), (dict(os="win11", graphics="spice", firmware="bios"), "virtio"),
     (dict(os="win7", firmware="bios"), "qxl vga"), (dict(os="win7", firmware="bios", graphics="vnc"), "vga"),
     (dict(hardware="older", firmware="bios", machine="pc"), "vga"), (dict(hardware="dos", os="msdos6.22", firmware="bios", machine="pc"), "cirrus"),
     (dict(os="win11", graphics="none"), "")])

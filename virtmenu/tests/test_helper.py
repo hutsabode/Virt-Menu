@@ -76,12 +76,56 @@ def test_versions_are_compared_for_the_right_system():
 def test_the_helper_disc_is_put_in_afresh():
     """The driver disc can hold an older helper, and a running VM keeps an old helper disc open after an update."""
     source = inspect.getsource(gpu_pages)
-    assert "insert_disc(uuid, gpu.HELPER_DISC)" in source and "drivers.disc() or gpu.HELPER_DISC" not in source
-    xml = ('<domain><devices><disk type="file" device="cdrom"><source file="/drivers.iso"/><target dev="sda"/></disk>'
-           f'<disk type="file" device="cdrom"><source file="{gpu.HELPER_DISC}"/><target dev="sdb"/></disk></devices></domain>')
-    done = []
-    host = types.SimpleNamespace(xml=lambda _u: ET.fromstring(xml), change_media=lambda *a: done.append(a[1:]))
-    core.Host.insert_disc(host, "u", gpu.HELPER_DISC)
-    assert done == [("sdb", ""), ("sdb", gpu.HELPER_DISC)]
-    core.Host.insert_disc(host, "u", "/drivers.iso")
-    assert len(done) == 2
+    assert "insert_disc(uuid, h.bring_ours(gpu.HELPER_DISC," in source and "drivers.disc() or gpu.HELPER_DISC" not in source
+
+
+class CdHost:
+    """A VM's drives, as Host.helper_disc_in() sees them. usb: whether a new USB drive works."""
+    local = True
+
+    def __init__(self, drives, usb=True):
+        self.drives, self.usb, self.done = dict(drives), usb, []
+
+    def text(self):
+        return "<domain><devices>" + "".join(f'<disk type="file" device="cdrom">{f'<source file="{p}"/>' if p else '<source index="4"/>' }<target dev="{d}"/></disk>' for d, p in self.drives.items()) + "</devices></domain>"
+
+    def xml(self, _uuid):
+        return ET.fromstring(self.text())
+
+    def dom(self, _uuid):
+        return types.SimpleNamespace(XMLDesc=lambda _flags: self.text())
+
+    def change_media(self, _uuid, dev, path):
+        self.done.append((dev, path))
+        self.drives[dev] = path
+
+    def new_usb_drive(self, _uuid, path):
+        if not self.usb:
+            raise core.libvirt.libvirtError("no USB")
+        self.done.append(("new", path))
+        self.drives["sdz"] = path
+
+    cds, helper_disc_in = core.Host.cds, core.Host.helper_disc_in
+
+
+def test_the_deskflow_cd_is_always_a_new_drive(monkeypatch, tmp_path):
+    """It went into a drive that had been empty all along, and nobody noticed it in Windows. An older Deskflow CD, whichever it is, looks the same in the VM, so none may stay."""
+    new = tmp_path / "virtmenu-helper.iso"
+    new.write_bytes(b"cd")
+    monkeypatch.setattr(core, "HELPER_DISC", str(new))
+    old = {"sda": "/drivers.iso", "sdb": "/home/u/virtmenu-helper-1.39.0.iso", "sdc": "", "sdd": gpu.FORK_DISC, "sde": str(new)}
+    host = CdHost(old)
+    core.Host.insert_disc(host, "u", str(new))
+    assert host.done == [("sdb", ""), ("sdd", ""), ("sde", ""), ("new", str(new))]
+    host = CdHost(old, usb=False)               # a VM without USB
+    core.Host.insert_disc(host, "u", str(new))
+    assert host.done[-1] == ("sdb", str(new)) and host.drives["sda"] == "/drivers.iso"
+
+
+def test_without_the_file_the_old_disc_stays_in(monkeypatch):
+    """Package 9 took the old disc out first. When the new one was missing, the VM was left without any."""
+    monkeypatch.setattr(core, "HELPER_DISC", "/nowhere/virtmenu-helper.iso")
+    host = CdHost({"sda": gpu.FORK_DISC})
+    with pytest.raises(core.HostError, match="missing"):
+        core.Host.insert_disc(host, "u", core.HELPER_DISC)
+    assert not host.done

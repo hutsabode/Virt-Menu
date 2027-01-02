@@ -1,6 +1,17 @@
 #!/bin/sh
 set -e
 if [ "$1" = configure ]; then
+    # Python's own compiled copies of the program. A person's virtual-virtman may not write them here, so without this it would translate most of its files again at every start,
+    # which takes about as long as all the rest. If it fails, that is how it goes on.
+    python3 -m compileall -q /usr/lib/virtmenu/virtmenu || true
+    # The old package virtmenu disappears when this one replaces it, unless dpkg is set to leave out documents: then it stays in the list without any program of its own.
+    # Its scripts would still delete the settings and passthrough setups that are ours now, as soon as somebody removes or purges it. So they do nothing from here on.
+    if dpkg-query -W -f '${db:Status-Status}' virtmenu 2>/dev/null | grep -q '^[^n]'; then
+        for script in prerm postrm; do
+            old=$(dpkg-query --control-path virtmenu $script 2>/dev/null) || continue
+            [ ! -f "$old" ] || printf '#!/bin/sh\n# Emptied by virtual-virtman, which has taken over the files and settings of this package\nexit 0\n' > "$old"
+        done
+    fi
     # libvirt only notices a new hook folder when it starts. Running VMs are not affected.
     if [ -d /run/systemd/system ]; then
         systemctl try-restart libvirtd.service || true
@@ -8,7 +19,13 @@ if [ "$1" = configure ]; then
     # QEMU may only read discs in its own folder.
     # With the package virtmenu-drivers, this disc also gets the Windows drivers and agents, so that one program installs everything.
     install -D -m 644 /usr/lib/virtmenu/helper/virtmenu-helper.iso /var/lib/libvirt/images/virtmenu-helper.iso
-    /usr/sbin/virtmenu-gpu tools-disc || echo "virtmenu: the Deskflow CD has only Virt Menu's helper this time."
+    /usr/sbin/virtmenu-gpu tools-disc || echo "virtmenu: the Deskflow CD has only virtual-virtman's helper this time."
+    # The package virtual-virtman-fork had a disc of its own, which has gone with it. A VM whose drive still holds that one would not start, so it finds this one there instead
+    if grep -qs virtmenu-fork-helper.iso /etc/libvirt/qemu/*.xml; then
+        ln -f /var/lib/libvirt/images/virtmenu-helper.iso /var/lib/libvirt/images/virtmenu-fork-helper.iso || true
+    else
+        rm -f /var/lib/libvirt/images/virtmenu-fork-helper.iso
+    fi
     # VMs that 1.1.0 set up with the Looking Glass driver.
     if [ -n "${2:-}" ] && [ -f /etc/virtmenu/plans.json ]; then
         /usr/sbin/virtmenu-gpu migrate || echo "virtmenu: open Direct Access for your VM once to finish the update."
@@ -16,6 +33,14 @@ if [ "$1" = configure ]; then
     # The service for the wheel runs on with the old program otherwise. Where nobody turned it on, there is none and nothing happens.
     if [ -d /run/systemd/system ]; then
         systemctl try-restart virtmenu-wheel.service 2>/dev/null || true
+        # The same for the one that shows this computer's own screen. It also comes back after the package was removed and installed again
+        /usr/sbin/virtmenu-gpu reach resume >/dev/null || true
+        # And the tunnel to Windows computers that call home, which prerm has stopped
+        [ ! -e /etc/wireguard/virtmenu-home.conf ] || systemctl enable --now wg-quick@virtmenu-home.service >/dev/null 2>&1 || true
+    fi
+    # The door for USB devices of other computers. A service that runs is left alone, because VMs may use devices through it. It takes the new program the next time it starts
+    if [ -d /run/systemd/system ]; then
+        /usr/lib/virtmenu/usb-setup || true
     fi
     # Picture memory that VMs of earlier versions left behind.
     /usr/sbin/virtmenu-gpu free || true
@@ -31,8 +56,8 @@ if [ "$1" = configure ]; then
         fi
     fi
 fi
-# virtmenu-drivers was installed, updated or removed after this package, see debian/triggers
+# virtmenu-drivers or virtmenu-usbshare was installed, updated or removed after this package, see debian/triggers
 if [ "$1" = triggered ]; then
-    /usr/sbin/virtmenu-gpu tools-disc || echo "virtmenu: the Deskflow CD has only Virt Menu's helper this time."
+    /usr/sbin/virtmenu-gpu tools-disc || echo "virtmenu: the Deskflow CD has only virtual-virtman's helper this time."
 fi
 exit 0

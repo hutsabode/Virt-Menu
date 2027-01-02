@@ -1,4 +1,6 @@
-# Virt Menu
+# virtual-virtman
+
+It was called Virt Menu until version 1.101.0. **If you have Virt Menu, install this over it, and don't remove Virt Menu first.** Removing it takes the passthrough away from all VMs.
 
 A virtual machine manager for Ubuntu 26.04, Fedora and openSUSE. It sets up GPU passthrough with one or several graphics cards from its menus.
 
@@ -9,11 +11,11 @@ Everything the program does is described in [virtmenu/README.md](virtmenu/README
 
 | Folder | What it holds |
 | --- | --- |
-| [virtmenu](virtmenu) | The source of Virt Menu, with its tests and the scripts that build the DEB and RPM files. The source here is version 1.71.0. |
+| [virtmenu](virtmenu) | The source of virtual-virtman, with its tests and the scripts that build the DEB and RPM files. The source here is version 1.125.2. |
 | [allshot](allshot) | The source of All Shot, which puts every monitor and VM into one picture. |
 | [meshcentral-installer](meshcentral-installer) | Sets up a MeshCentral server behind nginx. MeshCentral is a separate open source program, which the installer downloads. |
 | [find-slowdown](find-slowdown) | Watches a computer for a few minutes and writes down what slows it. |
-| [changes](changes) | How the project grew: one folder for each piece of work, with its notes, patches, tests and pictures. |
+| [changes](changes) | How the project grew: one folder for each piece of work, with its notes, patches, tests and pictures. It ends with version 1.71.0. |
 | [LATER.md](LATER.md) | Ideas for later that are not started. |
 
 The patches in `changes` are a record. The ones that were released are part of the source already, so they don't have to be applied again.

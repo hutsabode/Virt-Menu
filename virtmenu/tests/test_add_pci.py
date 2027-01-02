@@ -62,18 +62,4 @@ def test_the_group_on_another_computer(monkeypatch):
     h = core.Host.__new__(core.Host)
     monkeypatch.setattr(core.Host, "open", lambda self: Conn())
     assert h.node_group("pci_0000_01_00_0") == ["pci_0000_01_00_0", "pci_0000_01_00_1"]
-    assert core.pci_of_node("pci_0000_01_00_1") == "0000:01:00.1"
-
-
-def test_half_a_group_is_taken_back(monkeypatch):
-    h, kept = core.Host.__new__(core.Host), []
-
-    def add(self, uuid, flag, value, live):
-        if value == "b":
-            raise core.HostError("no")
-    monkeypatch.setattr(core.Host, "xml", lambda self, uuid: VM)
-    monkeypatch.setattr(core.Host, "define", lambda self, x: kept.append(x))
-    monkeypatch.setattr(core.Host, "add_device", add)
-    with pytest.raises(core.HostError):
-        h.add_devices("u", "hostdev", ["a", "b"])
-    assert kept == [VM]
+    assert core.node_of_pci("0000:01:00.1") == "pci_0000_01_00_1"

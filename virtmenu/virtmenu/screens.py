@@ -7,20 +7,22 @@ import time
 import cairo
 from gi.repository import Gdk, GLib, Gtk, Pango
 
-from . import beyond, card_vnc, core, debug, displays, flip, full_screen, gpu, in_vm, keep_secret, like_here, qemu_line, qemu_screen, rdp_inside, spread
+from . import ahead, aim, beyond, card_vnc, core, debug, displays, flip, full_screen, gpu, guest, in_vm, keep_secret, like_here, own_screen_pages, programs_report, qemu_line, qemu_screen, rdp_inside, screen_report, spread
 from .displays import Pane
 from .distro import HOST
 from .here import HERE
 from .miniatures import decoded
-from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD, SEND_KEY, WARNINGS
+from .names import ADD_DRIVERS, ADD_HELPER, DRIVER_DISC, HELPER_DISC, PUT_CD, SEND_KEY, WARNINGS, WIDEST
 from .usb_panel import UsbPanel
-from .ui import Facts, Form, Page, Scroll, button, label, menu_button, on_a_monitor, row
+from .ui import BETWEEN, Facts, Form, Page, Scroll, button, label, menu_button, on_a_monitor, row
+from .which_screen import Chooser
 
 SERVERS = ("spice", "vnc")                     # the servers that show the virtual screen, the one to open first
 STRAIGHT = qemu_line.KIND                    # the same screen straight from QEMU, see qemu_screen.py. It needs no server
 EVERY_VIRTUAL = (STRAIGHT, *SERVERS)           # every display of the virtual screen
 NAMES = {STRAIGHT: qemu_line.NAME, "spice": "SPICE", "vnc": "VNC"}
 
+SHOTS, SHOT_KIND = "", "png"                 # where screenshots go, "" for the desktop's folder for pictures, and in which format: png or jpeg
 ADD_SCREEN = "Add a virtual screen…"
 
 
@@ -38,19 +40,17 @@ def shut_screens(panes, start):
 
 
 class PageBox(Gtk.Box):
-    """The page, and below it the texts: the note about the open display with its buttons.
+    """The page, and below it what belongs to the open display: its buttons, and the list of USB devices right under them.
 
-    A VM's picture comes first. It gets the size that the width of the page allows, with its buttons right below it. The texts have the
-    room under that, where the list of USB devices takes what the others leave, and scroll when it is too little, so no text makes the picture smaller by itself. When there is no room at all, a button
-    in the line at the bottom of the window brings them up for as long as the person wants. On every other page the texts get the height
-    they want, and the page, which scrolls by itself, has the rest.
+    A VM's picture comes first. It gets the size that the width of the page allows, with its buttons right below it, and the list takes what is left. In a low window the picture
+    gives the buttons and a few lines of the list their room, and keeps half of the height. How much that is never depends on a text, so nothing there moves when a message comes or goes:
+    those are all behind one button, see WarningsPage. Who wants the larger picture folds the list. When there is no room at all, a button
+    in the line at the bottom of the window brings them up for as long as the person wants. On every other page they get the height
+    they want, and the page, which scrolls by itself, has the rest."""
 
-    A text that is there must be readable, though. So a picture that is flatter than its place, such as several screens side by side, gives the
-    empty part of that place to a text that would otherwise be cut off. Instructions that someone has just asked for may also make the picture smaller."""
-
-    def __init__(self, page, texts, need, words=lambda _width: (0, 0, False)):
+    def __init__(self, page, texts, need, words=lambda _width: 0):
         """page: the widget with the pages. texts: the widgets below it, from the top down. need: gives the height of the page for a
-        width while a VM's picture shows, otherwise None. See Screens.picture_height(). words: what the text needs, see Screens.words_below()."""
+        width while a VM's picture shows, otherwise None. See Screens.picture_height(). words: the height that must stay in sight below the picture for a width, see Screens.words_below()."""
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.page, self.need, self.words = page, need, words
         self.pack_start(page, True, True, 0)
@@ -59,12 +59,18 @@ class PageBox(Gtk.Box):
         # middle of that, and with only a few devices there would be a gap between the picture and its buttons.
         for w in texts:
             inside.pack_start(w, False, True, 0)
-        self.bring = Gtk.ToggleButton(label="More and notes", tooltip_text="Show them below the VM's screen, which gets smaller meanwhile", no_show_all=True)
+        self.bring = Gtk.ToggleButton(label="Buttons and USB", tooltip_text="Show more of them below the VM's screen, which gets smaller meanwhile", no_show_all=True)
         self.bring.get_style_context().add_class("in-line")
         self.bring.connect("toggled", lambda _b: self.queue_resize())
         self.texts = Scroll(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
         self.texts.add(inside)
         self.pack_start(self.texts, False, False, 0)
+
+    def do_draw(self, cr):
+        """Only the parts, for the reason in ui.Row.do_draw()."""
+        for w in self.get_children():
+            self.propagate_draw(w, cr)
+        return False
 
     def do_size_allocate(self, a):
         """GTK tells how much room there is. Both parts are placed here, because a Gtk.Box would take height from the picture for the texts."""
@@ -75,13 +81,11 @@ class PageBox(Gtk.Box):
         wish = max(wish, least) if wish > 1 else 0
         high = self.need(a.width)
         if high:
-            tall, empty, first = self.words(a.width)
+            tall = self.words(a.width)
+            tall = max(tall, least) if tall else 0      # a single row of buttons is lower than what can scroll, and would not show at all
             page = min(high, a.height)
             lacks = max(tall - (a.height - page), 0)
-            # First the empty part under the picture, which nobody misses. Then the picture itself, but only for instructions, and it keeps half.
-            given = min(lacks, empty)
-            if first:
-                given = max(given, min(lacks, page - a.height // 2))
+            given = max(min(lacks, page - a.height // 2), 0)       # the picture keeps half
             page = min(page - given, a.height - (min(wish, a.height // 3) if self.bring.get_active() else 0))
             cut = a.height - page < tall
             below = a.height - page if wish else 0       # all of it: the list of USB devices reaches down as far as there is room
@@ -153,6 +157,8 @@ class ScreenButtons(Gtk.Box):
         both.pack_start(self.large, False, False, 0)
         both.pack_start(self.which, False, False, 0)
         self.pack_start(both, False, False, 0)
+        self.monitors = Chooser(lambda: self.view)
+        self.pack_start(self.monitors, False, False, 0)
         self.follow(None)
 
     def follow(self, view):
@@ -217,8 +223,9 @@ class ScreenView(Gtk.Box):
             self.top.set_property("margin", 6)
             self.top.set_margin_bottom(0)
             low = Gtk.Box(spacing=8, margin=6)
-            for text, fn in extra:
-                low.pack_start(button(text, fn), False, False, 0)
+            low.pack_start(app.volume_control(node), False, False, 0)       # at the left edge, as below a VM's screen
+            for text, fn in extra:              # or a widget of its own and None, such as a choice
+                low.pack_start(button(text, fn) if fn else text, False, False, 0)
             low.pack_start(app.advice.door(), False, False, 0)      # in the same order as below a VM's screen
             self.warns = True
             low.pack_start(self.top.keys, False, False, 0)
@@ -249,8 +256,11 @@ class ScreenView(Gtk.Box):
         items += [None] if items else []
         items += [("Identify", lambda: self.app.identify(self))] if self.node.split("view|")[0] in ("gpu", *EVERY_VIRTUAL, "rdp") else []
         items += [("Take a screenshot", self.screenshot)] if p.can_screenshot else []
-        items += [("Copy and paste…", lambda: self.app.message("Copy and paste with this VM", self.app.copying.state(self), Gtk.MessageType.INFO)),
-                  ("Type the copied text…", lambda: self.app.typist.asked(self))] if self.desk else []
+        items += [("Copy and paste…", lambda: self.app.message(f"Copy and paste with this {'VM' if self.desk else 'computer'}", self.app.copying.state(self), Gtk.MessageType.INFO))]
+        if self.desk:
+            items += [("Type the copied text…", lambda: self.app.typist.asked(self))]
+        elif isinstance(p, displays.VncPane):   # MeshCentral has its own entry for it
+            items += [("Type the copied text", lambda: self.app.type_copied(self))]
         items += self.pane_items
         items += [("Lend USB devices to the VM", p.usb_dialog)] if getattr(p, "session", None) else []
         return items
@@ -294,7 +304,7 @@ class ScreenView(Gtk.Box):
 
     def use_spread(self, way):
         """Full screen on all real monitors as if the VM ran right on this computer. That one starts it at once, because it is what
-        the person wants to see. Virt Menu keeps the choice for this VM."""
+        the person wants to see. virtual-virtman keeps the choice for this VM."""
         uuid = spread.uuid_of(self)
         self.app.cfg["spread"] = spread.for_vm(self.app.cfg["spread"], uuid, way, empty_too=True)
         self.app.save()
@@ -311,7 +321,7 @@ class ScreenView(Gtk.Box):
                              f"arranged like your monitors, so that the mouse goes on where you see it. Press {ADD_HELPER} below the VM's screen once.", Gtk.MessageType.INFO)
 
     def use_edge(self, way):
-        """What the mouse does at the edge of full screen, see beyond.py. Virt Menu keeps the choice for this VM."""
+        """What the mouse does at the edge of full screen, see beyond.py. virtual-virtman keeps the choice for this VM."""
         uuid = spread.uuid_of(self)
         self.app.cfg["at_edge"] = spread.for_vm(self.app.cfg["at_edge"], uuid, way, empty_too=True)      # "nothing" is a choice, too
         self.app.save()
@@ -327,13 +337,13 @@ class ScreenView(Gtk.Box):
                          "\n\nThe upper edge keeps the bar of full screen. Where this computer has a monitor of its own behind an edge, the mouse goes to that one.", Gtk.MessageType.INFO)
 
     def use_virtual(self, both):
-        """Let the VM's desktop use the virtual screen besides the card's, or not. Virt Menu keeps the choice for this VM."""
+        """Let the VM's desktop use the virtual screen besides the card's, or not. virtual-virtman keeps the choice for this VM."""
         uuid = spread.uuid_of(self)
         chosen = [u for u in self.app.cfg.get("both_screens", []) if u != uuid] + [uuid] * both
         self.app.cfg["both_screens"] = chosen
         self.app.save()
         if not self.pane.memory.can_only():
-            self.app.message("This needs the newer helper in the VM.", f"Press {ADD_HELPER} below the VM's screen once. Virt Menu then does what you chose by itself. "
+            self.app.message("This needs the newer helper in the VM.", f"Press {ADD_HELPER} below the VM's screen once. virtual-virtman then does what you chose by itself. "
                              "Until then you can switch the screen on or off in the VM's own display settings.", Gtk.MessageType.INFO)
             return
         pane, until = self.pane, time.monotonic() + 30      # the helper may try several times, and the picture then starts anew
@@ -356,7 +366,7 @@ class ScreenView(Gtk.Box):
 
     def why_no_main(self):
         """The VM has not said which screen is its main one. Say what the helper reported about it."""
-        self.app.message("The VM has not said which screen has its taskbar.", "Virt Menu can move the taskbar once the VM's desktop has told how its screens are arranged. "
+        self.app.message("The VM has not said which screen has its taskbar.", "virtual-virtman can move the taskbar once the VM's desktop has told how its screens are arranged. "
                          + self.pane.no_places() + "Until then you can choose the main screen in the VM's own display settings. If it stays like this, renew the helper with "
                          f"{ADD_HELPER}, below the VM's screen.", Gtk.MessageType.INFO)
 
@@ -366,13 +376,15 @@ class ScreenView(Gtk.Box):
         try:
             self.pane = self.make(self.ended, self.app.cfg["scaling"])
         except Exception as e:
-            self.ended(str(e))
+            self.ended(str(e), getattr(e, "offers", ()))
             return
         self.slot.pack_start(self.pane, True, True, 0)
         self.slot.show_all()
         p = self.pane
         if hasattr(p, "on_monitors"):
             p.on_monitors = self._monitors_seen
+        if hasattr(p, "recall") and self.app.panes.get(self.node) is self:
+            p.recall(self.app.cfg["chosen_screens"].get(self.keeps_as()))
         self.dress()
         self.app.give_keys(p)
 
@@ -381,14 +393,26 @@ class ScreenView(Gtk.Box):
         if hasattr(self.pane, "names"):         # another computer, about which less is known than about a VM
             return self.pane.names()
         fake, same = self.pane.simulated, self.pane.same
-        return [(None, "All screens"), *((i, f"Screen {n}" + (", simulated" if i in fake else "") + (", main" if self.pane.chief == i + 1 else "") + (f", {same[i]}" if i in same else ""))
+        names = {i: name for i, (_card, name) in self.pane.marks().items() if name}         # what stands on the monitor says more than a number
+        return [(None, "All screens"), *((i, f"Screen {n}" + (f", {names[i]}" if i in names else "") + (", simulated" if i in fake else "") + (", main" if self.pane.chief == i + 1 else "") + (f", {same[i]}" if i in same else "") + (", doesn't show the VM itself now" if i in self.pane.lacking else ""))
                                          for n, i in enumerate(self.pane.order(), 1))]
 
     def show_only(self, i):
         """One screen of the VM, or with None all of them in one picture. It fills the place that the picture has now, in the window or full screen."""
         self.pane.show_only(i)
+        if self.app.panes.get(self.node) is self:       # on the arranged monitors, the arrangement says what shows
+            said, all_of_them = self.pane.to_keep(), self.app.cfg["chosen_screens"]
+            if all_of_them.get(self.keeps_as()) != said:
+                all_of_them.pop(self.keeps_as(), None)
+                if said:
+                    all_of_them[self.keeps_as()] = said
+                self.app.save()
         self.dress()
         self.pane.grab()
+
+    def keeps_as(self):
+        """Under which name the settings keep the chosen monitor: the VM's number, or the page of another computer."""
+        return self.desk.uuid if self.desk else self.node
 
     def _monitors_seen(self):
         """The VM's screens changed: offer the ones that there are now, here and in full screen."""
@@ -427,15 +451,18 @@ class ScreenView(Gtk.Box):
         self.app.save()
         self.pane.set_mode(k)
 
-    def ended(self, message=""):
-        """The display closed: say why, and offer to connect again."""
+    def ended(self, message="", offers=()):
+        """The display closed: say why, and offer to connect again. offers: what else can be done about it, [(text, function)]. It comes first, because it mends the reason."""
         debug.log.info("Screen of %s ended: %s", self.title, message)
         self.drop()
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, valign=Gtk.Align.CENTER,
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN, valign=Gtk.Align.CENTER,
                       halign=Gtk.Align.CENTER)
+        box.set_border_width(24)                # a long reason would touch the edges
         lab = label(message or "The session ended.")
         lab.set_justify(Gtk.Justification.CENTER)
         box.pack_start(lab, False, False, 0)
+        for text, do in offers:
+            box.pack_start(button(text, do, "suggested-action"), False, False, 0)
         box.pack_start(button("Connect again", self.start), False, False, 0)
         self.slot.pack_start(box, True, True, 0)
         self.slot.show_all()
@@ -461,7 +488,7 @@ class ScreenView(Gtk.Box):
         stands here meanwhile. Returns the display."""
         self.away = window
         self.slot.remove(self.pane)
-        note = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, hexpand=True)
+        note = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, hexpand=True)
         note.pack_start(label(f"The screen of {self.title} is on {monitor} now."), False, False, 0)
         note.pack_start(button("Bring it back here", lambda: self.app.spread.end_beside(self)), False, False, 0)
         self.slot.pack_start(note, True, True, 0)
@@ -513,12 +540,12 @@ class ScreenView(Gtk.Box):
         if pix is None:
             self.tell(["There is no picture to save yet."])
             return
-        folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) or os.path.expanduser("~")
-        name = f"{self.title}-{time.strftime('%Y%m%d-%H%M%S')}.png".replace("/", "_")
+        folder = os.path.expanduser(SHOTS) or GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) or os.path.expanduser("~")
+        name = f"{self.title}-{time.strftime('%Y%m%d-%H%M%S')}.{'jpg' if SHOT_KIND == 'jpeg' else SHOT_KIND}".replace("/", "_")
         path = os.path.join(folder, name)
         try:
             os.makedirs(folder, exist_ok=True)  # the folder can have been deleted, although the desktop still names it
-            pix.savev(path, "png", [], [])
+            pix.savev(path, SHOT_KIND, *((["quality"], ["92"]) if SHOT_KIND == "jpeg" else ([], [])))
         except (OSError, GLib.Error) as e:      # a full disk, or a folder that cannot be written
             self.tell(["The screenshot was not saved.", getattr(e, "message", None) or str(e)])
             return
@@ -543,7 +570,7 @@ class DarkScreen(Gtk.EventBox):
         """state: a word or two, such as "Off". text: a line that says more, or "". buttons: what can be done now, in the middle."""
         super().__init__()                      # an event box, since a plain box draws no background in every theme
         self.get_style_context().add_class("dark-screen")
-        inside = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=12, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+        inside = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN, margin=12, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
         acts = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER, margin_top=6)
         for b in buttons:
             acts.pack_start(b, False, False, 0)
@@ -559,7 +586,7 @@ class VmDesk(Gtk.Box):
     """The display area of one VM. A row of buttons switches between its displays. What is not shown stays connected."""
 
     def __init__(self, app, uri, uuid):
-        """The display area of one VM: the four buttons, a line for notes, and the display. The displays stay open while another one is shown, so
+        """The display area of one VM: the buttons for its displays, and the display. The displays stay open while another one is shown, so
         that switching is quick."""
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.app, self.uri, self.uuid, self.kind = app, uri, uuid, None
@@ -569,7 +596,7 @@ class VmDesk(Gtk.Box):
         self.head = Gtk.Box(margin=6, spacing=8, no_show_all=True)     # above the terminal, which has the page to itself
         self.pack_start(self.head, False, False, 0)
         # The top row: the displays, the terminal, and what belongs to the display that is open. One line at any width, see Screens.fit_top().
-        self.bar = Gtk.Box(margin_start=6, margin_end=6, margin_top=6, spacing=6)
+        self.bar = Gtk.Box(margin_start=4, margin_end=4, margin_top=4, spacing=4)
         self.bar.get_style_context().add_class("top-row")
         self.switch, self.top = Gtk.Box(), ScreenButtons(app, uri, uuid)
         self.switch.get_style_context().add_class("linked")
@@ -579,31 +606,25 @@ class VmDesk(Gtk.Box):
         self.stack = Gtk.Stack(hexpand=True, vexpand=True)
         self.stack.connect("notify::visible-child", lambda *_: (self.refresh(), self.dress()))
         self.pack_start(self.stack, True, True, 0)
-        # What is to be said about the display is below it, so that a picture neither moves nor gets smaller when
-        # a text comes. See PageBox. First come the buttons, which so keep their place, too: Add Drivers, Add Deskflow, Put in a CD, Insert Deskflow CD,
-        # Warnings, Send Key and More. Then the text, and under it what to do about it. Those buttons have a line of their own, because their words can be long, and in the first
-        # line they would make the whole window wider.
-        self.note = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=6, spacing=4, no_show_all=True)
-        self.text, self.acts, self.more = label(""), Gtk.Box(spacing=8), Gtk.MenuButton(label="More")
+        # Below the display are only things that are always there and always as high: the buttons Add Drivers, Add Deskflow, Put in a CD, Insert Deskflow CD,
+        # Messages, Send Key and More, a row for the reports, and right under them the list of USB devices. What is to be said about the display is behind the button Messages,
+        # because a text here would push the list down each time one comes. See say().
+        self.note = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=4, spacing=3, no_show_all=True)
+        self.more = Gtk.MenuButton(label="More")
         # These never change their words or their place, whatever the VM runs and has. What is special about a VM is said after the click.
         self.adders = [button(ADD_DRIVERS, lambda: app.add_drivers(uri, uuid), tip="Puts Red Hat's newest virtio drivers into the VM"),
                        button(ADD_HELPER, lambda: app.add_helper(uri, uuid),
-                              tip="Puts Virt Menu's own helper into the VM, or a newer one. It does the work of Deskflow and brings the graphics card's picture")]
-        low = Gtk.Box(spacing=6)
+                              tip="Puts virtual-virtman's own helper into the VM, or a newer one. It does the work of Deskflow and brings the graphics card's picture")]
+        low = Gtk.Box(spacing=4)
         low.get_style_context().add_class("top-row")        # its text gets smaller together with that of the top row
         for b in self.adders:
-            b.set_visible(uri == gpu.URI)       # they work through this computer's libvirt, not on another computer
-            b.set_no_show_all(True)
             low.pack_start(b, False, False, 0)
-        # This one works for a VM on another computer, too.
         low.pack_start(button(PUT_CD, lambda: app.put_in_cd(uri, uuid), tip="Puts a disc image or a real CD into the VM, or takes it out, also while the VM runs"), False, False, 0)
-        # The way by hand for Add Deskflow, next to the other disc. Like the two adders it needs this computer's libvirt.
+        # The way by hand for Add Deskflow, next to the other disc. For a VM on another computer, the disc is copied there, see Host.bring_ours().
         by_hand = button(HELPER_DISC, lambda: app.helper_disc(uri, uuid),
-                         tip="Puts the disc with Virt Menu's helper into the VM, to install it there yourself. For when Add Deskflow can't, for example with BitLocker")
-        by_hand.set_visible(uri == gpu.URI)
-        by_hand.set_no_show_all(True)
+                         tip="Puts the disc with virtual-virtman's helper into the VM, to install it there yourself. For when Add Deskflow can't, for example with BitLocker")
         low.pack_start(by_hand, False, False, 0)
-        low.pack_start(app.advice.door(), False, False, 0)      # what the checks say about this VM, on a page of its own
+        low.pack_start(app.advice.door(), False, False, 0)      # all messages about this VM, on a page of its own
         low.pack_start(self.top.keys, False, False, 0)
         low.pack_end(self.more, False, False, 0)
         # Without this, the row would keep the window from getting narrow. fit_top() gives it a size at which nothing is cut short, as far as that is readable.
@@ -611,11 +632,19 @@ class VmDesk(Gtk.Box):
             words = b.get_child() if isinstance(b.get_child(), Gtk.Label) else next((w for w in b.get_child().get_children() if isinstance(w, Gtk.Label)), None)
             if words:
                 words.set_ellipsize(Pango.EllipsizeMode.END)
-        self.usb = UsbPanel(app, uri, uuid)     # below all that, with a heading and a line above it
-        for w in (low, self.text, self.acts):   # those lines go from edge to edge, so everything else keeps the distance by itself
+        self.usb = UsbPanel(app, uri, uuid)     # right below the buttons, with a heading and a line above it
+        # A line of their own, because one more button in the line above would make its text smaller for everybody. See GpuPages.report_buttons()
+        tell = Gtk.Box(spacing=4)
+        tell.pack_start(app.volume_control(vm=(uri, uuid)), False, False, 0)        # first in that line, so right below the picture's buttons at the left edge, for every VM
+        tell.get_style_context().add_class("top-row")
+        for b in app.report_buttons(lambda: (uuid,), programs_report.gather):
+            b.set_valign(Gtk.Align.CENTER)      # not as high as the slider is
+            b.get_child().set_ellipsize(Pango.EllipsizeMode.END)        # as in the row above, and for the same reason
+            tell.pack_start(b, False, False, 0)
+        for w in (low, tell):                   # those lines go from edge to edge, so everything else keeps the distance by itself
             w.set_margin_start(6)
             w.set_margin_end(6)
-        for w in (low, self.text, self.acts, self.usb):
+        for w in (low, tell, self.usb):
             self.note.pack_start(w, False, True, 0)     # fills the height, see PageBox
             w.show_all()
         app.notes.pack_start(self.note, False, True, 0)
@@ -623,7 +652,7 @@ class VmDesk(Gtk.Box):
         self.pages, self.buttons = {}, {}       # kind -> widget that is not a live screen, kind -> button
 
     def pick(self, kind):
-        """Keep to this view from now on. None lets Virt Menu choose again."""
+        """Keep to this view from now on. None lets virtual-virtman choose again."""
         self.picked, kept = kind, self.app.cfg.setdefault("chosen_views", {})
         if kept.get(self.uuid) != kind:
             kept.pop(self.uuid, None)
@@ -653,16 +682,16 @@ class VmDesk(Gtk.Box):
         self.top.follow(view)
         items = view.more_items() + [*view.extra] if view else []
         # The way by hand, for when Add Drivers fails. It is here for every VM, also while no display is open. The helper's disc has its own button.
-        discs = [(DRIVER_DISC, lambda: self.app.driver_disc(self.uri, self.uuid)), None] if self.uri == gpu.URI else []
+        discs = [(DRIVER_DISC, lambda: self.app.driver_disc(self.uri, self.uuid)), None]
         # Everyday things whose pages are deep in Details or behind a right click. These only lead there.
         at = f"{self.uri}|{self.uuid}"
-        daily = [("Notes", lambda: self.app.go(f"notes|{at}")), ("Backups", lambda: self.app.go(f"backups|{at}")), ("Snapshots", lambda: self.app.go(f"snapshots|{at}")), ("Share a folder with the VM", lambda: self.app.go(f"add|{at}|Shared folder")),
+        daily = [("Notes", lambda: self.app.go(f"notes|{at}")), ("Backups", lambda: self.app.go(f"backups|{at}")), ("Snapshots", lambda: self.app.go(f"snapshots|{at}")), ("Share a folder with the VM", lambda: self.app.go(f"addhardware|{at}|filesystem")),
                  ("Start into BIOS setup", lambda: self.app.start_into_bios(self.uri, self.uuid)), ("Clone, move or delete", lambda: self.app.go(f"manage|{at}")), None]
         fill(self.more, [*items, *([None] if items else []), *daily, *discs,
                          ("Edit XML", lambda: self.app.pick_view(self, "xml")),
                          ("Turn displays on or off…", lambda: self.app.go(f"virtual|{self.uri}|{self.uuid}"))])
 
-    first = False                               # see say()
+    said = "", ()                               # what there is to say about the display, and what can be done about it, see say()
     door = main = None                          # the VNC server for the main screen; and the connection to the VM that waits for a display
     seeking = False                             # whether such a connection is being made
 
@@ -683,6 +712,8 @@ class VmDesk(Gtk.Box):
         self.picked = self.app.cfg.get("chosen_views", {}).get(self.uuid)      # the view that the person chose, which then stays, also at the next start
         self.card_on = self.draws_virtual = self.no_helper = False
         self.silent = False                     # the helper has not answered for so long that the VM must be up without it
+        self.beside_loan = False                # whether a monitor of this VM was lent at the last look, see LendPages.screens_beside_loans()
+        self.tell_again = False                 # the same connection is needed once more, to tell the helper of that
         self.same_until = None                  # how long to wait for the helper to let the virtual screen repeat the card's picture
         self.repeats = False                    # it does now, so SPICE shows what the card shows
         self.refused = False                    # the helper said that it can't be done, so SPICE and QEMU Screen stay black or show an empty desktop
@@ -693,21 +724,15 @@ class VmDesk(Gtk.Box):
         self.shut_door()
         self.vnc_why, self.vnc_waits = "", 5    # why the main screen is not there, and seconds to the next try
         self.rdp = self.trying_rdp = None       # (login, password) when Remote Desktop answers and may open by itself
-        self.why = self.reason = self.inside_vm = ""
+        self.why = self.reason = self.inside_vm = self.held = ""
 
     def say(self, text, acts=(), first=False):
-        """The text below the screen, and buttons for what can be done about it. first: these are instructions that the person has just asked
-        for, so they show in full even when the picture gets smaller for it."""
-        self.first = first
-        for c in self.acts.get_children():
-            c.destroy()
-        self.text.set_text(text)
-        self.text.set_visible(bool(text))
-        for name, fn in acts:
-            self.acts.pack_start(button(name, fn), False, False, 0)
-        self.acts.show_all()
-        self.acts.set_visible(bool(acts))       # an empty line would still take its distance
-        self.dress()
+        """What there is to say about the display, and [(name, function)] for what can be done about it. It shows behind the button Messages, which lights up when the text is new. first: these
+        are steps that the person has just asked for, so the line at the bottom of the window also says where they are."""
+        new, self.said = text != self.said[0], (text, tuple(acts))
+        if new and first:
+            self.app.say(f"{text.splitlines()[0]} Everything about it is under {WARNINGS}, below the screen.")
+        self.app.advice.news()
 
     def offer(self, kinds):
         """kinds: [(kind, text)]"""
@@ -756,17 +781,18 @@ def after(stops, now, marked=None):
 def nobody_words(stops):
     """What to say when there is no other stop, in two parts: that it is so, and who takes part. stops: those of the round, which has either VMs or the MeshCentral computers of a group."""
     if any(page.startswith("mesh|") for page, _name, _on in stops):
-        return "No other computer to show", "Only computers of this group that are on, and that have the tick under Next in the group, take part"
+        return "No other computer to show", "Only computers of this group that are on, and that have the tick under Stops of the Next key, take part"
     return "No other VM to show", "Only VMs that are running take part"
 
 
-def way_out(locked, old_helper, beyond=False):
+def way_out(locked, old_helper, beyond=False, key="Scroll Lock"):
     """The lines that say how to leave full screen. locked: the mouse belongs to the VM alone. old_helper: the VM has one before the current one.
     Those have to find out where the VM's screens are by moving the pointer, so the mouse can be beside its place for a while.
-    beyond: the mouse has gone on to a monitor of the VM's own card. If that one is off, nobody sees it there, so this says how to get it back."""
+    beyond: the mouse has gone on to a monitor of the VM's own card. If that one is off, nobody sees it there, so this says how to get it back.
+    key: what gives the mouse back. Each kind of display has its own."""
     if beyond:
         return ["The mouse is on the VM's own monitor", "Back: over the same edge", "Or press Scroll Lock"]
-    return ["Full screen", *(["F11: back to the window", "Scroll Lock only gives the mouse back"] if locked else
+    return ["Full screen", *(["F11: back to the window", f"{key} only gives the mouse back"] if locked else
                              ["F11: back to the window", "Or move the mouse to the middle of the top edge"]),
             *([f"Mouse off? The VM's helper is an older one, and {ADD_HELPER} helps"] if old_helper else [])]
 
@@ -859,6 +885,9 @@ class FullScreenTab(Gtk.Window, full_screen.Upward):
                   button("Identify", lambda: self.app.identify(self.view)),         # "More" is not to be seen in full screen
                   button("Screenshot", lambda: self.view.screenshot())):            # for every display. What can't be read from the VM is copied from the window
             self.middle.pack_start(b, False, False, 0)
+        self.middle.pack_start(app.volume_in_bar(lambda: self.view), False, False, 0)
+        self.report = app.debug_button(lambda: self.view.node)          # the title bar with the same button is away in full screen
+        self.middle.pack_start(self.report, False, False, 0)
         self.which = Gtk.Box()
         self.which.get_style_context().add_class("linked")
         self.left, self.right = Gtk.Box(), Gtk.Box()
@@ -969,6 +998,9 @@ class FullScreenTab(Gtk.Window, full_screen.Upward):
 
     def arrange(self, screen):
         """Lay the bar out for a screen of this width."""
+        self.report.set_visible(screen_report.BUTTON)
+        if 0 < screen < self.middle.get_preferred_width()[1] + 4 * self.GAP + 2 * self.SLANT:
+            self.report.hide()                  # all the others are needed more
         middle = self.middle.get_preferred_width()[1]
         needed = middle + 4 * self.GAP + 2 * self.SLANT
         whole = max(0, screen - 2 * min(self.SHORT, side_width(screen, needed)))        # on a small screen the buttons matter more than free ends
@@ -1098,7 +1130,7 @@ class Screens:
         scaled into it. So nothing in the window moves when a VM starts, changes its resolution, or when another VM is chosen."""
         view = self.visible_view()
         dark = isinstance(view, DarkScreen)
-        if self.full or not dark and (not isinstance(view, ScreenView) or view.node.startswith("terminalview|")):
+        if self.full or not dark and (not isinstance(view, ScreenView) or view.node.startswith(("terminalview|", "meshterm|"))):
             return None
         high, w = math.ceil(width * 1080 / 1920), view if dark else view.slot if view.away else view.pane or view.slot
         while w is not self.stack:              # outwards up to the page, adding what is beside it in each box
@@ -1110,19 +1142,15 @@ class Screens:
         return high
 
     def words_below(self, width):
-        """What the text below the open display needs: (height, empty, first). height: that of the row of buttons, the text and its own buttons,
-        so that all of it can be read, or 0 without a text. empty: how much of the picture's place, at the bottom, the picture leaves empty.
-        first: whether the text goes before the size of the picture, see VmDesk.say()."""
+        """The height that must stay in sight below the open display: its buttons, and the list of USB devices with a few lines, or only its heading while it is folded. 0 when there is
+        nothing like that. It is the same for every VM and in every state, so neither the picture nor the list moves when something happens."""
         desk = self.stack.get_visible_child()
-        if not isinstance(desk, VmDesk) or not desk.text.get_visible() or not desk.note.get_visible():
-            return 0, 0, False
-        parts = [w for w in desk.note.get_children() if w is not desk.usb and w.get_visible()]
-        height = desk.note.get_margin_top() + sum(w.get_preferred_height_for_width(width - 12)[1] + desk.note.get_spacing() for w in parts)
-        pane = getattr(self.visible_view(), "pane", None)
-        # Without a picture its place stays as it is. At the picture's real size there is nothing empty either, because it scrolls.
-        shape = pane.shape() if pane and not pane.settling() else None
-        empty = math.ceil(width * 1080 / 1920) - math.ceil(width * shape[1] / shape[0]) if shape else 0
-        return height, max(empty, 0), desk.first
+        if self.session_strip and self.session_strip.get_visible():     # the buttons and the programs below a Mesh computer's screen
+            return self.session_strip.get_preferred_height_for_width(width)[1]
+        if isinstance(desk, VmDesk) and desk.note.get_visible():
+            rows = [w for w in desk.note.get_children() if w is not desk.usb and w.get_visible()]
+            return desk.note.get_margin_top() + sum(w.get_preferred_height_for_width(width - 12)[1] + desk.note.get_spacing() for w in rows) + desk.usb.least()
+        return self.here_usb.least() if self.here_usb and self.here_usb.get_visible() else 0       # this computer's own screen has its buttons itself
 
     def fit_top(self, room):
         """Make the text of the rows above and below a display as large as fits on one line of this width: the size of all other text, or smaller
@@ -1131,15 +1159,24 @@ class Screens:
         if not desk:
             return
         size = self.points()
-        # Beside the words there are the edges of each button, 8 + 1 on both sides, the gaps and the margins, and in the top row an arrow.
-        for words, more in (([b.get_label() for b in desk.buttons.values()] + ["Full screen"], 16 + 14 + 6 + 2 * 6 + 8), ((ADD_DRIVERS, ADD_HELPER, PUT_CD, HELPER_DISC, WARNINGS, SEND_KEY, "More"), 6 * 6 + 2 * 6 + 8)):
+        # Beside the words there are the edges of each button, 5 + 1 on both sides, the gaps and the margins, and in the top row an arrow.
+        def largest(words, more):
+            """The size of the text at which a row with these words fits. more: pixels beside the words and the edges of their buttons."""
             layout = self.create_pango_layout("".join(words))
             layout.set_font_description(Pango.FontDescription(f"{self.family} {self.points():.1f}"))
-            size = min(size, self.points() * (room - len(words) * 18 - more) / layout.get_pixel_size()[0])
-        size = round(max(size, 8), 1)
+            return self.points() * (room - len(words) * 12 - more) / layout.get_pixel_size()[0]
+        least = min(self.list_points(), self.points())      # never smaller than the lists. What does not fit then goes to a second line
+        size = max(min(size, largest((ADD_DRIVERS, ADD_HELPER, PUT_CD, HELPER_DISC, WIDEST, SEND_KEY, "More"), 6 * 4 + 2 * 6 + 8)), least)
+        top, edges = [*(b.get_label() for b in desk.buttons.values()), "Full screen"], 10 + 14 + 4 + 2 * 4 + 8 + 6
+        # Where the button Monitors would make all text smaller or the row too long, it has a picture in place of its word
+        narrow = largest([*top, "Monitors"], edges) < size
+        for d in self.desks.values():
+            d.top.monitors.narrow(narrow)
+        size = min(size, largest(top, edges + 16 + 12) if narrow else size)       # 16: the picture, 12: the edges of its button
+        size = round(max(size, least), 1)
         if size != self.top_size:
             self.top_size = size
-            self.top_css.load_from_data(f".top-row button {{ font-size: {size}pt; padding: 4px 8px; min-width: 0; }}".encode())
+            self.top_css.load_from_data(f".top-row button {{ font-size: {size}pt; padding: 2px 5px; min-width: 0; }}".encode())
 
     def visible_view(self):
         """What the display area shows: a live screen, or a page."""
@@ -1155,7 +1192,7 @@ class Screens:
         return bool(w and (isinstance(w, Pane) or w.get_ancestor(Pane)))
 
     def covers_all(self):
-        """Whether this window is in full screen: by Virt Menu's own account, or by the desktop's. The two can differ, because a desktop can make
+        """Whether this window is in full screen: by virtual-virtman's own account, or by the desktop's. The two can differ, because a desktop can make
         any window full screen, and because leaving can fail halfway. F11 has to lead out in either case."""
         gdk = self.get_window()
         return bool(self.full or gdk and gdk.get_state() & Gdk.WindowState.FULLSCREEN)
@@ -1178,7 +1215,7 @@ class Screens:
         self.dress_full(view)
 
     def adopt(self):
-        """The desktop put the window in full screen, and not Virt Menu, for example with a key of its own or an extension that remembers windows.
+        """The desktop put the window in full screen, and not virtual-virtman, for example with a key of its own or an extension that remembers windows.
         The title bar is gone then, and without the bar at the top there would be no way out for the mouse. A VM's display gets that bar, as if
         its button had been pressed. A page belongs in the normal window, with the menu around it."""
         gdk = self.get_window()
@@ -1190,6 +1227,8 @@ class Screens:
         if isinstance(view, ScreenView):
             debug.log.info("Full screen was turned on by the desktop. It gets the bar at the top. Page: %s", self.current)
             self.fill(view)
+        elif self.sound_page():                 # the sound graph has a full screen of its own, see sound_full()
+            self.sound_bare(True)
         else:
             self.leave_full("a page without a display, after the desktop turned it on")
         return False
@@ -1205,8 +1244,8 @@ class Screens:
             The one that shows and the one of the bar are named as well, so that none is missed that is no longer, or not yet, in the list."""
             for p in {*self.panes.values(), self.visible_view(), tab and tab.view}:
                 pane = getattr(p, "pane", None)
-                if getattr(pane, "locked", False):
-                    pane.lock(False)
+                if pane:
+                    pane.free_mouse()
         for step in (self.unfullscreen, let_go, tab.close_tab if tab else None, lambda: self.dress_full(self.visible_view())):
             try:
                 if step:
@@ -1242,12 +1281,16 @@ class Screens:
         if in_vm.SHOWN_IN:                      # no desktop is there that would take the title bar away
             self.bar.set_visible(not self.full)
         for w in (self.side, self.status):
-            w.set_visible(not self.full and (w is not self.side or self.menu_toggle.get_active()))
+            w.set_visible(not self.full and (w is not self.side or self.menu_toggle.get_active() and any(self.shows())))
         for p in self.panes.values():
             for w in p.rows:
                 w.set_visible(not self.full)
         for d in self.desks.values():
             d.dress()
+        if self.session_strip:
+            self.session_strip.set_visible(not self.full)
+        if self.sound_page():
+            self.sound_bare(False)
         self.place_warnings()
         self.fit_around()
         self.spread.follow(view if self.full and isinstance(view, ScreenView) else None)
@@ -1379,7 +1422,7 @@ class Screens:
         to work, too."""
         S = Gdk.WindowState
         if e.changed_mask & (S.FULLSCREEN | S.MAXIMIZED):       # also when nobody here asked for it, which the line then shows
-            debug.log.info("The desktop says: the window is %s. Virt Menu's own full screen is %s. Page: %s",
+            debug.log.info("The desktop says: the window is %s. virtual-virtman's own full screen is %s. Page: %s",
                            " and ".join([n for n, bit in (("in full screen", S.FULLSCREEN), ("maximized", S.MAXIMIZED)) if e.new_window_state & bit]) or "normal",
                            "on" if self.full else "off", self.current)
         if e.changed_mask & e.new_window_state & S.FULLSCREEN and not self.full and self.settled:       # at the start, see unasked() in look.py
@@ -1401,7 +1444,7 @@ class Screens:
             old = view.node.startswith("gpuview|") and self.old_helper(*view.node.split("|")[1:3])
         except (core.libvirt.libvirtError, KeyError):   # a VM that does not answer is no reason to keep the way out secret
             old = False
-        self.show_note(view, way_out(getattr(view.pane, "locked", False), old, getattr(view.pane, "beyond", False)))
+        self.show_note(view, way_out(getattr(view.pane, "locked", False), old, getattr(view.pane, "beyond", False), getattr(view.pane, "free_key", "Scroll Lock")))
 
     def redraw_soon(self, *_):
         """Draw the whole screen again now and after the desktop's animation. Drivers can lose parts of it on the way."""
@@ -1480,6 +1523,8 @@ class Screens:
         v = self.vm(uri, uuid)
         desk = self.desk_of(uri, uuid)
         ready = uri == gpu.URI and bool(self.gpu_plans().get(uuid, {}).get("window")) and not in_vm.SHOWN_IN
+        if ready:
+            self.ahead.library(ahead.DRAWING)   # Direct Access draws with it, and is one click away
         found, types, later = self.servers_of(uri, uuid)
         # The same for every VM, also what is turned off: then its page offers to turn it on.
         kinds = ([("gpu", "Direct Access")] if uri == gpu.URI else []) + [(STRAIGHT, NAMES[STRAIGHT]), ("rdp", "RDP"), ("spice", "SPICE"), ("vnc", "VNC")]
@@ -1503,6 +1548,7 @@ class Screens:
             kind = SERVERS[0]                   # nothing is on, and the page says so
         desk.missing = kind in EVERY_VIRTUAL and kind not in (types if on else later) and not (kind == "vnc" and from_inside)
         desk.mark(kind)
+        debug.log.debug("Screen of %s: shows %s, %s", v["name"], kind, "chosen by the person" if desk.picked == kind else "chosen by virtual-virtman")
         node = f"{kind}view|{uri}|{uuid}"
         own = on and in_vm.SHOWN_IN == uuid and not self.own_shown and kind != "terminal"
         if on:
@@ -1526,7 +1572,7 @@ class Screens:
         self.desk_note(uri, uuid, desk, kind, cards, ready)
         if on and ready and kind in ("gpu", *EVERY_VIRTUAL):
             self.watch_card(uri, uuid, desk)
-        # In a VM's own Virt Menu, Remote Desktop never opens by itself: in Windows it locks the VM's monitors, and somebody may sit there.
+        # In a VM's own virtual-virtman, Remote Desktop never opens by itself: in Windows it locks the VM's monitors, and somebody may sit there.
         # Nor does it take the place of a picture that comes straight from QEMU, which is as fast.
         if on and (kind in (*SERVERS, "console", "rdp") or desk.picked == "rdp") and (desk.picked == "rdp" or not in_vm.SHOWN_IN):
             self.watch_rdp(uri, uuid, desk)
@@ -1543,7 +1589,7 @@ class Screens:
         """A display was chosen in the menu. Returns the page to open."""
         v = self.vm(uri, uuid)
         if v:
-            self.desk_of(uri, uuid).ask_for(kind or None, v["state"])       # None: Virt Menu chooses
+            self.desk_of(uri, uuid).ask_for(kind or None, v["state"])       # None: virtual-virtman chooses
         return f"screen|{uri}|{uuid}"
 
     def servers_of(self, uri, uuid):
@@ -1611,10 +1657,12 @@ class Screens:
         mine = self.panes.get(f"{kind}view|{at}")
         if mine and hasattr(mine.pane, "talk"):
             mine.pane.talk(True)
+        # It is opened once more when the helper has to hear that a monitor of the VM was lent, see LendPages.screens_beside_loans().
         # The card's picture waits behind this screen. Without a choice it takes over as soon as it comes. When SPICE or VNC was chosen, that
         # stays, but the person still has to learn that the desktop is elsewhere: the virtual screen can stand still at the boot picture.
-        if kind != "gpu" and ready and not (desk.picked and desk.card_on) and f"gpuview|{at}" not in self.panes:
+        if kind != "gpu" and ready and not (desk.picked and desk.card_on and not desk.tell_again) and f"gpuview|{at}" not in self.panes:
             self.show_view(f"gpuview|{at}", self.vm(uri, uuid)["name"], lambda on_end, mode: self.open_console(uri, uuid, "gpu", on_end, mode), desk=desk)
+        desk.tell_again = False
 
     def pick_view(self, desk, kind):
         """A button above the display was pressed. The XML and the terminal have pages of their own."""
@@ -1652,7 +1700,7 @@ class Screens:
             dom = host.dom(uuid)
             spice = next((g[1] for g in screens if g[0] == "spice"), None)
             beside = dict(sound=lambda: dom.openGraphicsFD(spice, 1)) if gtype == "vnc" and spice is not None and not in_vm.SHOWN_IN else {}
-            return cls(on_end, mode, get_fd=lambda: dom.openGraphicsFD(index, 1), **beside)
+            return self.aimed(cls(on_end, mode, get_fd=lambda: dom.openGraphicsFD(index, 1), **beside), uri, uuid)
         if port < 0:
             raise RuntimeError("This VM's screen is not reachable from another computer.")
         view = view or self.panes[f"{kind}view|{uri}|{uuid}"]
@@ -1671,12 +1719,24 @@ class Screens:
                 return time.monotonic() < deadline
             GLib.timeout_add(300, wait)
             return displays.Pane(on_end, mode)
-        return cls(on_end, mode, host="127.0.0.1", port=view.tunnel.port)
+        return self.aimed(cls(on_end, mode, host="127.0.0.1", port=view.tunnel.port), uri, uuid)
+
+    def aimed(self, pane, uri, uuid):
+        """The same display, with the mouse put right for a Linux VM that has more screens than the virtual one shown here, see aim.py. Other VMs keep the display's own way."""
+        try:
+            dom = self.hosts[uri].dom(uuid)
+            text = dom.XMLDesc(0)
+            line = self.take_feed(uri, uuid) if self.has_line(uri, uuid) else None
+            if aim.cards_in(core.ET.fromstring(text)) + len(self.vm_gpus(uri, uuid)) > 1 and guest.likely_system(dom) == "linux" and (line or "org.qemu.guest_agent.0" in text):
+                pane.aim_with(aim.Aim(self.vm(uri, uuid)["name"], lambda: self.hosts[uri].dom(uuid), pane.source_size, lambda: pane.mode == displays.ACTUAL, line))
+        except (core.libvirt.libvirtError, KeyError, TypeError) as e:      # the picture matters more than this
+            debug.log.info("The mouse goes as the display sends it: %s", e)
+        return pane
 
     # -- the virtual screen straight from QEMU ---------------------------
 
     def has_line(self, uri, uuid):
-        """Whether this running VM has QEMU's own line for its screen, so that the picture is smooth. The Virt Menu on a VM's monitors leaves the line to the first one, because QEMU
+        """Whether this running VM has QEMU's own line for its screen, so that the picture is smooth. The virtual-virtman on a VM's monitors leaves the line to the first one, because QEMU
         gives it to one program only."""
         try:
             return self.hosts[uri].local and not in_vm.SHOWN_IN and qemu_line.GRAPHICS in {g[0] for g in self.hosts[uri].graphics(uuid)}
@@ -1697,7 +1757,8 @@ class Screens:
         dom, spice = host.dom(uuid), next((g[1] for g in host.graphics(uuid) if g[0] == "spice"), None)
         if not dom.isActive():
             raise RuntimeError("The VM is off.")
-        return QemuPane(on_end, mode, *self.take_feed(uri, uuid), sound=(lambda: dom.openGraphicsFD(spice, 1)) if spice is not None and host.local and not in_vm.SHOWN_IN else None)
+        pane = QemuPane(on_end, mode, *self.take_feed(uri, uuid), sound=(lambda: dom.openGraphicsFD(spice, 1)) if spice is not None and host.local and not in_vm.SHOWN_IN else None)
+        return self.aimed(pane, uri, uuid)
 
     # -- the main screen over VNC ----------------------------------------
 
@@ -1719,6 +1780,7 @@ class Screens:
             try:
                 if os.path.basename(path) in self.hosts[uri].dom(uuid).XMLDesc(0):     # not when Direct Access was set up after the VM started
                     desk.door = card_vnc.Door(path, window["mib"] << 20, gpu.link_end(window), card_vnc.letters(), card_vnc.PORT + (window.get("link") or 0))
+                    desk.door.covered = lambda place: self.covers(uuid, place)
                     debug.log.info("The main screen of %s is on VNC port %d of this computer", v["name"], desk.door.port)
             except (OSError, core.libvirt.libvirtError) as e:
                 debug.log.warning("No VNC server for the main screen: %s", e)
@@ -1745,11 +1807,11 @@ class Screens:
                     self.vnc_note(uri, uuid, desk)
                 else:
                     on_end(message)
-            pane = displays.VncPane(lost, mode, host="127.0.0.1", port=desk.door.port, **beside)
+            pane = displays.VncPane(lost, mode, host="127.0.0.1", port=desk.door.port, takes_text=False, **beside)
             pane.main = True
             return pane
         if simulated:
-            pane = displays.VncPane(on_end, mode, get_fd=lambda: dom.openGraphicsFD(simulated[1], 1), **beside)
+            pane = self.aimed(displays.VncPane(on_end, mode, get_fd=lambda: dom.openGraphicsFD(simulated[1], 1), takes_text=False, **beside), uri, uuid)
         else:
             pane = displays.Pane(on_end, mode)
             pane.note.set_text(desk.vnc_why or "Waiting for the VM's main screen…")
@@ -1808,10 +1870,14 @@ class Screens:
     def open_picture(self, uri, uuid, on_end):
         """Open Direct Access. The sound comes through SPICE when the VM has it, because the picture carries none."""
         from .picture import PicturePane
+        from .picture_memory import GONE
         host, window = self.hosts[uri], self.gpu_plans()[uuid]["window"]
         path = gpu.P(gpu.frame_path(self.gpu_plans()[uuid]))
         if not host.dom(uuid).isActive() or os.path.basename(path) not in host.dom(uuid).XMLDesc(0):
-            raise RuntimeError("The VM started before Direct Access was set up. Shut it down fully and start it again.")
+            # The button belongs to the sentence: people read that Direct Access doesn't work, and not what to do about it
+            late = RuntimeError("Direct Access is ready, but this VM must be shut down once for it. A restart from inside the VM is not enough.")
+            late.offers = [("Shut down and start again", lambda: self.start_afresh(uri, uuid))]
+            raise late
         spice = next((g[1] for g in host.graphics(uuid) if g[0] == "spice"), None)
         dom = host.dom(uuid)
         try:
@@ -1822,12 +1888,16 @@ class Screens:
                                boot=lambda: self.boot_screen(uri, uuid),
                                both=lambda: uuid in self.cfg.get("both_screens", []),
                                # With several monitors, the monitors beside ours belong to the same desk, unless the person chose otherwise
-                               at_edge=lambda: self.spread.at_edge(uuid),
+                               card=gpu.silent_card(core.ET.fromstring(dom.XMLDesc(0))) if window.get("link") else "",
+                               at_edge=lambda: self.spread.at_edge(uuid), covered=lambda place=None, copied=True: self.covers(uuid, place, copied),
+                               numbers=lambda pane, marks, moves: self.screens_numbered(uuid, marks, moves, pane),
                                # VNC gets the main screen from the helper, so SPICE and QEMU's own are left
                                repeat=lambda: self.desks[f"{uri}|{uuid}"].picked in ("spice", STRAIGHT))
+        except FileNotFoundError as e:
+            # Only without the private network, see picture_memory.or_stand_in(). Up to 1.120.1 a sign-out deleted the memory, see gpu.share_memory()
+            raise RuntimeError(f"{GONE}\n{e}") from e
         except (OSError, ValueError) as e:
-            raise RuntimeError("The picture memory cannot be opened. Shut the VM down fully and start it again. If that does "
-                               f"not help, log out and back in once.\n{e}") from e
+            raise RuntimeError(f"The picture memory cannot be opened. Shut the VM down fully and start it again.\n{e}") from e
 
     def rdp_page(self, uri, uuid):
         """The page for connecting to a VM through Remote Desktop."""
@@ -1903,7 +1973,7 @@ class Screens:
                 return displays.RdpPane(ended if desk else on_end, mode, screen=self.cfg.get("screen_sizes", {}).get(desk.uuid) if desk else None, **{k: a[k] for k in
                                         ("host", "port", "user", "password", "domain", "trust")})
             cls = displays.VncPane if kind == "vnc" else displays.SpicePane
-            return cls(on_end, mode, host=a["host"], port=a["port"], password=a["password"])
+            return cls(on_end, mode, host=a["host"], port=a["port"], password=a["password"], **({"user": a.get("user", "")} if kind == "vnc" else {}))
 
         def leave():
             self.panes[node].shut()
@@ -1914,39 +1984,50 @@ class Screens:
         """The saved remote desktops. They are listed here and not in the menu, where they would stand between the VMs."""
         p = Page("Remote desktops", "Open the screen of any computer or VM that offers RDP, VNC or SPICE.")
         # A click opens the connection's page. What stands at the right is the kind, and that its screen is open now.
-        saved = [(r["name"] or r["host"], r["type"].upper() + (", open" if f"remote|{i}" in self.panes else ""), lambda i=i: self.go(f"remote|{i}"), False)
+        saved = [(r["name"] or r["host"], r["type"].upper() + (", open" if f"remote|{i}" in self.panes else ""), lambda i=i: self.go(f"remote|{i}" if f"remote|{i}" in self.panes else f"remoteset|{i}"), False)
                  for i, r in enumerate(self.cfg["remotes"])]
         p.add_row(Facts(saved) if saved else label("No connection is saved yet."))
         p.add_row(button("New connection", lambda: self.go("newremote"), "suggested-action")
                   ).set_halign(Gtk.Align.START)
         return p
 
-    def page_newremote(self):
-        return self.remote_form(None)
+    def page_newremote(self, kind="rdp"):
+        return self.remote_form(None, kind)
+
+    def page_remoteset(self, index):
+        """The form of a saved remote desktop, also while its screen is open."""
+        return self.remote_form(int(index))
 
     def page_remote(self, index):
-        """A saved remote desktop: its live screen when it is open, otherwise its form."""
+        """A saved remote desktop: its live screen when it is open. Otherwise its form, and with a password in the keyring the screen opens by itself."""
         node = f"remote|{index}"
         if node in self.panes:
             self.show_view(node, "", None)
             return None
+        if self.cfg["remotes"][int(index)].get("remember"):
+            GLib.idle_add(lambda: self.current == node and self.own_open(int(index), by_itself=True) and False)
         return self.remote_form(int(index))
 
-    def remote_form(self, index):
-        """The form for a remote desktop. index: which saved one, None for a new one. The port follows the kind unless the person changed it."""
+    def remote_form(self, index, new="rdp"):
+        """The form for a remote desktop. index: which saved one, None for a new one of the kind new. The port follows the kind unless the person changed it."""
         r = self.cfg["remotes"][index] if index is not None else {}
         p = Page(r.get("name") or "Remote desktop")
         f = p.add_row(Form())
         ports = {"rdp": 3389, "vnc": 5900, "spice": 5900}
         kind = f.combo("type", "Type", [("rdp", "RDP (Windows Remote Desktop)"), ("vnc", "VNC"), ("spice", "SPICE")],
-                       r.get("type", "rdp"))
+                       r.get("type", new))
         f.entry("host", "Address", r.get("host", ""))
-        self._login_rows(f, r)
+        self._login_rows(f, r or {"port": ports[new]})
+        f.check("remember", "Sign in by itself from now on", r.get("remember", False), f"Keeps the password in {HOST}'s keyring. A password that is kept already stays when the field is empty.")
         f.entry("name", "Name in the list", r.get("name", ""))
+        listed = f.check("in_list", "Show it in the list of VMs", own_screen_pages.in_list(r) if r else new == "vnc", "It then stands below the VMs, like a computer that is connected.")
 
         def kind_changed(_w=None, first=False):
             k = f["type"]
-            f.show_rows(k == "rdp", "user", "domain", "trust")
+            f.show_rows(k == "rdp", "domain", "trust")
+            f.show_rows(k != "spice", "user")       # some VNC servers want a name, too, such as the one of virtual-virtman's complete installer
+            if not first and index is None:
+                listed.set_active(k == "vnc")
             if not first and f["port"] in ports.values():
                 f.rows["port"][1].set_value(ports[k])
         kind.connect("changed", kind_changed)
@@ -1958,7 +2039,16 @@ class Screens:
             if not a["host"]:
                 self.message("Type an address first.")
                 return None
-            keep = {k: a[k] for k in ("type", "host", "port", "user", "domain", "trust", "name")}
+            keep = {k: a[k] for k in ("type", "host", "port", "user", "domain", "trust", "name", "remember", "in_list")}
+            if r.get("proof") and all(r.get(k) == keep[k] for k in ("host", "port")):       # another computer has another certificate
+                keep["proof"] = r["proof"]
+            if index is not None and any(self.cfg["remotes"][index].get(k) != keep[k] for k in ("type", "host", "port", "user")):
+                shut_screens(self.panes, f"remote|{index}")     # it shows the old one
+            if r and (not a["remember"] or self.own_key(r) != self.own_key(keep)):
+                self.bg(lambda old=self.own_key(r): keep_secret.forget(old), lambda _r: None)
+            if a["remember"] and a["password"]:
+                self.bg(lambda: keep_secret.keep(self.own_key(keep), keep["name"] or keep["host"], a["password"]),
+                        lambda ok: ok or self.message("The password was not kept", f"{HOST}'s keyring did not take it, so you have to type it the next time."))
             if index is None:
                 self.cfg["remotes"].append(keep)
                 index = len(self.cfg["remotes"]) - 1
@@ -1971,20 +2061,13 @@ class Screens:
         def connect():
             a = store()
             if a:
-                node = f"remote|{index}"
-                self.current = node
-                self._mark(node)
-                self.open_remote(node, a["name"] or a["host"], a["type"], a, back=lambda: self.go(node))
+                self.own_open(index, a["password"])
 
-        def remove():
-            shut_screens(self.panes, "remote|")        # all of them, because their numbers shift
-            del self.cfg["remotes"][index]
-            self.save()
-            self.rebuild_tree()
-            self.go("remotes")
         row = p.add_row(Gtk.Box(spacing=8))
         row.pack_start(button("Connect", connect, "suggested-action"), False, False, 0)
         row.pack_start(button("Save", store), False, False, 0)
         if index is not None:
-            row.pack_start(button("Remove", remove, "destructive-action"), False, False, 0)
+            row.pack_start(button("Remove…", lambda: self.own_remove(index), "destructive-action"), False, False, 0)
+            if r.get("proof"):
+                row.pack_start(button("Forget its certificate", lambda: self.own_trust(index), tip="When you know why that computer proves itself with another one than before"), False, False, 0)
         return p

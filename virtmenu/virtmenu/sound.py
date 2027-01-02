@@ -31,17 +31,17 @@ ENV = {"PIPEWIRE_RUNTIME_DIR", "PIPEWIRE_LATENCY"}
 ASK = re.compile(r"\bpipewire\b|\bjack\b|\bich9\b|\b(sound|audio|music)\b.{0,60}\b(lag|delay|latency|crackl\w*|choppy|stutter\w*|best|setting|settings|work|works|card|choose)\b"
                  r"|\b(lag|delay|latency|crackl\w*|best|which|low.?latency)\b.{0,40}\b(sound|audio|music)\b", re.I)
 KNOWN = ("For a VM's sound with little delay, give it a sound card of the model ICH9 and let the sound go to PipeWire or JACK instead of SPICE. This works for Linux VMs and also for Windows, "
-         "with the ordinary ICH9 card and no extra driver. JACK is for music programs. Both are chosen in Virt Menu: select the VM, then Details, Display and sound. "
+         "with the ordinary ICH9 card and no extra driver. JACK is for music programs. Both are chosen in virtual-virtman: select the VM, then Hardware, and its sound card. "
          "On Ubuntu 26.04 a low-latency kernel is not needed for this, but it does no harm. The setup is in use on a real computer with Ubuntu 26.04. "
-         "A VM inside a VM works the same way: the outer VM needs an ICH9 sound card, and PipeWire inside the outer VM takes the inner VM's sound. Virt Menu inside the outer VM checks that "
+         "A VM inside a VM works the same way: the outer VM needs an ICH9 sound card, and PipeWire inside the outer VM takes the inner VM's sound. virtual-virtman inside the outer VM checks that "
          "under Check this computer, and can shorten the delay there.")
 NAMES = {"pipewire": "PipeWire", "jack": "JACK", "spice": "SPICE", "none": "No sound"}
 WHAT = {"pipewire": f"Goes straight to {HOST}'s sound system. Little delay, and it plays without an open window.",
         "jack": "For music programs. The VM shows up as a JACK client that you can connect to others, for example in qpwgraph.",
-        "spice": "Travels with SPICE's screen. More lag, and it plays only while the VM's screen is open in Virt Menu.",
+        "spice": "Travels with SPICE's screen. More lag, and it plays only while the VM's screen is open in virtual-virtman.",
         "none": "Nothing of the VM is heard here. A graphics card or USB headset that belongs to the VM keeps its own sound."}
 BY_LAG = ("pipewire", "jack", "spice")
-# How QEMU hands a VM's sound to PipeWire. Until 1.30.1 Virt Menu wrote a "latency" of 10000 and turned QEMU's mixer off, and Windows VMs crackled.
+# How QEMU hands a VM's sound to PipeWire. Until 1.30.1 virtual-virtman wrote a "latency" of 10000 and turned QEMU's mixer off, and Windows VMs crackled.
 # latency is the sound that QEMU keeps in reserve, in millionths of a second. QEMU tops it up on a timer, every 10000, so a reserve of 10000 is empty
 # just when the next sound is due: in a test VM with Ubuntu 26.04's QEMU 10.2 and PipeWire 1.6 a steady tone broke about 90 times a second. 20000 was
 # clean there, but with the mixer off it still rattled on a real computer with Windows 11. The two values below cured that, together. 46440 is also what
@@ -112,7 +112,7 @@ def short_reserves(root):
 
 # The ways of sound that offer_pipewire() asks about, and what each means for the person. JACK is left alone, because it is chosen for music programs and
 # reaches PipeWire, too. So are ways that only make sense when somebody set them up on purpose, such as "file", which records.
-ELSEWHERE = {"spice": "goes through SPICE, which plays only while Virt Menu shows the VM, and not in every kind of display", "none": "is not played at all",
+ELSEWHERE = {"spice": "goes through SPICE, which plays only while virtual-virtman shows the VM, and not in every kind of display", "none": "is not played at all",
              **dict.fromkeys(("pulseaudio", "alsa", "oss", "sdl"), "goes to an older sound system, which a VM usually can't reach here")}
 
 
@@ -202,7 +202,7 @@ def ready(xml, run=subprocess.run, wait=12):
     try:
         fd = os.open(socket, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as e:
-        raise GpuError("This VM's sound goes to PipeWire, but PipeWire is not running. Sign in first, or choose SPICE for the VM's sound in Virt Menu.") from e
+        raise GpuError("This VM's sound goes to PipeWire, but PipeWire is not running. Sign in first, or choose SPICE for the VM's sound in virtual-virtman.") from e
     try:
         st = os.fstat(fd)
         if not stat.S_ISSOCK(st.st_mode) or st.st_uid != uid:       # it lies in a folder that the person can write to

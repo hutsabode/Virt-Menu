@@ -1,5 +1,8 @@
 """The setup of a MeshCentral server: what it writes, and what it refuses. Running it for real was tried in an Ubuntu 26.04, see NOTES.md."""
+import hashlib
 import json
+import os
+import pwd
 
 import pytest
 
@@ -7,7 +10,7 @@ from virtmenu import mesh_setup
 
 
 def test_the_server_can_be_run_as_a_file_of_its_own():
-    """People get this file alone, too, so it must not need the rest of Virt Menu."""
+    """People get this file alone, too, so it must not need the rest of virtual-virtman."""
     with open(mesh_setup.__file__) as f:
         assert "from ." not in f.read()
 
@@ -124,10 +127,11 @@ def test_linux_computers_get_the_agent_with_wayland_until_the_person_decides_oth
     def listed(s):
         return s["settings"]["agentDownloads"]["manifest"]
     first = mesh_setup.settings("mesh.example.com", 4430)
-    off = mesh_setup.settings("mesh.example.com", 4430, first, wayland=False)
-    assert listed(first) == mesh_setup.WAYLAND and listed(off) == ""
+    off = mesh_setup.settings("mesh.example.com", 4430, first, wayland="off")
+    assert listed(first) == mesh_setup.PROJECT and listed(off) == ""         # a new server gets the agent that nobody changed
     assert listed(mesh_setup.settings("mesh.example.com", 4430, off)) == ""     # running it again leaves the choice alone
-    assert listed(mesh_setup.settings("mesh.example.com", 4430, off, wayland=True)) == mesh_setup.WAYLAND
+    ours = {"settings": {"agentDownloads": {"manifest": mesh_setup.WAYLAND}}}
+    assert listed(mesh_setup.settings("mesh.example.com", 4430, ours)) == mesh_setup.WAYLAND        # a server with our agent keeps it until the person decides
     mine = {"settings": {"agentDownloads": {"manifest": "mine.json", "keepReleases": 1}}}
     assert mesh_setup.settings("mesh.example.com", 4430, mine)["settings"]["agentDownloads"] == mine["settings"]["agentDownloads"]
 
@@ -256,6 +260,53 @@ def test_the_password_of_the_database_is_in_no_draft():
 
 def test_what_nobody_chose_stays_as_it_is_on_a_server_that_is_here():
     """Someone who only wants another database must not get two-step sign-in back by accident."""
-    here = mesh_setup.settings("mesh.example.com", 4431, two_step=False, wayland=False)
+    here = mesh_setup.settings("mesh.example.com", 4431, two_step=False, wayland="off")
     again = mesh_setup.settings("mesh.example.com", 4431, here)
     assert again["domains"][""]["passwordRequirements"]["force2factor"] is False and again["settings"]["agentDownloads"]["manifest"] == ""
+
+
+def test_a_server_keeps_the_agent_that_it_has_until_the_person_chooses(tmp_path, monkeypatch):
+    """Until 1.125.0, virtual-virtman brought an agent that it had changed. Now it doesn't, and a server with it must not lose it by an update or by another change of its settings."""
+    monkeypatch.setattr(mesh_setup, "DATA", str(tmp_path))
+    monkeypatch.setattr(mesh_setup, "USER", pwd.getpwuid(os.getuid()).pw_name)
+    (tmp_path / "agents").mkdir()
+    file, note = tmp_path / "agents/meshagent_x86-64", tmp_path / "agents/.virtmenu"
+    for newer in (False, True):
+        monkeypatch.setattr(mesh_setup, "old_agents", lambda newer=newer: not newer)
+        file.write_bytes(b"ours")
+        note.write_text(hashlib.sha384(b"ours").hexdigest() + "\n")
+        mesh_setup.hand_out(mesh_setup.WAYLAND)
+        assert file.read_bytes() == b"ours" and note.exists()
+        assert mesh_setup.hand_out(mesh_setup.WAYLAND) is False  # so the server isn't even restarted
+        for other in (mesh_setup.PROJECT, ""):
+            file.write_bytes(b"ours")
+            note.write_text(hashlib.sha384(b"ours").hexdigest() + "\n")
+            assert mesh_setup.hand_out(other) is True and not file.exists() and not note.exists()
+            file.write_bytes(b"mine")                           # one that the person put there stays in any case
+            mesh_setup.hand_out(other)
+            assert file.read_bytes() == b"mine"
+
+
+def test_the_program_brings_no_agent_of_its_own():
+    here = os.path.dirname(os.path.dirname(os.path.abspath(mesh_setup.__file__)))
+    assert not [f for _d, _s, names in os.walk(here) for f in names if f.startswith("meshagent")]
+
+
+def test_updates_can_be_turned_off_and_on_again():
+    new = mesh_setup.settings("mesh.example.com", 4430)
+    assert new["settings"]["selfUpdate"] is False and "myServer" not in new["domains"][""]
+    new["settings"]["SelfUpdate"] = new["settings"].pop("selfUpdate") or True       # a person's own spelling
+    off = mesh_setup.settings("mesh.example.com", 4430, new, updates="off")
+    assert off["settings"]["selfUpdate"] is False and "SelfUpdate" not in off["settings"]
+    assert off["domains"][""]["myServer"] == {"Backup": True, "Restore": True, "Upgrade": False, "ErrorLog": True, "Console": True, "Trace": True, "Config": True}
+    assert mesh_setup.settings("mesh.example.com", 4430, off) == off                 # without a choice it stays
+    again = mesh_setup.settings("mesh.example.com", 4430, off, updates="auto")
+    assert again["settings"]["selfUpdate"] is True and "myServer" not in again["domains"][""]
+
+
+def test_what_the_person_hid_on_the_servers_page_stays_hidden():
+    own = {"domains": {"": {"myserver": {"backup": True, "upgrade": True}}}}
+    d = mesh_setup.settings("mesh.example.com", 4430, own, updates="off")["domains"][""]
+    assert d["myserver"] == {"Backup": True, "Restore": False, "Upgrade": False, "ErrorLog": False, "Console": False, "Trace": False, "Config": False}
+    hidden = {"domains": {"": {"myServer": False}}}
+    assert mesh_setup.settings("mesh.example.com", 4430, hidden, updates="button")["domains"][""]["myServer"] is False

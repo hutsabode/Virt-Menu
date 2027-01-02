@@ -6,11 +6,12 @@ always takes everything back. The events come through libei, which has no Python
 import ctypes
 import os
 import secrets
+import time
 
 from gi.repository import Gio, GLib
 
 from .debug import log
-from .share import CORNER, edge, still_open, without
+from .share import CORNER, edge, on_a_screen, still_open, without
 from .share_options import ENDS
 from .share_keys import Keys
 
@@ -67,6 +68,7 @@ class Capture:
         self.hit = None                         # where the pointer hit the edge the last time, on the desktop
         self.rest = [0.0, 0.0]
         self.stopping = self.armed = self.setting = False
+        self.paused = False                     # the desktop's monitors are about to change, so nothing is watched, see pause()
         try:
             self.keys = Keys()
         except (OSError, AttributeError) as e:  # only Deskflow and Barrier need it
@@ -83,7 +85,8 @@ class Capture:
                 answer, fds = bus.call_with_unix_fd_list_finish(result)
             except GLib.Error as e:
                 if not self.stopping:
-                    log.warning("Sharing the mouse: %s: %s", method, e.message)
+                    if method != "Disable":     # that one also comes when nothing is watched, to be sure
+                        log.warning("Sharing the mouse: %s: %s", method, e.message)
                     (failed or self._broken)(e.message)
                 return
             if not self.stopping:
@@ -149,7 +152,7 @@ class Capture:
             self._broken(f"libei is missing: {e}")
             return
         self.lib, self.ei = lib, lib.ei_new_receiver(None)
-        lib.ei_configure_name(self.ei, b"Virt Menu")
+        lib.ei_configure_name(self.ei, b"virtual-virtman")
         if lib.ei_setup_backend_fd(self.ei, fds.get(answer[0])):
             self._broken("The desktop's input connection could not be used.")
             return
@@ -193,7 +196,12 @@ class Capture:
             whole = edge(self.zones, side)[0]
             dead = without(whole, still_open(whole, (), self.closed(side))) if self.corners else []
             out += [(("desk", side), q) for q in without([p], dead)]
-        return out
+        # The desk is as the page Arrange knows it. When a monitor has just come or gone, this computer's own ones stand elsewhere for a moment, and then its pieces lie in the middle of nowhere.
+        # They stay out until the places fit again, because one of them is enough to end GNOME, see on_a_screen()
+        lost = [(side, p) for side, p in out if not on_a_screen(p, self.zones)]
+        if lost:
+            log.info("Sharing the mouse: these edges are on no monitor now, so they wait: %s. The monitors: %s", lost, self.zones)
+        return [one for one in out if one not in lost]
 
     def along(self, side, pixels):
         """What part of this whole edge so many pixels are."""
@@ -202,7 +210,7 @@ class Capture:
 
     def _set_ways(self):
         """Tell the desktop the edges. It takes new ones only while it does not watch the old ones."""
-        if self.setting:                        # _ways_set looks again
+        if self.setting or self.paused or not self._ways_when_calm():           # _ways_set, resume() or that one looks again
             return
         self.setting = True
         if self.armed:
@@ -224,6 +232,8 @@ class Capture:
         """The desktop took the edges, or some of them. When the wishes or the monitors changed meanwhile, they are sent again. Otherwise watching
         begins."""
         self.setting = False
+        if self.paused:
+            return
         if failed := results.get("failed_barriers"):
             log.warning("Sharing the mouse: the desktop did not take the edges %s", [self.barriers.get(n) for n in failed])
         if self.sent != self._basis():
@@ -231,6 +241,73 @@ class Capture:
         elif not code and len(failed or ()) < len(self.barriers):
             self.armed = True
             self._command("Enable")
+
+    def pause(self, then):
+        """Watch no edge until resume(), and call then() when the desktop has done that. If another screen has the mouse, it is back here with that, at the edge where it went out.
+
+        This has to come before every change of the monitors that is our doing. Mutter 50 throws the watched edges away when the monitors change. When the pointer touched one of them just
+        before, the word of that is still in its queue, about an edge that is gone, and reading it ends the whole desktop with every program on it (emit_event_idle in meta-barrier-native.c).
+        The queue stands still for as long as the monitors take, which is a good part of a second on real ones. Taking the edges away first takes no time, and what is in the queue goes before it.
+
+        The mouse isn't released first: while it is held at an edge, that one has nothing more to say, but the release is news again, and would be in the queue when the edge goes."""
+        self.paused, self.activation = True, None
+        self._when_calm(lambda: self._pause_now(then))
+
+    def _pause_now(self, then):
+        if self.paused and self.session and not self.stopping and self._may_be_watched():
+            self.armed = False
+            self._command("Disable", lambda *_: then())
+        else:
+            then()
+
+    # GNOME can end for one more reason of the same kind. Release puts news about the edge into its queue, and the hand, which goes on moving there, puts more. When the edges are taken away in the
+    # next moment, GNOME reads news about an edge that is gone. That is what happened when the line to a VM ended while the VM had the mouse: the mouse came back, its edge was not needed any
+    # more, and now and then the whole desktop was gone with every program on it. So after a release, the edges stay for a moment.
+    CALM = 0.3                                  # seconds. The queue is empty after a few thousandths, but a busy computer takes longer
+    released = float("-inf")                    # when the mouse was given back last
+    calming = False                             # whether new edges wait for that moment to pass
+
+    def _when_calm(self, then):
+        """Call then() now, or when the last release is long enough ago. Returns whether that was now."""
+        left = self.released + self.CALM - time.monotonic()
+        if left <= 0:
+            then()
+            return True
+        GLib.timeout_add(int(left * 1000) + 1, lambda: self._when_calm(then) and False)
+        return False
+
+    def _ways_when_calm(self):
+        """Returns whether the edges may be changed now. If not, _set_ways() is called again by itself."""
+        if time.monotonic() - self.released >= self.CALM:
+            return True
+        self.sent = None                        # whatever the desktop has, it is not what it shall have. release() looks at this when the mouse goes out again meanwhile
+        if not self.calming:
+            self.calming = True
+
+            def again():
+                self.calming = False
+                if self.session and not self.stopping and self.activation is None:
+                    self._set_ways()
+            self._when_calm(again)
+        return False
+
+    def drop(self):
+        """Take the mouse back because the VM that has it is gone. Its edge goes too, so there is no release first: the desktop gets the mouse with the order to watch nothing, and while it
+        is held, no news about an edge comes up. The pointer appears where it went out. Returns whether that was possible."""
+        if self.activation is None or not self.session or self.setting or self.paused or time.monotonic() - self.released < self.CALM:
+            return False
+        self.activation = None
+        self._set_ways()
+        return True
+
+    def _may_be_watched(self):
+        return self.armed
+
+    def resume(self):
+        """The monitors stand still again: ask for their places, and watch the edges that they have now."""
+        self.paused = False
+        if self.session and not self.stopping:
+            self._look()
 
     def _activated(self, options):
         """The pointer hit one of our edges, and from now on the mouse and keyboard come to us. Work out how far along the edge it was, from 0 to
@@ -270,6 +347,7 @@ class Capture:
             at = min(max(at, part[n]), part[n + 2])
             line = part[1 - n] + {"left": 2, "top": 2, "right": -3, "bottom": -3}[side]
             options["cursor_position"] = GLib.Variant("(dd)", (line, at) if n else (at, line))
+        self.released = time.monotonic()
         self._command("Release", options=options)
         if self.sent != self._basis():
             self._set_ways()
@@ -348,21 +426,28 @@ class Capture:
         for w in self.watches:
             self.bus.signal_unsubscribe(w)
         self.watches = []
+        # The session first and the connection for the events after it. Mutter 50 ends with an error of its own when the connection is gone while the session still has the mouse
+        if self.session:
+            self._close()
+            self.session = None
         if self.ei:
             GLib.source_remove(self.source)
             self.lib.ei_unref(self.ei)
             self.ei = None
-        if self.session:
-            self._close()
-            self.session = None
 
     def _close(self):
-        """Tell the desktop that we are done. Nobody waits for the answer, because the program may be on its way out."""
-        self.bus.call(NAME, self.session, SESSION, "Close", None, None, Gio.DBusCallFlags.NONE, -1, None, None)
+        """Tell the desktop that we are done, and wait until it has heard that, see stop()."""
+        self._close_as(NAME, SESSION)
+
+    def _close_as(self, name, interface):
+        try:
+            self.bus.call_sync(name, self.session, interface, "Close", None, None, Gio.DBusCallFlags.NONE, 1000, None)
+        except GLib.Error as e:                 # it was over already, or the desktop is busy
+            log.info("Sharing the mouse: the end: %s", e.message)
 
 
 class Direct(Capture):
-    """The same without Ubuntu's question, for a person who chose that in Virt Menu.
+    """The same without Ubuntu's question, for a person who chose that in virtual-virtman.
 
     The portal shows its window at every start of this program, and GNOME 50 in Ubuntu 26.04 cannot remember the answer (GNOME 51 can). Behind the
     portal stands this interface of GNOME's Mutter. It serves every program of the person that runs outside a sandbox, so using it changes no
@@ -398,6 +483,17 @@ class Direct(Capture):
         self._deactivated({})
         self._look()
 
+    def _may_be_watched(self):
+        """Our order to watch can still be on its way when the monitors change, and then it counts for the new ones. So self.armed isn't enough to know it."""
+        return True
+
+    def _set_ways(self):
+        """As with the portal, but the watching always ends first, for the same reason. Mutter takes no new edge while it watches, and would go on with the old ones."""
+        if self.setting or self.paused or not self._ways_when_calm():
+            return
+        self.setting, self.armed = True, False
+        self._command("Disable", lambda *_: self._send_ways())
+
     def _look(self):
         self._command("GetZones", lambda *found: found and self._zones(0, {"zone_set": found[0][0], "zones": found[0][1]}))
 
@@ -405,7 +501,9 @@ class Direct(Capture):
         """Tell Mutter the edges, one at a time. It gives each piece a number of its own, so those are kept to know the side again. An edge that it
         does not take is left out, like the portal does it."""
         self.barriers, self.sent = {}, self._basis()
-        parts = self.pieces()
+        # The pieces belong to the monitors of this number. When those change on the way, self.zone_set gets the new one at once, and with it Mutter would take old pieces for new ones
+        # instead of refusing them. _ways_set() sees that afterwards and sends them all again
+        parts, monitors = self.pieces(), self.zone_set
 
         def add(*_):
             if not parts:
@@ -416,8 +514,8 @@ class Direct(Capture):
             def taken(answer, _fds):
                 self.barriers[answer[0]] = side
                 add()
-            self._call("AddBarrier", GLib.Variant("(u(iiii))", (self.zone_set, piece)), taken, MUTTER + ".Session", self.session, MUTTER, add)
+            self._call("AddBarrier", GLib.Variant("(u(iiii))", (monitors, piece)), taken, MUTTER + ".Session", self.session, MUTTER, add)
         self._command("ClearBarriers", add)
 
     def _close(self):
-        self.bus.call(MUTTER, self.session, MUTTER + ".Session", "Close", None, None, Gio.DBusCallFlags.NONE, -1, None, None)
+        self._close_as(MUTTER, MUTTER + ".Session")

@@ -99,6 +99,70 @@ def test_the_disc_follows_the_driver_package(computer):
     assert not tools_disc.make() and not tools_disc.on_disc() and "tools/drivers.msi" not in computer.listed()
 
 
+@pytest.mark.parametrize("with_drivers", [False, True])
+def test_usbshare_comes_with_or_without_the_drivers(computer, with_drivers):
+    """It belongs on the disc only. Add Drivers must not carry it into a VM, because it opens ports there."""
+    if with_drivers:
+        computer.disc(drivers.DISC, {tools_disc.BUNDLE: bundle()})
+    os.makedirs(computer.root / "var/lib/virtmenu", exist_ok=True)
+    (computer.root / tools_disc.USBSHARE.lstrip("/")).write_bytes(b"usbshare for Windows")
+    assert tools_disc.make() is with_drivers and tools_disc.on_disc() is with_drivers and tools_disc.has_usbshare()
+    assert {"virtmenu-helper.exe", "tools/usbshare.msi", "tools/README.txt"} <= computer.listed() and ("tools/agent.msi" in computer.listed()) is with_drivers
+    out = subprocess.run(["bsdtar", "-xOf", f"{computer.root}{gpu.HELPER_DISC}", "tools/README.txt"], capture_output=True, text=True).stdout
+    assert "usbshare.msi" in out and ("agent.msi" in out) is with_drivers
+    assert not any("usbshare" in n for running in (True, False) for n in tools_disc.for_vm(running))
+    os.unlink(computer.root / tools_disc.USBSHARE.lstrip("/"))
+    tools_disc.make()
+    assert "tools/usbshare.msi" not in computer.listed() and ("tools/agent.msi" in computer.listed()) is with_drivers
+
+
+def test_the_file_for_a_windows_pc_is_complete_or_not_there(computer, tmp_path):
+    tools_disc.make()
+    (tmp_path / "to").mkdir()
+    target = tmp_path / "to/virtual-virtman for Windows.iso"
+    tools_disc.copy_for_pc(str(target))
+    assert target.read_bytes() == (computer.root / gpu.HELPER_DISC.lstrip("/")).read_bytes()
+    with pytest.raises(gpu.GpuError, match="could not be saved"):
+        tools_disc.copy_for_pc(str(tmp_path / "nowhere/x.iso"))
+    os.unlink(computer.root / gpu.HELPER_DISC.lstrip("/"))
+    with pytest.raises(gpu.GpuError):
+        tools_disc.copy_for_pc(str(tmp_path / "to/y.iso"))
+    assert os.listdir(tmp_path / "to") == [target.name]
+
+
+@pytest.mark.parametrize("there", [False, True])
+def test_the_menu_saves_the_file_or_says_which_package_is_missing(computer, tmp_path, monkeypatch, there):
+    """The entry is never greyed out. Without the package it says what to install."""
+    usb_panel = pytest.importorskip("virtmenu.usb_panel")
+    said = []
+
+    class App:
+        def message(self, *words, **_kw):
+            said.append(words[0])
+
+        def bg(self, work, done, _what, failed=None):
+            done(work())
+
+    target = tmp_path / "virtual-virtman for Windows.iso"
+    monkeypatch.setattr(usb_panel, "choose_path", lambda *_a, **_kw: str(target))
+    if there:
+        os.makedirs(computer.root / "var/lib/virtmenu", exist_ok=True)
+        (computer.root / tools_disc.USBSHARE.lstrip("/")).write_bytes(b"usbshare for Windows")
+    tools_disc.make()
+    next(c for c in vars(usb_panel).values() if hasattr(c, "windows_pc")).windows_pc(type("Panel", (), {"app": App()})())
+    assert target.exists() is there and len(said) == 1 and ("ready" in said[0]) is there
+
+
+def test_every_package_that_the_disc_is_made_of_calls_for_a_new_one():
+    """For Ubuntu and for Fedora: installing, updating or removing one of them makes the disc anew."""
+    with open(f"{HERE}/debian/triggers") as f:
+        deb = f.read()
+    with open(f"{HERE}/rpm/virtmenu.spec") as f:
+        rpm = f.read()
+    assert drivers.DISC in deb and tools_disc.USBSHARE in deb
+    assert all(f"%{when} -- virtmenu-drivers, virtmenu-usbshare" in rpm for when in ("triggerin", "triggerpostun"))
+
+
 def test_a_failure_leaves_the_plain_disc(computer):
     computer.disc(drivers.DISC, {tools_disc.BUNDLE: bundle(damaged=True)})
     with pytest.raises(gpu.GpuError):
@@ -135,7 +199,7 @@ def test_both_sides_use_the_same_names():
     """tools.c looks for the files that tools_disc.py makes, and uninstalling takes the logs of all of them along."""
     with open(f"{HERE}/helper/tools.c") as f:
         there = set(re.findall(r'\{PART_\w+, L"(\w+)", L"', f.read()))
-    assert {n + ".msi" for n in there} == set(tools_disc.KINDS.values())
+    assert {n + ".msi" for n in there} == {*tools_disc.KINDS.values(), "usbshare.msi"}
     with open(f"{HERE}/helper/main.c") as f:
         text = f.read()
     assert all(f'L"tools-{n}.log"' in text for n in there)
@@ -150,6 +214,8 @@ def test_linux_gets_the_same_parts(tmp_path):
     def stand_in(path, body):
         path.write_text(f"#!/bin/sh\n{body}\n")
         path.chmod(0o755)
+    for name in ("sh", "dirname", "mktemp", "cp", "chmod", "rm"):       # only these, because the computer that tests can have the agents itself
+        os.symlink(shutil.which(name), tmp_path / "bin" / name)
     stand_in(tmp_path / "bin/id", "echo 0")
     stand_in(tmp_path / "bin/uname", "echo x86_64")
     stand_in(tmp_path / "bin/systemctl", f'echo "systemctl $*" >> {ran}; exit 1')
@@ -158,7 +224,7 @@ def test_linux_gets_the_same_parts(tmp_path):
 
     def install(*parts):
         ran.write_text("")
-        r = subprocess.run(["sh", str(tmp_path / "install.sh"), *parts], env={"PATH": f"{tmp_path}/bin:/usr/bin:/bin"}, capture_output=True, text=True)
+        r = subprocess.run(["sh", str(tmp_path / "install.sh"), *parts], env={"PATH": f"{tmp_path}/bin"}, capture_output=True, text=True)
         return r.returncode, ran.read_text(), r.stdout
     code, did, _out = install()
     assert code == 0 and "install -y qemu-guest-agent spice-vdagent" in did and "helper install" in did
@@ -168,3 +234,8 @@ def test_linux_gets_the_same_parts(tmp_path):
     (tmp_path / "offline").write_text("")
     code, did, out = install()
     assert code == 1 and "helper install" in did and "Not installed: qemu-guest-agent spice-vdagent" in out
+    # Fedora brings both agents, so the helper goes in without the internet, and nothing is said to be missing
+    stand_in(tmp_path / "bin/qemu-ga", "")
+    stand_in(tmp_path / "bin/spice-vdagent", "")
+    code, did, out = install()
+    assert code == 0 and "apt-get" not in did and "systemctl start qemu-guest-agent" in did and "helper install" in did and "Not installed" not in out

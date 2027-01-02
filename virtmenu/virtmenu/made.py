@@ -23,7 +23,7 @@ def have(root, disks=()):
         machine="q35" if "q35" in osel.find("type").get("machine", "") else "pc", tpm=devs.find("tpm") is not None,
         bus=next((d.find("target").get("bus") for d in devs.findall("disk") if d.get("device", "disk") == "disk" and d.find("target") is not None), ""),
         discs=[s.get("file") or "" for d in devs.findall("disk") if d.get("device") == "cdrom" for s in d.findall("source")],
-        graphics=[g.get("type") for g in devs.findall("graphics") if g.get("type") != qemu_line.GRAPHICS],      # Virt Menu adds that one by itself
+        graphics=[g.get("type") for g in devs.findall("graphics") if g.get("type") != qemu_line.GRAPHICS],      # virtual-virtman adds that one by itself
         cards=[details.pci_address(h) for h in devs.findall("hostdev") if h.get("type") == "pci"],
         usb=[(h.find("source/vendor").get("id")[2:], h.find("source/product").get("id")[2:]) for h in devs.findall("hostdev")
              if h.get("type") == "usb" and h.find("source/vendor") is not None])
@@ -43,7 +43,10 @@ def compare(want, root, disks=(), names=None, networks=None):
     add("Name", now["name"], now["name"] == want["name"], "overview")
     add("Memory", f"{now['memory'] / 1024:g} GiB", now["memory"] == want["memory"], "memory")
     add("Processor", details.thread_count(now["vcpus"]), now["vcpus"] == want["vcpus"], "cpu")
-    if want.get("disk", "new") == "new" and want.get("method") != "import":
+    if want.get("method") == "vbox":
+        paths = want.get("paths") or []
+        add("Disks" if len(paths) > 1 else "Disk", ", ".join(now["disks"]), set(paths) <= set(now["disks"]), "overview")
+    elif want.get("disk", "new") == "new" and want.get("method") != "import":
         path = next((p for p in now["disks"] if re.fullmatch(re.escape(want["name"]) + r"\.\w+", os.path.basename(p))), "")
         size = now["sizes"].get(path)
         folder = want.get("folder")

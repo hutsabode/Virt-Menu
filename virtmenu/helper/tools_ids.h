@@ -5,3 +5,4 @@
 #define ID_SPICE 103
 #define ID_HELPER 104
 #define ID_TEXT 105
+#define ID_USBSHARE 106

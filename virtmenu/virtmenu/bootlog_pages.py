@@ -10,7 +10,7 @@ import tty
 
 from gi.repository import Gdk, GLib, Gtk, Vte
 
-from . import bootlog, core, debug, gpu, guest
+from . import bootlog, connect, core, debug, gpu, guest
 from .displays import terminal_keys
 from .miniatures import decoded
 from .ui import Page, Scroll, button, clear, label, row
@@ -23,6 +23,7 @@ F2 = 60                                         # opens the setup of the BIOS, b
 CLEARED = re.compile(rb"(?:\x1b(?:\[[0-9;=?]*[A-Za-z]?)?|\s)+\Z")
 ANSWERS = re.compile(r"\x1b\[\??[\d;]*[Rcn]|\x1b\[\?[\d;]*\$y|\x1b[P\]].*?(?:\x1b\\|\x07)", re.S)
 IN_SETUP = 60                                   # the same, while the BIOS setup is open. The virtual screen shows it, too
+WIPE = b"\x1b[H\x1b[2J\x1b[3J"                  # empties the box. In the order of the text, while reset() can come before what was fed a moment ago
 SILENT = 4                                      # seconds without a word on the serial port, after which the screen is worth a look
 NOT_KEPT = "The messages of this VM are not kept yet. “Keep them” changes that from its next start."
 
@@ -37,33 +38,34 @@ class Messages(Vte.Terminal):
     """Follows what a VM writes to its serial port. As a list, every line stays and errors are red. Otherwise it looks as the BIOS
     and the system drew it."""
 
-    def __init__(self, uuid, on_new=None, as_list=False):
+    def __init__(self, uuid, on_new=None, as_list=False, far=None):
         """uuid: the VM. on_new: called after something new came. as_list: whole lines with the faulty ones in red, instead of a terminal that
-        shows what the system draws.
+        shows what the system draws. far: a bootlog.There, when the VM runs on another computer. It is closed together with this.
 
         The terminal is looked after 25 times a second so that typing feels direct. The list has time."""
         super().__init__(hexpand=True, vexpand=True, input_enabled=False)
         self.as_list, self.held, self.speaks, self.tail = as_list, b"", False, b""
         self.uuid, self.on_new, self.at, self.start, self.problem = uuid, on_new, 0, None, ""
+        self.far = far
         self.set_scrollback_lines(20000)
         self.set_colors(colour("#e6e6e6"), colour("#000000"), None)
         terminal_keys(self)
         self.look()
         self.timer = GLib.timeout_add(500 if as_list else 40, self.look)
-        self.connect("destroy", lambda *_: GLib.source_remove(self.timer))
+        self.connect("destroy", lambda *_: (GLib.source_remove(self.timer), far and far.close()))
 
     def look(self):
         """Show what the VM has written since the last look. libvirt keeps it in a file, which begins anew at each start of the VM. That shows in a
         file that got shorter or in another start time, and everything is then forgotten and read from the beginning."""
         try:
-            data, end = bootlog.read(self.uuid, self.at)
+            data, end = self.far.read(self.at) if self.far else bootlog.read(self.uuid, self.at)
         except FileNotFoundError:
-            data, end, problem = b"", 0, "The VM has not been started since its messages are kept."
+            data, end, problem = b"", 0, bootlog.NOT_YET
         except OSError as e:
-            data, end, problem = b"", 0, f"The messages cannot be read: {e.strerror}. Your account must be in the group libvirt. Sign in again after adding it."
+            data, end, problem = b"", 0, e.strerror if self.far else f"The messages cannot be read: {e.strerror}. Your account must be in the group libvirt. Sign in again after adding it."
         else:
-            problem = ""
-        start = bootlog.which(self.uuid)
+            problem = self.far.problem if self.far else ""
+        start = self.far.which() if self.far else bootlog.which(self.uuid)
         if end < self.at or start and self.start and start[0] != self.start[0]:     # the VM was started again
             self.reset(True, True)
             self.held, self.speaks, self.tail = b"", False, b""
@@ -72,12 +74,21 @@ class Messages(Vte.Terminal):
         changed = bool(data) or problem != self.problem or end < self.at
         self.at, self.start, self.problem = end, start, problem
         if data:
+            if self.shown:                      # the reason for the empty box is not true any more
+                self.feed(WIPE)
+                self.shown = ""
             self.speaks = bootlog.speaks(self.tail + data, self.speaks)
             self.tail = (self.tail + data)[-4000:]
             self.show_more(self.held + data)
         if changed and self.on_new:
             self.on_new()
+        if problem != self.shown and self.as_list and not self.at:
+            # An empty black box looks like a fault, so the reason stands in it, too
+            self.feed(WIPE + f"\x1b[2m{problem}\x1b[0m\r\n".encode())
+            self.shown = problem
         return True
+
+    shown = ""                                  # the reason that stands in the box now
 
     def is_console(self):
         """Is this where the VM shows itself now? Not if it says nothing here and could be busy on its screen."""
@@ -99,6 +110,20 @@ class Messages(Vte.Terminal):
         end = None if self.speaks else CLEARED.search(data)              # what was on the screen stays until there is something new to show
         self.held = data[end.start():] if end else b""
         self.feed(data[:len(data) - len(self.held)])
+
+
+class NoWay:
+    """In place of a bootlog.There, when the other computer is not reached through SSH."""
+    problem = "The messages are kept on the computer that runs the VM. They come here only through a connection over SSH, and this one is of another kind."
+
+    def read(self, _start=0):
+        raise OSError(0, self.problem)
+
+    def which(self):
+        return None
+
+    def close(self):
+        pass
 
 
 class SerialKeys:
@@ -401,11 +426,8 @@ class BootPages:
         told = [None]
 
         def judge():
-            if not h.local:
-                state.set_text("The messages are kept on the computer that runs the VM, and can be read only there.")
-                return
             try:
-                data = bootlog.read(uuid)[0]
+                data = (far.read() if far else bootlog.read(uuid))[0]
             except OSError:
                 data = b""
             lines = bootlog.plain(data)
@@ -433,7 +455,10 @@ class BootPages:
                 more.add(text)
                 bad.pack_start(more, False, False, 0)
             bad.show_all()
-        screen = Messages(uuid, lambda: GLib.idle_add(lambda: not p.in_destruction() and judge() and False), as_list=True)
+        # From another computer they come through SSH. Without a way there, such as with a connection over TLS, the box says why it stays empty
+        way = None if h.local else connect.target_of(uri)
+        far = None if h.local else bootlog.There(uuid, *connect.login(way.address, way.manager, None, way.port)) if way else NoWay()
+        screen = Messages(uuid, lambda: GLib.idle_add(lambda: not p.in_destruction() and judge() and False), as_list=True, far=far)
         frame = Scroll(height_request=380)
         frame.add(screen)
         p.add_row(row(button("Keep them…", lambda: self.keep_boot(uri, uuid), tip="Lets libvirt keep what the VM writes to its serial port"),
@@ -476,7 +501,7 @@ class BootPages:
         """Let the VM's system write its start to the serial port. That changes files inside the VM, so it says first what they are and how to undo
         it."""
         name = self.vm(uri, uuid)["name"]
-        if not self.ask(f"Let the system in {name} report its start?", "In a Linux VM, Virt Menu brings its helper up to date and adds one line to the VM's GRUB settings, so that its start "
+        if not self.ask(f"Let the system in {name} report its start?", "In a Linux VM, virtual-virtman brings its helper up to date and adds one line to the VM's GRUB settings, so that its start "
                         "and a sign-in also come as text over the serial port. The VM then shows text instead of a logo while it starts. It counts from the next start. Removing the helper undoes it.", "Set it up"):
             return
         dom = self.hosts[uri].dom(uuid)
@@ -520,7 +545,7 @@ class BootPages:
             self.message(f"{name} is {core.shown(v['state'])}.", "Resume it or turn it off first.")
             return
         if not bootlog.has_setup(h.xml(uuid)):
-            self.message(f"{name} has the old BIOS, which has no setup.", "Its order of starting is under Details, Boot options. Only VMs with UEFI have a setup of their own.", Gtk.MessageType.INFO)
+            self.message(f"{name} has the old BIOS, which has no setup.", "Its order of starting is on its page Hardware, Boot Options. Only VMs with UEFI have a setup of their own.", Gtk.MessageType.INFO)
             return
         if not on and h.dom(uuid).hasManagedSaveImage(0):
             self.message(f"{name} has a saved state.", "It would go on from there and not pass its BIOS. Run it and shut it down, or discard the saved state, then try again.")

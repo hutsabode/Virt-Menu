@@ -190,7 +190,7 @@ WORDS = {
     "NOBODY": "Nobody is signed in to Windows, and only then does it play sound. Sign in on the VM's screen, then test again.",
     "SHORT": "Windows took the test sound but played nothing. Usually it has no sound output then. Look in its sound settings.",
     "FAILED": "The VM could not play the test sound."}
-NO_AGENT = ("Virt Menu can't play the test sound in this VM, because no guest agent answers there. The page Terminal of this VM installs it. "
+NO_AGENT = ("virtual-virtman can't play the test sound in this VM, because no guest agent answers there. The page Terminal of this VM installs it. "
             "Until then, play something in the VM yourself and press Listen.")
 
 
@@ -230,17 +230,17 @@ def play_inside(agent, system):
 
 
 def way(root, ours):
-    """How far the VM's sound can be followed: "" when Virt Menu can hear it, otherwise what to tell the person. ours: whether it is a VM of this computer that
+    """How far the VM's sound can be followed: "" when virtual-virtman can hear it, otherwise what to tell the person. ours: whether it is a VM of this computer that
     listen.py can hear."""
     if not ours:
-        return "It comes out at the computer that the VM runs on, and Virt Menu can't hear it there."
+        return "It comes out at the computer that the VM runs on, and virtual-virtman can't hear it there."
     kind = sound.current(root)
     if kind == "pipewire":
         return ""
-    return {"spice": "This VM's sound goes through SPICE, so you hear it only while Virt Menu shows the VM's screen over SPICE.",
+    return {"spice": "This VM's sound goes through SPICE, so you hear it only while virtual-virtman shows the VM's screen over SPICE.",
             "jack": "This VM's sound goes to JACK, so you hear it where its JACK client is connected.",
             "none": "This VM's sound isn't played on this computer at all. Its Sound page changes that. Sound from a card or headset of the VM's own is not affected.",
-            }.get(kind, "This VM's sound goes a way that Virt Menu can't listen to.")
+            }.get(kind, "This VM's sound goes a way that virtual-virtman can't listen to.")
 
 
 def in_vm(dom, name, ours):
@@ -276,7 +276,7 @@ def in_vm(dom, name, ours):
     if unheard:
         return f"The VM played the test sound. {unheard}", False
     if "trouble" in heard:
-        return f"The VM played the test sound, but Virt Menu could not listen. {heard['trouble']}", True
+        return f"The VM played the test sound, but virtual-virtman could not listen. {heard['trouble']}", True
     return verdict(heard.get("result"), out)
 
 

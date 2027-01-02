@@ -48,7 +48,7 @@ class Rounds:
         return (pressed if single else placement.next_monitor(pressed, {m: area for m, (_n, area) in monitors.items()}, self.spread.main_of_all(monitors), owners, going)), owners
 
     def given_at(self, key):
-        """The VM whose full screen Virt Menu put on this monitor at a card by itself, or None."""
+        """The VM whose full screen virtual-virtman put on this monitor at a card by itself, or None."""
         return next((uuid for uuid, one in self.spread.elsewhere.items() if one.given and key in one.given), None)
 
     def round_stops(self, spot, owners, at=None, busy=()):

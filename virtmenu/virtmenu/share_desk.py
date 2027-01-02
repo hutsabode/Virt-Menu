@@ -1,11 +1,12 @@
 """The mouse goes from monitor to monitor as they stand on the desk, also when some of them are plugged into the graphics cards of VMs.
 
 The grid in share.py knows only that a VM is somewhere to the right. The page "Arrange" knows more: which of the VM's monitors stands where, beside which of
-this computer's. So Virt Menu's window writes that down in a file, and share_agent.py, which can run without the window, reads it. Where such a monitor stands, the
+this computer's. So virtual-virtman's window writes that down in a file, and share_agent.py, which can run without the window, reads it. Where such a monitor stands, the
 pointer crosses straight onto it at the same height, and back, as if all of them were on this computer. Everything that is not on the desk stays with the grid.
 
     kept in the file: {"on": whether the person wants this, "own": [[x, y, width, height]] of this computer's monitors,
-                       "monitors": [{"vm": uuid, "at": [x, y, width, height] on the desk, "in": [x, y] on the VM's own desktop, "of": [width, height] of that desktop}]}
+                       "monitors": [{"vm": uuid, "at": [x, y, width, height] on the desk, "in": [x, y] on the VM's own desktop, "of": [width, height] of that desktop}],
+                       "away": [uuid] of the VMs whose monitors all belong to this computer's desktop now}. The mouse has nothing to do in those: their own pointer is under the cover}
 
 This file only thinks. It has no GTK, and nothing in it waits."""
 import json
@@ -50,10 +51,17 @@ def load(data=None):
         return [], []
 
 
-def described(on, own, monitors):
-    """The contents of the file. monitors: [(uuid, area on the desk, (x, y) on the VM's desktop, (width, height) of that desktop)]."""
+def away(data=None):
+    """The uuids of the VMs whose monitors all show this computer's desktop now, so that no way leads there, also not through the grid."""
+    said = (share.read(path()) if data is None else data).get("away")
+    return {u for u in said if isinstance(u, str)} if isinstance(said, list) else set()
+
+
+def described(on, own, monitors, gone=()):
+    """gone: see away(). The contents of the file. monitors: [(uuid, area on the desk, (x, y) on the VM's desktop, (width, height) of that desktop)]."""
     return json.dumps({"on": bool(on), "own": [list(a) for a in own],
-                       "monitors": [{"vm": u, "at": list(at), "in": list(inside), "of": list(of)} for u, at, inside, of in monitors]}) + "\n"
+                       "monitors": [{"vm": u, "at": list(at), "in": list(inside), "of": list(of)} for u, at, inside, of in monitors],
+                       **({"away": sorted(gone)} if gone else {})}) + "\n"
 
 
 def write(text):

@@ -59,7 +59,7 @@ class DiagnosePages:
         """The test sound. One button plays it on this computer and then in the VM, so the person starts nothing by hand. The other two play it on one side only.
         They are the same for every VM, and what stands in the way of one is said when it is pressed."""
         p.heading("Test the sound")
-        p.add_row(label("Virt Menu plays a short test sound by itself, first on this computer and then inside the VM: left, right, then both. While the VM plays, Virt Menu listens to "
+        p.add_row(label("virtual-virtman plays a short test sound by itself, first on this computer and then inside the VM: left, right, then both. While the VM plays, virtual-virtman listens to "
                         "this VM only, checks whether the sound arrives whole, and deletes the recording right away.", "dim-label"))
         results = {"here": label(""), "vm": label("")}
 
@@ -109,12 +109,12 @@ class DiagnosePages:
     def listen_rows(self, p, uri, uuid):
         """The part that listens to the VM. It never starts by itself, because recording sound is something the person has to want."""
         p.heading("Listen")
-        p.add_row(label("For a sound of your own: play it in the VM, then let Virt Menu listen for 5 seconds. It hears only this VM, counts how often the sound breaks off, and deletes the recording right away.", "dim-label"))
+        p.add_row(label("For a sound of your own: play it in the VM, then let virtual-virtman listen for 5 seconds. It hears only this VM, counts how often the sound breaks off, and deletes the recording right away.", "dim-label"))
         said = label("")
 
         def start():
             if uri != gpu.URI:                  # its sound is in the other computer's PipeWire
-                said.set_text("Virt Menu can only listen to VMs on this computer. You can still compare the settings.")
+                said.set_text("virtual-virtman can only listen to VMs on this computer. You can still compare the settings.")
                 return
             if self.vm(uri, uuid)["state"] != "running":
                 said.set_text("This VM is off. Start it and play something, then press Listen again.")
@@ -198,7 +198,7 @@ class DiagnosePages:
                 ticks.append((w, d))
                 w.connect("toggled", lambda _w: act.set_sensitive(any(t.get_active() for t, _d in ticks)))
             else:
-                w = label("•  " + text + ". Virt Menu doesn't copy this one, because it has to fit this VM. Change it on its own page.", "dim-label")
+                w = label("•  " + text + ". virtual-virtman doesn't copy this one, because it has to fit this VM. Change it on its own page.", "dim-label")
             return w
         act = button("Show the change…", lambda: self.try_settings(uri, uuid, theirs, [d for w, d in ticks if w.get_active()]), "suggested-action")
         # What the AI suspects is ticked. The rest stays within reach but folded away, because the guess can be wrong

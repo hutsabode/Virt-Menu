@@ -9,9 +9,19 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("GtkSource", "4")
 from gi.repository import Gdk, GLib, GObject, Gtk, GtkSource, Pango  # noqa: E402
 
+from . import copy_text  # noqa: E402
+
 # One look for all lists. The frame around them is in look.frames().
-SIDE, ABOVE = 10, 5         # the space in a line: left and right of its contents, above and below them
-FREE = 6                    # above the first line and below the last one, so that the shadow of the edge falls there and not on the words
+SIDE, ABOVE = 6, 2          # the space in a line: left and right of its contents, above and below them
+EDGE = 16                   # the space around everything on a page, up to its frame
+BETWEEN = 8                 # the space between two things on a page that stand one below the other
+# How far apart the lines of one text are, as a part of the size of its letters. Fonts bring very different heights of their own: 1.23 in Ubuntu Sans, but 1.36 in Noto Sans, KDE's
+# usual one, which made every page and list longer there. With this they are equal. See line_height().
+LINES = 1.1
+GAP = 3                     # the panel around every opening and around the buttons of the menu
+NAMES = 24                  # how many letters of a field's name stand on one line in a form, before it takes a second one
+SLANT = 3                   # how wide the slanted edge of an opening is, see look.frames()
+FREE = 3                    # above the first line and below the last one, so that the shadow of the edge falls there and not on the words
 
 
 def monitors(display):
@@ -44,6 +54,7 @@ def _appears(w, *_):
     if isinstance(w, (Gtk.ComboBox, Gtk.SpinButton, Gtk.Scale)) and not getattr(w, "only_scrolls", False):
         w.only_scrolls = True
         only_scrolls(w)
+    copy_text.appears(w)                        # its text can be marked and copied
     return True                                 # stay for the next one
 
 
@@ -53,11 +64,40 @@ if Gdk.Display.get_default():                   # without a display, as in the t
     GObject.add_emission_hook(Gtk.Widget, "map", _appears)
 
 
+def readable(text):
+    """The text with a sign in place of everything that can't be shown. The name of a file can be any bytes, such as an umlaut from an old DOS or Windows system. Python keeps those as signs that
+    GTK refuses with an error, and once a list of files ended in the middle because of that. Only for showing: the file is found only by its real name."""
+    return str(text).encode("utf-8", "surrogateescape").decode("utf-8", "replace") if not str(text).isascii() else str(text)
+
+
+def line_height(widget, family):
+    """Measure the font once, before any text is made: tight() then brings its lines as close together as LINES says."""
+    layout = widget.create_pango_layout("Ag")
+    font = Pango.FontDescription(family)
+    font.set_absolute_size(100 * Pango.SCALE)   # 100 dots, so that the height of its lines is a percentage
+    layout.set_font_description(font)
+    own = layout.get_pixel_size()[1] / 100
+    tight.lines = Pango.AttrList()
+    if own > 0:
+        tight.lines.insert(Pango.attr_line_height_new(LINES / own))
+
+
+def tight(w):
+    """Bring the lines of this Gtk.Label or Gtk.CellRendererText closer together. It counts on top of bold words and the like. GTK 3 has no such setting in its style sheets."""
+    if tight.lines:
+        w.set_property("attributes", tight.lines)
+    return w
+
+
+tight.lines = None                              # what line_height() worked out. None in a program without the main window
+
+
 def label(text, *classes, **kw):
     """A text that wraps. classes: names from the style sheet, such as "caution"; empty ones are skipped. Lines stay under 90 letters, because
     longer ones are hard to read."""
-    w = Gtk.Label(label=text, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, **kw)
-    w.set_max_width_chars(90)
+    w = Gtk.Label(label=readable(text), xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, **kw)
+    tight(w).set_max_width_chars(90)
+    w.set_width_chars(min(len(str(text)), 14))  # beside buttons that need the room, a text goes to a line of its own instead of getting as narrow as one syllable
     for c in filter(None, classes):
         w.get_style_context().add_class(c)
     return w
@@ -123,6 +163,13 @@ class Row(Gtk.Box):
         high = sum(h for h, _line in lines) + self.get_spacing() * (len(lines) - 1)
         return high, high
 
+    def do_draw(self, cr):
+        """Only what is in it, because it has no look of its own. GTK's own way draws the empty frame of the box as well, whose size GTK knows only when an ordinary box has laid
+        itself out. Otherwise it wrote a warning into the log each time, thousands in an hour."""
+        for w in self.get_children():
+            self.propagate_draw(w, cr)
+        return False
+
     def do_size_allocate(self, a):
         """One line is what an ordinary box does. Only for more of them the places are worked out here."""
         if a.width >= self._whole():
@@ -159,12 +206,97 @@ class Scroll(Gtk.ScrolledWindow):
                 inside.destroy()
 
 
+class Room(Scroll):
+    """Around a part of the window whose contents must never make the window larger. They scroll when they need more room than there is.
+
+    GTK makes a window larger as soon as something in it needs more, and never makes it smaller again. So a page with a long row of buttons pushed virtual-virtman's window from 1660 to 2198 dots, past
+    the edge of the monitor. From then on it could not be made smaller, maximized, or taken by its edges any more. Nobody but the person decides how large the window is, so the window only
+    hears of the small size that is given here, whatever is inside."""
+
+    def __init__(self, inside, wide, high):
+        """inside: the contents. wide, high: the least size that the window hears of."""
+        # What the contents would like, which is not what they need, is passed on: this only tells GTK how to share room that is there
+        super().__init__(propagate_natural_width=True, propagate_natural_height=True, width_request=wide, height_request=high, overlay_scrolling=False)
+        # Not overlay_scrolling: that shows its bar only while the mouse moves, and nobody would know that the page goes on at the side
+        self.set_kinetic_scrolling(False)       # a finger on a VM's screen belongs to the VM
+        self.inside = inside
+        self.add(inside)
+
+    def needs(self):
+        """The width that the contents need to be seen without scrolling sideways."""
+        return self.inside.get_preferred_width()[0]
+
+
+def full_names(view):
+    """In this list, a text that has no room shows in full when the mouse rests on it. One that can be read as it is shows nothing, since that would only cover other lines. Every Table has this,
+    and slim() gives it to the other lists on a page. Only a list outside of the pages has to ask for it.
+
+    Not with GTK's set_tooltip_column(): that reads the text as markup, and shows nothing at all for a name with an "&"."""
+    if view.get_has_tooltip():                  # it has this already, or tells something of its own
+        return
+
+    def tip(view, x, y, keyboard, tooltip):
+        if keyboard:                            # Ctrl+F1 asks for the line and column with the cursor
+            path, col = view.get_cursor()
+        else:
+            path, col, *_rest = view.get_path_at_pos(*view.convert_widget_to_bin_window_coords(x, y)) or (None, None)
+        if not path or not col:
+            return False
+        model = view.get_model()
+        col.cell_set_cell_data(model, model.get_iter(path), False, False)       # so that the cell holds the text of this line, also where a function makes it
+        cell = next((c for c in col.get_cells() if isinstance(c, Gtk.CellRendererText) and c.get_property("text")), None)
+        if not cell:
+            return False
+        text, area, seen = cell.get_property("text"), view.get_cell_area(path, col), view.get_visible_rect()
+        if len(col.get_cells()) > 1:            # an icon before the text takes some of the room
+            before, area.width = col.cell_get_position(cell)[-2:]
+            area.x += before
+        room = min(area.x + area.width, seen.x + seen.width) - max(area.x, seen.x)          # a list that scrolls sideways can hide a part of a column that is wide enough
+        if view.create_pango_layout(text).get_pixel_size()[0] + 2 * cell.get_property("xpad") <= room:
+            return False
+        tooltip.set_text(text)
+        view.set_tooltip_cell(tooltip, path, col, None)
+        return True
+    view.set_has_tooltip(True)
+    view.connect("query-tooltip", tip)
+
+
+def full_text(w):
+    """The same for a single label, field or choice. What it says about itself otherwise follows below its text."""
+    if getattr(w, "tells_all", False):          # a part of the window can be given here more than once
+        return
+    w.tells_all = True
+
+    def cut():
+        """The whole text if a part of it is out of sight now, otherwise ""."""
+        if isinstance(w, Gtk.Label):
+            return w.get_text() if w.get_layout().is_ellipsized() else ""
+        if isinstance(w, Gtk.Entry):            # never what stands there as dots, such as a password
+            return w.get_text() if w.get_visibility() and w.get_layout().get_pixel_size()[0] > w.get_text_area().width else ""
+        text, inside = w.get_active_text() or "", w.get_child()
+        return text if inside and w.create_pango_layout(text).get_pixel_size()[0] > inside.get_allocated_width() else ""
+
+    def tip(_w, _x, _y, _keyboard, tooltip):
+        text = cut()
+        if text:
+            tooltip.set_text("\n".join(x for x in (text, w.get_tooltip_text()) if x))
+        return bool(text)                       # no: GTK goes on with the usual tooltip, if there is one
+    w.connect("query-tooltip", tip)
+    w.set_has_tooltip(True)
+
+
 def slim(w):
     """Let the widgets of a finished page get narrower than they would like, so that the page fits into the left window. With enough room they keep
-    their usual width. Texts beside a tick box wrap, fields get shorter, and long choices end in dots."""
-    if isinstance(w, Gtk.CheckButton) and isinstance(w.get_child(), Gtk.Label):
+    their usual width. Texts beside a tick box wrap, fields get shorter, and long choices end in dots. What is cut off that way shows in full when the mouse rests on it."""
+    if isinstance(w, Gtk.TreeView):
+        full_names(w)
+    elif isinstance(w, Gtk.Label) and w.get_ellipsize() != Pango.EllipsizeMode.NONE or isinstance(w, Gtk.Entry) and not isinstance(w, Gtk.SpinButton) or isinstance(w, Gtk.ComboBoxText) and not w.get_has_entry():
+        full_text(w)
+    if isinstance(w, Gtk.CheckButton) and w.get_mode() and isinstance(w.get_child(), Gtk.Label):        # not those that look like buttons
         w.get_child().set_line_wrap(True)
         w.get_child().set_xalign(0)
+        if w.get_halign() == Gtk.Align.FILL:
+            w.set_halign(Gtk.Align.START)       # as wide as its words. Otherwise the empty rest of the line ticks it, too, and a click there is mostly meant for the window
     elif isinstance(w, Gtk.Button) and isinstance(w.get_child(), Gtk.Label) and len(w.get_label() or "") > 24:
         w.get_child().set_line_wrap(True)       # a short one stays on one line, or a row of buttons would get uneven
     elif isinstance(w, Gtk.Expander) and isinstance(w.get_label_widget(), Gtk.Label):
@@ -186,6 +318,26 @@ def row(*widgets, spacing=8):
     for w in widgets:
         b.pack_start(w, False, False, 0)
     return b
+
+
+def shows_state(b):
+    """Make it plain whether this toggle button is pressed, with a strong change of its colour and nothing else: the person wants no check marks. The colours are worked out for each theme, see
+    look.pressed()."""
+    b.get_style_context().add_class("lit")
+    return b
+
+
+class OnOff(Gtk.CheckButton):
+    """A yes or no, as one button that stays pressed: everything that can be on or off looks like this, like the buttons below a VM's screen. Clicks beside a tick box changed settings by accident.
+
+    To GTK it is still a check button, only without its box. So everything that reads or sets one works with it. Real tick boxes are left for choosing some out of a list of many, such as the USB
+    devices of a computer, where a column of buttons would be harder to read. Those use Gtk.CheckButton."""
+
+    def __init__(self, text, active=False, **more):
+        super().__init__(label=text, active=bool(active), halign=Gtk.Align.START, valign=Gtk.Align.CENTER, **more)
+        self.set_mode(False)                    # looks like a button, without the box
+        self.get_child().set_line_wrap(True)    # a long one must not make the page wider than the window
+        shows_state(self)
 
 
 def narrow(w):
@@ -215,7 +367,7 @@ class Page(Scroll):
         """A page that scrolls, with its title and an introduction on top."""
         super().__init__(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
         self.title = title
-        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=28)
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN, margin=EDGE)
         self.add(self.box)
         self.box.pack_start(label(title, "page-title"), False, False, 0)
         if intro:
@@ -242,12 +394,15 @@ class Form(Gtk.Grid):
     """Label and control pairs. Read answers with form['key']."""
 
     def __init__(self):
-        super().__init__(row_spacing=10, column_spacing=16)
+        super().__init__(row_spacing=5, column_spacing=12)
         self.fields, self.rows, self.n = {}, {}, 0
 
     def _add(self, key, text, w, hint):
         """Put one field in the form, with its name on the left and a hint below. The parts are kept together, so that a whole row can be hidden."""
-        lab = Gtk.Label(label=text, xalign=1, yalign=0.5, wrap=True, justify=Gtk.Justification.RIGHT)
+        # A long name takes a second line. On one line it would push the fields of all names to the right, with nothing but empty space beside the short ones
+        lab = tight(Gtk.Label(label=text, xalign=1, yalign=0.5, wrap=True, max_width_chars=NAMES, justify=Gtk.Justification.RIGHT))
+        if isinstance(w, (Gtk.Entry, Gtk.ComboBox, Gtk.CheckButton)):
+            w.set_valign(Gtk.Align.CENTER)      # a name that needs several lines must not make its field as high as they are
         lab.set_mnemonic_widget(w)
         self.attach(lab, 0, self.n, 1, 1)
         self.attach(w, 1, self.n, 1, 1)
@@ -261,7 +416,7 @@ class Form(Gtk.Grid):
         return w
 
     def entry(self, key, text, value="", hint="", secret=False, width=36):
-        w = Gtk.Entry(text=str(value or ""), width_chars=width, visibility=not secret, hexpand=False,
+        w = Gtk.Entry(text=readable(value or ""), width_chars=width, visibility=not secret, hexpand=False,
                       halign=Gtk.Align.START)
         self.fields[key] = w.get_text
         return self._add(key, text, w, hint)
@@ -274,8 +429,9 @@ class Form(Gtk.Grid):
         self.fields[key] = w.get_value_as_int
         return self._add(key, text, w, hint)
 
-    def check(self, key, text, value=False, hint=""):
-        w = Gtk.CheckButton(label=text, active=bool(value))
+    def check(self, key, text, value=False, hint="", of_many=False):
+        """Something that is on or off. of_many: it is one line of a list to choose from, which reads better with tick boxes, see OnOff."""
+        w = Gtk.CheckButton(label=text, active=bool(value)) if of_many else OnOff(text, value)
         self.fields[key] = w.get_active
         return self._add(key, "", w, hint)
 
@@ -311,8 +467,8 @@ class Form(Gtk.Grid):
         self.rows[key][0].set_margin_top(4)
         return w
 
-    def path(self, key, text, value="", hint="", browse=True, folder=False):
-        """A path entry; the browse button is for files on this computer."""
+    def path(self, key, text, value="", hint="", browse=True, folder=False, beside=None):
+        """A path entry; the browse button is for files on this computer. beside: makes what stands beside the files there, see cards.choose_path(). Such a field looks into folders and .zip files, so it shows hidden files, too."""
         box = Row(spacing=6)
         e = Gtk.Entry(text=value or "", width_chars=44)
         box.pack_start(e, False, False, 0)
@@ -320,7 +476,7 @@ class Form(Gtk.Grid):
         def pick():
             act = Gtk.FileChooserAction.SELECT_FOLDER if folder else Gtk.FileChooserAction.OPEN
             from .cards import choose_path      # that file needs this one
-            found = choose_path(text, self, action=act)
+            found = choose_path(text, self, action=act, beside=beside() if beside else None, hidden=beside is not None)
             if found is not None:
                 e.set_text(found)
         if browse:
@@ -403,18 +559,18 @@ class Sunken(Gtk.Box):
 
 class WindowFrame(Sunken):
     """The same edge around the whole area of the window where pages and displays show, so that it looks like the lists beside it."""
-    AROUND = 2 * (6 + 3 + 1)                    # the pixels that it takes from the width: the panel around it, the slanted edge and the line, on both sides
+    AROUND = 2 * (GAP + SLANT + 1)              # the pixels that it takes from the width: the panel around it, the slanted edge and the line, on both sides
 
     def __init__(self, inside, live):
         """live: a function that tells whether a display shows now."""
-        super().__init__(inside, margin=6)
+        super().__init__(inside, margin=GAP)
         self.inside, self.live = inside, live
 
     def bare(self, on):
         """In full screen nothing is around the display."""
         style = self.get_style_context()
         (style.remove_class if on else style.add_class)("sunken")
-        self.set_property("margin", 0 if on else 6)
+        self.set_property("margin", 0 if on else GAP)
         self.inside.set_margin_top(0 if on else FREE)
         self.inside.set_margin_bottom(0 if on else FREE)
 
@@ -502,6 +658,7 @@ class Facts(Lines):
 
 class Options(Gtk.Box):
     """Framed choices made of (value, label, why, recommended). With a unit, any other number can be typed as well."""
+    least = 150                                 # how narrow a choice can get, in pixels. Two of them side by side make a page as wide as that, however small the window is
 
     def __init__(self, rows=(), value=None, unit="", factor=1, low=1, high=65536):
         """rows: the possibilities. value: the one that is chosen, None for none yet. unit: when given, a field for an own number comes last,
@@ -527,7 +684,7 @@ class Options(Gtk.Box):
         least = min(values) if self.unit and values else None
         if rows and (not self.touched or (self.value < least if least is not None else self.value not in values)):
             self.value = least if self.touched and least is not None else next((x[0] for x in rows if x[3]), values[0])
-        first, grid = None, Gtk.Grid(row_spacing=8, column_spacing=8, column_homogeneous=True)
+        first, grid = None, Gtk.Grid(row_spacing=5, column_spacing=6, column_homogeneous=True)
         across = 1 if len(rows) < 5 else 2
         for i, (v, text, why, best) in enumerate(rows):
             w = Gtk.RadioButton.new_from_widget(first)
@@ -536,12 +693,12 @@ class Options(Gtk.Box):
             w.get_accessible().set_name(text + (", recommended" if best else ""))
             name = label("")
             name.set_markup(GLib.markup_escape_text(text) + (' ★' if best else ""))
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, valign=Gtk.Align.CENTER)
             box.add(name)
             if why:
                 box.add(label(why, "dim-label"))
             w.add(box)
-            w.set_size_request(260, -1)
+            w.set_size_request(self.least, -1)
             first = first or w
             self.buttons[v] = w
             w.connect("toggled", lambda w, v=v: w.get_active() and self._pick(v))
@@ -659,10 +816,11 @@ def watch_cursor(view, running):
 class Table(Sunken):
     """A list with columns. Each row carries a payload."""
 
-    def __init__(self, columns, rows, on_select=None, on_open=None, height=220, on_menu=None, ticks=None, running=None, on_name=None):
+    def __init__(self, columns, rows, on_select=None, on_open=None, height=220, on_menu=None, ticks=None, running=None, on_name=None, many=False):
         """ticks: {column: function(payload, on)} for columns of tick boxes. Their cells are "1", "0", or "" for no box.
         running: for a list of VMs, a function(payload) that says whether that one runs, or None when it is no VM yet. See vm_look().
-        on_name: a function(payload, place) for a double click on a line's name, the first column. place is what edit_title() needs first."""
+        on_name: a function(payload, place) for a double click on a line's name, the first column. place is what edit_title() needs first.
+        many: several lines can be marked, with Ctrl, Shift and Ctrl+A. See chosen."""
         scroll = Scroll(min_content_height=height)
         super().__init__(scroll)
         ticks, boxes, self.running = ticks or {}, [], running
@@ -681,7 +839,7 @@ class Table(Sunken):
                     col.set_cell_data_func(rest, lambda _c, cell, model, it, _d: vm_look(self.view, cell, "", self.view.get_selection().iter_is_selected(it), running(model[it][self.n])))
                 boxes.append(col)
             else:
-                cell = Gtk.CellRendererText(xpad=SIDE, ypad=ABOVE)
+                cell = tight(Gtk.CellRendererText(xpad=SIDE, ypad=ABOVE))
                 col = Gtk.TreeViewColumn(c, cell, text=i)
                 if running:
                     col.set_cell_data_func(cell, lambda _c, cell, model, it, i: vm_look(
@@ -690,17 +848,21 @@ class Table(Sunken):
             col.set_sort_column_id(i)
             self.view.append_column(col)
         scroll.add(self.view)
+        full_names(self.view)
         if running:
             watch_cursor(self.view, lambda row: running(row[self.n]))
+        self.quiet = False                      # while many lines change at once. GTK tells of each one, and with thousands of files the window would stand still
+        if many:
+            self.view.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
         self.fill(rows)
         if on_select:
-            self.view.get_selection().connect("changed", lambda *_: on_select(self.selected))
+            self.view.get_selection().connect("changed", lambda *_: self.quiet or on_select(self.selected))
         if on_open:
             def opened(view, path, col):
                 if on_name and col is view.get_column(0) and by_mouse():
                     on_name(self.selected, (view, path, col, col.get_cells()[0]))
                 elif col not in boxes:
-                    on_open(self.selected)
+                    on_open(self.store[path][self.n])       # the line that was opened. Others can be marked as well
             self.view.connect("row-activated", opened)
 
         if on_menu:
@@ -708,7 +870,9 @@ class Table(Sunken):
                 at = view.get_path_at_pos(int(ev.x), int(ev.y)) if ev.button == 3 else None
                 if not at:
                     return False
-                view.get_selection().select_path(at[0])
+                if not view.get_selection().path_is_selected(at[0]):       # a menu on one of several marked lines is about all of them, and on any other line only about that
+                    view.get_selection().unselect_all()
+                    view.get_selection().select_path(at[0])
                 on_menu(self.selected, ev, view)
                 return True
             self.view.connect("button-press-event", clicked)
@@ -720,14 +884,24 @@ class Table(Sunken):
             cell.set_property("cell-background-rgba", self.view.get_style_context().lookup_color("vm_bar")[1])
 
     def fill(self, rows):
+        self.quiet, before = True, self.quiet
+        self.view.get_selection().unselect_all()
         self.store.clear()
         for cells, payload in rows:
-            self.store.append([str(c) for c in cells] + [payload])
+            self.store.append([readable(c) for c in cells] + [payload])
+        self.quiet = before
+
+    @property
+    def chosen(self):
+        """What all marked lines carry, from top to bottom."""
+        model, paths = self.view.get_selection().get_selected_rows()
+        return [model[p][self.n] for p in paths]
 
     @property
     def selected(self):
-        model, it = self.view.get_selection().get_selected()
-        return model[it][self.n] if it else None
+        """What the marked line carries. None when there is none, or when there are several."""
+        got = self.chosen
+        return got[0] if len(got) == 1 else None
 
     def select(self, index):
         self.view.get_selection().select_path(index)
@@ -910,7 +1084,7 @@ class XmlEditor(Gtk.Box):
         options = []
         for text, prop in (("Match case", "case-sensitive"), ("Whole words", "at-word-boundaries"),
                            ("Regular expression", "regex-enabled")):
-            c = Gtk.CheckButton(label=text)
+            c = OnOff(text)
             c.connect("toggled", lambda b, name=prop: (self.settings.set_property(name, b.get_active()), self._count()))
             options.append(c)
         if self.save:
@@ -1054,12 +1228,15 @@ def pretty(xml):
 
 
 def make_menu(items, widget=None):
-    """A menu with these entries: (label, function), or (label, function, whether it can be chosen now), or None for a line in between.
+    """A menu with these entries: (label, function), or (label, function, whether it can be chosen now), or (label, [entries of a menu of its own]), or None for a line in between.
     widget: what the menu belongs to. It lives as long as that, so nobody has to keep it."""
     m = Gtk.Menu()
     for it in items:
         w = Gtk.SeparatorMenuItem() if it is None else Gtk.MenuItem(label=it[0], sensitive=it[2] if len(it) > 2 else True)
-        if it:
+        if it and isinstance(it[1], list):
+            w.set_submenu(make_menu(it[1]))
+            w.set_sensitive(bool(it[1]))
+        elif it:
             w.connect("activate", lambda _w, fn=it[1]: fn())
         m.append(w)
     m.show_all()

@@ -25,9 +25,11 @@ import json
 import os
 import re
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 
@@ -48,7 +50,7 @@ GRUB_CFG = "/etc/default/grub.d/90-virtmenu.cfg"
 INSIDE_CONF = "/etc/modprobe.d/virtmenu-inside.conf"
 DRIVERCTL = "/etc/driverctl.d"
 AWAKE_CONF = "/etc/modprobe.d/virtmenu-awake.conf"
-AWAKE_TEXT = """# Written by Virt Menu. Linux puts a card that waits for a VM into deep sleep while no VM uses it,
+AWAKE_TEXT = """# Written by virtual-virtman. Linux puts a card that waits for a VM into deep sleep while no VM uses it,
 # and some cards do not wake up again. This keeps them awake. They use a little more power.
 options vfio-pci disable_idle_d3=1
 """
@@ -63,6 +65,7 @@ URI = "qemu:///system"
 
 # The picture of a VM's GPU: the VM copies its screen into memory that the window reads (picture.py).
 HELPER_DISC = "/var/lib/libvirt/images/virtmenu-helper.iso"     # always this version's helper, the driver disc can have an older one
+FORK_DISC = "/var/lib/libvirt/images/virtmenu-fork-helper.iso"  # that of the package virtual-virtman-fork, which this one replaces. A VM's drive can still hold it, see debian/postinst
 KVMFR_CONF = "/etc/modprobe.d/virtmenu-kvmfr.conf"
 QEMU_CONF = "/etc/libvirt/qemu.conf"
 APPARMOR_LOCAL = "/etc/apparmor.d/local/abstractions/libvirt-qemu"
@@ -123,6 +126,8 @@ def run(*cmd, timeout=60):
         return r.returncode, r.stdout.strip()
     except FileNotFoundError:
         return 127, f"{cmd[0]} is not installed"
+    except OSError as e:                        # such as a folder in PATH that this person may not open. Without this, the window did not even start then
+        return 126, f"{cmd[0]} could not be started: {e.strerror}"
     except subprocess.TimeoutExpired:
         return 124, f"{cmd[0]} did not finish within {timeout} seconds"
 
@@ -260,6 +265,49 @@ def scan():
                 d.vendor == "1002" and any(o.vendor == "1022" and o.slot == d.slot
                                            for o in devs.values()))
     return devs
+
+
+class _Kept:
+    """What the last scan() found, for the window's thread, see known()."""
+
+    def __init__(self):
+        self.devs, self.at, self.job, self.lock = None, 0.0, None, threading.Lock()
+
+    def look(self):
+        """One scan, in a thread of its own. When it fails, what was known stays."""
+        try:
+            self.devs = scan()
+            self.at = time.monotonic()
+        except OSError:                         # a device went away at this moment. The next question looks again
+            pass
+
+    def ask(self):
+        """Start a scan unless one is under way. Returns its thread."""
+        with self.lock:
+            if not self.job or not self.job.is_alive():
+                self.job = threading.Thread(target=self.look, daemon=True, name="devices")
+                self.job.start()
+            return self.job
+
+
+kept = _Kept()
+OLD = 5                                         # seconds after which known() has the devices looked at again
+
+
+def known():
+    """The devices as of a few seconds ago, without waiting. The window's thread asks this way for what it draws again and again.
+
+    scan() reads several files for each device. That took about a second on a computer with VMs at work, for each VM on the page. And once the window stood
+    still here for 33 seconds, most likely because a disk of this computer didn't answer. No card was asked: these files hold what the kernel remembers. Which devices there are hardly ever changes while the computer runs, so an answer that is a few seconds old is as good.
+    Whoever changes something or decides about hardware uses scan(). Only the very first question waits, because no answer would mean that there is no card."""
+    if ROOT:                                    # a made-up computer of the tests, which can change between two questions
+        return scan()
+    if kept.devs is None:
+        kept.ask().join()
+        return scan() if kept.devs is None else kept.devs       # and that one says what is wrong
+    if time.monotonic() - kept.at > OLD:
+        kept.ask()
+    return kept.devs
 
 
 def why_critical(d):
@@ -426,8 +474,8 @@ def in_vm():
 
 
 OUTSIDE = "This computer is a VM itself, so there is nothing to change in a BIOS. "
-NO_SVM = (OUTSIDE + "The computer outside has to give it the real processor. In Virt Menu there, shut this VM down, select it and open Nested Virtualization.")
-NO_IOMMU = (OUTSIDE + "The computer outside has to give it a virtual IOMMU. In Virt Menu there, shut this VM down, select it and open Nested Virtualization.")
+NO_SVM = (OUTSIDE + "The computer outside has to give it the real processor. In virtual-virtman there, shut this VM down, select it and open Nested Virtualization.")
+NO_IOMMU = (OUTSIDE + "The computer outside has to give it a virtual IOMMU. In virtual-virtman there, shut this VM down, select it and open Nested Virtualization.")
 
 
 def intel_iommu():
@@ -626,7 +674,7 @@ def split_state(devs, card):
 
 def review(plan, devs=None, plans=None, users=None):
     """Check a plan. Returns (complete address list, errors, warnings).
-    users: {address: {uuid: name}} of the VMs that have hardware by their definition, which also finds those that were set up outside Virt Menu."""
+    users: {address: {uuid: name}} of the VMs that have hardware by their definition, which also finds those that were set up outside virtual-virtman."""
     devs = scan() if devs is None else devs
     plans = load_plans() if plans is None else plans
     addrs, errors = expand(devs, plan["devices"])
@@ -652,7 +700,7 @@ def review(plan, devs=None, plans=None, users=None):
     if same:
         names = " and ".join(sorted(same.values()))
         warn.append(f"{names} {'has' if len(same) == 1 else 'have'} the same hardware and {'keeps' if len(same) == 1 else 'keep'} it. It goes to the VM that starts, so only one "
-                    "of these can run at a time. When you start one while another is running, Virt Menu offers to shut that one down first.")
+                    "of these can run at a time. When you start one while another is running, virtual-virtman offers to shut that one down first.")
     extra = [devs[a] for a in addrs if a not in plan["devices"] and a in devs]
     if extra:
         slots = {a.rpartition(".")[0] for a in plan["devices"]}
@@ -666,7 +714,7 @@ def review(plan, devs=None, plans=None, users=None):
         from . import intent
         for path, what in intent.hooks_for(plan.get("vm") or "\0", devs, addrs).items():
             if what == "mention":
-                warn.append(Risk(f"Your own hook {path} hands over the same hardware, and it is one script for all VMs, so Virt Menu does not touch it. Two hand-overs at "
+                warn.append(Risk(f"Your own hook {path} hands over the same hardware, and it is one script for all VMs, so virtual-virtman does not touch it. Two hand-overs at "
                                  "once can get in each other's way, and the VM may not start or the desktop may not come back. To avoid that, take this VM out of that script."))
     if chosen_gpus and not left:
         warn.append("Starting the VM closes your desktop and every open program. Save your work first. The desktop comes back when the VM stops.")
@@ -740,6 +788,11 @@ def without_place(device):
     return device
 
 
+def slots_of(device):
+    """The place that one device has in the VM, as {(domain, bus, slot)}, or an empty set. Without the function, because the parts of one card share a slot."""
+    return {tuple(int(a.get(k, "0"), 0) for k in ("domain", "bus", "slot")) for a in device.findall("address") if a.get("type") == "pci"}
+
+
 def usb_model(h):
     """(vendor, product) of a USB device in a VM's XML, or None for anything else."""
     v, p = h.find("source/vendor"), h.find("source/product")
@@ -757,8 +810,8 @@ def without_removed(plan, xml):
     return dict(plan, usb=[u for u in plan.get("usb", []) if (u["vendor"], u["product"]) in there])
 
 
-def strip_domain(xml, plan):
-    """Take a plan's changes back out of a VM definition."""
+def strip_domain(xml, plan, places=True):
+    """Take a plan's changes back out of a VM definition. places: whether what comes back may have the place in the VM that it had before. Otherwise libvirt chooses."""
     root = ET.fromstring(xml)
     devices = root.find("devices")
     usb, there = {(u["vendor"], u["product"]) for u in plan.get("usb", [])}, usb_models(devices)
@@ -768,8 +821,16 @@ def strip_domain(xml, plan):
     saved = plan.get("saved", {})
     if plan.get("window"):
         remove_window(root, devices, plan, saved)
+    # Two things can have happened since the setup, and libvirt refuses the whole definition in both cases with "double use of PCI address": another device has got the
+    # place that one of these had in the VM, or the device itself is there again, because a person or an earlier try put it back.
+    taken = set().union(*map(slots_of, devices))
+    present = {a for a in map(_hostdev_addr, devices.findall("hostdev")) if a}
     for text in saved.get("hostdev", []):       # the VM had these before we came
         h = ET.fromstring(text)
+        if _hostdev_addr(h) in present:
+            continue
+        if not places or slots_of(h) & taken:
+            without_place(h)                    # all parts of a card lose it together, since "taken" has whole slots
         # A USB device that is not in the VM any more was taken out by the person since then, below the VM's screen. It must not come back.
         if usb_model(h) is None or usb_model(h) in there:
             devices.append(h)
@@ -890,6 +951,28 @@ def add_link(root, devices, number, way=None, virtio=False):
     return nic
 
 
+def slow_link(root):
+    """(hardware address, model) of the VM's card on the private network when that is an imitation of a real card, or None. Pictures for a monitor at the VM go through it, see lend.py. With
+    such a card, a film got there about 10 times a second. A VirtIO card is made for VMs and is many times quicker, but Windows needs a driver for it, so add_link() can't simply take it."""
+    for nic in root.findall("devices/interface"):
+        mac, model = nic.find("mac"), nic.find("model")
+        if mac is not None and LINK_CARD.fullmatch(mac.get("address", "").lower()):
+            kind = "" if model is None else model.get("type") or ""
+            return None if kind.startswith("virtio") else (mac.get("address"), kind or "rtl8139")       # what libvirt takes when nothing is said
+    return None
+
+
+def silent_card(root):
+    """What the person should know when a VM's picture doesn't come for long, or "". root: the VM as it runs now. A Windows VM whose private card became virtio has no way to this computer
+    while the driver for it is missing or doesn't work, and an empty screen said nothing about that."""
+    from . import nested
+    cards = [n for n in root.findall("devices/interface") if n.find("mac") is not None and LINK_CARD.fullmatch(n.find("mac").get("address", "").lower())]
+    if not cards or slow_link(root) or not nested.is_windows(root):
+        return ""
+    return (f"The picture comes over the VM's network card on {LINK_NET}, and that one is virtio. Windows needs a working driver for it, NetKVM. In Windows, the Device Manager shows whether it works. "
+            "To do without it, set the model of this card to e1000e in the VM's hardware, shut the VM down fully and start it again. That is slower for films, but Windows has a driver for it.")
+
+
 def add_window(root, devices, plan):
     """What carries the picture: shared memory, and a private network card for systems without a driver for it, such as
     Windows 11 (helper/link.c). Nothing else about the VM changes."""
@@ -951,6 +1034,9 @@ def no_link(xml):
 
 INNER_WINDOWS = ("The picture of a Windows VM inside a VM cannot come here: the helper for Windows only knows the private network of the computer outside. "
                  "Go without the private network. The card's monitor, RDP, SPICE and VNC work.")
+# What the network card is that a VM gets for virtual-virtman. Said before it is made, wherever that happens
+CARD_WORDS = (f"It gets a second network card, on a private network called {LINK_NET}. It ends inside this computer: it has no internet, your home network cannot see it, and the VMs on it "
+              "cannot reach each other. The shared mouse and Move Programs use it.")
 INNER_SHARE = ("A Windows VM inside a VM cannot share the mouse: the helper for Windows only knows the private network of the computer outside.")
 
 
@@ -1025,17 +1111,17 @@ def share_unlink(uuid, conn):
         link_network(conn, plans, shares)
 
 
-def share_port(on, port=24800):
-    """Let Deskflow and Barrier through this computer's own firewall, from home networks and VMs only."""
+def share_port(on, port=24800, proto="tcp"):
+    """Let Deskflow and Barrier, or whatever else uses this port, through this computer's own firewall, from home networks and VMs only."""
     for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"):
         if distro.firewalld():
             # Computers of the home network come in through the usual zone, VMs through the one that libvirt made for them
             for zone in ("", "libvirt"):
-                wrong = distro.firewall_rule(on, port, net, zone)
+                wrong = distro.firewall_rule(on, port, net, zone, proto)
                 if wrong and not zone:
                     raise GpuError(f"The firewall did not take the rule: {wrong}")
             continue
-        code, out = run("ufw", *([] if on else ["delete"]), "allow", "from", net, "to", "any", "port", str(port), "proto", "tcp")[:2]
+        code, out = run("ufw", *([] if on else ["delete"]), "allow", "from", net, "to", "any", "port", str(port), "proto", proto)[:2]
         if code and on:
             raise GpuError(f"The firewall did not take the rule: {out}")
 
@@ -1113,6 +1199,23 @@ def link_firewall(on):
         run("ufw", *([] if on else ["delete"]), "allow", "in", "on", LINK_BRIDGE, "to", "any", "port", port, "proto", proto)
 
 
+def link_still_open(xml):
+    """Root, before a VM starts: see that this computer's firewall still lets its card on the private network through.
+
+    link_firewall() can only add its rules to a firewall that is on. When the person turns ufw on later, or resets it, the rules are missing. With libvirt's nftables firewall the VM
+    then gets no address, waits a minute for one while it starts, and its picture and the shared mouse don't come. Rules that are there are not touched."""
+    if not LINK_CARD.search(xml.lower()):
+        return
+    if distro.firewalld():
+        there = "47800-48055" in run("firewall-cmd", "--zone=libvirt", "--list-rich-rules")[1]
+    else:
+        said = run("ufw", "status")[1]
+        there = "Status: active" not in said or all(re.search(rf"^{port}\S* on {LINK_BRIDGE}\s+ALLOW", said, re.M) for port in ("47800:48055", "67"))
+    if not there:
+        link_firewall(True)
+        log("This computer's firewall was turned on or reset since the private network was made. It lets that network through again.")
+
+
 def remove_window(root, devices, plan, saved):
     """Take Direct Access out of a VM's definition and put back what had to go for it. The network card stays when the shared mouse and
     keyboard still use it."""
@@ -1159,7 +1262,7 @@ def vm_advice(xml):
     ldr = osel.find("loader")
     if osel.get("firmware") != "efi" and (ldr is None or ldr.get("type") != "pflash"):
         out.append("This VM starts with a BIOS instead of UEFI. Most modern GPUs need UEFI. You can "
-                   "change that on its page Firmware and TPM, but a system that was installed with BIOS has to be installed again then.")
+                   "change that on its page Hardware, under Overview, but a system that was installed with BIOS has to be installed again then.")
     return out
 
 
@@ -1206,7 +1309,7 @@ copy_exec {BIND_HELPER} {BIND_HELPER}
 
 def grub_text(options):
     return ("# Written by virtmenu. Kernel options that GPU passthrough needs on this computer.\n" + (
-            "" if distro.family() == "debian" else "# GRUB does not read this file here. Virt Menu puts the options into every boot entry, and takes them out again.\n") +
+            "" if distro.family() == "debian" else "# GRUB does not read this file here. virtual-virtman puts the options into every boot entry, and takes them out again.\n") +
             f'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT {" ".join(options)}"\n')
 
 
@@ -1280,7 +1383,7 @@ def explain_ids(option, value, devs):
     mine = [d for d in devs.values() if f"{d.vendor}:{d.device}" in ids]
     if not mine:
         return [("note", f"{option} names hardware that is not in this computer.")]
-    out = [("ok", f"{option} keeps cards for VMs by model: " + ", ".join(d.name for d in mine) + ". It fits together with Virt Menu's own rule, which goes by place.")]
+    out = [("ok", f"{option} keeps cards for VMs by model: " + ", ".join(d.name for d in mine) + ". It fits together with virtual-virtman's own rule, which goes by place.")]
     return out                                  # intent.py says when it does not work
 
 
@@ -1601,13 +1704,33 @@ def remember_drivers(uuid, version):
     write(PLANS, json.dumps(plans, indent=1) + "\n", 0o644)
 
 
-def faster_link(conn, dom):
-    """The VM has the virtio drivers now, so the card of the private network can be of that type."""
+def link_ready(dom):
+    """For the window, one word: LINK-FINE when this VM's card on the private network isn't a slow one, or else whether Windows has the driver for the fast one: LINK-YES, LINK-NO or LINK-UNKNOWN.
+
+    Until 1.106 adding the drivers changed the card at once, also when Windows had not taken the driver. Then the VM lost its line to virtual-virtman at the next start, and with it its picture here.
+    So the window asks the person now, and says what was found out."""
+    from . import guest, nested
     root = ET.fromstring(dom.XMLDesc(3))
-    for nic in root.findall("devices/interface"):
-        if LINK_CARD.match(nic.find("mac").get("address", "").lower()) and nic.find("model").get("type") != "virtio":
-            nic.find("model").set("type", "virtio")
-            conn.defineXML(ET.tostring(root, encoding="unicode"))
+    if not slow_link(root):
+        return "LINK-FINE"
+    if not nested.is_windows(root):             # Linux has always had it
+        return "LINK-YES"
+    return {True: "LINK-YES", False: "LINK-NO"}.get(guest.network_driver(dom), "LINK-UNKNOWN")
+
+
+def faster_link(conn, dom):
+    """Make the card of the private network a virtio one, because the person said so, see link_ready(). A VM that runs gets it at its next start. The other cards stay as they are."""
+    root = ET.fromstring(dom.XMLDesc(3))        # 3: with the secrets, and as the VM is written down, not as it runs
+    link = slow_link(root)
+    if not link:
+        return
+    nic = next(n for n in root.findall("devices/interface") if n.find("mac") is not None and n.find("mac").get("address") == link[0])
+    model = nic.find("model")
+    if model is None:
+        model = ET.SubElement(nic, "model")
+    model.set("type", "virtio")
+    conn.defineXML(ET.tostring(root, encoding="unicode"))
+    log(f"The VM's card on the private network was a simulated {link[1]}. It is the much faster virtio from the next start of the VM.")
 
 
 def migrate(conn):
@@ -1659,7 +1782,7 @@ def show_picture(uuid, size, conn, private=True):
     window = dict(uid=int(os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID") or 0), size=size,
                   mib=mib or frame_mib(*map(int, size.split("x"))))
     plan = dict(uuid=uuid, vm=dom.name(), mode="keep", devices=[], window=window, helper=helper)
-    if previous and previous.get("mode", "keep") != "keep":     # Virt Menu gave it the card: that setup stays, the picture is added
+    if previous and previous.get("mode", "keep") != "keep":     # virtual-virtman gave it the card: that setup stays, the picture is added
         plan = dict(without_removed(previous, now), window=window)
     elif previous and previous.get("drivers"):
         plan["drivers"] = previous["drivers"]
@@ -1687,36 +1810,92 @@ def show_picture(uuid, size, conn, private=True):
 
 
 def share_memory(fd, window):
-    """Let the person who set this up, and QEMU, use the picture memory."""
+    """Let the person who set this up, and QEMU, use the picture memory.
+
+    The file belongs to root, and the person gets in through an entry of their own in its access list. It belonged to the person before, and then systemd deleted it from /dev/shm as soon as
+    they signed out of the desktop (RemoveIPC in logind.conf, which is on by default): the VM went on writing into memory without a name, and Direct Access could not open it any more
+    until the VM was shut down and started again. systemd leaves root's files alone."""
     try:
         try:
             gid = grp.getgrnam("kvm").gr_gid
         except KeyError:
             gid = -1
-        os.fchown(fd, window.get("uid") or 0, gid)
-        os.fchmod(fd, 0o660)
+        uid = window.get("uid") or 0
+        try:
+            os.fchown(fd, 0, gid)
+            os.fchmod(fd, 0o660)
+            if uid:
+                os.setxattr(fd, "system.posix_acl_access", access_for(uid))
+        except OSError as e:                    # a kernel without access lists for this place. Then it is as before: it works until the person signs out
+            log(f"The picture memory gets the person as its owner, because it takes no access list: {e.strerror}")
+            os.fchown(fd, uid, gid)
+            os.fchmod(fd, 0o660)
     finally:
         os.close(fd)
 
 
+def access_for(uid):
+    """An access list as the kernel keeps it: read and write for the owner, the group and this one person, and nothing for others. See linux/posix_acl_xattr.h."""
+    nobody, rw = 0xffffffff, 6
+    entries = (1, rw, nobody), (2, rw, uid), (4, rw, nobody), (16, rw, nobody), (32, 0, nobody)      # owner, one person, group, the most that the two before may have, others
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in entries)
+
+
+def keep_memory():
+    """After an update: the picture memory of VMs that run now is still the person's own file, which would be gone after the next time they sign out. So it is shared anew."""
+    for plan in load_plans().values():
+        window = plan.get("window")
+        if not window or window.get("path"):
+            continue
+        try:
+            share_memory(os.open(P(frame_path(plan)), os.O_RDWR | os.O_NOFOLLOW), window)
+        except FileNotFoundError:
+            pass                                # this VM is off, or it has lost its memory already
+        except OSError as e:
+            log(f"The picture memory of {plan.get('vm', 'a VM')} stays as it is: {e.strerror}")
+
+
+def give_back(dom, plan, conn):
+    """Take a plan out of a VM's definition. When libvirt refuses the definition with the old places of the devices in it, it may choose new ones."""
+    now = dom.XMLDesc(3)
+    try:
+        conn.defineXML(strip_domain(now, plan))
+    except Exception as first:                  # libvirt's own errors, whose class is only there when libvirt is
+        try:
+            conn.defineXML(strip_domain(now, plan, places=False))
+        except Exception:
+            raise GpuError(f"libvirt does not take the definition of {plan['vm']} without passthrough: {first}") from first
+
+
 def undo(uuid, conn):
-    """Remove passthrough from one VM ('all' for every VM)."""
+    """Remove passthrough from one VM ('all' for every VM).
+
+    With 'all', which is also what removing the package does, a VM that fails does not stop the others, and what is done is noted even when the end is an error. Only a VM
+    that has the hardware right now is a reason to stop: its hardware could not come back without this program."""
     plans = load_plans()
-    todo = list(plans) if uuid == "all" else [uuid]
+    todo, every = (list(plans), True) if uuid == "all" else ([uuid], False)
+    running = []
     for uid in todo:
         plan = plans.get(uid)
         if plan is None:
             raise GpuError("That VM has no passthrough setup.")
-        if os.path.exists(state_path(uid)):
-            raise GpuError(f"Shut down {plan['vm']} first.")
+        plan = {"vm": uid, "mode": "switch", "devices": [], **plan}         # a damaged file may lack these, and the package could not be removed then
         try:
             dom = conn.lookupByUUIDString(uid) if conn else None
         except Exception:                       # the VM was deleted
             dom = None
-        if dom is not None:
-            if dom.isActive() and plan["mode"] != "keep":
+        if os.path.exists(state_path(uid)) or (dom is not None and dom.isActive() and plan["mode"] != "keep"):
+            if not every:
                 raise GpuError(f"Shut down {plan['vm']} first.")
-            conn.defineXML(strip_domain(dom.XMLDesc(3), plan))
+            running.append(plan["vm"])
+            continue
+        if dom is not None:
+            try:
+                give_back(dom, plan, conn)
+            except Exception as e:              # whatever it is, such as a definition that somebody has changed by hand
+                if not every:
+                    raise
+                log(f"{e}\n{plan['vm']} keeps its definition as it is now. Look at the passed-through devices in it before you start it again.")
         plans.pop(uid)
         for path, h in plan.get("hooks", {}).items():
             if path.startswith(OWN_HOOKS) and ".." not in path and not os.path.exists(P(path)):
@@ -1724,10 +1903,17 @@ def undo(uuid, conn):
                 write(path, h["text"], h["mode"])
                 log(f"Your own hook {path} is back.")
         if conn and (plan.get("window") or {}).get("link"):
-            link_network(conn, plans)
+            try:
+                link_network(conn, plans)
+            except Exception as e:
+                if not every:
+                    raise
+                log(f"The network between the VMs and {HOST} could not be changed: {e}")
         log(f"Removed passthrough from {plan['vm']}.")
     reboot = _commit(plans, scan())
-    if uuid == "all" and load_reserved():
+    if running:
+        raise GpuError(f"Shut down {' and '.join(running)} first. " + ("All others are done." if len(todo) > len(running) else ""))
+    if every and load_reserved():
         from . import intent
         return intent.release() or reboot
     log(f"Restart this computer to give the hardware back to {HOST}." if reboot else "Done.")
@@ -1942,6 +2128,22 @@ def close_desktop(state, uuid):
             run("systemctl", "stop", unit)
 
 
+REACH = "virtmenu-reach.service"                # the same as reach.SERVICE, which can't be used here: reach.py needs this file
+
+
+def pause_reach(state, uuid):
+    """Stop showing this computer's own screen to other computers, see reach.py, until the card is handed over.
+
+    While somebody looks, the helper has every card open, also those that show nothing. Without this, desktop_uses() took it for a program of the desktop and closed the
+    desktop, with unsaved work in it, although no monitor was on the card. And systemd starts the helper anew when it is ended, so it could open the card again in the
+    middle of the hand-over. The viewer loses the picture for some seconds. Where the VM takes the only card, it comes back with the card."""
+    if active(REACH):
+        log("Whoever looks at this computer's screen over VNC loses the picture for a moment.")
+        state["services"].append(REACH)
+        save_state(uuid, state)
+        run("systemctl", "stop", REACH)
+
+
 def desktop_uses(devs, addrs):
     """Why the desktop has to close before these cards can go, or "". A program that only plays sound on a card lets go by itself."""
     if not any(d.driver not in ("", "vfio-pci") for d in gpus(devs) if d.addr not in addrs):
@@ -2039,7 +2241,7 @@ WHEEL_UNIT = "/etc/systemd/system/virtmenu-wheel.service"
 # Python is called the same way as in virtmenu-gpu: -I keeps everything out that a person's own settings could bring in. ExecStopPost also runs after the
 # service was killed, so that the click never stays taken. The rest takes away from the service what it does not need: it reads mice, and that is all.
 WHEEL_SERVICE = """[Unit]
-Description=Hands the click with the mouse wheel to Virt Menu while it asks for it
+Description=Hands the click with the mouse wheel to virtual-virtman while it asks for it
 
 [Service]
 ExecStart=/usr/bin/python3 -I {program} serve {uid}
@@ -2063,14 +2265,14 @@ WantedBy=multi-user.target
 
 
 def wheel(on):
-    """Set up the service of wheel_root.py for the person who asks, or remove it. It does nothing until Virt Menu connects to it."""
+    """Set up the service of wheel_root.py for the person who asks, or remove it. It does nothing until virtual-virtman connects to it."""
     if not on:
         run("systemctl", "disable", "--now", "virtmenu-wheel.service")
         if os.path.exists(P(WHEEL_UNIT)):
             os.unlink(P(WHEEL_UNIT))
             run("systemctl", "daemon-reload")
         return
-    # pkexec and sudo say who asked. Without either, it is root's own Virt Menu.
+    # pkexec and sudo say who asked. Without either, it is root's own virtual-virtman.
     uid = int(os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID") or 0)
     write(WHEEL_UNIT, WHEEL_SERVICE.format(program=os.path.join(os.path.dirname(os.path.abspath(__file__)), "wheel_root.py"), uid=uid), 0o644)
     # restart and not start: the service may run already, for somebody else or in an older version
@@ -2114,6 +2316,8 @@ def detach(plan):
             raise GpuError(f"The vfio-pci driver did not load: {out}")
         close_disks(state, uuid, addrs)
         live_gpus = [devs[a] for a in addrs if devs[a].is_gpu and devs[a].driver not in ("", "vfio-pci")]
+        if live_gpus:
+            pause_reach(state, uuid)
         why = desktop_uses(devs, addrs) if live_gpus else ""
         if live_gpus and not why:
             log("Nothing on the screen uses this card, so the desktop stays open.")
@@ -2134,6 +2338,10 @@ def detach(plan):
         for a in addrs:
             if current_driver(a) != "vfio-pci":
                 bind_vfio(a)
+        if not why and REACH in state["services"]:      # the desktop stayed, so nothing else brings this one back now
+            start_services(dict(services=[REACH]))
+            state["services"].remove(REACH)
+            save_state(uuid, state)
         if why and any(d.driver not in ("", "vfio-pci") for d in gpus(devs) if d.addr not in addrs):
             log("Reopening the desktop on the remaining GPU.")
             consoles(True)
@@ -2247,11 +2455,14 @@ def attach(uuid):
 def hook(argv, xml):
     """Called by libvirt: qemu <vm> <operation> <sub-operation> <extra>."""
     op = tuple(argv[1:3])
-    if op not in (("prepare", "begin"), ("release", "end")):
+    if op not in (("prepare", "begin"), ("started", "begin"), ("release", "end")):
         return
     from . import card_reset, disk_use
     root = ET.fromstring(xml)
     uuid = root.findtext("uuid", "")
+    if op == ("started", "begin"):
+        own_cores(op, root, uuid)
+        return
     if op == ("release", "end"):
         disk_use.passed(uuid, off=True)
     else:
@@ -2262,6 +2473,7 @@ def hook(argv, xml):
         if op == ("prepare", "begin"):          # last, so that nothing can fail after it and leave this computer without its keyboard
             try:
                 usb_driver.for_vm(root)
+                usb_driver.tell_service()
             except Exception as e:              # QEMU then takes the devices by itself, as it does without us
                 log(f"The USB drivers were not taken off first: {e}")
     except BaseException:
@@ -2270,11 +2482,25 @@ def hook(argv, xml):
     finally:
         if op == ("release", "end"):            # also for what was added while the VM ran, which is not in this XML
             try:
-                usb_driver.give_back()
+                usb_driver.after_vm()
             except Exception as e:              # the VM is off either way, and what comes after this must still happen
                 log(f"The USB drivers were not put back: {e}")
+            own_cores(op, root, uuid)
     if op == ("prepare", "begin"):
         disk_use.passed(uuid)
+
+
+def own_cores(op, root, uuid):
+    """VMs with cores of their own: keep everything else off them while they run, see cores.py. A VM runs without that as well, only not as smoothly, so
+    nothing that goes wrong here may stop it."""
+    from . import cores
+    try:
+        if op == ("started", "begin"):
+            cores.settle(log, event=(uuid, root))
+        else:
+            cores.settle(log, gone=uuid)
+    except Exception as e:
+        log(f"The cores of the VMs that run could not be sorted: {e}")
 
 
 def hand_over(op, xml, root, uuid, card_reset):
@@ -2288,6 +2514,10 @@ def hand_over(op, xml, root, uuid, card_reset):
             bootlog.ready(root)
         except OSError as e:                    # no reason to keep a VM from starting
             log(f"The file for the boot messages could not be made: {e}")
+        try:
+            link_still_open(xml)
+        except Exception as e:                  # no reason either
+            log(f"The firewall could not be looked at for the private network: {e}")
     if op == ("release", "end"):
         try:
             attach(uuid)
@@ -2304,7 +2534,7 @@ def hand_over(op, xml, root, uuid, card_reset):
     notes = [] if left_out else follow(plan, scan())[1]     # what is left out may just as well be gone from the computer
     if notes:
         raise GpuError(f"The hardware in this computer changed. {' '.join(notes)} Open Hardware passthrough for "
-                       f"{plan['vm']} in Virt Menu and set it up again.")
+                       f"{plan['vm']} in virtual-virtman and set it up again.")
     if plan.get("window"):
         ready_window(plan)
     if left_out:
@@ -2356,6 +2586,9 @@ USAGE = """usage: virtmenu-gpu COMMAND
                   free hardware that counts as taken although its VM is off, and
                   end these QEMU processes that still have it
   disk-users FILE show which programs have a VM's disk open
+  settings-out, settings-in
+                  root's part of the backup of all settings. Use virtmenu-settings instead
+  cores-off       let this computer use the cores of VMs that run, until the next VM starts or stops
   release         give back cards that an older version kept for VMs in general
   report          print everything useful for finding a problem, without passwords
   bridge create|remove
@@ -2369,20 +2602,47 @@ USAGE = """usage: virtmenu-gpu COMMAND
                   remove the settings saved for a network card, which then connects by itself
   net-save DEVICE|UUID
                   save settings for a network card or a remembered Wi-Fi network that is not connected now
+  home-net add|remove ADDRESS|show|off   let Windows computers call this one through WireGuard
   mesh-setup install|check NAME, mesh-setup remove [--data]
                   set up a MeshCentral server here, behind the nginx that runs already, or take it away
-  wheel on|off    let Virt Menu have the click with the wheel on this computer's
+  sound-port on|off
+                  let home networks and VMs through the firewall to shared speakers and microphones
+  usb-door        the service for USB devices of other computers. Only systemd can start it, see virtmenu-usb.service
+  reach near|near-off
+                  show this computer's own screen to the computers joined with Connect,
+                  through SSH, or no longer. It opens nothing on the network
+  reach on|login-off
+                  show it to any VNC viewer. "on" reads the login from its input:
+                  {"name": "…", "password": "…"}, and if wanted "port": 5950 and
+                  "old": "…", a password for viewers without encryption
+  reach off|show  turn off both, or print what is on
+  wheel on|off    let virtual-virtman have the click with the wheel on this computer's
                   desktop, for the person who asks, or never again
+  password never|ask
+                  never ask your account for the password when virtual-virtman changes something as root, or ask again.
+                  "ask all" is for all accounts
+  keep            stay and do what the window orders, so that it asks for the password once, see permission.py
   look-in FOLDER  read the files in a backup, for the window, which asks in JSON
+  look-image      read and change files in disk images, for the window, which asks in JSON
   selinux-blocks  for the installer: ends with 0 when SELinux keeps libvirt from running hooks, else with 1
+  open-pairing    let other computers ask for a code through the firewall, see virtmenu-pair
   open-folders    let the group libvirt see libvirt's hooks and boot messages, where only root may (Fedora)
   restore         return handed-over hardware to this computer right now
 """
 
 
+def replaced():
+    """Whether the old package, virtmenu, asks this, while virtual-virtman takes its place. Its removal script takes passthrough away from all VMs, because it can't know that the
+    program stays under another name. dpkg says for which package a script runs. rpm doesn't, so our own %pre leaves a sign, see rpm/virtmenu.spec."""
+    return os.environ.get("DPKG_MAINTSCRIPT_PACKAGE") == "virtmenu" or os.path.exists(P("/run/virtual-virtman-takes-over"))
+
+
 def main(argv):
     """The command line of the root tool. What only reads works without root. "REBOOT" or "READY" as the last word tells the window how to go on."""
     cmd, args = (argv[0] if argv else "help"), argv[1:]
+    if cmd in ("undo", "wheel", "reach", "cores-off") and replaced():
+        print("READY")
+        return 0
     try:
         if cmd == "scan":
             devs = scan()
@@ -2398,6 +2658,9 @@ def main(argv):
             print(json.dumps(load_plans(), indent=1))
         elif cmd in ("help", "-h", "--help"):
             print(USAGE)
+        elif cmd == "reach" and args in (["show"], ["door"]):       # everybody may ask, and the part that talks to the viewers is not root on purpose
+            from . import reach
+            reach.command(args, None)
         elif os.geteuid() != 0 and not ROOT:
             raise GpuError("Run this with sudo.")
         elif cmd == "apply":
@@ -2417,6 +2680,10 @@ def main(argv):
         elif cmd == "disk-users" and len(args) == 1:
             from . import disk_use
             print(disk_use.list_users(args[0]))
+        elif cmd == "cores-off":
+            from . import cores
+            cores.settle(log, nobody=True)
+            print("READY")
         elif cmd == "release":
             from . import intent
             print("REBOOT" if intent.release() else "READY")
@@ -2426,6 +2693,9 @@ def main(argv):
         elif cmd == "look-in" and len(args) == 1:
             from . import inside_backup
             return inside_backup.serve(os.path.abspath(args[0]), sys.stdin, lambda a: print(json.dumps(a), flush=True), int(os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID") or 0))
+        elif cmd == "look-image" and not args:
+            from . import inside_image
+            return inside_image.serve(sys.stdin, lambda a: print(json.dumps(a), flush=True), int(os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID") or 0))
         elif cmd == "net-restart" and len(args) == 1:
             from . import net_change
             net_change.restart(connect(), args[0], sys.stdin.read())
@@ -2449,6 +2719,9 @@ def main(argv):
         elif cmd == "mesh-setup" and args:
             from . import mesh_setup
             return mesh_setup.main(args)
+        elif cmd == "home-net" and args:
+            from . import home_net
+            return home_net.main(args)
         elif cmd == "bridge" and args and args[0] in ("create", "remove"):
             from . import bridge
             getattr(bridge, args[0])()
@@ -2461,6 +2734,10 @@ def main(argv):
         elif cmd == "share-port" and args and args[0] in ("on", "off") and all(re.fullmatch(r"\d{4,5}", a) and 1024 <= int(a) <= 65535 for a in args[1:]):
             share_port(args[0] == "on", *map(int, args[1:2]))
             print("READY")
+        elif cmd == "sound-port" and args in (["on"], ["off"]):         # for shared speakers and microphones, see patchwire.py
+            for proto in ("tcp", "udp"):
+                share_port(args[0] == "on", 47800, proto)
+            print("READY")
         elif cmd == "usb-take" and args and args[1:] in ([], ["whole"]):
             from . import usb_driver
             if not usb_driver.PORT.fullmatch(args[0]):
@@ -2471,8 +2748,13 @@ def main(argv):
                 usb_driver.whole(usb_driver.model(args[0]))
             usb_driver.take([args[0]])
             print("READY")
+        elif cmd == "usb-door" and not args:    # the service for USB devices of other computers, started by systemd
+            from . import usb_door
+            usb_door.main()
         elif cmd == "usb-back" and not args:
             from . import usb_driver
+            for port in usb_driver.resting():   # who asks for this wants it now
+                usb_driver.rest(port, 0)
             usb_driver.give_back()
             print("READY")
         elif cmd == "wheel" and args in (["on"], ["off"]):
@@ -2480,6 +2762,19 @@ def main(argv):
             print("READY")
         elif cmd == "share-off" and args and UUID_RE.match(args[0]):
             share_unlink(args[0], connect())
+            print("READY")
+        elif cmd == "keep" and not args:
+            from . import permission
+            import socket
+            try:
+                door = socket.socket(fileno=0)
+                door.getpeername()              # a terminal, a pipe or a file is no socket, and one without another end is of no use
+            except OSError:
+                raise GpuError("Only virtual-virtman's window can start this.") from None
+            permission.serve(door)
+        elif cmd == "password" and args in (["never"], ["ask"], ["ask", "all"]):
+            from . import permission
+            permission.let(args[0] == "never", None if args[1:] else permission.asker())
             print("READY")
         elif cmd == "report":
             from . import debug
@@ -2505,7 +2800,14 @@ def main(argv):
                 guest.put_drivers(dom, version)
                 if args[0] in load_plans():
                     remember_drivers(args[0], version)
-                    faster_link(conn, dom)
+                print(link_ready(dom))          # for every VM, because one without a plan can have such a card, too, and nothing would tell why it stays slow
+            print("READY")
+        elif cmd == "link-look" and args and UUID_RE.match(args[0]):
+            print(link_ready(connect().lookupByUUIDString(args[0])))
+            print("READY")
+        elif cmd == "link-fast" and args and UUID_RE.match(args[0]):
+            conn = connect()
+            faster_link(conn, conn.lookupByUUIDString(args[0]))
             print("READY")
         elif cmd == "migrate":
             migrate(connect())
@@ -2538,7 +2840,7 @@ def main(argv):
                     raise
                 remember_helper(args[0], put, version if system == "windows" else "", system)
                 if version and system == "windows":
-                    faster_link(conn, dom)
+                    print(link_ready(dom))
                 print("READY")
         elif cmd == "undo" and args:
             uid = next((u for u, p in load_plans().items() if args[0] in (u, p["vm"])), args[0])
@@ -2550,6 +2852,14 @@ def main(argv):
                 log(f"{e}\nThe VMs keep their hardware entries; {HOST}'s own settings are undone.")
                 conn = None
             print("REBOOT" if undo(uid, conn) else "READY")
+        elif cmd == "settings-out":             # for the backup of all settings. Base64, because the caller reads text
+            import base64
+            from . import settings_root
+            print(base64.b64encode(settings_root.collect()).decode())
+        elif cmd == "settings-in":
+            from . import settings_root
+            reboot, wrong = settings_root.bring(json.loads(sys.stdin.read(settings_root.MOST * 2) or "{}"))
+            print("".join(f"NOTE {w}\n" for w in wrong) + ("REBOOT" if reboot else "READY"))
         elif cmd == "sound-jack":
             from . import sound
             sound.set_up_jack()
@@ -2558,6 +2868,17 @@ def main(argv):
             from . import host_sound
             host_sound.change(args[0])
             print("READY")
+        elif cmd == "share-vms" and (args == ["off"] or len(args) == 2 and args[0] == "on" and re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]{60,80}( [\w.@ -]*)?", args[1])):
+            from . import ssh_server
+            ssh_server.share_vms(args[0] == "on", *args[1:])
+            print("READY")
+        elif cmd == "open-pairing":
+            from . import ssh_server
+            ssh_server.pairing_port(True)
+            print("READY")
+        elif cmd == "reach":
+            from . import reach
+            reach.command(args, sys.stdin)
         elif cmd == "awake" and args and args[0] in ("on", "off"):
             print("REBOOT" if keep_awake(args[0] == "on") else "READY")
         elif cmd == "card-reset" and args:
@@ -2568,8 +2889,9 @@ def main(argv):
             from . import nested
             nested.limit(args[0] == "on")
             print("READY")
-        elif cmd == "free":
+        elif cmd == "free":                     # after an installation or an update
             free_window()
+            keep_memory()
         elif cmd == "tools-disc":               # from the package, after an installation or an update
             from . import tools_disc
             tools_disc.make()

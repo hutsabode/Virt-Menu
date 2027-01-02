@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <initguid.h>
 #include "helper.h"
+#include "far.h"
 #include "share.h"
 #include "tools.h"
 
@@ -39,6 +40,8 @@ static void log_path(wchar_t *path)
     wcscat(path, L"\\Virt Menu Helper\\helper.log");
 }
 
+static HANDLE log_given;                            /* the log for a part that may not open it by itself */
+
 void note(const char *format, ...)
 {
     static char before[700];
@@ -58,9 +61,14 @@ void note(const char *format, ...)
         pic_log(window, line);
     log_path(path);
     HANDLE f = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE)
-        return;
     DWORD n;
+    if (f == INVALID_HANDLE_VALUE) {                /* only the system may open it. Who runs as the person was given it open, see launch_as_person() */
+        if (log_given) {
+            strcat(line, "\r\n");
+            WriteFile(log_given, line, (DWORD)strlen(line), &n, NULL);
+        }
+        return;
+    }
     if (GetFileSize(f, NULL) > 256 * 1024)
         SetEndOfFile(f);                            /* start over */
     SetFilePointer(f, 0, NULL, FILE_END);
@@ -238,6 +246,57 @@ static HANDLE launch(DWORD session, const wchar_t *part)
     return pi.hProcess;
 }
 
+/* Whether somebody is signed in there, and then also who: *token has to be closed. token can be NULL. */
+static BOOL person_in(DWORD session, HANDLE *token)
+{
+    HANDLE t = NULL;
+    if (!WTSQueryUserToken(session, &t)) return FALSE;
+    if (token) *token = t; else CloseHandle(t);
+    return TRUE;
+}
+
+/* The same for the windows of the other computer's programs, but as the person who is signed in. Windows' taskbar runs as that person, and what a program says about its windows, such as the name by
+ * which they are grouped, lies in that program's own memory. The taskbar may not look into a program of the system, so all programs shared one button. It is also safer: nobody can reach a program
+ * of the system through these windows. One right of the system goes along (TokenUIAccess): this part also plays the other computer's mouse and keys here, and without it they would not reach the
+ * windows of programs that run as administrator. Everything else that it loses is not needed here: it shows nothing on the sign-in screen, where the system's own copy does the work, see service_main().
+ * The log is the system's. It goes along open, for adding to it only, and no other handle does. */
+static HANDLE launch_as_person(DWORD session, const wchar_t *part)
+{
+    HANDLE person, more = NULL;
+    wchar_t exe[MAX_PATH], cmd[MAX_PATH + 16], path[MAX_PATH] = L"", desktop[] = L"winsta0\\default";
+    PROCESS_INFORMATION pi = {0};
+    if (!person_in(session, &person)) return NULL;
+    if (DuplicateTokenEx(person, MAXIMUM_ALLOWED, NULL, SecurityIdentification, TokenPrimary, &more)) {
+        DWORD yes = 1;
+        if (!SetTokenInformation(more, TokenUIAccess, &yes, sizeof yes)) note("The mouse and keys won't reach programs that run as administrator: error %lu.", GetLastError());
+        CloseHandle(person);
+        person = more;
+    }
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    swprintf(cmd, sizeof cmd / sizeof *cmd, L"\"%ls\" %ls", exe, part);
+    log_path(path);
+    SECURITY_ATTRIBUTES sa = {.nLength = sizeof sa, .bInheritHandle = TRUE};
+    HANDLE log = CreateFileW(path, FILE_APPEND_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_ALWAYS, 0, NULL);
+    STARTUPINFOEXW si = {.StartupInfo = {.cb = sizeof si, .lpDesktop = desktop}};
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    si.lpAttributeList = size ? HeapAlloc(GetProcessHeap(), 0, size) : NULL;
+    BOOL lists = si.lpAttributeList && InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
+    BOOL gives = lists && log != INVALID_HANDLE_VALUE && UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &log, sizeof log, NULL, NULL);
+    if (gives) {
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdError = log;
+    }
+    if (!CreateProcessAsUserW(person, exe, cmd, NULL, NULL, gives, CREATE_NO_WINDOW | (lists ? EXTENDED_STARTUPINFO_PRESENT : 0), NULL, NULL, &si.StartupInfo, &pi))
+        note("Starting %ls as the person who is signed in: error %lu.", part, GetLastError());
+    if (lists) DeleteProcThreadAttributeList(si.lpAttributeList);
+    if (si.lpAttributeList) HeapFree(GetProcessHeap(), 0, si.lpAttributeList);
+    if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+    CloseHandle(person);
+    if (pi.hThread) CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+
 static void WINAPI service_main(DWORD argc, wchar_t **argv)
 {
     (void)argc; (void)argv;
@@ -268,21 +327,28 @@ static void WINAPI service_main(DWORD argc, wchar_t **argv)
     HANDLE tools = CreateThread(NULL, 0, add_put_tools, dir, 0, NULL);
     if (tools)
         CloseHandle(tools);
-    static const wchar_t *parts[] = {L"run", L"stills", L"share", L"show"};    /* the live picture, pictures of all monitors, mouse and keyboard, monitors that are lent */
-    enum { PARTS = sizeof parts / sizeof *parts };
+    static const wchar_t *parts[] = {L"run", L"stills", L"share", L"line", L"drives", L"show"};    /* the live picture, pictures of all monitors, mouse and keyboard, the line to another computer and the one for its use of the files here, monitors that are lent */
+    enum { PARTS = sizeof parts / sizeof *parts, SHOW = PARTS - 1, DRIVES = PARTS - 2, LINE = PARTS - 3 };
+    BOOL line = far_ready() && far_secret(), alone = far_alone();      /* see far.h. On a computer that is no VM, nothing but these three has any work */
+    BOOL persons = FALSE;                           /* whether somebody was signed in when SHOW was started last */
     HANDLE child[PARTS] = {NULL};
     DWORD on = 0xffffffff;
     while (WaitForSingleObject(stop, 1000) == WAIT_TIMEOUT) {
         DWORD now = WTSGetActiveConsoleSessionId();
-        for (int i = 0; i < PARTS; i++) {
-            if (child[i] && (now != on || WaitForSingleObject(child[i], 0) == WAIT_OBJECT_0)) {
+        BOOL person = now != 0xffffffff && person_in(now, NULL);
+        for (int i = alone ? LINE : 0; i < PARTS; i++) {
+            if ((i == LINE || i == DRIVES) && !line) continue;
+            /* When somebody signs in or out, the part that belongs to that person starts again */
+            if (child[i] && (now != on || (i == SHOW && person != persons) || WaitForSingleObject(child[i], 0) == WAIT_OBJECT_0)) {
                 TerminateProcess(child[i], 0);
                 CloseHandle(child[i]);
                 child[i] = NULL;
             }
             if (!child[i] && now != 0xffffffff) {
-                child[i] = launch(now, parts[i]);
-                note("Starting %ls on session %lu: %s.", parts[i], now, child[i] ? "ok" : "failed");
+                if (i == SHOW) persons = person;
+                BOOL as_person = i == SHOW && person && (child[i] = launch_as_person(now, parts[i]));
+                if (!child[i]) child[i] = launch(now, parts[i]);        /* everything works this way, too, only not the separate buttons */
+                note("Starting %ls on session %lu%s: %s.", parts[i], now, as_person ? " as the person there" : "", child[i] ? "ok" : "failed");
             }
         }
         on = now;
@@ -605,7 +671,7 @@ static int uninstall(void)
 {
     wchar_t dir[MAX_PATH], path[MAX_PATH];
     static const wchar_t *files[] = {L"virtmenu-helper.exe", L"helper.log", L"drivers.log", L"tools-drivers.log", L"tools-display.log",
-                                     L"tools-agent.log", L"tools-spice.log"};
+                                     L"tools-agent.log", L"tools-spice.log", L"tools-usbshare.log"};
     SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS), s = m ? OpenServiceW(m, SERVICE, SERVICE_ALL_ACCESS) : NULL;
     if (s) {
         halt(s);
@@ -625,6 +691,16 @@ static int uninstall(void)
         MoveFileExW(dir, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
     say(L"The helper is removed. Virt Menu cannot show this computer's graphics card now, and All Shot cannot take pictures of it.", MB_ICONINFORMATION);
     return 0;
+}
+
+/* For "far on": the helper as a service, or started anew so that it reads the new settings. */
+static int far_put_in(void)
+{
+    SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), s = m ? OpenServiceW(m, SERVICE, SERVICE_QUERY_STATUS) : NULL;
+    if (!s) far_mark_alone(1);
+    else CloseServiceHandle(s);
+    if (m) CloseServiceHandle(m);
+    return install();
 }
 
 /* Installing what a person or a script chose. dir: the folder of this program, with "tools" in it on Virt Menu's CD. */
@@ -661,20 +737,35 @@ int wmain(int argc, wchar_t **argv)
         return run(argc > 2 ? argv[2] : NULL);
     if (!wcscmp(what, L"stills"))
         return run_stills();
-    if (!wcscmp(what, L"show"))
+    if (!wcscmp(what, L"show")) {
+        STARTUPINFOW si = {.cb = sizeof si};
+        GetStartupInfoW(&si);
+        if (si.dwFlags & STARTF_USESTDHANDLES && si.hStdError && si.hStdError != INVALID_HANDLE_VALUE) log_given = si.hStdError;
         return run_show();
+    }
     if (!wcscmp(what, L"share"))
         return run_share();
+    if (!wcscmp(what, L"line") || !wcscmp(what, L"drives"))
+        return run_line(*what == L'd');
+    if (!wcscmp(what, L"far")) {                    /* only virtual-virtman calls it like this, through MeshCentral's agent, which has the system's rights */
+        static char words[3][MAX_PATH * 2];
+        const char *args[3];
+        quiet = TRUE;
+        for (int i = 0; i < 3; i++) args[i] = words[i];
+        for (int i = 2; i < argc && i < 5; i++) WideCharToMultiByte(CP_ACP, 0, argv[i], -1, words[i - 2], sizeof words[0], NULL, NULL);
+        return far_command(argc - 2, args, far_put_in, uninstall);
+    }
     if (wrong || (wcscmp(what, L"install") && wcscmp(what, L"uninstall")))
-        return say(L"Use: virtmenu-helper.exe [install | uninstall] [/quiet] [/parts:drivers,agent,spice,helper]\n\n"
+        return say(L"Use: virtmenu-helper.exe [install | uninstall] [/quiet] [/parts:drivers,agent,spice,helper,usbshare]\n\n"
                    L"/parts:all installs everything. Without /parts, /quiet installs only Virt Menu's helper.", MB_ICONERROR);
     if (!elevated()) {
         wchar_t me[MAX_PATH], args[200] = L"";
         GetModuleFileNameW(NULL, me, MAX_PATH);
         swprintf(args, 200, L"%ls%ls", what, quiet ? L" /quiet" : L"");
         if (parts)                                  /* the bits again as words */
-            swprintf(args + wcslen(args), 200 - wcslen(args), L" /parts:%ls%ls%ls%ls", parts & PART_DRIVERS ? L"drivers," : L"",
-                     parts & PART_AGENT ? L"agent," : L"", parts & PART_SPICE ? L"spice," : L"", parts & PART_HELPER ? L"helper" : L"");
+            swprintf(args + wcslen(args), 200 - wcslen(args), L" /parts:%ls%ls%ls%ls%ls", parts & PART_DRIVERS ? L"drivers," : L"",
+                     parts & PART_AGENT ? L"agent," : L"", parts & PART_SPICE ? L"spice," : L"", parts & PART_HELPER ? L"helper," : L"",
+                     parts & PART_USBSHARE ? L"usbshare" : L"");
         SHELLEXECUTEINFOW x = {.cbSize = sizeof x, .lpVerb = L"runas", .lpFile = me, .lpParameters = args, .nShow = SW_SHOW,
                                .fMask = SEE_MASK_NOCLOSEPROCESS};
         DWORD code = 1;
@@ -689,6 +780,7 @@ int wmain(int argc, wchar_t **argv)
     }
     if (!wcscmp(what, L"uninstall"))
         return uninstall();                         /* the drivers and agents stay. They have their own entries in Installed apps */
+    far_mark_alone(0);                              /* somebody wants all of it */
     wchar_t here[MAX_PATH];
     GetModuleFileNameW(NULL, here, MAX_PATH);
     *wcsrchr(here, L'\\') = 0;

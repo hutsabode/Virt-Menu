@@ -76,7 +76,8 @@ def matched(monitors, main, screens, order):
     return {**out, **dict(min(ways, key=lambda way: sum(cost[p] for p in way)))}
 
 
-def _covers(a, b):
+def overlap(a, b):
+    """Whether two areas (x, y, width, height) have more than an edge in common."""
     return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
 
 
@@ -92,13 +93,13 @@ def wanted(at, monitors, count, stands=None, desk=None):
     where = {s: monitors[m] for m, s in at.items() if m in monitors}
     first = next(iter(where), None)
     for s, area in (desk or {}).items():
-        if s not in where and s < count and not any(_covers(area, other) for other in where.values()):
+        if s not in where and s < count and not any(overlap(area, other) for other in where.values()):
             where[s] = tuple(area)
     if stands and first in stands:
         (x, y, w, h), (ox, oy, ow, oh) = where[first], stands[first]
         for s, (sx, sy, sw, sh) in sorted(stands.items()):
             area = (round(x + (sx - ox) * w / ow), round(y + (sy - oy) * h / oh), round(sw * w / ow), round(sh * h / oh))
-            if s not in where and not any(_covers(area, other) for other in where.values()):
+            if s not in where and not any(overlap(area, other) for other in where.values()):
                 where[s] = area
     return [(s, where.get(s)) for s in range(count)]
 

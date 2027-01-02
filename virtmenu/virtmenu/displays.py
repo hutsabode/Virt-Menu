@@ -14,9 +14,9 @@ gi.require_version("GtkVnc", "2.0")
 gi.require_version("SpiceClientGLib", "2.0")
 gi.require_version("SpiceClientGtk", "3.0")
 gi.require_version("Vte", "2.91")
-from gi.repository import (Gdk, GLib, GObject, Gtk, GtkVnc, SpiceClientGLib, SpiceClientGtk, Vte)  # noqa: E402
+from gi.repository import (Gdk, GLib, GObject, Gtk, GtkVnc, Pango, SpiceClientGLib, SpiceClientGtk, Vte)  # noqa: E402
 
-from . import distro
+from . import distro, screen_text
 from .cards import ask_card
 from .debug import log  # noqa: E402
 from .ui import Scroll, make_menu, open_menu  # noqa: E402
@@ -155,6 +155,40 @@ class Pane(Gtk.Box):
         self.pack_start(self.note, True, True, 0)
         self.scroll = self.shaped = None
 
+    aim = None                                  # puts the mouse right in a VM with several screens, see aim.py. None where that isn't needed
+
+    def aim_with(self, aim):
+        """Let it have the mouse of this display. It leaves what it doesn't need. SPICE has no picture to watch before its first connection, so show_widget() asks for this again."""
+        self.aim = aim
+        if self.shaped and self.shaped.get_child():
+            aim.watch(self.screen)
+
+    locked = False                              # whether the mouse is held in this picture
+    free_key = "Ctrl+Alt"                       # what gives it back
+    tells = True                                # whether the window says so each time. Who doesn't know it takes the program for dead, because no click reaches anything else
+
+    def free_mouse(self):
+        """Give the mouse back to this computer, if this display holds it. Until then, every click anywhere goes to the VM, and the rest of the program seems to hang. It is called when the display leaves the
+        window or the full screen, whatever took its place, so it has to work at any time and more than once."""
+        if self.locked:
+            self.lock(False)
+
+    def _free_when_gone(self):
+        """For a display whose library holds the mouse with a click: another page, another display of the same VM, another window and the end of the display all unmap it first."""
+        self.connect("unmap", lambda *_: self.free_mouse())
+
+    def _holds(self, on):
+        """The display took the mouse, or gave it back."""
+        if on != self.locked:
+            self.locked = on
+            log.info("The mouse is %s", f"held in a VM's picture ({type(self).__name__})" if on else f"free again ({type(self).__name__})")
+            say = getattr(self.get_toplevel(), "say", None)
+            if on and self.tells and say:
+                say(f"This VM holds the mouse now. {self.free_key} gives it back")
+
+    def carrier(self, _take, _say):
+        """What brings copied text to this screen and back, see screen_text.py. None where another way does it, or none."""
+
     def show_widget(self, w):
         """Put the live screen in place of the note "Connecting"."""
         if self.scroll is None:
@@ -170,6 +204,8 @@ class Pane(Gtk.Box):
         w.set_vexpand(True)
         self.shaped.add(w)
         self.screen = w
+        if self.aim:
+            self.aim.watch(w)
         self.hide_note()
         self.scroll.show_all()
         self.set_mode(self.mode)
@@ -198,21 +234,6 @@ class Pane(Gtk.Box):
         if self.shaped:
             size = self.shape()
             self.shaped.take(size and size[0] / size[1])
-
-    def drawn_at(self):
-        """(left, width): the part of this widget's width that the VM's picture takes. None without a picture.
-
-        The picture keeps its proportions, so it often leaves black at the sides. The advice below wants to be as wide as the picture
-        itself. VNC and SPICE do not say where they draw, but both centre the picture and make it as large as fits, so it can be worked out."""
-        size, w = self.source_size(), getattr(self, "screen", None)
-        if not size or min(size) < 1 or not w or not w.get_mapped():
-            return None
-        a = w.get_allocation()
-        # At actual size one pixel of the VM is one of the monitor, and a scaled desktop has several of those in each unit of GTK.
-        # Otherwise the height decides, unless the picture is then too wide: a picture that is limited by the width fills it.
-        wide = min(a.width, size[0] / self.get_scale_factor() if self.mode == ACTUAL else a.height * size[0] / size[1])
-        at = w.translate_coordinates(self, round((a.width - wide) / 2), 0)
-        return (at[0], round(wide)) if at else None
 
     def hide_note(self):
         self.note.set_no_show_all(True)
@@ -243,6 +264,27 @@ class Pane(Gtk.Box):
 
     def close(self):
         self.ended = True
+        if self.aim:
+            self.aim.close()
+            self.aim = None
+
+
+SOUNDING = []                                   # the SPICE connections of this window that play something now, in the order in which they began to
+
+
+def sounds(session, on):
+    """One of them begins to play, or stops. volume.py finds its stream in PipeWire by this order, because there all of them have the name and the one client of this program. That works because the SPICE library
+    opens a stream each time a VM begins to play, and closes it when the VM stops."""
+    if session in SOUNDING:
+        SOUNDING.remove(session)
+    if on:
+        SOUNDING.append(session)
+
+
+def follow_sound(session, channel):
+    """Keep SOUNDING up to date for this connection, from the moment its channel for sound is there."""
+    on(channel, "playback-start", lambda *_: sounds(session, True))
+    on(channel, "playback-stop", lambda *_: sounds(session, False))
 
 
 class SpiceSound:
@@ -262,9 +304,11 @@ class SpiceSound:
         on(ch, "open-fd", lambda c, _tls: c.open_fd(self.get_fd()))
         if isinstance(ch, SpiceClientGLib.PlaybackChannel) and self.audio is None:
             self.audio = SpiceClientGLib.Audio.get(session, None)
+            follow_sound(session, ch)
 
     def _gone(self, *_):
         self.ended = True
+        sounds(self.session, False)
 
     def close(self):
         self.session.disconnect()
@@ -310,13 +354,13 @@ def usb_dialog(widget, session):
     dlg.destroy()
 
 
-def ask_password(widget, title, want_user=False):
-    """Ask for a login. Returns (user, password), or None when it was cancelled."""
+def ask_password(widget, title, want_user=False, known=""):
+    """Ask for a login. known: the user name, as far as it is known. Returns (user, password), or None when it was cancelled."""
     dlg = ask_card(title, widget)
     dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Connect", Gtk.ResponseType.OK)
     dlg.set_default_response(Gtk.ResponseType.OK)
     grid = Gtk.Grid(row_spacing=8, column_spacing=12)
-    user = Gtk.Entry(activates_default=True)
+    user = Gtk.Entry(activates_default=True, text=known)
     pw = Gtk.Entry(visibility=False, activates_default=True)
     if want_user:
         grid.attach(Gtk.Label(label="User name", xalign=1), 0, 0, 1, 1)
@@ -325,6 +369,7 @@ def ask_password(widget, title, want_user=False):
     grid.attach(pw, 1, 1, 1, 1)
     dlg.get_content_area().add(grid)
     dlg.show_all()
+    (user if want_user and not known else pw).grab_focus()
     ok = dlg.run() == Gtk.ResponseType.OK
     out = (user.get_text(), pw.get_text()) if ok else None
     dlg.destroy()
@@ -333,18 +378,21 @@ def ask_password(widget, title, want_user=False):
 
 class VncPane(Beside):
     """A VM's screen through VNC. VNC has no sound, so that comes through SPICE where the VM has it."""
-    def __init__(self, on_end, mode=FIT, get_fd=None, host=None, port=5900, password="", sound=None):
-        """get_fd: opens a connection through libvirt, for VMs here. Otherwise host and port. sound: opens the connection for the sound, or None."""
+    def __init__(self, on_end, mode=FIT, get_fd=None, host=None, port=5900, password="", sound=None, user="", takes_text=True):
+        """get_fd: opens a connection through libvirt, for VMs here. Otherwise host and port. sound: opens the connection for the sound, or None.
+        takes_text: whether the server itself is to carry copied text. Not for a VM here, where the helper does it, nor for a server that can't."""
         super().__init__(on_end, mode)
-        self.password, self.get_sound = password, sound
+        self.takes_text = takes_text
+        self.password, self.user, self.get_sound = password, user, sound
         self.talk(True)
         v = self.vnc = GtkVnc.Display()
-        v.set_shared_flag(True)                 # or the VNC server would send everybody else away, also a Virt Menu on a VM's monitors
+        v.set_shared_flag(True)                 # or the VNC server would send everybody else away, also a virtual-virtman on a VM's monitors
         v.set_keep_aspect_ratio(True)
         v.set_pointer_local(True)
         self.keys = HoldKeys(v)
-        for name in ("vnc-pointer-grab", "vnc-pointer-ungrab"):         # either one ends the keyboard's
-            v.connect(name, lambda *_: GLib.idle_add(self.keys.look, True))
+        for name, on_now in (("vnc-pointer-grab", True), ("vnc-pointer-ungrab", False)):      # either one ends the keyboard's
+            v.connect(name, lambda _v, now=on_now: (self._holds(now), GLib.idle_add(self.keys.look, True)))
+        self._free_when_gone()
         v.set_pointer_grab(True)
         v.connect("vnc-auth-credential", self._credential)
         v.connect("vnc-auth-failure", lambda _w, msg: self.end(f"The VNC server refused: {msg}"))
@@ -356,11 +404,23 @@ class VncPane(Beside):
         else:
             v.open_host(host, str(port))
 
+    def lock(self, on):
+        """Hold the mouse in the picture, or let it go."""
+        self.vnc.force_grab(on)
+        self._holds(on)                         # the library says so as well, but not when the picture is just going away
+
+    def carrier(self, take, say):
+        return screen_text.Vnc(self, take, say) if self.takes_text else None
+
+    def type(self, text):
+        """Type a text on the other computer, letter by letter."""
+        screen_text.type_over_vnc(self, text)
+
     def _credential(self, _w, creds):
         kinds = [creds.get_nth(i) for i in range(creds.n_values)]
-        user, pw = "", self.password
+        user, pw = self.user, self.password
         want_user = GtkVnc.DisplayCredential.USERNAME in kinds
-        if GtkVnc.DisplayCredential.PASSWORD in kinds and (not pw or want_user):
+        if GtkVnc.DisplayCredential.PASSWORD in kinds and (not pw or want_user and not user):
             got = ask_password(self, "VNC login", want_user)
             if got is None:
                 self.vnc.close()
@@ -422,6 +482,7 @@ class SpicePane(Pane):
         """get_fd: opens a connection through libvirt, for VMs here. Otherwise host and port."""
         super().__init__(on_end, mode)
         self.get_fd, self.display, self.channel, self.tries = get_fd, None, None, 0
+        self._free_when_gone()
         s = self.session = SpiceClientGLib.Session()
         SpiceClientGLib.set_session_option(s)
         self.gtk_session = SpiceClientGtk.GtkSession.get(s)
@@ -446,10 +507,12 @@ class SpicePane(Pane):
             on(ch, "channel-event", self._event)
         elif isinstance(ch, SpiceClientGLib.DisplayChannel) and self.display is None:
             self.display, self.channel = SpiceClientGtk.Display.new(session, ch.get_property("channel-id")), ch
+            on(self.display, "mouse-grab", lambda _d, now: self._holds(bool(now)))
             self.show_widget(self.display)
         elif isinstance(ch, SpiceClientGLib.PlaybackChannel) and self.audio is None:
             try:
                 self.audio = SpiceClientGLib.Audio.get(session, None)
+                follow_sound(session, ch)
             except Exception:                   # sound is optional
                 pass
 
@@ -494,11 +557,18 @@ class SpicePane(Pane):
         if self.display:
             self.display.grab_focus()
 
+    def lock(self, on):
+        """Let the mouse go. SPICE takes it by itself with a click, when the VM only hears how far it was moved, and has no way to be told to."""
+        if not on and self.display:
+            self.display.mouse_ungrab()
+            self._holds(False)
+
     def usb_dialog(self):
         usb_dialog(self, self.session)
 
     def close(self):
         super().close()
+        sounds(self.session, False)
         self.gtk_session = self.audio = self.channel = None    # both belong to the session and must not outlive it
         self.session.disconnect()
 
@@ -571,7 +641,15 @@ class EmbedPane(Pane):
 
     def _blank(self, w, cr):
         """Until the other program draws, the area has the window's colour. Without this it would show what was there before."""
-        Gtk.render_background(w.get_toplevel().get_style_context(), cr, 0, 0, w.get_allocated_width(), w.get_allocated_height())
+        wide, high = w.get_allocated_width(), w.get_allocated_height()
+        Gtk.render_background(w.get_toplevel().get_style_context(), cr, 0, 0, wide, high)
+        if self.waiting and not self.child:
+            text = w.create_pango_layout(self.waiting)
+            text.set_width(max(wide - 40, 100) * Pango.SCALE)
+            text.set_alignment(Pango.Alignment.CENTER)
+            Gtk.render_layout(w.get_style_context(), cr, 20, max(high - text.get_pixel_size()[1], 0) // 2, text)
+
+    waiting = ""                                # what stands there meanwhile, when that can take long
 
     def _start(self):
         """Start that program, once our window exists on the screen and has a number to give to it."""
@@ -709,8 +787,8 @@ class EmbedPane(Pane):
             self.proc.terminate()
 
 
-class RdpPane(EmbedPane):
-    """FreeRDP."""
+class FreeRdp(EmbedPane):
+    """FreeRDP in our window. RdpPane and RealRdpPane below say what it connects to."""
     modes = (FIT, GUEST)
     missing = "RDP needs FreeRDP. Run: " + distro.how_to_install("freerdp3-x11")
 
@@ -732,15 +810,6 @@ class RdpPane(EmbedPane):
 
     apart = ()                                  # [(x, y, width, height)] of this computer's monitors that FreeRDP fills with its own window
     wished = ()                                 # the same as it was asked for. FreeRDP can be too old for it, and must not be asked again and again
-
-    def spread_over(self, areas):
-        """Fill these monitors of this computer, one screen of the VM on each. Nothing: back into our window."""
-        areas = tuple(areas) if len(areas) > 1 else ()
-        if areas != self.wished and not self.ended:
-            self.wished = areas
-            log.info("RDP: %s", f"connecting anew for {len(areas)} monitors" if areas else "connecting anew for one window")
-            self.apart = areas
-            self.restart()
 
     def put_aside(self, away):
         """Take FreeRDP's own window out of the way while something else shows, or bring it back."""
@@ -868,6 +937,44 @@ class RdpPane(EmbedPane):
             self.restart()
 
 
+class RdpPane(FreeRdp):
+    """RDP to a VM or a server that makes as many screens as the viewer wants. That is what tells it apart for spread.py."""
+    copies_itself = True                        # FreeRDP brings copied text over in both directions
+
+    def spread_over(self, areas):
+        """Fill these monitors of this computer, one screen of the VM on each. Nothing: back into our window."""
+        areas = tuple(areas) if len(areas) > 1 else ()
+        if areas != self.wished and not self.ended:
+            self.wished = areas
+            log.info("RDP: %s", f"connecting anew for {len(areas)} monitors" if areas else "connecting anew for one window")
+            self.apart = areas
+            self.restart()
+
+
+class RealRdpPane(FreeRdp):
+    """A real computer's own screen over RDP, see rdp_there.py. It has the size that its monitor has, and one picture, so it can't be spread over several monitors. No sound and
+    no copy and paste, because it stands between RDP and VNC, and VNC brings neither."""
+    modes = (FIT,)
+    waiting = "Connecting…\n\nThe first time, virtual-virtman sends a program of 3 MB to that computer. Over a slow line this can take a minute."
+
+    def __init__(self, on_end, mode=FIT, door=None):
+        """door: opens a connection and returns its number, see own_screens.Door.take(). It is called for each start of FreeRDP."""
+        super().__init__(on_end, FIT)
+        self.door = door
+
+    def launch(self, exe, xid, width, height):
+        """FreeRDP gets the connection as an open file, so no port is needed, on which another account of this computer could come first."""
+        fd = self.door()
+        # FreeRDP would send even an open connection through the web proxy that these name, and that one can't know what "|" is. RDP would then end at once
+        env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+        try:                                    # "|" with a number is FreeRDP's way to say that. The name is not used for anything, but without one it would ask
+            return subprocess.Popen([exe, f"/v:|:{fd}", f"/parent-window:{xid}", f"/size:{width}x{height}", "/smart-sizing", "/u:virtmenu", "/p:", "/sec:tls",
+                                     # The certificate is made anew each time. SSH has made sure already which computer this is, and it encrypts everything
+                                     "/cert:ignore", "/network:auto", "/log-level:ERROR"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, pass_fds=[fd], env=env)
+        finally:
+            os.close(fd)
+
+
 def rdp_monitors(exe, areas):
     """FreeRDP's own numbers of these monitors, given as (x, y, width, height). Empty when it does not know every one of them."""
     try:
@@ -959,7 +1066,7 @@ class Tunnel:
         cmd = ["ssh", "-N", "-o", "ExitOnForwardFailure=yes", "-o", "BatchMode=yes",
                "-L", f"127.0.0.1:{self.port}:{host}:{port}"]
         cmd += ["-p", str(u.port)] if u.port else []
-        self.proc = subprocess.Popen([*cmd, "--", f"{u.username + '@' if u.username else ''}{u.hostname}"],
+        self.proc = subprocess.Popen([*cmd, "--", f"{urllib.parse.unquote(u.username) + '@' if u.username else ''}{u.hostname}"],
                                      stdin=subprocess.DEVNULL)
 
     def ready(self):

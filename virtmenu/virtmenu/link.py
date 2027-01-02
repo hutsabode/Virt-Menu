@@ -5,7 +5,9 @@ the program does not need to know the difference. The VM's address is fixed by l
 reach this network's VMs. Everything received is checked, because a VM is not trusted.
 """
 import ctypes
+import errno
 import mmap
+import os
 import queue
 import socket
 import struct
@@ -21,6 +23,27 @@ SIZE = 128 << 20
 HELLO, HEAD = b"VMLINK1\0", b"VMHEAD"            # the first monitor, and a further one with its number after this
 STATE, ROWS, SHOW, POINTER, TEXT = 1, 2, 3, 4, 5
 BEAT, INPUT, SHOWN = 1, 2, 3
+
+
+def holder(port, proc="/proc"):
+    """(number of the process, how it was started) that waits for connections at this port of this computer, or None when that can't be found out, as with a program of another account."""
+    inodes = set()
+    try:
+        with open(f"{proc}/net/tcp") as f:
+            for one in f.read().splitlines()[1:]:
+                part = one.split()
+                if part[3] == "0A" and int(part[1].rpartition(":")[2], 16) == port:         # 0A: it listens
+                    inodes.add(f"socket:[{part[9]}]")
+    except (OSError, IndexError, ValueError):
+        return None
+    for pid in filter(str.isdigit, os.listdir(proc)) if inodes else ():
+        try:
+            if any(os.readlink(f"{proc}/{pid}/fd/{n}") in inodes for n in os.listdir(f"{proc}/{pid}/fd")):
+                with open(f"{proc}/{pid}/cmdline", "rb") as f:
+                    return int(pid), f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except OSError:                         # it has ended meanwhile, or belongs to somebody else
+            continue
+    return None
 
 
 _open, _opening = {}, threading.Lock()          # (number, address): the connection that is open for this VM
@@ -55,6 +78,7 @@ class LinkMemory(Memory):
         self.closed, self.out, self.shape = False, queue.Queue(1000), (0, 0)
         self.slots_now = self.newest = self.count = 0
         self.building = None
+        self.taken = ""                         # why the VM can't reach this window, while another program has its place
         self.every, self.heads, self.turn = False, {}, threading.Lock()
         if first:
             threading.Thread(target=self._serve, daemon=True, name="picture link").start()
@@ -122,6 +146,7 @@ class LinkMemory(Memory):
         while not self.closed:
             try:
                 with socket.create_server((self.host, PORT + self.number), backlog=HEADS) as self.door:
+                    self.taken = ""
                     log.info("Picture link: waiting for the VM on %s port %d", self.host, PORT + self.number)
                     while not self.closed:
                         s, peer = self.door.accept()
@@ -134,7 +159,20 @@ class LinkMemory(Memory):
                 if not self.closed and str(e) != said:
                     said = str(e)
                     log.warning("Picture link: %s", e)
+                    if e.errno == errno.EADDRINUSE:
+                        self.taken = self._who()
                 time.sleep(1)
+
+    def _who(self):
+        """What to tell the person when the place where the VM calls is taken. The VM's helper can send its picture to one program only, so a second virtual-virtman never got any, and said
+        that the helper isn't there."""
+        found = holder(PORT + self.number)
+        log.warning("Picture link: port %d belongs to %s", PORT + self.number, "process %d: %s" % found if found else "a program that can't be found out")
+        if found and ("virtmenu" in found[1] or "virtual-virtman" in found[1]):      # started by its old name or by its new one
+            return (f"Another virtual-virtman is open on this computer (process {found[0]}), and this VM's picture goes to that one. Only one can have it. "
+                    "Close the other one, and the picture comes here by itself.")
+        what = f"Another program on this computer (process {found[0]}: {found[1][:80]})" if found else "Another program on this computer"
+        return f"{what} has the place where this VM's picture arrives, port {PORT + self.number}. Close it, and the picture comes here by itself."
 
     def _meet(self, s):
         """Which monitor is this?"""

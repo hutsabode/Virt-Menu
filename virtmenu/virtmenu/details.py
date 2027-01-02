@@ -1,67 +1,31 @@
-"""A VM's hardware like in virt-manager: the parts in a list, the settings and the XML of the chosen part beside it.
-Also the menu that a right click on a VM opens."""
+"""What the lists say about a VM's hardware, how a part of its definition is taken out and put back, and how a change is shown before it is saved.
+Also the menu that a right click on a VM opens. The page Hardware itself is in vm_hardware_pages.py."""
 import copy
 import os
 import re
 import xml.etree.ElementTree as ET
 
-from gi.repository import Gtk
 
 from . import assistant as ai
 from . import compare, core, firmware, gpu, qemu_line, vm_order
 from .gpu_pages import usb_devices
 from .here import HERE
-from .ui import Facts, Page, XmlEditor, XmlPage, button, label, make_menu, open_menu, pretty, row
+from .ui import XmlEditor, make_menu, open_menu, pretty
 
-COMPUTERS = ("vm", "here", "mesh", "later")     # rows of the list of all VMs that a click only chooses, see Menu.point()
+COMPUTERS = ("vm", "here", "there", "remote", "mesh", "later", "dos")     # rows of the list of all VMs that a click only chooses, see Menu.point(). The DOSBox machines are in a list of their own, see dos_list.py
 
-ICONS = dict(disk="drive-harddisk-symbolic", interface="network-wired-symbolic", graphics="video-display-symbolic", video="video-x-generic-symbolic",
-             sound="audio-card-symbolic", audio="audio-card-symbolic", input="input-keyboard-symbolic", hostdev="video-display-symbolic",
-             tpm="channel-secure-symbolic", filesystem="folder-remote-symbolic", redirdev="media-removable-symbolic", controller="drive-multidisk-symbolic",
-             watchdog="alarm-symbolic", serial="utilities-terminal-symbolic", parallel="printer-symbolic", console="utilities-terminal-symbolic",
-             channel="network-transmit-receive-symbolic", smartcard="auth-smartcard-symbolic", memballoon="media-flash-symbolic")
-ORDER = ("disk", "interface", "hostdev", "graphics", "video", "sound", "audio", "tpm", "input", "filesystem", "redirdev", "serial", "parallel", "console",
-         "channel", "smartcard", "watchdog", "rng", "panic", "vsock", "shmem", "iommu", "memballoon", "controller")
-TECHNICAL = ("input", "audio") + ORDER[ORDER.index("redirdev"):]
-# parts of the definition that are no devices: key -> (title, icon, the elements that belong to it)
-PARTS = {"cpu": ("Processor", "application-x-firmware-symbolic", ("vcpu", "vcpus", "iothreads", "cputune", "numatune", "cpu")),
-         "memory": ("Memory", "media-flash-symbolic", ("memory", "maxMemory", "currentMemory", "memoryBacking", "memtune")),
-         "firmware": ("Firmware and TPM", "channel-secure-symbolic", ("os",)),
-         "boot": ("Boot options", "system-run-symbolic", ("os", "on_poweroff", "on_reboot", "on_crash"))}
-PART_DEVICES = {"firmware": ("tpm",)}         # the devices that belong to such a part as well, for its XML
-
-# the devices by kind, as groups in the menu: key -> (title, icon, the elements that belong to it, what the page says)
-KINDS = {"disks": ("Disks", "drive-harddisk-symbolic", ("disk",), "Every disk, and what is in each CD drive, floppy drive and USB stick. You can change what is in them while the VM runs."),
-         "network": ("Network", "network-wired-symbolic", ("interface",), "Every network card, and the network that it is plugged into."),
-         "cards": ("Cards and USB", "video-display-symbolic", ("hostdev",), "Real hardware of this computer that belongs to the VM: graphics cards, their sound, and USB devices."),
-         "look": ("Display and sound", "audio-card-symbolic", ("graphics", "video", "sound"), "The emulated screen and sound card. SPICE shows that screen. So does VNC, unless the VM has a graphics card of its own: then it changes to the main screen."),
-         "other": ("Other devices", "emblem-system-symbolic", ("tpm", "filesystem"), "What else the VM has, such as a TPM or a shared folder.")}
+# the devices by kind, as in the column about a VM: key -> (title, icon, the elements that belong to it, the kind of Add Hardware for a VM that has none)
+KINDS = {"disks": ("Disks", "drive-harddisk-symbolic", ("disk",), "storage"),
+         "network": ("Network", "network-wired-symbolic", ("interface",), "network"),
+         "cards": ("Cards and USB", "video-display-symbolic", ("hostdev",), "pci"),
+         "look": ("Display and sound", "audio-card-symbolic", ("graphics", "video", "sound"), "graphics"),
+         "other": ("Other devices", "emblem-system-symbolic", ("tpm", "filesystem"), "filesystem")}
 
 
 def kind_of(key):
-    """The group that a part of the hardware list belongs to, or "" for the technical ones."""
+    """The kind that a part of the hardware belongs to, or "" for a technical one, such as a controller, and for what is no device."""
     tag = key.split("-")[0]
-    return "" if tag in TECHNICAL else next((k for k, x in KINDS.items() if tag in x[2]), "other")
-
-
-def group_xml(root, kinds):
-    """The devices of these kinds, in a <devices> of their own."""
-    out = ET.Element("devices")
-    out.extend(copy.deepcopy(e) for e in root.find("devices") if e.tag in kinds)
-    return out
-
-
-def put_group(root, kinds, old, new):
-    """Replace the devices of these kinds by those in new. old is what they were when the person began."""
-    def plain(x):
-        return ET.canonicalize(ET.tostring(x, encoding="unicode"), strip_text=True)
-    if new.tag != "devices":
-        raise core.HostError("Keep the outer <devices> element.")
-    if plain(group_xml(root, kinds)) != plain(old):
-        raise core.HostError("The hardware list changed in the meantime. Open this page again.")
-    outer = ET.Element("domain")
-    outer.append(copy.deepcopy(new))
-    return put_part(root, (), outer, kinds)
+    return next((k for k, x in KINDS.items() if tag in x[2]), "")
 
 
 def take_part(root, tags, kinds=()):
@@ -134,24 +98,6 @@ def pci_address(d):
     return "{:04x}:{:02x}:{:02x}.{:x}".format(*(int(a.get(k, "0"), 0) for k in ("domain", "bus", "slot", "function"))) if a is not None else ""
 
 
-def device_name(d, local):
-    """What a device is called in the list. A passed-through card gets its real name."""
-    if d.tag == "hostdev" and d.get("type") == "pci" and local:
-        dev = gpu.scan().get(pci_address(d))
-        if dev:
-            return f"{dev.name} ({dev.addr[5:]})"
-    return core.device_label(d)
-
-
-def short_names(devs, local):
-    """The parts of a passed-through graphics card by what they do, such as "Graphics Card: NVIDIA". Two of the
-    same kind also get their address. {address: name}"""
-    there = gpu.scan() if local else {}
-    parts = [there[a] for a in map(pci_address, (d for d in devs if d.tag == "hostdev" and d.get("type") == "pci")) if a in there]
-    out = {d.addr: f"{'Graphics' if d.is_gpu else 'Sound'} Card: {gpu.VENDORS[d.vendor]}" for d in parts if (d.is_gpu or d.cls == 0x0403) and d.vendor in gpu.VENDORS}
-    return {a: n if list(out.values()).count(n) == 1 else f"{n} ({a[5:]})" for a, n in out.items()}
-
-
 def device_keys(devs):
     """A name for each device that stays the same when others come and go."""
     out, seen = [], {}
@@ -162,32 +108,6 @@ def device_keys(devs):
         if not mark:
             mark = seen[d.tag] = seen.get(d.tag, 0) + 1
         out.append(f"{d.tag}-{mark}")
-    return out
-
-
-def first_of(kind, keys):
-    """The page for a kind of device, such as "sound", when the caller does not know which ones the VM has: the first of them. A VM without a sound
-    card can still have an <audio>, whose page has the same choice of how its sound is heard. Without any, the overview."""
-    kinds = (kind, "audio") if kind == "sound" else (kind,)
-    return next((k for x in kinds for k in keys if k.startswith(x + "-")), "overview")
-
-
-def technical(key):
-    """Whether a part is one that hardly anyone changes. These are listed under More hardware."""
-    return key.split("-")[0] in TECHNICAL
-
-
-def hardware(root, local):
-    """[(key, title, icon)] of a VM in virt-manager's order. Controllers come last."""
-    out = [("overview", "Overview", "computer-symbolic"), *((k, t, i) for k, (t, i, _tags) in PARTS.items())]
-    devs, kinds = list(root.find("devices")), {t: i for i, t in enumerate(ORDER)}
-    short = short_names(devs, local)
-    for key, d in sorted(zip(device_keys(devs), devs, strict=True), key=lambda x: kinds.get(x[1].tag, 99)):
-        if d.tag != "emulator":
-            icon = "media-optical-symbolic" if d.get("device") == "cdrom" else "media-removable-symbolic" if d.tag == "hostdev" and d.get("type") == "usb" \
-                else ICONS.get(d.tag, "emblem-system-symbolic")
-            name = short.get(pci_address(d)) if d.tag == "hostdev" and d.get("type") == "pci" else ""
-            out.append((key, name or device_name(d, local), "audio-card-symbolic" if name and name.startswith("Sound") else icon))
     return out
 
 
@@ -254,113 +174,40 @@ def short_list(root, local):
         model = d.find("model")
         return (model.get("type") if model is not None else d.get("model")) or ""
     real = real_hardware(devs, local)
-    out = [(f"hw|{k}", name, [], icon) for k, name, icon in real] or [("group|cards", "No passed-through hardware", [], KINDS["cards"][1])]
+    out = [(f"hardware|{k}", name, [], icon) for k, name, icon in real] or [("addhardware|pci", "No passed-through hardware", [], KINDS["cards"][1])]
     cpus, size = root.findtext("vcpu") or "", int(root.findtext("memory") or 0)         # libvirt always tells the memory in KiB
-    out += [("hw|overview", "Overview and XML", [], "computer-symbolic"), ("hw|cpu", "Processor", [f"{cpus} thread{'' if str(cpus) == '1' else 's'}"] if cpus else [], PARTS["cpu"][1]),
-            ("hw|memory", "Memory", [f"{round(size / 2 ** 20, 1):g} GiB"] if size else [], PARTS["memory"][1]),
-            ("hw|firmware", PARTS["firmware"][0], [firmware.NAMES[firmware.kind(root)]] + (["TPM"] if firmware.tpm(root) != firmware.NONE else []), PARTS["firmware"][1]), ("hw|boot", PARTS["boot"][0], [], PARTS["boot"][1])]
+    out += [("hardware|cpu", "Processor", [f"{cpus} thread{'' if str(cpus) == '1' else 's'}"] if cpus else [], "application-x-firmware-symbolic"),
+            ("hardware|memory", "Memory", [f"{round(size / 2 ** 20, 1):g} GiB"] if size else [], "media-flash-symbolic"),
+            ("hardware|firmware", "Firmware and TPM", [firmware.NAMES[firmware.kind(root)]] + (["TPM"] if firmware.tpm(root) != firmware.NONE else []), "channel-secure-symbolic"),
+            ("hardware|boot", "Boot options", [], "system-run-symbolic")]
     for kind, name in (("disks", disk), ("network", nic), ("look", look), ("other", core.device_label)):
-        title, icon, *_rest = KINDS[kind]
-        out.append((f"group|{kind}", title, list(dict.fromkeys(x for k, d in keyed if kind_of(k) == kind and d.tag != "emulator" and (x := name(d)))) or ["none"], icon))
+        title, icon, _tags, add = KINDS[kind]
+        mine = [d for k, d in keyed if kind_of(k) == kind]
+        out.append((f"hardware|{kind}" if mine else f"addhardware|{add}", title, list(dict.fromkeys(x for d in mine if (x := name(d)))) or ["none"], icon))
     return out
 
 
-# So that the menu gets both lists together with the names and states.
-core.Host.describe = staticmethod(lambda root, local: (hardware(root, local), short_list(root, local)))
+# So that the menu gets this list together with the names and states.
+core.Host.describe = staticmethod(lambda root, local: short_list(root, local))
 
 
 class DetailPages:
     """The parts of a VM as pages, and the menu of a right click."""
-    def page_more(self, uri, uuid):
-        """The parts that a VM needs inside, which are kept out of the way."""
-        p = Page("More hardware", "Technical parts, such as channels and controllers. They were chosen for this VM, and there is rarely a reason to change them.")
-        p.add_row(Facts([(text, "", lambda k=k: self.go(f"hw|{uri}|{uuid}|{k}"), False) for k, text, _i in self.vm(uri, uuid).get("hw") or () if technical(k)]))
-        return p
-
-    detail_xml = False                          # settings or XML: stays while going through the parts
+    detail_xml = False                          # Details or XML on the page Hardware: stays while going through the parts
 
     editor = None                               # the XML editor on the current page
 
-    def page_hw(self, uri, uuid, key="overview"):
-        """The settings and the XML of one part of a VM's hardware."""
-        h = self.hosts[uri]
-        root = h.xml(uuid)
-        devs = list(root.find("devices"))
-        keys = device_keys(devs)
-        if key not in PARTS and key not in keys:
-            key = first_of(key, keys)
-        self.current = f"hw|{uri}|{uuid}|{key}"
-        if key == "overview":
-            page, title, xml = self.page_overview(uri, uuid), "The whole definition", root
-            note = "The VM's full definition, for settings the other parts do not cover."
-
-            def define(text):
-                if ET.fromstring(text).findtext("uuid") != uuid:
-                    raise core.HostError("Keep the uuid line as it is. Changing it would create a second VM.")
-                h.define(text)
-        elif key in PARTS:
-            (title, _icon, tags), kinds = PARTS[key], PART_DEVICES.get(key, ())
-            page, xml, note = getattr(self, "page_" + key)(uri, uuid), take_part(root, tags, kinds), "Only this part of the definition. The whole one is under Overview."
-
-            def define(text):
-                h.define(put_part(h.xml(uuid), tags, ET.fromstring(text), kinds))
-        else:
-            i = keys.index(key)
-            old = devs[i]
-            title, xml, note, page = core.device_label(old), old, "Only this device. The whole definition is under Overview.", Page(device_name(old, h.local))
-            self.next_start_note(page, uri, uuid)
-            page.add_row(self.device_box(uri, uuid, devs, i))
-            define = self.device_definer(uri, uuid, i, old)
-        return self.two_views(uri, uuid, page, xml, title, define, note)
-
-    def group_page(self, uri, uuid, key):
-        """All parts of one kind together: their settings, or their XML."""
-        h = self.hosts[uri]
-        title, _icon, kinds, why = KINDS[key]
-        root = h.xml(uuid)
-        devs = list(root.find("devices"))
-        mine = [i for i, d in enumerate(devs) if d.tag in kinds]
-        page, old = Page(title, why), group_xml(root, kinds)
-        self.next_start_note(page, uri, uuid)
-        for i in mine:
-            page.heading(device_name(devs[i], h.local))
-            page.add_row(self.device_box(uri, uuid, devs, i, alone=False))
-        if not mine:
-            page.add_row(label("This VM has none.", "dim-label"))
-        if key == "disks":
-            self.disc_adders(page, uri, uuid)
-        more = {"network": ("Networks on this computer", f"nets|{uri}"), "look": ("Turn the virtual screen on or off", f"virtual|{uri}|{uuid}"),
-                "cards": ("Hardware passthrough", f"gpu|{uri}|{uuid}") if h.local else None}.get(key)
-        page.add_row(row(button("Add hardware…", lambda: self.go(f"add|{uri}|{uuid}")), *([button(more[0], lambda: self.go(more[1]))] if more else [])))
-
-        def define(text):
-            h.define(put_group(h.xml(uuid), kinds, old, ET.fromstring(text)))
-        return self.two_views(uri, uuid, page, old, title, define, "Only the parts of this group. The whole definition is under Overview.")
-
-    def two_views(self, uri, uuid, page, xml, title, define, note):
-        """The settings and the XML of the same thing, with two buttons to change between them."""
-        stack = Gtk.Stack(hexpand=True, vexpand=True)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        box.pack_start(Gtk.StackSwitcher(stack=stack, halign=Gtk.Align.CENTER, margin_top=6), False, False, 0)
-        box.pack_start(stack, True, True, 0)
-        stack.add_titled(page, "settings", "Settings")
-        self.editor = self.approved_editor(ET.tostring(xml, encoding="unicode"), title, define,
-                                           [(note + " You see your changes side by side before they are saved.", "dim-label"), *self.next_start_text(uri, uuid)])
-        stack.add_titled(XmlPage(self.editor), "xml", "XML")
-
-        def shown():
-            stack.set_visible_child_name("xml" if self.detail_xml else "settings")
-            stack.connect("notify::visible-child-name", lambda s, _p: setattr(self, "detail_xml", s.get_visible_child_name() == "xml"))
-        box.after_show = [shown]
-        return box
-
-    def may_leave(self):
-        """Whether the page can be left. Asks when its XML has changes that are not saved."""
+    def may_leave(self, then=None):
+        """Whether the page can be left. Asks when its XML has changes that are not saved. then: goes there after all, once the page Hardware has saved what the person wants to keep."""
+        if self.hardware_view:                  # it knows which of its fields were touched, and offers to apply them
+            self.typed = False
+            if not self.hardware_view.leave(then):
+                return False
         if self.loses_typing() and not self.ask("Leave without saving?", "What you typed on this page is lost.", "Leave"):
             return False
         self.typed = False
         ed, self.editor = self.editor, None
-        if ed is None or ed.text == ed.original or self.ask("Leave without saving?", "Your changes to the XML are lost.", "Leave"):
+        if ed is None or ed.text == ed.original or self.ask("Leave without saving?", f"Your changes to {getattr(ed, 'what', 'the XML')} are lost.", "Leave"):
             return True
         self.editor = ed
         return False
@@ -441,7 +288,7 @@ class DetailPages:
         if node in self.nodes:
             self.edit_in_menu(node)
         else:
-            self.go(f"hw|{uri}|{uuid}|overview")
+            self.go(f"hardware|{uri}|{uuid}|overview")
 
     def shift_vm(self, uri, uuid, step):
         """Move a VM up or down in all lists. The menu shows it at once, without waiting for the next look at the computer."""
@@ -491,6 +338,12 @@ class DetailPages:
         if node == HERE:                        # this computer, which has a menu of its own
             self.here_menu(event=ev, widget=tree)
             return True
+        if node.startswith(("there|", "remote|")):       # another real computer
+            self.own_menu(node, ev, tree)
+            return True
+        if node.startswith("vms|") and node[4:] in self.hosts:       # the heading of a computer
+            self.computer_menu(node[4:], ev, tree)
+            return True
         found = self.tree_vm(at[0]) if at else None
         if not found:
             return False
@@ -505,6 +358,12 @@ class DetailPages:
         model, it = tree.get_selection().get_selected()
         if it and model[it][0] == HERE:
             self.here_menu(widget=tree, rect=tree.get_cell_area(model.get_path(it), tree.names))
+            return True
+        if it and model[it][0].startswith(("there|", "remote|")):
+            self.own_menu(model[it][0], widget=tree, rect=tree.get_cell_area(model.get_path(it), tree.names))
+            return True
+        if it and model[it][0].startswith("vms|") and model[it][0][4:] in self.hosts:
+            self.computer_menu(model[it][0][4:], widget=tree, rect=tree.get_cell_area(model.get_path(it), tree.names))
             return True
         found = self.tree_vm(model.get_path(it)) if it else None
         if not found:

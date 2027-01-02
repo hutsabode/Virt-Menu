@@ -65,14 +65,14 @@ class Graph(Gtk.Box):
 
 
 class Graphs(Gtk.Grid):
-    """Several graphs in two columns, found by their titles."""
-    def __init__(self, titles):
+    """Several graphs in two columns, or in one, found by their titles."""
+    def __init__(self, titles, columns=2):
         """titles: what is measured, in the order of reading."""
-        super().__init__(column_spacing=28, row_spacing=18, column_homogeneous=True)
+        super().__init__(column_spacing=28, row_spacing=6, column_homogeneous=True)
         self.graphs = {}
         for i, t in enumerate(titles):
             self.graphs[t] = Graph(t)
-            self.attach(self.graphs[t], i % 2, i // 2, 1, 1)
+            self.attach(self.graphs[t], i % columns, i // columns, 1, 1)
 
     def push(self, sample):
         for title, (value, text, top) in (sample or {}).items():

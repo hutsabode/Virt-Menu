@@ -18,7 +18,7 @@ LIGHT = ((0.2, 0.2, 0.2), (0.98, 0.98, 0.98), (1, 1, 1), (0.91, 0.33, 0.13), (1,
 
 def test_no_page_makes_a_list_without_the_frame():
     """A new list has to go through ui.py. These are the ones that need GTK's list itself, and each of them is put in a Sunken by hand."""
-    by_hand = {"usb_panel.py": 1, "vm_pages.py": 1, "menu.py": 1}
+    by_hand = {"dos_file_list.py": 1, "start_program.py": 1, "usb_panel.py": 1, "vm_pages.py": 1, "menu.py": 1, "vm_hardware_add.py": 1, "vm_hardware_pages.py": 2}
     for name in sorted(os.listdir(HERE)):
         if name.endswith(".py") and name != "ui.py":
             with open(os.path.join(HERE, name), encoding="utf-8") as f:
@@ -139,3 +139,80 @@ def test_the_cursor_changes_when_the_vm_under_it_starts_or_stops():
     assert not marked()
     table.store[1][1] = dict(on=True)
     assert marked()
+
+
+def test_only_a_name_without_room_shows_in_full_under_the_mouse():
+    """Also one with an "&", which GTK's own way takes for markup and then shows nothing. A password never shows."""
+    from gi.repository import Gtk
+
+    from virtmenu import ui
+    long = "Tom & Jerry <old> " * 6 + ".vdi"
+    table = ui.Table(["Name", "Size"], [((long, "1"), 0), (("a.vdi", "2"), 1)])
+    name = table.view.get_column(0)
+    name.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
+    name.set_fixed_width(120)
+    secret, field = Gtk.Entry(text=long, visibility=False, width_chars=8), Gtk.Entry(text=long, width_chars=8)
+    cut, whole = ui.label(long), ui.label("short")
+    for w in (cut, whole):
+        w.set_line_wrap(False)
+        w.set_ellipsize(2)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    for w in (table, secret, field, cut, whole):
+        box.pack_start(w, False, False, 0)
+    box.set_size_request(300, 400)
+    ui.slim(box)
+    window = Gtk.OffscreenWindow()
+    window.add(box)
+    window.show_all()
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+
+    def shows(w, x=5, y=5):
+        return w.emit("query-tooltip", x, y, False, TipOf())
+
+    def line(n, col=0):
+        area = table.view.get_cell_area(Gtk.TreePath(n), table.view.get_column(col))
+        return table.view.convert_bin_window_to_widget_coords(area.x + 5, area.y + area.height // 2)
+    from gi.repository import GObject
+    TipOf = lambda: GObject.new(Gtk.Tooltip)        # noqa: E731
+    assert shows(table.view, *line(0)) and not shows(table.view, *line(1)) and not shows(table.view, *line(0, 1))
+    assert shows(field) and not shows(secret) and shows(cut) and not shows(whole)
+    window.destroy()
+
+
+@pytest.mark.parametrize("colours", (DARK, LIGHT))
+def test_the_cutouts_are_as_dark_as_the_person_wants(colours, monkeypatch):
+    """0 % takes the shadow away, and more than usual makes it darker, but never more than solid, which GTK would not understand."""
+    def shadow():
+        return [float(x) for x in re.findall(r"alpha\(#\w+, ([\d.]+)\)", re.search(r"\.floor\.shadow \{([^}]*)\}", look.frames(*colours[:3])).group(1))]
+    usual = shadow()
+    monkeypatch.setattr(look, "DARKNESS", 0.0)
+    assert not any(shadow())
+    monkeypatch.setattr(look, "DARKNESS", 2.5)
+    assert all(a < b <= 1 for a, b in zip(usual, shadow(), strict=True))
+
+
+@needs_screen
+def test_what_lays_itself_out_draws_without_warnings():
+    """GTK wrote "Drawing a gadget with negative dimensions" at every drawing of the page, which filled the log. It has to be a process of its own, because GTK writes that itself."""
+    code = """
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+from virtmenu import screens, ui
+page = screens.PageBox(Gtk.Label(label="A page"), (Gtk.Label(label="A text"),), lambda _width: None)
+page.pack_start(ui.row(*(Gtk.Button(label=f"Button {n}") for n in range(20))), False, False, 0)
+for inside in (page, ui.row(*(Gtk.Button(label=f"Button {n}") for n in range(20)))):
+    w = Gtk.OffscreenWindow()
+    w.add(inside)
+    inside.set_size_request(300, 300)
+    w.show_all()
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+    assert w.get_pixbuf()
+print("drawn")
+"""
+    import subprocess
+    import sys
+    got = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(HERE), capture_output=True, text=True, timeout=60)
+    assert got.stdout.strip() == "drawn" and "gadget" not in got.stderr, got.stderr[-1500:]

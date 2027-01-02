@@ -1,4 +1,4 @@
-"""QEMU Screen gives back the memory of every picture, and of a display that was closed. In Virt Menu 1.60.0 it kept both for good, about 0.1 GB with each change to another VM.
+"""QEMU Screen gives back the memory of every picture, and of a display that was closed. In virtual-virtman 1.60.0 it kept both for good, about 0.1 GB with each change to another VM.
 
 A stand-in for QEMU speaks the real D-Bus over real sockets here, because the leak was in how GLib and Python hand a message over, which no simpler stand-in would show."""
 import gc
@@ -158,3 +158,47 @@ def test_a_screenshot_works_while_a_picture_is_on_its_way():
 
     from virtmenu import qemu_pane
     assert "self.waiting" not in inspect.getsource(qemu_pane.QemuPane)
+
+
+def test_a_hidden_screen_rests_and_comes_back(qemu, monkeypatch):
+    """QEMU sends every change to whoever has the line. When nobody looks, the line is closed. The last picture stays, and the present one comes when somebody looks again."""
+    monkeypatch.setattr(q, "DOZE", 0.2)
+    qemu.ID, asked = lambda: 7, []
+    f, look = opened(qemu), lambda _area: None
+    monkeypatch.setattr(f, "_send", lambda _on, method, *_a: asked.append(method))
+    f.watch(look)
+    time.sleep(0.5)
+    assert not f.dozing and f.console           # somebody looks
+    f.watch(look, False)
+    until(lambda: f.packed)
+    assert f.dozing and f.pixels is None and not f.console and f.count and f.size == (W, H) and len(f.packed) < SIZE / 20
+    f.resize(1024, 768)                         # nobody can be asked now
+    before = f.count
+    f.watch(look)
+    assert bytes(f.pixels) == bytes(SIZE)       # at once
+    until(lambda: f.count > before)             # over a new line
+    assert f.smooth and not f.dozing and f.packed is None
+    until(lambda: asked)
+    assert asked == ["SetUIInfo"]
+    f.watch(look, False)
+    time.sleep(0.05)
+    f.watch(look)                               # back in time
+    time.sleep(0.5)
+    assert not f.dozing
+    f.watch(look, False)
+    until(lambda: f.packed)
+    qemu.ID = lambda: 8                         # started again meanwhile, so whoever shows it has to take a new feed
+    f.poke.set()
+    until(lambda: f.over)
+    assert f.why
+    f.thread.join(5)
+
+
+def test_a_resting_screen_can_be_closed(qemu, monkeypatch):
+    monkeypatch.setattr(q, "DOZE", 0.1)
+    qemu.ID = lambda: 7
+    f = opened(qemu)
+    until(lambda: f.packed)                     # nobody ever looked
+    f.close()
+    f.thread.join(5)
+    assert not f.thread.is_alive()

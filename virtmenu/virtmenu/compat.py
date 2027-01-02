@@ -24,7 +24,7 @@ def load():
                 return data
         except (OSError, ValueError, KeyError, TypeError):
             continue
-    raise gpu.GpuError("The compatibility list is missing. Reinstall Virt Menu.")
+    raise gpu.GpuError("The compatibility list is missing. Reinstall virtual-virtman.")
 
 
 def processor():

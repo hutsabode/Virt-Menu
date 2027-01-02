@@ -1,11 +1,11 @@
 """A VM's main screen as VNC, from the pictures that its helper already sends to this program.
 
 Direct Access gets every screen of the VM from the helper, over the private network or through shared memory. This offers the main one of
-them as an ordinary VNC server (RFB, RFC 6143) on an address of this computer, as QEMU does with the simulated screen. Virt Menu's own VNC
+them as an ordinary VNC server (RFB, RFC 6143) on an address of this computer, as QEMU does with the simulated screen. virtual-virtman's own VNC
 button connects to it like any other viewer does, with no way in of its own. In the VM it needs only the helper that Direct Access needs
 anyway: no guest agent and no second setup.
 
-What the standard asks of a server is all here, also what Virt Menu's own display never uses: the older versions 3.3 and 3.7, any colour
+What the standard asks of a server is all here, also what virtual-virtman's own display never uses: the older versions 3.3 and 3.7, any colour
 format, keys by their letter, viewers that cannot follow another resolution, and viewers that do not draw the pointer themselves.
 The rest is only sent to viewers that say that they know it. All of it is in the public list of VNC's numbers (IANA).
 """
@@ -14,17 +14,18 @@ import socket
 import struct
 import threading
 import time
+import zlib
 
 from . import link
 from .arrange import MAIN_SCREEN, picked
 from .debug import log
 from .gpu import GpuError
-from .picture_memory import BUTTON, CURSOR_PIXELS, KEY, MONITOR, MOVE_BY, MOVE_TO, READING, VIRTUAL, WHEEL, Memory
+from .picture_memory import BUTTON, CURSOR_PIXELS, GONE, KEY, MONITOR, MOVE_BY, MOVE_TO, READING, VIRTUAL, WHEEL, Memory, or_stand_in
 from .scancodes import SCANCODES
 
 # What a VNC viewer can ask for. The negative ones are messages in the shape of a picture: "desktop size", "cursor", "QEMU extended key
 # event" and "cursor with alpha" in the public list.
-RAW, NEW_SIZE, POINTER, KEY_NUMBERS, POINTER_ALPHA = 0, -223, -239, -258, -314
+RAW, TIGHT, NEW_SIZE, POINTER, KEY_NUMBERS, POINTER_ALPHA = 0, 7, -223, -239, -258, -314
 PORT = 15900                                    # of the first VM. QEMU's own servers for the simulated screens count up from 5900
 OUR_COLOURS = (32, 0, 1, 255, 255, 255, 16, 8, 0)       # bits, highest byte first, colours and not a palette, largest red, green, blue, and where they are
 ROWS = 32                                       # rows that are compared together
@@ -42,7 +43,8 @@ class Source:
     def __init__(self, path, size, end):
         """path, size: the VM's shared memory. end: (number, address) of the private network, for a VM that cannot use that memory, or None.
         The connection is shared with Direct Access, because the helper makes only one."""
-        self.path, self.shared = path, Memory(path, size)
+        self.covered = lambda _place: False     # see PicturePane. Whoever makes this knows which monitors are lent
+        self.path, self.shared = path, or_stand_in(path, size, bool(end))
         self.link = link.shared(*end) if end else None
         self.main, self.parts, self.division, self.asked, self.beats = self.shared, {}, None, 0.0, {}
 
@@ -96,7 +98,7 @@ class Source:
         count, chief, here = self.main.monitors()[0], self.main.main(), self.screens()
         names = {i: m.adapter() for i, m in here.items()}
         simulated = {i for i in range(count) if VIRTUAL.search(names.get(i, "")) or i and i == chief - 1 and not names.get(i)}
-        return picked(MAIN_SCREEN, count, chief, simulated)
+        return picked(MAIN_SCREEN, count, chief, simulated, {i for i, m in here.items() if self.covered(m.place())})
 
     def picture(self):
         """(number, memory) of the main screen, or None while no picture of it is here."""
@@ -136,8 +138,8 @@ def first_picture(source, wait):
             source.main.send(MOVE_BY, 1)
             source.main.send(MOVE_BY, -1)
         time.sleep(0.02)
-    return ("The VM's main screen shows nothing now." if alive else
-            "The Virt Menu helper in the VM does not answer yet. If it is not in the VM, set it up once under Direct Access.")
+    return ("The VM's main screen shows nothing now." if alive else GONE if source.shared.gone and not source.link.sock else
+            "The virtual-virtman helper in the VM does not answer yet. If it is not in the VM, set it up once under Direct Access.")
 
 
 class Door:
@@ -147,6 +149,7 @@ class Door:
         """path, size, end: see Source. keys: {the letter on a key, as X names it: Linux's number}, for viewers that send letters.
         port: where to begin looking for a free one."""
         self.where, self.keys, self.lines, self.closed = (path, size, end), keys or {}, set(), False
+        self.covered = lambda _place: False     # which monitors show something else than the VM, see PicturePane
         for n in range(20):
             try:
                 self.door = socket.create_server(("127.0.0.1", port + n if port else 0), backlog=4)
@@ -162,8 +165,9 @@ class Door:
         window's own thread. Raises GpuError with the reason when no picture comes."""
         try:
             source = Source(*self.where)
+            source.covered = self.covered
         except (OSError, ValueError) as e:
-            raise GpuError(f"The picture memory cannot be opened. {e}") from e
+            raise GpuError(GONE if isinstance(e, FileNotFoundError) else f"The picture memory cannot be opened. {e}") from e
         why = first_picture(source, wait)
         if why:
             source.close()
@@ -233,12 +237,55 @@ class Colours:
         return out
 
 
+class Packer:
+    """Makes pictures smaller for a viewer on the network, with the standard's encoding "Tight" and zlib, so without any loss.
+
+    A whole screen of 1920 x 1080 has 8 MB, which a network of 100 Mbit/s needs two thirds of a second for. A desktop shrinks to a twentieth of that. But packing takes time, too:
+    on a slow computer with a fast network it can take longer than it saves, and a film hardly shrinks. So both are measured all the time, and the quicker way is taken."""
+
+    WIDEST = 2048                               # the standard allows no wider part
+    BUFFERS = 3 << 20                           # so much of a picture can disappear at once into the buffers of SSH and the network. Only what comes after that shows the speed
+    AGAIN = 2                                   # seconds. After that, pictures that go unpacked are tried again, because a film may have given way to a text
+
+    def __init__(self):
+        self.stream = zlib.compressobj(1)       # one for the whole connection, as the standard wants it. Level 6 takes twice the time and saves little
+        self.wire = 110e6                       # bytes per second that get through. It begins as a good wired network, so a picture that goes unpacked soon shows the truth
+        self.cost, self.ratio, self.tried = 4e-9, 0.1, 0.0      # seconds for each byte of a picture, what is left of it, and when that was last found out
+
+    def worth(self, now):
+        """Whether packing is quicker than sending the picture as it is."""
+        return now - self.tried > self.AGAIN or self.cost + self.ratio / self.wire < 1 / self.wire
+
+    def pack(self, px):
+        """One part of a picture, of blue, green, red and an empty byte, as the standard wants it."""
+        begun, n = time.monotonic(), len(px) // 4
+        out = bytearray(n * 3)
+        out[0::3], out[1::3], out[2::3] = px[2::4], px[1::4], px[0::4]
+        if len(out) < 12:                       # the standard: so little is never packed
+            return b"\0" + bytes(out)
+        data = self.stream.compress(out) + self.stream.flush(zlib.Z_SYNC_FLUSH)
+        self.tried = time.monotonic()
+        if len(px) > 65536:                     # a small part says little about the speed
+            self.cost += ((self.tried - begun) / len(px) - self.cost) * 0.3
+            self.ratio += (len(data) / len(px) - self.ratio) * 0.3
+        size, length = len(data), b""           # the length: 7 bits, 7 bits and 8 bits, the lowest first, and only as many as it needs
+        length = bytes([size]) if size < 128 else bytes([size & 127 | 128, size >> 7]) if size < 16384 else bytes([size & 127 | 128, size >> 7 & 127 | 128, size >> 14])
+        return b"\0" + length + data
+
+    def sent(self, size, seconds):
+        """So many bytes went out, after what the buffers took."""
+        if size > 1 << 20 and seconds > 0:
+            self.wire += (size / seconds - self.wire) * 0.5
+
+
 class Server:
     """One viewer. There is no password: only programs on this computer can connect, as with QEMU's own VNC."""
 
     def __init__(self, door, sock):
         self.sock, self.keys, self.where, self.source, self.ended = sock, door.keys, door.where, None, False
+        self.covered = getattr(door, "covered", lambda _place: False)       # other kinds of door don't know of lent monitors
         self.can, self.colours, self.new_colours = set(), Colours(*OUR_COLOURS), None
+        self.packer = None                      # programs on this computer get the pictures as they are, because nothing is quicker there
         self.turn, self.asked, self.news = threading.Lock(), None, threading.Event()    # asked: (left, top, right, bottom, all of it) that the viewer waits for
         self.index = self.memory = self.shape = self.seq = self.at = None
         self.size, self.sent, self.buttons, self.stale = (0, 0), None, 0, True
@@ -247,6 +294,7 @@ class Server:
         """Serve until one side ends. Another thread listens."""
         try:
             self.source = Source(*self.where)
+            self.source.covered = self.covered
             if self._greet():
                 threading.Thread(target=self._listen, daemon=True, name="card vnc in").start()
                 log.info("VNC: monitor %d of the VM, %d x %d, from the helper's pictures", self.index + 1, *self.size)
@@ -278,6 +326,30 @@ class Server:
             raise ValueError("this is no VNC viewer")
         version = int(said[8:11])
         version = version if version in (7, 8) else 3 if version < 7 else 8     # the standard: unknown ones count as 3.3, and newer ones know 3.8
+        if not self._let_in(version):
+            return False
+        self._read(1)                           # whether it wants to be alone. Everybody can watch here, as with QEMU's "force-shared"
+        self.index, self.memory, self.size = self._begin()
+        self.sent = bytearray(self.size[0] * self.size[1] * 4)
+        bits, high, true, *rest = OUR_COLOURS
+        name = b"Main screen"
+        self.sock.sendall(struct.pack(">HH4B3H3B3xI", *self.size, bits, 24, high, true, *rest, len(name)) + name)
+        return True
+
+    def _begin(self):
+        """(number, memory, size) of the screen to begin with. There was a picture a moment ago, but the helper takes it away for an instant when it starts over, for
+        example when a window opens just then. So it is waited for once more."""
+        while True:
+            found = self.source.picture()
+            s = found and found[1].state()
+            if s and s[3]:
+                return *found, s[1:3]
+            if why := first_picture(self.source, 10):
+                raise ValueError(why)
+
+    def _let_in(self, version):
+        """Let the viewer in, or say why not. Returns whether it is in. Here everybody gets in, because only this computer can reach the door. The service for this
+        computer's own screen asks for a login instead, see reach_serve.py."""
         why = first_picture(self.source, 10)
         if why:                                 # the standard has a place for the reason, so that the viewer can show it
             text = why.encode()
@@ -292,13 +364,6 @@ class Server:
                 raise ValueError("the viewer wants another way to sign in")
             if version == 8:
                 self.sock.sendall(bytes(4))
-        self._read(1)                           # whether it wants to be alone. Everybody can watch here, as with QEMU's "force-shared"
-        self.index, self.memory = self.source.picture()
-        self.size = self.memory.state()[1:3]
-        self.sent = bytearray(self.size[0] * self.size[1] * 4)
-        bits, high, true, *rest = OUR_COLOURS
-        name = b"Main screen"
-        self.sock.sendall(struct.pack(">HH4B3H3B3xI", *self.size, bits, 24, high, true, *rest, len(name)) + name)
         return True
 
     def _listen(self):
@@ -487,8 +552,40 @@ class Server:
             return False
         view = memoryview(self.sent)
         cut = lambda y, n: view[y * row:(y + n) * row] if whole else b"".join(view[r * row + left * 4:r * row + right * 4] for r in range(y, y + n))
-        self._update(*((left, y, right - left, n, RAW, self.colours.turn(cut(y, n))) for y, n in parts))
+        if self.packer and TIGHT in self.can and self.colours.same:
+            self._send_packed(left, right, parts, cut)
+        else:
+            self._update(*((left, y, right - left, n, RAW, self.colours.turn(cut(y, n))) for y, n in parts))
         return True
+
+    def _send_packed(self, left, right, parts, cut):
+        """Send these parts in the way that is quicker now, see Packer. The viewer is told their number first, so they are divided before the first one is packed."""
+        wide, pieces = right - left, []
+        for y, n in parts:
+            pieces += [(top, min(ROWS * 4, y + n - top)) for top in range(y, y + n, ROWS * 4)]
+        whole = wide > Packer.WIDEST            # two screens beside each other
+        across = [(x, min(Packer.WIDEST, wide - x)) for x in range(0, wide, Packer.WIDEST)]
+        with self.turn:                         # as in _update()
+            self.asked = None
+            self.news.clear()
+        self.sock.sendall(struct.pack(">BxH", 0, len(pieces) * len(across)))
+        gone, begun, before = 0, None, 0
+        for y, n in pieces:
+            px, packed = bytes(cut(y, n)), self.packer.worth(time.monotonic())
+            for x, w in across:
+                data = px if not whole else b"".join(px[(r * wide + x) * 4:(r * wide + x + w) * 4] for r in range(n))
+                if packed:
+                    data = self.packer.pack(data)
+                    begun = None                # the time for packing would count as the network's
+                    gone = 0
+                self.sock.sendall(struct.pack(">4Hi", left + x, y, w, n, TIGHT if packed else RAW))
+                self.sock.sendall(data)
+                if not packed:
+                    gone += len(data)
+                    if gone > Packer.BUFFERS and begun is None:
+                        begun, before = time.monotonic(), gone
+        if begun is not None:
+            self.packer.sent(gone - before, time.monotonic() - begun)
 
     def _pointer(self):
         """The shape of the VM's pointer, when it changed. Most viewers draw it themselves, so the mouse feels as quick as this computer's own."""

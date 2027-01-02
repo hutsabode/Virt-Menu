@@ -601,6 +601,63 @@ def test_undo_gives_back_hostdevs_the_vm_had_before(k):
     assert canon(c.dom.xml) == before
 
 
+def test_undo_when_another_device_has_the_old_place(k):
+    """libvirt refuses a definition in which two devices have one place. That kept the whole package from being removed."""
+    c = existing()
+    vm = ET.fromstring(c.dom.xml)
+    own = vm.find("devices/hostdev")
+    for a in own.findall("address"):
+        own.remove(a)
+    ET.SubElement(own, "address", type="pci", domain="0x0000", bus="0x06", slot="0x00", function="0x0")
+    device = gpu._hostdev_addr(own)
+    changed, saved = gpu.change_domain(ET.tostring(vm, encoding="unicode"), dict(uuid=UUID, devices=[device]))
+    old = dict(uuid=UUID, devices=[device], saved=saved)
+    place = lambda xml: [h.find("address") is not None for h in ET.fromstring(xml).findall("devices/hostdev") if gpu._hostdev_addr(h) == device]
+    assert place(gpu.strip_domain(changed, old)) == [True]                  # its place is free, so it gets it back
+    assert place(gpu.strip_domain(changed, old, places=False)) == [False]
+    vm = ET.fromstring(changed)
+    disk = ET.SubElement(vm.find("devices"), "controller", type="usb")
+    ET.SubElement(disk, "address", type="pci", domain="0x0000", bus="0x06", slot="0x00", function="0x0")
+    once = gpu.strip_domain(ET.tostring(vm, encoding="unicode"), old)
+    assert place(once) == [False]
+    assert place(gpu.strip_domain(once, old)) == [False]                    # a second time, after an undo that was cut short: still one of it
+    assert place(gpu.strip_domain(once, dict(old, devices=[]))) == [False]  # also when the setup does not name it any more
+
+
+def test_one_vm_does_not_keep_the_others_from_being_undone(k, capsys):
+    """'undo all' is what removing the package does."""
+    ids = [UUID[:-1] + x for x in "123"]
+
+    class Dom:
+        def __init__(self, uid, on):
+            self.uid, self.on, self.xml = uid, on, DOM.replace(UUID, uid)
+
+        def isActive(self):
+            return self.on
+
+        def XMLDesc(self, _flags):
+            return self.xml
+
+    doms = {u: Dom(u, u == ids[2]) for u in ids}
+
+    class Libvirt:
+        def lookupByUUIDString(self, u):
+            return doms[u]
+
+        def defineXML(self, xml):
+            if ids[0] in xml:
+                raise RuntimeError("no")
+
+    os.makedirs(gpu.P("/etc/virtmenu"), exist_ok=True)
+    gpu.write(gpu.PLANS, json.dumps({u: dict(uuid=u, vm=f"vm{i}", mode="switch", devices=[]) for i, u in enumerate(ids)}))
+    with pytest.raises(gpu.GpuError, match="Shut down vm2 first. All others are done"):
+        gpu.undo("all", Libvirt())
+    assert list(gpu.load_plans()) == [ids[2]] and "vm0 keeps its definition" in capsys.readouterr().out
+    doms[ids[2]].on = False
+    gpu.undo("all", Libvirt())
+    assert gpu.load_plans() == {}
+
+
 # ------------------------------------------------ Fedora's virtio drivers
 
 def test_driver_release_from_inf():
@@ -749,3 +806,67 @@ def test_a_tpm_install_leaves_no_card_alone(k):
     nvidia(k)
     k.put("proc/cmdline", "snapd_recovery_mode=run")
     assert gpu.idle_cards({UUID: plan(["0000:01:00.0"])}, gpu.scan()) == []
+
+
+@pytest.mark.parametrize("card, status, opens", [
+    (True, "Status: active\n\nTo Action From\n47800:48055/tcp on virbr-vmpic ALLOW Anywhere\n67/udp on virbr-vmpic ALLOW Anywhere", False),
+    (True, "Status: active\n\nTo Action From\n22/tcp ALLOW Anywhere\n67/udp on virbr0 ALLOW Anywhere", True),        # turned on after the network was made
+    (True, "Status: inactive", False), (False, "Status: active", False)])
+def test_the_firewall_is_looked_at_when_a_vm_with_our_card_starts(monkeypatch, card, status, opens):
+    """Without the rule for port 67 the VM gets no address, and its start waits a minute for one."""
+    ran = []
+    monkeypatch.setattr(gpu.distro, "firewalld", lambda: False)
+    monkeypatch.setattr(gpu, "log", lambda _t: None)
+    monkeypatch.setattr(gpu, "run", lambda *a, **_k: ran.append(a) or (0, status))
+    gpu.link_still_open(f"<mac address='52:54:00:{'76:6D' if card else '11:22'}:02'/>")
+    assert any("allow" in a and "67" in a for a in ran) == opens
+    assert card or not ran                      # a VM without the card costs nothing
+
+
+@pytest.mark.parametrize("ask", [["undo", "all"], ["wheel", "off"], ["reach", "suspend"]])
+def test_the_old_package_takes_nothing_away_when_the_new_name_replaces_it(ask, monkeypatch, capsys):
+    """Its removal script would otherwise undo passthrough for all VMs in the middle of an update."""
+    monkeypatch.setattr(gpu, "undo", lambda *a: pytest.fail("undone"))
+    monkeypatch.setenv("DPKG_MAINTSCRIPT_PACKAGE", "virtmenu")
+    assert gpu.main(ask) == 0 and "READY" in capsys.readouterr().out
+    monkeypatch.setenv("DPKG_MAINTSCRIPT_PACKAGE", "virtual-virtman")
+    assert not gpu.replaced()                   # removing this package itself still gives the hardware back
+
+
+def test_a_slow_card_on_the_private_network_is_found():
+    vm = lambda mac, model: ET.fromstring(f'<domain><devices><interface type="network"><mac address="52:54:00:11:22:33"/><model type="e1000e"/></interface>'
+                                          f'<interface type="network"><mac address="{mac}"/>{model}</interface></devices></domain>')
+    assert gpu.slow_link(vm("52:54:00:76:6d:02", '<model type="e1000e"/>')) == ("52:54:00:76:6d:02", "e1000e")
+    assert gpu.slow_link(vm("52:54:00:76:6E:02", "")) == ("52:54:00:76:6E:02", "rtl8139")
+    assert gpu.slow_link(vm("52:54:00:76:6d:02", '<model type="virtio"/>')) is None
+    assert gpu.slow_link(vm("52:54:00:44:55:66", '<model type="e1000e"/>')) is None, "the VM's own cards are its own business"
+
+
+def test_the_picture_memory_survives_when_the_person_signs_out(k, monkeypatch):
+    """systemd deletes what belongs to a person from /dev/shm when they sign out, so the memory of a running VM must not be theirs."""
+    owners, lists = [], []
+    monkeypatch.setattr(gpu.os, "fchown", lambda fd, uid, gid: owners.append(uid))
+    monkeypatch.setattr(gpu.os, "setxattr", lambda fd, name, value: lists.append((name, value)))
+    path = os.path.join(k, "memory") if isinstance(k, (str, os.PathLike)) else gpu.P("/memory")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    gpu.share_memory(os.open(path, os.O_CREAT | os.O_RDWR), {"uid": 1000})
+    assert owners == [0] and lists == [("system.posix_acl_access", gpu.access_for(1000))]
+
+    def refuses(*_a):
+        raise OSError(95, "Operation not supported")
+    monkeypatch.setattr(gpu.os, "setxattr", refuses)
+    gpu.share_memory(os.open(path, os.O_RDWR), {"uid": 1000})
+    assert owners[-1] == 1000                   # better until they sign out than not at all
+    assert os.stat(path).st_mode & 0o777 == 0o660
+
+
+def test_after_an_update_the_memory_of_a_running_vm_is_shared_anew(k, monkeypatch):
+    monkeypatch.setattr(gpu, "load_plans", lambda: {"a": {"uuid": "aaaaaaaa-1", "vm": "a", "window": {"uid": 1000, "mib": 1}}, "b": {"uuid": "bbbbbbbb-1", "vm": "b", "window": {"uid": 1000, "mib": 1}},
+                                                    "c": {"uuid": "cccccccc-1", "vm": "c", "window": None}, "d": {"uuid": "dddddddd-1", "vm": "d", "window": {"uid": 1000, "path": "/dev/kvmfr0"}}})
+    there = gpu.P(gpu.frame_path({"uuid": "aaaaaaaa-1", "window": {"uid": 1000}}))
+    os.makedirs(os.path.dirname(there), exist_ok=True)
+    open(there, "w").close()
+    done = []
+    monkeypatch.setattr(gpu, "share_memory", lambda fd, w: (os.close(fd), done.append(w["uid"])))
+    gpu.keep_memory()                           # b is off, so its file isn't there, and d brings its own
+    assert done == [1000]

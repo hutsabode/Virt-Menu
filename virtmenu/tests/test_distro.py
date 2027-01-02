@@ -24,7 +24,7 @@ def kernel(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("answer, blocked", (
-    ("0 ffffffff 0 ffffffff 1 0", True),        # a system that holds the service back, without Virt Menu's rule
+    ("0 ffffffff 0 ffffffff 1 0", True),        # a system that holds the service back, without virtual-virtman's rule
     ("2000 ffffffff 0 ffffffff 1 0", False),    # with it: permission 14 is there
     ("0 ffffffff 0 ffffffff 1 1", False),       # Fedora 45: not allowed, but the service is only watched
     ("", False)))                               # no answer is no reason to warn

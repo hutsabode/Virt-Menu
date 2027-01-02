@@ -58,16 +58,21 @@ class DriverPages:
         v = self.vm(uri, uuid)
         if not v:                               # deleted a moment ago, and the list does not know it yet
             return
+        if not self.hosts[uri].local:           # root on this computer can't write into a VM there
+            self.offer_disc(uri, uuid, f"{v['name']} runs on another computer.", f"{ADD_DRIVERS} writes into the VM's disk, and virtual-virtman can only do that on the computer that the "
+                            f"VM runs on: {self.hosts[uri].label}. Open virtual-virtman there for it.\n\n{DRIVER_DISC} works from here: you install the drivers yourself, inside Windows. "
+                            "Linux has them already.")
+            return
         try:
             system, name = guess(self.hosts[uri].xml(uuid), drivers.seen().get(uuid, {}))
         except core.libvirt.libvirtError as e:
             self.message("The VM could not be read.", str(e))
             return
-        # The CD is offered in each of these windows, also where Virt Menu itself can't do anything. What to do with it is the person's choice.
+        # The CD is offered in each of these windows, also where virtual-virtman itself can't do anything. What to do with it is the person's choice.
         if system == "linux":
             self.offer_disc(uri, uuid, f"{v['name']} has its drivers already.", "Linux brings its own virtio drivers and updates them with the system. There is nothing to add.")
         elif verdict(system, name) is False:
-            self.offer_disc(uri, uuid, f"Virt Menu can't add drivers to {name}.", "It does that for Windows 10 and 11, because Fedora's current drivers are made for them. "
+            self.offer_disc(uri, uuid, f"virtual-virtman can't add drivers to {name}.", "It does that for Windows 10 and 11, because Fedora's current drivers are made for them. "
                             "You can still put the CD in and look there for a driver that fits.")
         else:
             # An encrypted disk decides which way works, so it is known before the question comes. No password is needed for this look, and one
@@ -81,7 +86,7 @@ class DriverPages:
             self.driver_disc(uri, uuid, start)
 
     def ask_drivers(self, uri, uuid, disks):
-        """The window of Add Drivers with its two ways: Virt Menu puts the drivers in, or the CD goes into the VM and the person installs them there.
+        """The window of Add Drivers with its two ways: virtual-virtman puts the drivers in, or the CD goes into the VM and the person installs them there.
         disks: what firmware.together() says about the VM's disks."""
         v = self.vm(uri, uuid)
         if not v:
@@ -94,9 +99,9 @@ class DriverPages:
                             "see the disk, it finds the driver for it on the driver CD.", start=False)
             return
         if locked:
-            text = f"This VM's disk is encrypted{' with BitLocker' if locked == 'BitLocker' else ''}, so Virt Menu can't write to it.\n\n"
+            text = f"This VM's disk is encrypted{' with BitLocker' if locked == 'BitLocker' else ''}, so virtual-virtman can't write to it.\n\n"
             text += f"{DRIVER_DISC} works all the same: you install the drivers inside Windows, from the CD."
-            text += (f" {HELPER_DISC}, below the VM's screen, has them too, together with Virt Menu's helper." if tools_disc.on_disc() else "") + "\n\n"
+            text += (f" {HELPER_DISC}, below the VM's screen, has them too, together with virtual-virtman's helper." if tools_disc.on_disc() else "") + "\n\n"
             text += (f"{ADD_DRIVERS} will most likely fail while the VM is off." if off else
                      f"{ADD_DRIVERS} works only if the guest agent runs in Windows, because that one writes from inside. The network of the VM may stop for a moment then.")
         else:
@@ -118,12 +123,40 @@ class DriverPages:
             self.if_installed(uri, uuid, ADD_DRIVERS, lambda: self.put_newest_drivers(uri, uuid))   # for a disk that only root can look at
 
     def put_newest_drivers(self, uri, uuid):
-        """The end of Add Drivers, when the person chose that Virt Menu does it."""
+        """The end of Add Drivers, when the person chose that virtual-virtman does it."""
         v = self.vm(uri, uuid)
         if v:
             self.root_steps("Adding the drivers", [(["drivers-put", uuid], None)],
-                            lambda _o: self.say(f"The drivers are in {v['name']}. Windows installs them " + ("now" if v["state"] != "shut off" else "when it starts")),
-                            disc=self.by_hand_drivers(uri, uuid))
+                            lambda out: self.drivers_are_in(uri, uuid, v["state"] == "shut off", out), disc=self.by_hand_drivers(uri, uuid))
+
+    def drivers_are_in(self, uri, uuid, off, out):
+        """After Add Drivers. off: the VM was off, so Windows installs them only when it starts, and until then it can't be known whether it takes them."""
+        self.say(f"The drivers are in {self.vm(uri, uuid)['name']}. Windows installs them " + ("when it starts" if off else "now"))
+        if not off and "LINK-YES" in out.split():
+            self.ask_fast_card(uri, uuid, "LINK-YES")
+
+    def fast_card(self, uri, uuid):
+        """The button of the warning about a slow card: look whether Windows has the driver, and then ask."""
+        self.root_steps("Looking for the driver of the fast network card", [(["link-look", uuid], None)],
+                        lambda out: self.ask_fast_card(uri, uuid, next((w for w in out.split() if w.startswith("LINK-")), "LINK-UNKNOWN")))
+
+    def ask_fast_card(self, uri, uuid, found):
+        """Whether the VM's card on the private network shall be a virtio one. It is the person's choice in every case. found: the word that gpu.link_ready() gave."""
+        name = self.vm(uri, uuid)["name"]
+        if found == "LINK-FINE":
+            self.say(f"{name} has the fast card already. It counts once the VM was shut down fully and started again")
+            return
+        text = (f"This card carries the picture of {name} and what other screens and Move Programs show on its monitors. The simulated one that it has now is slow. "
+                "The fast one counts after a full shutdown and a start. A restart inside the VM isn't enough.\n\n")
+        text += {"LINK-YES": "The driver for it is there.",
+                 "LINK-NO": f"Windows doesn't have the driver for it (NetKVM). If you change the card now, {name} loses its picture here and its monitors for other screens from the next start on, until the driver is in "
+                            f"or you choose the old card again. {ADD_DRIVERS} on the page Windows drivers puts it in. If you did that while the VM was off, start it once first.",
+                 }.get(found, f"Whether Windows has the driver for it (NetKVM) couldn't be found out. Without it, {name} loses its picture here and its monitors for other screens from the next start on. "
+                              "Without a guest agent in the VM this can only be looked up while it is off.")
+        text += "\n\nYou can change it back at any time: it is the card on the network virtmenu-picture in the VM's hardware, with the card model e1000e."
+        if self.ask(f"Give {name} the fast network card?", text, "Change it" if found == "LINK-YES" else "Change it anyway"):
+            self.root_steps("Changing the network card", [(["link-fast", uuid], None)],
+                            lambda _o: self.say(f"{name} has the fast card from its next start. Shut it down fully for that"))
 
     def by_hand_drivers(self, uri, uuid):
         """What root_steps() offers when the drivers could not be added: the text of its button, and what that does."""
@@ -132,15 +165,15 @@ class DriverPages:
     def driver_disc(self, uri, uuid, start=True):
         """Put the driver CD into the VM and show the VM's screen, as helper_disc() does. This is the way that needs neither the guest agent nor a disk
         that can be read from outside. The next step is said below the screen, see desk_note(). start: start the VM if it is off."""
-        disc = drivers.disc()
-        if not disc:
+        h, disc = self.hosts[uri], drivers.disc()
+        if not disc and h.local:
             self.message("The driver CD is not on this computer.", f"It comes with the package {drivers.PACKAGE}. Install that, then try again.")
             return
 
         def inserted(_r):
             self.drivers_by_hand = self.drivers_by_hand | {uuid}
             self.show_for_disc(uri, uuid, start)
-        self.do("Inserting the driver CD", lambda: self.hosts[uri].insert_disc(uuid, disc), inserted)
+        self.do("Inserting the driver CD", lambda: h.insert_disc(uuid, h.bring_ours(disc or drivers.DISC, "drivers", self.copied("the driver CD", h))), inserted)
 
     def page_drivers(self):
         """All VMs of this computer, and the releases that are here. Fedora is asked in the background, once in each run, so that the page opens at
@@ -245,6 +278,6 @@ class DriverPages:
         p.add_row(row(button(ADD_DRIVERS, put, *(["suggested-action"] if fits else [])),
                       button(DRIVER_DISC, lambda: self.driver_disc(uri, uuid)),
                       button("Snapshots", lambda: self.go(f"snapshots|{uri}|{uuid}"))))
-        p.add_row(label("With the drivers in place, you can set the network card's type to virtio under Details, Network. Leave the disk that "
+        p.add_row(label("With the drivers in place, you can set the network card's type to virtio on the VM's page Hardware. Leave the disk that "
                         "Windows starts from as it is.", "dim-label"))
         return p

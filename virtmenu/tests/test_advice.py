@@ -68,7 +68,7 @@ def test_a_vm_whose_sound_crackles_is_told_where_the_repair_is(monkeypatch):
 
 
 def test_a_card_that_was_added_elsewhere_counts(monkeypatch):
-    """Virt Menu's plan had no card, but the VM's definition did. The advice said "No graphics card is ticked" beside a list that named the card."""
+    """virtual-virtman's plan had no card, but the VM's definition did. The advice said "No graphics card is ticked" beside a list that named the card."""
     class Enough(Exception):
         """What was asked for is known, and the rest of the advice needs a real computer."""
     def review(plan, _devs):

@@ -11,17 +11,17 @@ import xml.etree.ElementTree as ET
 
 from gi.repository import GLib, Gtk
 
-from . import compare, core, card_reset, display, gpu, guest, identify, in_vm, keep_secret, notes, patient, qemu_line, rdp_inside, tools_disc
+from . import builder, compare, core, card_reset, display, gpu, guest, identify, in_vm, keep_secret, notes, patient, qemu_line, rdp_inside, tools_disc
 from .debug import log
 from .details import system_of
 from .distro import HOST
-from .names import ADD_HELPER, HELPER_DISC
-from .picture_memory import VIRTUAL
+from .names import ADD_HELPER, FROM_HERE, HELPER_DISC
+from .picture_memory import GONE, VIRTUAL
 from .screens import ADD_SCREEN, EVERY_VIRTUAL, NAMES, SERVERS, STRAIGHT, no_picture
 from .ui import Lines, Options, Page, button, label, pretty, row
 
 ON, SOUND, OFF = "on", "sound", "off"
-DRAWS = (2, 13, 0)                              # the first helper that draws the card's picture on the virtual screen when Windows doesn't duplicate it
+DRAWS = (2, 23, 0)                              # the first helper that also draws the card's picture on the virtual screen when the card has several monitors
 AGENT = "org.qemu.guest_agent.0"
 
 
@@ -42,7 +42,7 @@ def server(root):
 
 
 def vnc_port(root):
-    """The port that belongs to this VM's VNC screen, or 0."""
+    """The fixed port of this VM's VNC screen, or 0 when libvirt chooses one at each start."""
     return next((int(g.get("port") or 0) for g in root.findall("devices/graphics") if g.get("type") == "vnc" and g.get("autoport") != "yes" and int(g.get("port") or 0) > 0), 0)
 
 
@@ -150,7 +150,7 @@ def lacks(root):
     if not any(i.get("type") == "tablet" for i in devices.findall("input")):
         out.append("a tablet, so that the mouse goes in and out of the picture freely")
     if not any(t.get("name") == AGENT for t in devices.findall("channel/target")):
-        out.append("a line to the guest agent, with which Virt Menu can turn on RDP in the VM")
+        out.append("a line to the guest agent, with which virtual-virtman can turn on RDP in the VM")
     return out
 
 
@@ -176,8 +176,13 @@ def two_monitors(root):
 
 # ----------------------------------------------------------- inside the VM
 
+GAVE_UP = "could not start the card"            # in explain_linux(). failures() and desk_note() know the case by it
+# A driver that gave up on a card leaves it, and then the card looks as if it had none. Only the kernel's messages still know, in newer words "0000:09:00.0: probe with driver amdgpu failed with
+# error -62" and in older ones "amdgpu: probe of 0000:09:00.0 failed with error -62". The last one counts, because the driver can have been loaded again. It is said as "failed:-62" in the driver's place
 LINUX = """for d in /sys/bus/pci/devices/*; do case $(cat $d/class) in 0x03*)
  drv=none; [ -e $d/driver ] && drv=$(basename $(readlink $d/driver)); on=0; n=0
+ if [ $drv = none ]; then bad=$( { dmesg 2>/dev/null || journalctl -k -b --no-pager 2>/dev/null; } | grep -F "$(basename $d)" | grep -oE 'probe .*failed with error -[0-9]+' | tail -n 1)
+  [ -n "$bad" ] && drv=failed:${bad##* }; fi
  for c in $d/drm/card*/card*-*/status; do [ -e $c ] || continue; n=$((n+1)); [ "$(cat $c)" = connected ] && on=$((on+1)); done
  echo "CARD $(cat $d/vendor) $drv $n $on";; esac; done"""
 WINDOWS = ("Get-CimInstance Win32_VideoController | ForEach-Object { 'CARD|' + $_.PNPDeviceID + '|' + $_.ConfigManagerErrorCode + '|' + "
@@ -196,6 +201,37 @@ def look_inside(dom):
     return explain_windows(agent.run(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "-NoProfile", "-Command", WINDOWS, wait=25)[1])
 
 
+# Whether somebody could see a program on the VM's screen. loginctl knows what GNOME and KDE tell it: who is at the screen, and whether it is locked. DARK is each monitor that is turned off now
+SEEN_LINUX = """s=$(loginctl show-seat seat0 -p ActiveSession --value); [ -n "$s" ] && loginctl show-session "$s" -p Class -p LockedHint
+for c in /sys/class/drm/card*-*; do [ "$(cat $c/status 2>/dev/null)" = connected ] || continue; [ "$(cat $c/dpms)" = On ] && echo LIT || echo DARK; done"""
+# LogonUI draws Windows' lock screen and its sign-in, and runs only as long as one of them shows
+SEEN_WINDOWS = "if (Get-Process LogonUI -ErrorAction SilentlyContinue) { 'LockedHint=yes' } else { 'LockedHint=no' }"
+
+
+def unseen(dom):
+    """Why nobody can see a program on this VM's screen now: "locked", "nobody", when nobody is signed in, or "dark". "" when it can be seen, and None when the VM can't tell. Asks the VM, so not for
+    the window's own thread."""
+    agent = guest.Agent(dom)
+    found = agent.system()
+    if not found:
+        return None
+    if found[0] == "linux":
+        return read_unseen(agent.run("/bin/sh", "-c", SEEN_LINUX, wait=8)[1])
+    return read_unseen(agent.run(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "-NoProfile", "-Command", SEEN_WINDOWS, wait=15)[1])
+
+
+def read_unseen(text):
+    """What the lines of SEEN_LINUX or SEEN_WINDOWS mean, see unseen()."""
+    lines = text.split()
+    if "Class=greeter" in lines:
+        return "nobody"
+    if "LockedHint=yes" in lines:
+        return "locked"
+    if "DARK" in lines and "LIT" not in lines:      # with one that is lit, the others may be dark because the person wants that
+        return "dark"
+    return "" if "LockedHint=no" in lines else None
+
+
 def explain_linux(text, ubuntu=True):
     """What a Linux VM says about its graphics cards, as [(level, sentence)] with what to do. text: the lines of the check that ran inside it."""
     out, cards = [], [x.split()[1:] for x in text.splitlines() if x.startswith("CARD ") and len(x.split()) == 5]
@@ -207,8 +243,14 @@ def explain_linux(text, ubuntu=True):
         if driver == "none":
             how = " In the VM, open a terminal and run: sudo ubuntu-drivers install. Then restart the VM." if ubuntu and vendor == "0x10de" else ""
             out.append(("bad", f"The {name} card has no driver in the VM, so it shows nothing.{how}"))
+        elif driver.startswith("failed:"):
+            # Seen with a Radeon RX 6800 XT that had been in another VM just before: amdgpu gave up with -62. "No driver" was wrong there, and installing one would not have helped. A reset or another
+            # start is not offered as the way out, because that very likely crashed the whole computer, see card_reset.CRASH. Both stay possible, after a question
+            out.append(("bad", f"The {name} card has a driver in the VM, but the driver {GAVE_UP} (error {driver[7:]}). {card_reset.CRASH} Don't restart this VM either, because that resets the card, too. "
+                               f"{card_reset.safe_way()}"))
         elif driver == "vfio-pci":
-            out.append(("note", f"The {name} card is kept free in the VM, for a VM that runs inside it. So it shows nothing of its own."))
+            out.append(("note", f"The {name} card is kept free in the VM, for a VM that runs inside it. So it shows nothing of its own. "
+                                "That is not a fault. To use it for this VM's own desktop, undo the passthrough inside this VM and restart it."))
         elif driver == "nouveau":
             how = (" In the VM, open a terminal and run: sudo ubuntu-drivers install. Then restart the VM." if ubuntu else
                    " Install NVIDIA's driver in the VM, then restart it.")
@@ -219,6 +261,17 @@ def explain_linux(text, ubuntu=True):
         elif connected != "0":
             out.append(("good", f"The {name} card works in the VM and has a monitor."))
     return out
+
+
+def failures(found):
+    """{maker: error} of the cards whose driver in the VM could not start them. found: what look_inside() says."""
+    return {m[1]: m[2] for _level, text in found if (m := re.match(rf"The (\w+) card .*?{GAVE_UP} \(error (-?\d+)\)", text))}
+
+
+def held_back(found):
+    """The sentence for a VM that keeps its card free for a VM inside it, or "". found: what look_inside() says. The card's picture can't come then, so nobody should wait for it or look for a
+    fault. A VM with another card that works, or that has a real fault, is not meant: those come first."""
+    return found[0][1] if found and all(level == "note" for level, _text in found) else ""
 
 
 def explain_windows(text):
@@ -275,7 +328,7 @@ class VirtualScreenPages:
         desk, plan, v = self.desks.get(f"{uri}|{uuid}"), (self.gpu_plans().get(uuid) or {}) if uri == gpu.URI else {}, self.vm(uri, uuid)
         cards, window, h = self.vm_gpus(uri, uuid), plan.get("window") or {}, self.hosts[uri]
         out = [f"VM: {v['name']}, {core.shown(v['state'])}", "Its own graphics card: " + (", ".join(f"{d.name} at {d.addr}" for d in cards) or "none"),
-               "Card's picture set up here: " + (f"yes, up to {window.get('size', '?')}, last helper that Virt Menu put in: {dotted(plan.get('helper_version', ())) or 'none or version unknown'}"
+               "Card's picture set up here: " + (f"yes, up to {window.get('size', '?')}, last helper that virtual-virtman put in: {dotted(plan.get('helper_version', ())) or 'none or version unknown'}"
                                                   if window else "no, so SPICE or VNC shows instead"),
                f"Size of the screens: {self.cfg.get('scaling')}",
                f"Card has shown a picture here before: {'yes' if self.card_seen(uuid) else 'no'}"]
@@ -283,11 +336,11 @@ class VirtualScreenPages:
         if uuid in self.helpers_now:
             out.append(f"The helper itself says: version {dotted(self.helpers_now[uuid]) or '2.6.3 or older'}")
         if desk:
-            out += [f"View open now: {desk.kind}, chosen by {'you' if desk.picked else 'Virt Menu'}",
+            out += [f"View open now: {desk.kind}, chosen by {'you' if desk.picked else 'virtual-virtman'}",
                     f"Card answers: {'yes' if desk.card_on else 'no'}. VM draws on the virtual screen: {'yes' if desk.draws_virtual else 'not seen'}"]
             view = self.panes.get(f"gpuview|{uri}|{uuid}")
-            if desk.why or desk.inside_vm:
-                out.append(f"Reason: {desk.inside_vm or desk.why}")
+            if desk.why or desk.inside_vm or desk.held:
+                out.append(f"Reason: {desk.inside_vm or desk.held or desk.why}")
             if view and hasattr(view.pane, "memory"):
                 out.append(f"Drawn by: {view.pane.memory.adapter() or 'nothing yet'}. Note on the picture: {view.pane.text.get_text() or 'none'}")
 
@@ -316,7 +369,7 @@ class VirtualScreenPages:
         now, then, name = self.virtual_state(uri, uuid)
         h, v, cards = self.hosts[uri], self.vm(uri, uuid), self.vm_gpus(uri, uuid)
         on = v["state"] != "shut off"
-        p = Page(f"Screens of {v['name']}", "Every way to see this VM. Virt Menu opens the fastest one that works: Direct Access to the graphics card, or QEMU Screen for a VM without a card of its own, then RDP, then SPICE, then VNC.")
+        p = Page(f"Screens of {v['name']}", "Every way to see this VM. virtual-virtman opens the fastest one that works: Direct Access to the graphics card, or QEMU Screen for a VM without a card of its own, then RDP, then SPICE, then VNC.")
         root = h.xml(uuid)
         self.screen_lines(p, uri, uuid, root, then, cards)
         if any(k.upper() in lacks(root) for k in SERVERS):
@@ -354,13 +407,16 @@ class VirtualScreenPages:
         p.add_row(row(button("Save", save, "suggested-action")))
         if cards and uri == gpu.URI:
             p.heading("The card's own monitor stays dark")
+            for d in cards:
+                if bad := card_reset.failed(self.cfg["cards_failed"], d.addr):
+                    p.add_row(label(f"!  The driver in {bad['vm']} could not start {d.name} (error {bad['error']}). {card_reset.CRASH} {card_reset.safe_way()}", "caution"))
             p.add_row(label("A card can keep a bad state after its VM was off. Shut the VM down, reset the card, and start the VM again. The reset covers the card's connection to this "
                             "computer, so it may save you from powering the computer off. It does not start while the VM is on."))
             for d in cards:
                 p.add_row(row(button(f"Reset {d.name}…", lambda d=d: self.reset_card(uri, uuid, d))))
         p.heading("What works without SPICE")
-        p.add_row(label("Keyboard, mouse and the size of the picture don't need it. In the card's picture, Virt Menu's own helper does that.\n"
-                        "Sound works through PipeWire or JACK, which you choose under Details, Display and sound. Copy and paste and lending USB devices still need SPICE."))
+        p.add_row(label("Keyboard, mouse and the size of the picture don't need it. In the card's picture, virtual-virtman's own helper does that.\n"
+                        "Sound works through PipeWire or JACK, which you choose on the page Hardware, at the sound card. Copy and paste and lending USB devices still need SPICE."))
         if on and not cards:
             p.add_row(label("This VM has no graphics card of its own. With the virtual screen off you could reach it only with RDP or a text console.", "caution"))
         return p
@@ -370,6 +426,8 @@ class VirtualScreenPages:
         at = f"{uri}|{uuid}"
         there = {g.get("type") for g in root.findall("devices/graphics")} if then != OFF else set()
         plan, saved, port = (self.gpu_plans().get(uuid) or {}) if uri == gpu.URI else {}, self.cfg.get("rdp", {}).get(uuid) or {}, vnc_port(root)
+        if not port and self.hosts[uri].local:  # an automatic one is only known while the VM runs
+            port = next((p for kind, _i, _h, p in core._try(lambda: self.hosts[uri].graphics(uuid), []) if kind == "vnc" and p > 0), 0)
         box = Lines()
 
         def line(name, text, *acts):
@@ -406,13 +464,46 @@ class VirtualScreenPages:
                  button("Turn off…" if on else "Turn on…", lambda k=kind, on=on: self.turn_server(uri, uuid, k, not on, cards)))
         p.add_row(box)
 
+    def note_cards(self, uri, uuid, found):
+        """Remember which cards a VM's driver could not start, until this computer is started again: the next VM that gets such a card can crash everything. found: what look_inside() says. It names only
+        the maker, so with two cards of one maker in the VM both are noted. A card that works again is forgotten."""
+        bad, cards, known = failures(found), self.vm_gpus(uri, uuid), self.cfg["cards_failed"]
+        maker = {d.addr: REAL.get("0x" + d.vendor.removeprefix("0x")) for d in cards}
+        well = {REAL[v] for v in REAL if any(text.startswith(f"The {REAL[v]} card works") for _level, text in found)} - set(bad)
+        new = {a: n for a, n in known.items() if maker.get(a) not in well}
+        for name, error in bad.items():
+            new = card_reset.note_failed(new, [a for a, m in maker.items() if m == name], self.vm(uri, uuid)["name"], error)
+        if new != known:
+            log.info("Cards that a VM's driver could not start: %s", new or "none any more")
+            self.cfg["cards_failed"] = new
+            self.save()
+
+    card_agreed = ""                # the VM whose start the person wants in spite of its card. For the next start only
+
+    def card_may_start(self, uri, uuid, name):
+        """Before a VM starts: whether it may take a card that a driver could not start, in this VM or in another one. Nothing is refused. The person is told what can happen, and decides."""
+        agreed, self.card_agreed = self.card_agreed == uuid, ""
+        left = {a.rpartition(".")[0] for a in self.leave_out.get(uuid, ())}
+        bad = [(d, n) for d in self.vm_gpus(uri, uuid) if d.addr.rpartition(".")[0] not in left and (n := card_reset.failed(self.cfg["cards_failed"], d.addr))]
+        if agreed or not bad:
+            return True
+        said = self.ask(f"Start {name} with a card that failed?", "\n\n".join([*(f"The driver in {n['vm']} could not start {d.name} (error {n['error']})." for d, n in bad), card_reset.CRASH,
+                                                                                card_reset.safe_way()]), "Start it anyway", danger=True, other="Start without the card this time")
+        log.info("%s has a card that failed before. The person chose: %s", name, {True: "start anyway", "other": "start without it"}.get(said, "not now"))
+        if said == "other":
+            self.leave_out = {**self.leave_out, uuid: sorted({*self.leave_out.get(uuid, ()), *(d.addr for d, _n in bad)})}
+        return bool(said)
+
     def reset_card(self, uri, uuid, card):
         """Reset a card whose VM is off, after asking."""
         on = self.vm(uri, uuid)["state"] not in ("shut off", "crashed", "no state")
         why = "The VM is on. Shut it down first." if on else card_reset.refuse(card.addr)
         if why:
             self.message("The card can't be reset now", why)
-        elif self.ask(f"Reset {card.name}?", "Virt Menu first checks that the card still answers, which can take a minute. Then it resets the card with its sound function. "
+        elif (bad := card_reset.failed(self.cfg["cards_failed"], card.addr)) and not self.ask(
+                f"Reset {card.name} although it failed?", f"The driver in {bad['vm']} could not start it (error {bad['error']}).\n\n{card_reset.CRASH}\n\n{card_reset.safe_way()}", "Reset it anyway", danger=True):
+            return
+        elif bad or self.ask(f"Reset {card.name}?", "virtual-virtman first checks that the card still answers, which can take a minute. Then it resets the card with its sound function. "
                       "Nothing on a disk changes. Save your work here first, because a card that is stuck can still make a computer hang.", "Reset the card"):
             self.root_steps("Resetting the card", [(["card-reset", card.addr], None)],
                             lambda _out: self.message("The card was reset", f"Now start {self.vm(uri, uuid)['name']} and look at the card's monitor. If it is still dark, make a debug report "
@@ -425,7 +516,7 @@ class VirtualScreenPages:
         others = [g for g in root.findall("devices/graphics") if g.get("type") in (*SERVERS, qemu_line.GRAPHICS) and g.get("type") != kind]
         if not on and not others and not self.ask(f"Turn off {NAMES[kind]} of {v['name']}?", self.without_screen(uri, uuid, cards), "Turn off"):
             return
-        port = h.free_port(uuid) if on and kind == "vnc" else 0
+        port = h.new_port(uuid) if on and kind == "vnc" else 0
         self.approve_settings(uri, uuid, f"{NAMES[kind]} {'on' if on else 'off'}", lambda r: set_server(r, kind, on, port), lambda _r: self.screens_saved(uri, uuid, back))
 
     def turn_line(self, uri, uuid, on, back=""):
@@ -443,7 +534,7 @@ class VirtualScreenPages:
 
     def turn_on_all(self, uri, uuid, back=""):
         h = self.hosts[uri]
-        port = vnc_port(h.xml(uuid)) or h.free_port(uuid)
+        port = vnc_port(h.xml(uuid)) or h.new_port(uuid)       # one that was chosen stays
         self.approve_settings(uri, uuid, "SPICE and VNC", lambda r: every_screen(r, port), lambda _r: self.screens_saved(uri, uuid, back))
 
     def page_server_off(self, uri, uuid, kind, saved, other):
@@ -492,20 +583,20 @@ class VirtualScreenPages:
         def ask(found):
             system, users = found
             if not on:
-                if self.ask(f"Turn off Remote Desktop in {name}?", "Virt Menu then no longer opens it by itself. The kept password is removed.", "Turn off"):
+                if self.ask(f"Turn off Remote Desktop in {name}?", "virtual-virtman then no longer opens it by itself. The kept password is removed.", "Turn off"):
                     self.cfg.get("rdp", {}).pop(uuid, None)
                     self.save()
                     self.bg(lambda: (keep_secret.forget(uuid), rdp_inside.turn(h.dom(uuid), False)), turned, "Turning off Remote Desktop")
                 return
             user, password = "virtmenu", ""
             if system == "windows":
-                if not self.ask(f"Turn on Remote Desktop in {name}?", "Virt Menu does this in Windows:\n\n1. Turns on Remote Desktop.\n2. Lets only this computer reach it through "
+                if not self.ask(f"Turn on Remote Desktop in {name}?", "virtual-virtman does this in Windows:\n\n1. Turns on Remote Desktop.\n2. Lets only this computer reach it through "
                                 f"the VM's firewall.\n\nYou sign in with your Windows account{', such as ' + users[0] if users else ''}, and it needs a password. Windows moves your desktop with its "
                                 "task bar to this one screen, and the VM's own screens lock while you use it.", "Turn on"):
                     return
                 user = users[0] if users else ""
             else:
-                if not self.ask(f"Turn on Remote Desktop in {name}?", "Virt Menu does this in the VM:\n\n1. Turns on GNOME's desktop sharing for whoever is signed in on the VM's own screen. "
+                if not self.ask(f"Turn on Remote Desktop in {name}?", "virtual-virtman does this in the VM:\n\n1. Turns on GNOME's desktop sharing for whoever is signed in on the VM's own screen. "
                                 f"It shows the main screen.\n2. Gives it a long password of its own, which {HOST}'s keyring here keeps for you.\n\nIt works while somebody is signed in there "
                                 "and the screen isn't locked.", "Turn on"):
                     return
@@ -532,27 +623,26 @@ class VirtualScreenPages:
     # -- VNC for the VMs that are there already ----------------------------
 
     def without_vnc(self, uri):
-        """The VMs that could have a VNC screen with a port of its own, but don't. Runs in the background."""
+        """The VMs that could have a VNC screen, but don't. Runs in the background."""
         h = self.hosts[uri]
         out = []
-        for v in (self.data.get(uri) or {}).get("vms", ()):
+        for v in core.listed(self.data, uri):
             root = h.xml(v["uuid"])
-            if state(root) == ON and not vnc_port(root):
+            if state(root) == ON and not any(g.get("type") == "vnc" for g in root.findall("devices/graphics")):
                 out.append(v["uuid"])
         return out
 
     def add_vnc(self, uri, uuids):
-        """Work out a port for each, in the order of the list, and ask about every VM."""
+        """Ask about every VM, in the order of the list."""
         h = self.hosts[uri]
 
         def work():
             taken, out = [], []
             for uuid in uuids:
                 old = h.xml(uuid)
-                port = h.free_port(uuid, taken)
-                taken.append(port)
-                new = core.set_vnc(copy.deepcopy(old), port)
-                out.append(compare.Change(f"{old.findtext('name')}: VNC on port {port}", *(pretty(ET.tostring(x, encoding="unicode")) for x in (old, new)), compare.check_xml,
+                taken.append(h.new_port(uuid, taken))
+                new = core.set_vnc(copy.deepcopy(old), taken[-1])
+                out.append(compare.Change(f"{old.findtext('name')}: a VNC screen", *(pretty(ET.tostring(x, encoding="unicode")) for x in (old, new)), compare.check_xml,
                                           "xml", "The VM's definition in libvirt.", f"vnc:{uuid}"))
             return out
 
@@ -561,7 +651,7 @@ class VirtualScreenPages:
                 return
             chosen = [c.text for c in changes if not c.skipped]
             self.do("Adding VNC", lambda: [h.define(x) for x in chosen], "reload")
-        self.bg(work, ask, "Working out the ports")
+        self.bg(work, ask, "Reading the settings")
 
     def without_screen(self, uri, uuid, cards):
         """What it means to turn the virtual screen off, in words for the question. It says how the VM can still be seen, because that may be only
@@ -570,10 +660,10 @@ class VirtualScreenPages:
         if not cards:
             return "This VM has no graphics card of its own, so it would have no picture at all. You could reach it only with RDP or a text console." + back
         if self.card_seen(uuid):
-            return "The VM then uses only its own card. Virt Menu has already shown a picture from that card." + back
-        monitor = "The VM then uses only its own card. Virt Menu has not seen a picture from that card yet, so make sure that a monitor or a dummy plug is connected to it."
+            return "The VM then uses only its own card. virtual-virtman has already shown a picture from that card." + back
+        monitor = "The VM then uses only its own card. virtual-virtman has not seen a picture from that card yet, so make sure that a monitor or a dummy plug is connected to it."
         if not (self.gpu_plans().get(uuid) or {}).get("window"):
-            monitor += " The card's picture is not set up in Virt Menu either, so you would see the VM only on that monitor."
+            monitor += " The card's picture is not set up in virtual-virtman either, so you would see the VM only on that monitor."
         return monitor + back
 
     def start_afresh(self, uri, uuid):
@@ -619,6 +709,12 @@ class VirtualScreenPages:
             log.info("The graphics card of %s shows its picture", uuid)
             self.cfg.setdefault("cards_seen", []).append(uuid)
             self.save()
+            # Up to now the virtual screen was all there was, so choosing one of its displays didn't mean "rather than the card". Kept, it would hide the main screen at every start. VNC stays: with
+            # a card it shows the main screen, too
+            for desk in self.desks.values():
+                if desk.uuid == uuid and desk.picked in ("spice", STRAIGHT):
+                    log.info("%s was chosen for %s before its card showed anything, so Direct Access opens from now on", NAMES[desk.picked], uuid)
+                    desk.pick(None)
 
     # -- the card first, the virtual screen until then ---------------------
 
@@ -636,7 +732,9 @@ class VirtualScreenPages:
             virtual = self.virtual_state(uri, uuid)[0] == ON
         except core.libvirt.libvirtError:
             virtual = False
-        if not on or not virtual or ready and desk.card_on:
+        # A card that has shown its picture once will do so again. Until it does, Direct Access shows the VM's start by itself. Before, each start of the VM opened on the virtual screen, which
+        # is a second and mostly empty one while the desktop is on the card
+        if not on or not virtual or ready and (desk.card_on or self.card_seen(uuid)):
             return "gpu"
         return "rdp" if desk.rdp else screen
 
@@ -654,13 +752,24 @@ class VirtualScreenPages:
     drivers_by_hand = frozenset()   # the same for the drivers. Nothing tells when those are in, so this text stays until the person hides it
 
     def helper_in(self, uuid):
-        """(version of the helper in this VM, whether it said so itself). Its own word comes first, because Virt Menu's note only holds what Virt
+        """(version of the helper in this VM, whether it said so itself). Its own word comes first, because virtual-virtman's note only holds what Virt
         Menu put there. A helper from the disc or from All Shot is not in it, and an old one would then never be noticed. () means that nobody knows
         the version, and None that there is no helper as far as we know."""
         if uuid in self.helpers_now:
             return self.helpers_now[uuid], True
         plan = self.gpu_plans().get(uuid) or {}
         return (tuple(plan.get("helper_version", ())) if plan.get("helper") else None), False
+
+    brought = {}                    # by VM: the version of the helper that virtual-virtman would put in. Replaced, never changed
+
+    def helper_brings(self, uri, uuid):
+        """The version of the helper that virtual-virtman has for this VM. () when the VM or the file is gone, so that every version counts as new enough."""
+        if uuid not in self.brought:            # it reads the whole file of the helper, so once for each VM is enough
+            try:
+                self.brought = {**self.brought, uuid: guest.our_version(guest.likely_system(self.hosts[uri].dom(uuid)))}
+            except (KeyError, OSError, core.HostError, core.libvirt.libvirtError):
+                return ()
+        return self.brought[uuid]
 
     def helper_needed(self, uri, uuid):
         """The oldest version that is good enough for this VM. A newer one for something else is no reason to change the helper."""
@@ -683,6 +792,15 @@ class VirtualScreenPages:
     def desk_note(self, uri, uuid, desk, kind, cards, ready):
         """The text below the screen: why SPICE shows although the VM has a card, and what to do."""
         at = f"{uri}|{uuid}"
+        half = builder.cut_off(uuid) if uri == gpu.URI else None
+        if half and not desk.missing and self.vm(uri, uuid)["state"] in ("running", "paused"):
+            # Until this is done, its screen shows a sign-in in text and no desktop. People took that for a finished Ubuntu and installed the desktop themselves
+            on = (self.builds.get(uuid) or {}).get("running")
+            text = builder.without_desktop(half)
+            desk.say(f"This VM is still installing itself. {'Its desktop comes later. ' if text else ''}Leave it on." if on else
+                     "This VM is not fully installed." + (" Its desktop can be missing." if text else ""),
+                     [("Show how far it is" if on else "Finish the installation", lambda: self.go(f"building|{uuid}"))], first=True)
+            return
         if uuid in self.installs_by_hand:
             # The disc was put in just now. This comes before all other texts, because most of them are about what the helper will mend.
             # It stays until the new helper answers, or until the person has read it. Both systems are named, since the VM's settings don't
@@ -691,11 +809,14 @@ class VirtualScreenPages:
                 """The person knows what to do, or has done it."""
                 self.installs_by_hand = self.installs_by_hand - {uuid}
                 self.desk_note(uri, uuid, desk, desk.kind, cards, ready)
-            desk.say("The Deskflow CD is in the VM. Now install it there:\nWindows: open the CD drive VIRTMENU, run virtmenu-helper and answer Yes." +
+            # A new Linux VM with a card of its own has its desktop on the card's monitor, and its CD, too. So this button comes first
+            here = self.from_here_fits(uri, uuid)
+            desk.say((f"The Deskflow CD is in the VM. Press {FROM_HERE}.\nOr do it inside the VM:\n" if here else "The Deskflow CD is in the VM. Now install it there:\n") +
+                     "Windows: open the new CD drive whose name begins with VV, run virtmenu-helper and answer Yes." +
                      (" Then press Install, which also brings the drivers and agents of the guest tools." if tools_disc.on_disc() else "") + "\n"
-                     "Ubuntu: open a terminal on the CD and run: sudo sh install.sh" +
+                     "Linux: open a terminal on the CD and run: sudo sh install.sh" +
                      ("\nIf you only see the boot screen here, use the monitor on the VM's graphics card." if cards and not desk.card_on else ""),
-                     [("Hide this text", hide)], first=True)
+                     [*([(FROM_HERE, lambda: self.go(f"fromhere|{at}"))] if here else []), ("Hide this text", hide)], first=True)
             return
         if uuid in self.drivers_by_hand:        # after the helper, whose text goes by itself. With both CDs in, this one follows
             def hide_drivers():
@@ -704,7 +825,7 @@ class VirtualScreenPages:
                 self.desk_note(uri, uuid, desk, desk.kind, cards, ready)
             desk.say("The driver CD is in the VM. Now install the drivers there:\nWindows: open the CD drive VIRTMENU, run virtio-win-guest-tools and answer Yes.\n"
                      "Ubuntu: nothing to do, it has these drivers already."
-                     + (f"\n{HELPER_DISC} has the same drivers and agents, together with Virt Menu's helper." if tools_disc.on_disc() else "") +
+                     + (f"\n{HELPER_DISC} has the same drivers and agents, together with virtual-virtman's helper." if tools_disc.on_disc() else "") +
                      ("\nIf you only see the boot screen here, use the monitor on the VM's graphics card." if cards and not desk.card_on else ""),
                      [("Hide this text", hide_drivers)], first=True)
             return
@@ -728,9 +849,19 @@ class VirtualScreenPages:
             desk.say("")
         elif now != then:
             desk.say(f"The virtual screen is {'on' if then == ON else 'off'} from the next start.", [("Shut down and start again", lambda: self.start_afresh(uri, uuid))])
+        elif desk.held and not desk.card_on:
+            # Before all texts that promise the card's picture or blame the helper: this card was given away on purpose, inside the VM
+            desk.say(desk.held, [("Nested Virtualization", lambda: self.go(f"inside|{at}"))])
+        elif not desk.card_on and GAVE_UP in desk.inside_vm:
+            # The helper can't mend this either. No button here starts or resets anything: the way out is to take the power away, and only a person can do that
+            desk.say(desk.inside_vm)
+        elif ready and desk.reason == GONE and not desk.card_on and not over_vnc:
+            # Every display needs this line: SPICE and QEMU's own screen stay black without the helper, and VNC falls back to the virtual screen, which can be black, too
+            desk.say(GONE + ("" if kind not in EVERY_VIRTUAL or now != ON else f" {NAMES[kind]} shows only the VM's virtual screen meanwhile, which can stay black."),
+                     [("Shut down and start again", lambda: self.start_afresh(uri, uuid))])
         elif ready and desk.no_helper and not desk.card_on and not plan.get("helper") and not over_vnc:
-            # Virt Menu has never got the helper into this VM, or a setup failed. Without this line, people would wait for a picture that can't come.
-            desk.say(f"This is only the VM's boot screen. Its main screen can't come here, because Virt Menu's helper is not in the VM. Press {ADD_HELPER}, "
+            # virtual-virtman has never got the helper into this VM, or a setup failed. Without this line, people would wait for a picture that can't come.
+            desk.say(f"This is only the VM's boot screen. Its main screen can't come here, because virtual-virtman's helper is not in the VM. Press {ADD_HELPER}, "
                      f"or {HELPER_DISC} to install it yourself. {desk.inside_vm}".strip())
         elif kind == "vnc" and self.sends_main(uri, uuid):
             if over_vnc:
@@ -743,7 +874,7 @@ class VirtualScreenPages:
         elif kind == "gpu" and not ready:
             desk.say("")
         elif ready and not desk.card_on and not desk.draws_virtual and self.old_helper(uri, uuid):
-            desk.say(f"The helper in this VM is older than this Virt Menu, and the card's picture may need the new one, above all with NVIDIA's driver. Press {ADD_HELPER} to renew it.",
+            desk.say(f"The helper in this VM is older than this virtual-virtman, and the card's picture may need the new one, above all with NVIDIA's driver. Press {ADD_HELPER} to renew it.",
                      [("Show SPICE or VNC meanwhile", lambda: self.pick_view(desk, None))] if kind == "gpu" and now == ON else [])
         elif kind == "gpu" and ready and desk.card_on and self.old_helper(uri, uuid):
             # The picture comes, so nothing looks broken. But helpers before 2.4.0 can lose track of where a screen stands on the VM's
@@ -753,14 +884,17 @@ class VirtualScreenPages:
                      "Until then the mouse can land beside the pointer, or a screen can be missing.")
         elif desk.no_helper and desk.silent and not desk.card_on:
             # Without the helper nothing can change over, and the boot screen would stay without a reason that people can see.
-            desk.say(" ".join(filter(None, ("The picture of the VM's graphics card does not come, because Virt Menu's helper does not answer in this VM. This screen can stay at "
+            desk.say(" ".join(filter(None, ("The picture of the VM's graphics card does not come, because virtual-virtman's helper does not answer in this VM. This screen can stay at "
                                             "the boot screen, although the VM is up.", desk.inside_vm, f"{ADD_HELPER} puts it in again, which usually helps."))))
         elif kind == "gpu" and not desk.card_on and not desk.draws_virtual and now == ON and desk.picked:
             desk.say(f"You chose Direct Access, and it stays chosen. {desk.inside_vm or desk.why}".strip(), [("Show SPICE or VNC meanwhile", lambda: self.pick_view(desk, None))])
+        elif kind in ("spice", STRAIGHT) and desk.picked and desk.card_on and desk.beside_loan:
+            desk.say(f"You chose {NAMES[kind]}. The VM's monitor shows something else now, such as this computer's desktop, so this is a second screen of the VM beside it. "
+                     "Its taskbar or panel can be on the other one.", [("Show the main screen", lambda: self.pick_view(desk, "gpu"))])
         elif kind in ("spice", STRAIGHT) and desk.picked and desk.card_on and desk.repeats:
             desk.say(f"You chose {NAMES[kind]}. It shows the virtual screen, which repeats the picture of the graphics card in the same size.", [("Show the main screen", lambda: self.pick_view(desk, "gpu"))])
         elif kind in ("spice", STRAIGHT) and desk.picked and desk.card_on and desk.refused:
-            # Windows can refuse to duplicate a picture from one graphics card to another. From 2.13.0 on, the helper then draws it there itself.
+            # Windows can refuse to duplicate a picture from one graphics card to another. From 2.13.0 on, the helper then draws it there itself, and from 2.23.0 on also when the card has several monitors.
             old = (self.helper_in(uuid)[0] or ()) < DRAWS and guest.likely_system(self.hosts[uri].dom(uuid)) == "windows"
             desk.say(f"{NAMES[kind]} shows the VM's virtual screen, and that has no picture: the desktop is on the graphics card, and Windows does not repeat it here. "
                      f"Press {ADD_HELPER} to renew the helper in the VM. The new one draws the picture here itself." if old else
@@ -853,8 +987,9 @@ class VirtualScreenPages:
                     GLib.idle_add(lambda: self.current == node and self.go(node) and False)
             if no_helper and uuid in self.helpers_now:      # it stopped, perhaps because a new one is being put in
                 self.helpers_now = {u: v for u, v in self.helpers_now.items() if u != uuid}
-            if not no_helper and ticks[0] % 80 == 12 and self.helpers_now.get(uuid, ()) < self.helper_needed(uri, uuid):
-                # after 3 seconds, then every 20 until it is new enough: the helper may be replaced while this page is open
+            if not no_helper and ticks[0] % 80 == 12 and self.helpers_now.get(uuid, ()) < (self.helper_brings(uri, uuid) or self.helper_needed(uri, uuid)):
+                # after 3 seconds, then every 20 until it is the newest: the helper may be replaced while this page is open. Asking only until it was good enough left the old number
+                # in the Debug report after an update
                 def told(version, text=pane.memory.log()):
                     # Without the private network it can't be asked, or All Shot is asking right now. Then its log has to do.
                     version = version or version_in_log(text)
@@ -867,9 +1002,11 @@ class VirtualScreenPages:
                 self.bg(lambda: guest.answers(self.hosts[uri].dom(uuid)), told, failed=lambda _e: None)
             if not desk.card_on and ticks[0] % 120 == 40:      # after 10 seconds, then every 30
                 def got(found):
+                    self.note_cards(uri, uuid, found)
                     bad = " ".join(t for level, t in found if level == "bad")
-                    if bad != desk.inside_vm:
-                        desk.inside_vm = bad
+                    held = held_back(found)
+                    if (bad, held) != (desk.inside_vm, desk.held):
+                        desk.inside_vm, desk.held = bad, held
                         self.desk_note(uri, uuid, desk, desk.kind, self.vm_gpus(uri, uuid), True)
                 self.bg(lambda: look_inside(self.hosts[uri].dom(uuid)), got, failed=lambda _e: None)
             desk.why = "The VM still shows its desktop on the virtual screen." if virtual else why
@@ -880,11 +1017,12 @@ class VirtualScreenPages:
             if desk.card_on and desk.picked in ("spice", STRAIGHT) and pane.memory.can_only() and not pane.both():
                 # SPICE and QEMU Screen show only the virtual screen. The helper lets that repeat the card's picture, and this view stays open until it has said so.
                 desk.same_until = desk.same_until or ticks[0] + 60          # 15 seconds: two tries, and the desktop needs a moment
-                done = pane.repeated()
+                lent = pane.covered(copied=False)           # then it shall show a part of its own instead
+                done = pane.repeated() if not lent else pane.apart() or None
                 if done is None and ticks[0] < desk.same_until:
                     return True
-                if (desk.repeats, desk.refused) != (bool(done), done is False):
-                    desk.repeats, desk.refused = bool(done), done is False
+                if (desk.repeats, desk.refused) != (bool(done) and not lent, done is False):
+                    desk.repeats, desk.refused = bool(done) and not lent, done is False
                     self.desk_note(uri, uuid, desk, desk.kind, self.vm_gpus(uri, uuid), True)
             desk.same_until = None
             if desk.kind == "gpu":

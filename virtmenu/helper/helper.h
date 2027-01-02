@@ -1,3 +1,4 @@
+#pragma once                                    /* the still pictures need show.h besides stills.h, and both bring this along */
 #include <stddef.h>
 #include <stdio.h>
 #include "picture.h"

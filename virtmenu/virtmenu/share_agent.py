@@ -110,6 +110,7 @@ class Agent:
         closed."""
         self.stop, self.config = stop, share.load()
         self.others = Others(self)
+        self.covered = set()                    # the VMs whose monitors all belong to this computer's desktop now, see share_desk.away()
         self.desk, self.desk_seen = share_desk.Desk(), None         # the monitors that stand on the desk, and what the file about them was like
         self.guests, self.doors, self.capture = {}, {}, None        # uuid -> Guest, address here -> (socket, source)
         self.inside = self.pointer = None       # the VM that has the mouse
@@ -123,13 +124,16 @@ class Agent:
         self.hot = {}                           # hotkeys that are down: {key: what is to be done when it comes up}
         self.texts = {}                         # uuid -> what was copied last on either side, so that nothing goes back and forth
         self.clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD) if Gdk.Display.get_default() else None
-        # Virt Menu's window leaves copy and paste to us while we run, since the helpers call only one port. See copying.py.
+        # virtual-virtman's window leaves copy and paste to us while we run, since the helpers call only one port. See copying.py.
         self.copies = copying.Copies(self.guest_at, self.clipboard, self.texts)
         self.cover = Cover()                    # hides our own pointer while another screen has the mouse
         self.told_at = 0.0                      # when the window said something last
         self.ear = None                         # main() opens it, once it is sure that we are the only one
         self.monitor = Gio.File.new_for_path(share.config_path()).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, None)
         self.monitor.connect("changed", lambda *_: self.reload())
+        self.still = 0                          # the number of the share.Still for which no edge is watched now
+        self.quiet = Gio.File.new_for_path(share.still_path()).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, None)
+        self.quiet.connect("changed", lambda *_: self.look_if_still())
         GLib.timeout_add(500, self.tick)
         self.tick()
 
@@ -139,7 +143,7 @@ class Agent:
         return self.guests.get(uuid)
 
     def on_window(self, front, _shown):
-        """Virt Menu's window says which VM has the keyboard there, and whose screen is open."""
+        """virtual-virtman's window says which VM has the keyboard there, and whose screen is open."""
         self.told_at = time.monotonic()
         self.copies.look(front)
 
@@ -205,18 +209,19 @@ class Agent:
             self.doors[host] = door, GLib.io_add_watch(door.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN, self._called, door)
             log.info("Sharing the mouse: waiting for VMs at %s", host)
         self.look_at_desk()
+        self.look_if_still()                    # also when it is over because its window ended
         for guest in list(self.guests.values()):
             if isinstance(guest, Guest):
                 guest.beat()
         self.others.tick(self.config["others"])
         if self.inside and not self.inside.alive():
             log.warning(f"Sharing the mouse: %s does not answer, so {HOST} gets the mouse back.", self.name(self.inside.uuid))
-            self.leave()
+            self.leave(gone=True)
         self.changed()
         return True
 
     def _called(self, _fd, _condition, door):
-        """Someone knocks at a door. The doors are on the private network, where only the VMs are that Virt Menu put there. One that is not in the grid is let in
+        """Someone knocks at a door. The doors are on the private network, where only the VMs are that virtual-virtman put there. One that is not in the grid is let in
         as well: the window sees it in the status and gives it a square (share_others_pages.place_new), and copy and paste needs it. The mouse goes only
         to those in the grid. A second call of the same VM replaces the first, because its helper has then started again and the old connection is dead."""
         try:
@@ -237,10 +242,37 @@ class Agent:
         twice = share.doubles(vms, here)
         # What stands on the desk is reached there, and not on a second way through the grid. Only the one that has the mouse keeps its square, for what is behind it
         if not all_of:
-            twice = {*twice, *(u for u in self.on_desk() if not self.inside or self.inside.uuid != u)}
+            twice = {*twice, *self.covered, *(u for u in self.on_desk() if not self.inside or self.inside.uuid != u)}
         return {share.HERE: share.HERE, **{tuple(vms[u]["spot"]): g for u, g in here.items() if u not in twice}}
 
     # -- the monitors on the desk, see share_desk.py
+
+    def look_if_still(self):
+        """A window is about to change this computer's monitors, or is done with that, see share.Still."""
+        asked = share.held_still()
+        if asked == self.still:
+            return
+        self.still, before = asked, self.still
+        if not asked:
+            log.info("Sharing the mouse: the monitors stand still again")
+            if self.capture:
+                self.capture.resume()
+        elif before and not self.quieted:       # the desktop hasn't answered for the one before yet, and its answer is good for both
+            return
+        elif not before and self.capture:
+            log.info("Sharing the mouse: no edge is watched while the monitors change")
+            self.quieted = 0                    # until the desktop has really done it, the window must wait
+            self.waiting = None                 # a push against the edge that wasn't decided yet
+            self.capture.pause(self.now_quiet)
+            self.leave()                        # after it, see there. This only tells the VM and shows our own pointer
+            return
+        self.now_quiet()
+
+    quieted = 0                                 # the number that the window hears, once nothing is watched any more
+
+    def now_quiet(self):
+        self.quieted = self.still
+        self.changed()
 
     def look_at_desk(self):
         """Read the file when it is a new one. The pointer can be out there at that moment, and then goes on from the same monitor if that is still in it."""
@@ -252,7 +284,9 @@ class Agent:
         if seen == self.desk_seen:
             return
         self.desk_seen = seen
-        self.desk = share_desk.Desk(*share_desk.load())
+        self.desk, self.covered = share_desk.Desk(*share_desk.load()), share_desk.away()
+        if self.inside and self.inside.uuid in self.covered:
+            self.leave()                        # its only monitor has just become a part of this desktop, and the pointer would be lost under the cover
         log.info("Sharing the mouse: %d monitors of VMs stand on the desk", len(self.desk.others))
         if self.inside and isinstance(self.pointer, share_desk.Pointer):
             old = self.pointer.spot
@@ -320,11 +354,12 @@ class Agent:
         if self.guests.get(guest.uuid) is guest:
             del self.guests[guest.uuid]
         if self.inside is guest:
-            self.leave()
+            log.info(f"Sharing the mouse: {HOST} gets the mouse back, because %s is gone", self.name(guest.uuid))
+            self.leave(gone=True)
         self.changed()
 
     def changed(self):
-        """Watch the edges where a VM is, and tell Virt Menu's window what is going on. Whoever gives the mouse to a screen or takes it back ends up
+        """Watch the edges where a VM is, and tell virtual-virtman's window what is going on. Whoever gives the mouse to a screen or takes it back ends up
         here, so this is also where our own pointer disappears and comes back. While the mouse only waits at the edge it is still ours, and in sight."""
         if self.inside and self.capture:
             self.cover.show(self.capture.hit, self.capture.zones)
@@ -338,6 +373,7 @@ class Agent:
         if (here or desk) and not self.capture and self.state in ("waiting", "again") and time.monotonic() >= self.retry_at:
             direct = self.config["unasked"] and not self.no_direct
             self.state, self.capture = "starting" if direct else "asking", (Direct if direct else Capture)(self.heard)
+            self.capture.paused = bool(self.still)
             self.capture.start()
         if self.capture:
             mine = self.config["own"].get(share_options.HERE)
@@ -346,7 +382,7 @@ class Agent:
             keeps = share.kept() if full and not arranged else ()
             ways = self.desk.ways_out(self.on_desk(), keeps) if not self.home and keeps is not None else ()
             self.capture.use([] if self.home else here, full, {c: mine["corner"] for c in mine["corners"]} if mine else None, ways)
-        status = {"pid": os.getpid(), "version": __version__, "state": self.state, "trouble": self.trouble, "locked": self.locked, "home": self.home,
+        status = {"pid": os.getpid(), "version": __version__, "still": self.quieted, "state": self.state, "trouble": self.trouble, "locked": self.locked, "home": self.home,
                   "inside": self.inside.uuid if self.inside else None,
                   "fits": not self.desk.others or not self.capture or self.desk.fits([tuple(z) for z in self.capture.zones]),       # for the window's text about a mouse that doesn't cross
                   "others": self.others.status() if self.config["others"] else {},
@@ -405,7 +441,7 @@ class Agent:
         """Whether a mouse button is down on this computer while the pointer hits the edge. GNOME gives us the mouse all the same. Then the button would come up on the
         other screen, and the window here, or the VM in full screen, would go on dragging. So the pointer stays, like it does on a VM's screen.
 
-        GNOME does not tell us the buttons. The X server knows them for its windows, and Virt Menu's window is one. When its pointer is not where the edge was hit, the
+        GNOME does not tell us the buttons. The X server knows them for its windows, and virtual-virtman's window is one. When its pointer is not where the edge was hit, the
         mouse is over some other window, and what the X server says is old. A drag there is not noticed."""
         display = Gdk.Display.get_default()
         if not display or not self.capture.hit:
@@ -495,13 +531,13 @@ class Agent:
         self.gate.forget()
         self.leave()
 
-    def leave(self, side=None, along=0.0):
-        """Ubuntu gets the mouse and keyboard, at one side of its screens, or where they went out."""
+    def leave(self, side=None, along=0.0, gone=False):
+        """Ubuntu gets the mouse and keyboard, at one side of its screens, or where they went out. gone: the VM doesn't answer any more, so its edge goes as well, see share_input.Capture.drop()."""
         self.stop_waiting()
         self.gate.forget()
         self.hot = {}
         desk = (self.by_desk or isinstance(self.pointer, share_desk.Pointer)) and not side
-        if self.let_go() and self.capture:
+        if self.let_go() and self.capture and not (gone and self.capture.drop()):
             if desk and self.back:
                 self.capture.release(at=self.back)
             else:
@@ -603,7 +639,7 @@ class Agent:
         if self.hotkey(code, down, mask):
             return
         if code == F11 and share.filled() and isinstance(self.pointer, share_desk.Pointer):
-            if down:                            # F11 ends full screen, and Virt Menu's window hears it only while the mouse is here. So the way out begins with this
+            if down:                            # F11 ends full screen, and virtual-virtman's window hears it only while the mouse is here. So the way out begins with this
                 self.leave()
             return
         if code == SCROLL_LOCK and not share_options.for_all(self.config)["lock_off"]:
@@ -721,7 +757,7 @@ class Agent:
             guest.text(data)
 
     def text_from(self, guest, text):
-        """Only right after the mouse was in the VM, or its screen in Virt Menu had the keyboard. At other times, a VM has no business with what is
+        """Only right after the mouse was in the VM, or its screen in virtual-virtman had the keyboard. At other times, a VM has no business with what is
         copied here."""
         if self.copies.take(guest, text):
             return
@@ -737,7 +773,7 @@ class Agent:
         """The program ends: the VMs are told, the desktop gets its mouse back, and the status file goes, so that no window believes that we still
         run."""
         for guest in list(self.guests.values()):
-            guest.close("Virt Menu stops sharing")
+            guest.close("virtual-virtman stops sharing")
         self.others.close()
         if self.capture:
             self.capture.stop()

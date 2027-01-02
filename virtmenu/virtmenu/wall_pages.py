@@ -11,13 +11,13 @@ import xml.etree.ElementTree as ET
 
 from gi.repository import Gdk, Gio, GLib, Gtk
 
-from . import __version__, gpu, in_vm, like_here, mesh, mesh_list, miniatures, own_monitors, patient, placement, share, share_desk, spread, wall
+from . import __version__, core, desk_more, gpu, in_vm, like_here, mesh, mesh_list, miniatures, own_monitors, placement, share, share_desk, spread, wall
 from .debug import log
 from .distro import HOST
 from .guest import answers
 from .lend_pages import HELPER
 from .names import ADD_HELPER
-from .ui import Page, button, label, make_menu, menu_button, row
+from .ui import BETWEEN, Page, OnOff, button, label, make_menu, menu_button, row
 from .wall_board import COLOURS, Desk, Folder, Rows
 
 GREY = (0.45, 0.45, 0.48)                       # this computer's own desktop
@@ -39,7 +39,7 @@ LAYOUT = ("places", "left", "hand", "cards", "two")     # the parts of the setti
 class WallPages:
     """The person's side of it."""
     wall_marks = ((), {}, {})                   # this computer's monitors, and their marks and cards. Read again when there are other monitors
-    wall_cards, wall_said = (-100, {}), None    # cards_of_vms(): when, and what it found. The last lines of cards_said()
+    wall_cards, wall_cards_asked, wall_said = (-100, {}), False, None    # cards_of_vms(): when, and what it found. The last lines of cards_said()
     wall_both, wall_offered = {}, None          # wall.doubles(), and the last wall.offered()
     wall_addresses = {}                         # {uuid: (when, address on the private network)}, because libvirt is slow to ask twice a second
     minis, mesh_minis = None, {}                # the small pictures: a miniatures.Miniatures, and {("mesh", server, node): (when, picture)}
@@ -48,7 +48,7 @@ class WallPages:
     # -- what there is
 
     def wall_guests(self):
-        """{uuid: [lend.Monitor]} of the VMs whose helper answers. In a Virt Menu that a VM shows, this belongs to the first one."""
+        """{uuid: [lend.Monitor]} of the VMs whose helper answers. In a virtual-virtman that a VM shows, this belongs to the first one."""
         d, out, now = self.data.get(gpu.URI), {}, time.monotonic()
         if not self.lender or not isinstance(d, dict):
             return out
@@ -64,14 +64,22 @@ class WallPages:
                     log.debug("The address of a VM: %s", e)
                     address = ""
                 self.wall_addresses[v["uuid"]] = now, address
-            guest = self.lender.guests.get(address)
+            # After Use MeshCentral, the helper tells its monitors on that line only. They are the same ones, and the mouse goes there by another part of the helper, which keeps the private network.
+            # Without this, such a VM had no monitors here, and the mouse stopped at the edge
+            guest = self.lender.guests.get(address) or self.lender.guests.get(self.far_meshed(v["uuid"]))
             if guest and guest.monitors:
                 out[v["uuid"]] = list(guest.monitors)
+        if any(not wall.split_name(m.name)[1] for monitors in out.values() for m in monitors):          # Linux doesn't say at which card they are, see wall.at_card()
+            cards = list(self.cards_of_vms().values())
+            out = {u: wall.at_card(monitors, [name for name, uuid in cards if uuid == u]) for u, monitors in out.items()}
         return out
 
     def wall_pieces(self):
         """All monitors of the desk now. Those of VMs are remembered on the way."""
         own = {m: area for m, (_n, area) in spread.monitors_of(self.get_display()).items()}
+        # A monitor of a VM that belongs to this desktop now, see desk_more.py, can move the real ones to other numbers. On the desk they stand where they stood
+        right, down = self.more.shift(own) if self.more else (0, 0)
+        own = {m: (x - right, y - down, w, h) for m, (x, y, w, h) in own.items()}
         if self.wall_marks[0] != tuple(own):
             self.wall_marks = tuple(own), wall.own_marks(own), like_here.cards_of(own)
             log.info("This computer's monitors: %s", "; ".join(f"{m} at {a}, {' '.join(self.wall_marks[1].get(m, ('no marks',)))}" for m, a in own.items()))
@@ -90,7 +98,7 @@ class WallPages:
                 self.wall_keep(settled)
                 found = wall.pieces(own, self.wall_marks[1], guests, settled)
         if any(p.number is None and p.owner and p.card for p in found):         # its VM is off or silent, and perhaps another one has the card now
-            followed = wall.follow(self.cfg["wall"], self.cards_of_vms(), {v["uuid"] for v in (self.data.get(gpu.URI) or {}).get("vms") or () if v["state"] == "running"}, guests)
+            followed = wall.follow(self.cfg["wall"], self.cards_of_vms(), {v["uuid"] for v in core.listed(self.data, gpu.URI) if v["state"] == "running"}, guests)
             if followed:
                 self.wall_keep(followed)
                 found = wall.pieces(own, self.wall_marks[1], guests, followed)
@@ -129,7 +137,7 @@ class WallPages:
     # -- the mouse, see share_desk.py
 
     def desk_begin(self):
-        """At the start of the program: from now on, tell the program that shares the mouse how the monitors stand. In a Virt Menu that a VM shows, this belongs to the first one."""
+        """At the start of the program: from now on, tell the program that shares the mouse how the monitors stand. In a virtual-virtman that a VM shows, this belongs to the first one."""
         if not in_vm.SHOWN_IN:
             GLib.timeout_add_seconds(2, self.desk_tell)
             GLib.timeout_add_seconds(3, self.join_later)
@@ -152,7 +160,8 @@ class WallPages:
         config = share.load()
         if uuid in config["vms"] or uuid in config["out"] and not asked:
             return
-        v, address = self.vm(gpu.URI, uuid), self.link_address(uuid)
+        # From the timer, only what is known already: waiting for libvirt here made the whole window stand still
+        v, address = self.vm(gpu.URI, uuid), self.link_address(uuid) if asked else self.link_known(uuid)
         if v and address:                       # without an address its helper can't call, see special() on the page
             share.place(config, uuid, v["name"], address)
             share.save(config)
@@ -165,10 +174,15 @@ class WallPages:
         name = v["name"] if v else "no VM"
         if not self.cfg["wall"].get("mouse", True):
             return "The mouse stays on this computer's monitors, because that is turned off on this page."
+        if share.load()["off"]:
+            return "The mouse stays on this computer's monitors, because mouse sharing is turned off. Turn it on in Settings under Mouse sharing."
         if not v or v["state"] != "running":
             return "The mouse goes there only while the VM that has the card runs."
         if uuid not in share.load()["vms"]:
-            if self.link_address(uuid):
+            address = self.link_known(uuid)
+            if address is None:
+                return f"Looking whether {name} has a connection for the mouse…"
+            if address:
                 return f"The mouse doesn't go to this monitor, because {name} was taken out of the grid under All VMs, Input. Move the monitor here, and it goes there again."
             return f"The mouse can't go to this monitor yet, because {name} has no connection for it. Press {ADD_HELPER} on its page Mouse and keyboard."
         if not status:
@@ -178,7 +192,7 @@ class WallPages:
         if status.get("home"):
             return "The mouse stays on this computer's monitors now, because it was brought back with the hotkey. The same hotkey lets it go again."
         if status.get("state") == "asking":
-            return f"{HOST} asks whether Virt Menu may share the mouse. Its question can be behind another window. The mouse goes on to the monitor once you allow it."
+            return f"{HOST} asks whether virtual-virtman may share the mouse. Its question can be behind another window. The mouse goes on to the monitor once you allow it."
         if status.get("state") != "ready":
             return f"The mouse can't go there, because {HOST} does not hand it over: {status.get('trouble') or status.get('state') or 'no reason was given'}."
         if not status.get("fits", True):
@@ -212,7 +226,10 @@ class WallPages:
                     monitors.append((p.owner, wall.area(p), (m.x - left, m.y - top), (max(o.x + o.width for o in all_of) - left, max(o.y + o.height for o in all_of) - top)))
                 elif old := before.get((p.owner, wall.area(p))):        # off now. It will most likely come back as it was
                     monitors.append((p.owner, wall.area(p), old.inside, old.of))
-            text = share_desk.described(self.cfg["wall"].get("mouse", True), [wall.area(p) for p in found if p.mine], monitors)
+            monitors, own = self.desk_with_extras(monitors, [wall.area(p) for p in found if p.mine])
+            extras = set(self.desk_extras().values())
+            gone = {u for u, _n in extras if all((u, n) in extras for n in range(len(guests.get(u, ()))))}      # all their monitors are parts of this computer's desktop now
+            text = share_desk.described(self.cfg["wall"].get("mouse", True), own, monitors, gone)
             if text != self.desk_told:
                 share_desk.write(text)
                 self.desk_told = text
@@ -224,6 +241,20 @@ class WallPages:
         except Exception:                       # a timer whose function fails would never run again
             log.exception("The places of the monitors for the mouse")
         return True
+
+    def desk_with_extras(self, monitors, own):
+        """(monitors, own) for desk_tell() while VMs' monitors belong to this computer's desktop, see desk_more.py. The desktop itself takes the mouse there, so such a monitor counts as one of
+        this computer's, and all places as the desktop has them now. Without any, both stay as they are."""
+        if not desk_more.NAMES or not self.more:
+            return monitors, own
+        real = {m: area for m, (_n, area) in spread.monitors_of(self.get_display()).items()}
+        extra = [area for m, (_n, area) in spread.monitors_of(self.get_display(), True).items() if m not in real]
+        right, down = self.more.shift(real)
+        moved = lambda a: (a[0] + right, a[1] + down, *a[2:])
+        lent = {(p.owner, wall.area(p)) for p in self.wall_pieces() if p.where is not None and (p.owner, p.number) in self.desk_extras().values()}
+        others = [(u, moved(at), inside, of) for u, at, inside, of in monitors if (u, at) not in lent]
+        # GNOME can put the extra one a little beside the place that it has under Arrange. No other VM's monitor may cover it there, or the mouse would have two ways
+        return [o for o in others if not any(wall.overlap(o[1], e) for e in extra)], [*(moved(a) for a in own), *extra]
 
     def wall_order(self, uuid):
         """The screens of a VM, from 0, in the order in which they are numbered for the person. The last known ones, because a VM that is off can't say it."""
@@ -254,11 +285,14 @@ class WallPages:
     def wall_move(self, source, key):
         """A screen goes on a monitor, as by a drag on the page. For one VM's place, picked in the arrow beside Full screen, so all its other places end. Returns what had that monitor
         before, or "". The page offers to put that back."""
-        now, who = self.cfg["wall"].get("now"), wall.parsed(source)[:3]
+        kept = wall.withdrawn(self.cfg["wall"])         # what Arrange only offered doesn't become a choice by this one
+        if (what := wall.parsed(source))[0] == "vm":
+            kept = wall.refused(kept, *what[1:3])
+        now, who = kept.get("now"), wall.parsed(source)[:3]
         now = now if isinstance(now, dict) else {}
         old = now.get(key) if (wall.parsed(now.get(key)) or (wall.HERE,))[:3] not in (who, (wall.HERE,)) else None
         rest = {k: s for k, s in now.items() if k != key and (wall.parsed(s) or ())[:3] != who}
-        self.wall_keep({**self.cfg["wall"], "now": {**rest, key: source}, "auto": None, "swapped": [key, old, source] if old else None})
+        self.wall_keep({**kept, "now": {**rest, key: source}, "auto": None, "swapped": [key, old, source] if old else None})
         return self.wall.title_of(old) if old else ""
 
     def wall_adopt(self, found):
@@ -426,7 +460,7 @@ class WallPages:
         if not self.wall.arranged:
             self.wall.aside.clear()
             found = self.wall_pieces()
-            windows, loans = wall.plan(found, wall.shown(self.cfg["wall"], found))
+            windows, loans = wall.plan(found, wall.decided(self.cfg["wall"], found))
             if windows or loans:
                 self.wall.show(windows, loans)
         log.info("Set Screens: %s has no place under Arrange, so it goes where Full screen would", view.title)
@@ -444,12 +478,12 @@ class WallPages:
         self.place_first = False                # only for the page that place_monitors() opened
         step = p.add_row(label(""))
         show = button("Show", lambda: start(), "suggested-action", tip="Everything in full screen at once. F11 ends it")
-        # Both steps are always one click away, whichever is open, and whatever Virt Menu knows or doesn't know at the moment. The open one is coloured
+        # Both steps are always one click away, whichever is open, and whatever virtual-virtman knows or doesn't know at the moment. The open one is coloured
         layout = button("1. Layout", lambda: place_again(), tip="Where each monitor stands")
         screens = button("2. Screens", lambda: placed_all(), tip="What each monitor shows")
         clear = button("Clear the layout", lambda: cleared(), tip=f"Every monitor at a VM's card waits for its place again. This computer's own ones stay as {HOST} has them")
         undo = button("Bring the layout back", lambda: uncleared(), tip="As it was before Clear the layout")
-        empty = button("Clear the screens", lambda: keep({}), tip="Nothing is chosen any more, so every monitor shows its own desktop. The layout stays")
+        empty = button("Clear the screens", lambda: clear_all(), tip="Nothing is chosen any more, so every monitor shows its own desktop. The layout stays")
         # The same as Delete and as the menu of a right click. It is never grey: without a chosen monitor it says what to do
         single = button("Clear this monitor", lambda: clear_one(desk.chosen), tip="Only the one that you clicked. A right click on it, or the Delete key, does the same")
         other = button("Put it back", lambda: swapped_back(), tip="The VM that you were looking at took the place of another screen on this computer's main monitor. This undoes it")
@@ -470,7 +504,7 @@ class WallPages:
         entry = Gtk.Entry(placeholder_text="A name for this arrangement", width_chars=26)
         rows = Rows(desk, lambda source, key: put(source, key), lambda source: took(source), lambda place: into(place))
         p.add_row(rows)                         # right below the drawing, because one is dragged onto the other
-        acts = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10))
+        acts = p.add_row(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN))
 
         def about_vm():
             """(uri, uuid) of the VM that the page is about, or None. It stays the last one when a monitor without a VM is clicked, so that nothing jumps."""
@@ -499,7 +533,7 @@ class WallPages:
             return now if isinstance(now, dict) else {}
 
         def own_screens():
-            """{key: (VM, screen from 0)} of the monitors at cards that show a screen of their own VM by themselves. Known for those VMs whose picture Virt Menu has now."""
+            """{key: (VM, screen from 0)} of the monitors at cards that show a screen of their own VM by themselves. Known for those VMs whose picture virtual-virtman has now."""
             out, guests = {}, self.wall_guests()
             for uuid in {m.owner for m in state["found"] if m.owner}:
                 view = self.panes.get(f"gpuview|{gpu.URI}|{uuid}")
@@ -514,13 +548,16 @@ class WallPages:
 
         def texts():
             chosen, own, out = current(), by_itself(), {}
+            ours = self.desk_extras().values()          # the VMs' monitors that Move Programs has now
             for m in state["found"]:
                 size = f"{m.size[0]} x {m.size[1]}" + (", main screen" if self.is_main(m) else "") + (f", {m.mine}" if m.mine and m.mine != m.name else "")
                 if m.key in chosen:
                     what, colour = name_of(chosen[m.key])
                     out[m.key] = (what, size), colour
                 else:
-                    out[m.key] = ("Its desktop, as it is" if m.mine else f"{owner(m)}'s own desktop" + (f", Screen {own[m.key]}" if m.key in own else ""), size), None
+                    # The first line is the same for every monitor, so that a cleared one looks cleared, also at the card of a VM, where the VM's own desktop is to be seen all the same
+                    alone = "Its own desktop" if m.mine else "A part of this computer's desktop" if (m.owner, m.number) in ours else f"{owner(m)}'s own desktop" + (f", Screen {own[m.key]}" if m.key in own else "")
+                    out[m.key] = ("Nothing chosen", alone, size), None
             return out
 
         def owner(m):
@@ -545,8 +582,8 @@ class WallPages:
                 return f"{self.vm(*what[1:3])['name']} doesn't have this screen now, so the monitor stays as it is until it does. With RDP, Windows makes the screen when full screen begins."
             if key.startswith("card:"):
                 if not m.owner:
-                    return "Virt Menu can't see this monitor yet, so nothing can show on it. Its graphics card is hidden from this computer, and no VM has it."
-                return f"Virt Menu can't see this monitor yet, so nothing can show on it. Start {owner(m)} with the helper in it, and the real monitor takes this place, with what you chose for it."
+                    return "virtual-virtman can't see this monitor yet, so nothing can show on it. Its graphics card is hidden from this computer, and no VM has it."
+                return f"virtual-virtman can't see this monitor yet, so nothing can show on it. Start {owner(m)} with the helper in it, and the real monitor takes this place, with what you chose for it."
             if m.owner and not what:
                 return f"This monitor is plugged into a card that {owner(m)} has. It shows that VM's own desktop while the VM runs, until you put another screen on it."
             if m.owner and what[0] == "vm" and what[2] == m.owner:
@@ -571,7 +608,7 @@ class WallPages:
             return said or ("" if on else "It is not shown yet. Press Show.")
 
         def upright(m):
-            """What to do about a picture that is tipped sideways. Virt Menu turns no picture: it is the system with the monitor that turns everything there, when its display settings say that the monitor stands upright."""
+            """What to do about a picture that is tipped sideways. virtual-virtman turns no picture: it is the system with the monitor that turns everything there, when its display settings say that the monitor stands upright."""
             if not m or not m.size or m.size[0] >= m.size[1]:
                 return ""
             who = "This computer" if m.mine else owner(m)
@@ -588,10 +625,8 @@ class WallPages:
             """Only the small pictures: those of the rows, and on each monitor that of what it shows."""
             of_rows = {s: shot for _t, _c, tiles in state["groups"] for s, _n, _x in tiles if isinstance(s, str) and (shot := self.miniature(s))}
             of_desk = {}
-            if not state["placing"]:
-                own = own_screens()
-                on = {**{k: wall.vm_source(gpu.URI, uuid, i) for k, (uuid, i) in own.items()}, **current()}       # what was chosen covers what is there by itself
-                of_desk = {k: shot for k, s in on.items() if (shot := self.miniature(s))}
+            if not state["placing"]:            # only of what was chosen. A picture of what a VM shows there by itself looked the same as a chosen screen, and seemed to be there again after each Clear
+                of_desk = {k: shot for k, s in current().items() if (shot := self.miniature(s))}
             for drawing, shots in ((rows, of_rows), (desk, of_desk)):
                 if shots != drawing.shots:      # each picture is an object of its own, so a new one differs
                     drawing.shots = shots
@@ -619,7 +654,7 @@ class WallPages:
                 self.wall_keep(told)
                 state["found"] = self.wall_pieces()
             state["groups"] = self.wall_groups(state["place"], about_vm())
-            if not state["asked"]:              # only when the page opens. Later it would take the page away from under the person's hand, such as when a VM starts
+            if not state["asked"] and self.wall_cards[0] >= 0:              # only when the page opens. Later it would take the page away from under the person's hand, such as when a VM starts
                 state["asked"] = True
                 state["placing"] = state["placing"] or bool(wall.unknown(state["found"], self.cfg["wall"].get("left")))
             show_step()
@@ -722,7 +757,7 @@ class WallPages:
                 adding.pack_start(row(button(f"Add a monitor on the {wall.brand(name) or name}", lambda a=a, name=name, uuid=uuid: add_at(a, name, uuid),
                                              tip="One that this computer can't see. Drag it to where it stands"), label(text)), False, False, 0)
             if not said:
-                adding.pack_start(label("Virt Menu found no graphics card that is hidden from this computer or that a VM has."), False, False, 0)
+                adding.pack_start(label("virtual-virtman found no graphics card that is hidden from this computer or that a VM has."), False, False, 0)
             for w in adding.get_children():     # adding itself is left out of show_all(), so that the page can't bring it back in the second step
                 w.show_all()
 
@@ -770,12 +805,12 @@ class WallPages:
                 acts.pack_start(row(button(f"Full screen of {name}", lambda: whole(one), tip="Only this VM, on the monitors that it has here. Nothing else shows. F11 ends it.\n"
                                            "RDP connects anew for it, which takes a few seconds. QEMU Screen, SPICE and VNC show one screen, so they use one monitor of this computer"),
                                     button(f"Add a screen to {name}…", lambda: self.add_screen(*one), tip="One more screen for this VM, without a cable")), False, False, 0)
-                match = Gtk.CheckButton(label=f"Arrange {name}'s own desktop the same way until its full screen ends", active=one[1] not in kept_desktops())
+                match = OnOff(f"Arrange {name}'s own desktop the same way until its full screen ends", active=one[1] not in kept_desktops())
                 match.get_child().set_line_wrap(True)       # a long name of a VM would otherwise make the page wider than its window, which cuts off everything on the right
                 match.connect("toggled", lambda c: matched(c, one[1]))
                 acts.pack_start(match, False, False, 0)
             items = [(n, lambda n=n: load(n)) for n in names] + [None] + [(f"Delete {n}", lambda n=n: drop(n)) for n in names]
-            mouse = Gtk.CheckButton(label="The mouse goes from monitor to monitor as they stand here", active=bool(self.cfg["wall"].get("mouse", True)),
+            mouse = OnOff("The mouse goes from monitor to monitor as they stand here", active=bool(self.cfg["wall"].get("mouse", True)),
                                     tooltip_text="Also onto the monitors at VMs' cards and back, without full screen as well. The keyboard goes with it. Super+Shift+Escape always brings both back")
             mouse.get_child().set_line_wrap(True)       # otherwise this one line makes the page wider than a small window
             mouse.connect("toggled", lambda c: (self.wall_keep({**self.cfg["wall"], "mouse": c.get_active()}), tell(special(desk.chosen))))
@@ -791,7 +826,7 @@ class WallPages:
 
         def more():
             """A VM offers only the screens that it has. Here it gets another one."""
-            vms = [(v["name"], lambda at=(uri, v["uuid"]): self.add_screen(*at)) for uri in self.hosts for v in ((self.data.get(uri) or {}).get("vms") or ())]
+            vms = [(v["name"], lambda at=(uri, v["uuid"]): self.add_screen(*at)) for uri in self.hosts for v in core.listed(self.data, uri)]
             return menu_button("Add a screen to a VM", vms or [("There is no VM yet", lambda: None)])
 
         def kept_desktops():
@@ -809,6 +844,7 @@ class WallPages:
                 self.wall.end(why="the full screen of one VM")
             if not owners_on({k: s for k, s in current().items() if wall.parsed(s)[1:3] == one}):
                 return
+            self.cfg["wall"] = {**self.cfg["wall"], "auto": None}      # the person shows it there now, see Spread.assigned()
             newest({one[1]})
             self.go(f"screen|{one[0]}|{one[1]}")
             if self.vm(*one)["state"] != "running":
@@ -818,7 +854,6 @@ class WallPages:
 
         def newest(uuids):
             """The person decided here where these VMs go, so what was picked for them in the arrow beside Full screen before doesn't count any more."""
-            self.cfg["wall"] = {**self.cfg["wall"], "auto": None}      # see Spread.assigned()
             for part in ("full_on", "spread"):
                 self.cfg[part] = {u: c for u, c in self.cfg[part].items() if u not in uuids or isinstance(c, dict)}     # a dict still waits for wall_adopt()
             self.save()
@@ -826,11 +861,12 @@ class WallPages:
             if uuids & {*self.spread.elsewhere, *([spread.uuid_of(view)] if view else ())}:       # a full screen that is on follows at once. Others are left alone, because they would flicker
                 self.spread.changed()
 
-        def keep(now, quiet=False):
-            """Save what the monitors show. What was chosen for monitors that are not there stays, unless all of it is replaced. quiet: Virt Menu did it, and not the person."""
+        def keep(now, quiet=False, offer=False):
+            """Save what the monitors show. What was chosen for monitors that are not there stays, unless all of it is replaced. quiet: virtual-virtman did it, and not the person.
+            offer: what bring() put on the main monitor is no choice yet, and this doesn't make it one."""
             of_vms = lambda at: {(k, s) for k, s in at.items() if (wall.parsed(s) or "")[:1] == ("vm",)}
             other = of_vms(now) ^ of_vms(all_kept())
-            self.wall_keep({**self.cfg["wall"], "now": now})
+            self.wall_keep({**self.cfg["wall"], "now": now, **({} if quiet or offer else {"auto": None})})
             if other and not quiet:
                 newest({wall.parsed(s)[2] for _k, s in other})
             draw()
@@ -848,10 +884,21 @@ class WallPages:
             m = of(key)
             # In the log, too, because "I put it there" and "nothing was chosen for it" look the same in a Debug report otherwise
             log.info("Arranging: %s (%s) goes on %s, by %s", self.wall.title_of(source), source, f"{m.name} ({m.mine or m.card or 'a card of a VM'}, {key})" if m else key, how)
+            # The VM that bring() put on the main monitor by itself goes, unless this is about that VM or that monitor. The person decides now, and nothing may show where nobody wanted it
+            offer = self.cfg["wall"].get("auto")
+            self.cfg["wall"] = wall.withdrawn(self.cfg["wall"])
+            if (what := wall.parsed(source)) and what[0] == "vm":
+                self.cfg["wall"] = wall.refused(self.cfg["wall"], *what[1:3])
+            elif source == wall.HERE:           # the list below the drawing can clear a monitor, too
+                decline(key)
+            left = offer if self.cfg["wall"].get("auto") != offer and offer[0] != key and offer[1] != source else None
+            if left:
+                log.info("Arranging: %s leaves %s again, because it was only put there by itself, and nobody chose it", self.wall.title_of(left[1]), left[0])
             # A screen is on one monitor at a time, so it leaves the one that it was on. That one may be away now, and would bring a second one when it is back
             now = {k: s for k, s in all_kept().items() if k != key and s != source}
-            self.cfg["wall"] = {**self.cfg["wall"], "auto": None}      # the person decides now, see Spread.assigned()
             keep(now if source == wall.HERE else {**now, key: source})
+            if left and (main_one := of(left[0])):      # it goes out of the drawing before the person's eyes, so say why, and how to have it
+                tell(f"{name_of(left[1])[0]} was on {main_one.name} only because you came from its screen, so it isn't there any more. If you want it there too, drag it there. " + note.get_text())
 
         def before_view():
             """(key, source) of what bring() replaced, or None. Only as long as the VM that replaced it is still there and the old one isn't on another monitor."""
@@ -865,8 +912,11 @@ class WallPages:
 
         def bring(uri, uuid):
             """The person was looking at this VM. If it has a monitor already, that one is chosen. Otherwise it goes on this computer's main monitor."""
-            v, m = self.vm(uri, uuid), self.main_monitor(state["found"])
-            source, now = wall.vm_source(uri, uuid), all_kept()
+            v, m, source = self.vm(uri, uuid), self.main_monitor(state["found"]), wall.vm_source(uri, uuid)
+            offer = self.cfg["wall"].get("auto")
+            if isinstance(offer, list) and offer[1:] != [source]:          # the VM of an earlier visit goes, if nobody chose it. What it had replaced is there again
+                self.wall_keep(wall.withdrawn(self.cfg["wall"]))
+            now = all_kept()
             at = wall.placed_at(current(), uri, uuid)
             about = placement.Now(piece=m, at=at, away=not at and bool(wall.placed_at(now, uri, uuid)), runs=bool(v) and v["state"] in ("running", "paused"))
             does = placement.decide(placement.ARRANGE, about, placement.Wants())[0].does if v or at else placement.NOTHING
@@ -876,6 +926,8 @@ class WallPages:
                 tell(special(at))
             elif does == placement.NOTHING:
                 return
+            elif source in (self.cfg["wall"].get("declined") or ()):
+                tell(f"{v['name']} isn't on a monitor, because you cleared it from {m.name}. Drag it to a monitor if you want it to show.")
             elif does == placement.TELL_OFF:
                 tell(f"{v['name']} is off, so it wasn't put on a monitor. Drag it there if you want it to show as soon as it runs.")
             else:
@@ -889,6 +941,16 @@ class WallPages:
                 tell(f"{v['name']} is on {m.name}, this computer's main monitor, because you were looking at it." + (f" {name_of(old)[0]} was there before." if old else "")
                      + (" It shows there after End and Show." if self.wall.arranged else " It is not shown yet. Press Show."))
 
+        def decline(key):
+            """Before a monitor is cleared, or all with None: see wall.declined()."""
+            main_one = self.main_monitor(state["found"])
+            self.cfg["wall"] = wall.declined(self.cfg["wall"], key, main_one and main_one.key)
+
+        def clear_all():
+            log.info("Arranging: all monitors are cleared")
+            decline(None)
+            keep({})
+
         def clear_one(key):
             """Only this monitor starts anew, and all others stay as they are: in the second step it shows its own desktop again, and in the first it waits for its place again."""
             m = of(key)
@@ -901,10 +963,12 @@ class WallPages:
                     log.info("Arranging: %s is taken off the desk", m.name)
                     taken_off(key)
             elif key not in current():
-                tell(f"Nothing was put on {m.name}, so there is nothing to clear.")
+                tell(f"Nothing is chosen for {m.name}, so there is nothing to clear." + (f" It is plugged into a graphics card of {owner(m)}, so {owner(m)}'s own desktop shows there by itself while "
+                     f"{owner(m)} runs. To see something else there, drag a screen onto it and press Show." if m.owner else ""))
             else:
                 log.info("Arranging: %s (%s) is cleared", m.name, key)
-                keep({k: s for k, s in all_kept().items() if k != key})
+                decline(key)
+                keep({k: s for k, s in all_kept().items() if k != key}, offer=True)
 
         def carried(key, to, out):
             """In the second step, what a monitor shows was dragged off it: onto another monitor, or out of the drawing, which clears it. The monitors themselves only move in the first
@@ -928,7 +992,7 @@ class WallPages:
                 return
             draw()                              # the line below the drawing is about this monitor now, too
             items = [("Display settings", self.wall_settings) if m.mine else ("Take it off the desk", lambda: clear_one(key))] if state["placing"] else \
-                [("Clear this monitor", lambda: clear_one(key)), ("Clear the screens", lambda: keep({}))]
+                [("Clear this monitor", lambda: clear_one(key)), ("Clear the screens", lambda: clear_all())]
             if not m.mine and m.number is not None and m.where is not None and not self.is_main(m):
                 items.append(("Make it the main screen", lambda: main(m)))
             menu = make_menu(items, desk)         # it lives as long as the drawing, or until the next one takes its place
@@ -983,7 +1047,7 @@ class WallPages:
             stands = view.pane.stands() if view and view.pane and hasattr(view.pane, "stands") else {}
             screen = wall.itself(state["found"], m.owner, self.wall_guests().get(m.owner, ()), stands).get(m.key) if stands else None
             if screen is None:
-                self.message("Open the VM's screen once.", f"Virt Menu changes the main screen through Direct Access, which isn't open for {owner(m)}. Open its page Direct Access, wait for the picture, "
+                self.message("Open the VM's screen once.", f"virtual-virtman changes the main screen through Direct Access, which isn't open for {owner(m)}. Open its page Direct Access, wait for the picture, "
                              "and press this button again.", Gtk.MessageType.INFO)
                 return
             view.make_main(self.wall_number(m.owner, screen), screen)
@@ -1024,6 +1088,9 @@ class WallPages:
             desk.chosen = m.key
             draw()
             before = {p.mine: wall.area(p) for p in state["found"] if p.mine}
+            if desk_more.NAMES:                 # GNOME would have to be told of those as well, and they go away again
+                tell("A VM's monitor belongs to this computer's desktop now. Give it back first, on the page Move Programs. Then this one can be moved.")
+                return
             if spot is None:
                 tell(f"{m.name} is this computer's only monitor, so there is nothing to move it beside. The VMs' monitors can be moved around it.")
                 return
@@ -1041,7 +1108,7 @@ class WallPages:
                 else:
                     self.wall_moved = None
                     why = "" if what == "can't" else f" It says: {what}"
-                    tell(f"This desktop doesn't let Virt Menu move {m.name}.{why} Move it in the display settings, and it moves here too.")
+                    tell(f"This desktop doesn't let virtual-virtman move {m.name}.{why} Move it in the display settings, and it moves here too.")
             own_monitors.move(before, moved, came)
 
         def store():
@@ -1075,7 +1142,8 @@ class WallPages:
                 return
             if not again and not owners_on(wall.shown(self.cfg["wall"], state["found"])):
                 return
-            chosen_now = wall.shown(self.cfg["wall"], state["found"])
+            # again: the monitors only follow a change, and nobody pressed Show for the VM that bring() put on the main one, so that one isn't covered
+            chosen_now = (wall.decided if again else wall.shown)(self.cfg["wall"], state["found"])
             log.info("Arranging: %s", "; ".join(f"{m.name} ({m.mine or m.card or 'a card of a VM'}{'' if m.mine else f', number {m.number}'}) shows {self.wall.title_of(chosen_now[m.key]) if m.key in chosen_now else 'its own desktop'}"
                                                 for m in state["found"]))
             windows, loans = wall.plan(state["found"], chosen_now)
@@ -1084,7 +1152,7 @@ class WallPages:
                 if not again:
                     tell("Nothing is chosen yet, so every monitor stays as it is. Drag a screen onto a monitor first.")
                 return
-            if not again:                       # what was shown on purpose is a place, also when Virt Menu had suggested it
+            if not again:                       # what was shown on purpose is a place, also when virtual-virtman had suggested it
                 self.cfg["wall"] = {**self.cfg["wall"], "auto": None}
             trouble = self.wall.show(windows, loans)
             tell(" ".join(trouble))
@@ -1137,7 +1205,7 @@ class WallPages:
                 self.minis.drop(what)
                 continue
 
-            def helper(uuid=uuid, mine=uri == gpu.URI and not in_vm.SHOWN_IN):          # a Virt Menu in a VM has no way to the helpers of others
+            def helper(uuid=uuid, mine=uri == gpu.URI and not in_vm.SHOWN_IN):          # a virtual-virtman in a VM has no way to the helpers of others
                 try:
                     return self.helper_source(uuid) if mine else None
                 except Exception as e:          # libvirt's, when the VM goes off at this moment
@@ -1175,17 +1243,30 @@ class WallPages:
     def cards_of_vms(self):
         """{address: (name of the card, uuid of the VM that has it, or "")} for all graphics cards that are there for VMs.
 
-        A card can come to a VM in several ways, and each of them counts: it is in the VM's saved definition, the running VM has it, or it is ticked in Virt Menu. One that is hidden from
+        A card can come to a VM in several ways, and each of them counts: it is in the VM's saved definition, the running VM has it, or it is ticked in virtual-virtman. One that is hidden from
         this computer counts even when no VM has it at the moment, because it has monitors all the same. Several VMs can take turns with a card: the one that runs with it counts, or else the
-        first. The answer is kept for some seconds, because the page asks twice a second and this reads all devices."""
+        first.
+
+        It never waits. The page asks twice a second and gets what was found last, and a thread looks again every few seconds. Here was the longest standstill of the window: 33 seconds, while a VM
+        with a card crashed. Until the first answer there are none, and wall_cards begins with a negative time."""
         at, out = self.wall_cards
-        if time.monotonic() - at < 5:
+        if time.monotonic() - at < 5 or self.wall_cards_asked:
             return out
-        try:
-            devs, plans, vms, host = gpu.scan(), self.gpu_plans(), (self.data.get(gpu.URI) or {}).get("vms") or (), self.hosts.get(gpu.URI)
+        host, vms = self.hosts.get(gpu.URI), list(core.listed(self.data, gpu.URI))
+        if host and not isinstance(self.data.get(gpu.URI), dict):       # not heard from yet, or it doesn't answer at the moment. That doesn't take the cards from the VMs
+            if isinstance(self.data.get(gpu.URI), str) and at < 0:      # it gives no answer, so nobody has to wait for a first one
+                self.wall_cards = 0.0, out
+            return self.wall_cards[1]
+
+        def work():
+            devs, plans = gpu.scan(), self.gpu_plans()
             has = {}                            # {address: [(whether it has the card right now, uuid)]}
             for v in vms if host else ():
-                mine = {d.addr: False for d in self.vm_gpus(gpu.URI, v["uuid"])}
+                try:
+                    mine = {d.addr: False for d in gpu.own_gpus(host.xml(v["uuid"]), devs)}
+                except core.libvirt.libvirtError as e:          # it was deleted at this moment
+                    log.debug("The definition of a VM: %s", e)
+                    mine = {}
                 mine.update({a: False for a in (plans.get(v["uuid"]) or {}).get("devices") or () if a in devs and devs[a].is_gpu})
                 if v["state"] in ("running", "paused"):
                     try:
@@ -1194,15 +1275,22 @@ class WallPages:
                         log.debug("The cards of a VM: %s", e)
                 for a, now in mine.items():
                     has.setdefault(a, []).append((now, v["uuid"]))
-            out = {a: (devs[a].name, max(who, key=lambda w: w[0])[1]) for a, who in has.items() if a in devs}            # max() takes the first of equal ones
-            out.update({a: (d.name, "") for a, d in devs.items() if d.is_gpu and a not in out and d.driver == "vfio-pci"})
-        except (OSError, patient.Busy) as e:    # libvirt can be busy for seconds while a VM with a card starts. What was known before stays, and it is asked again soon
-            log.info("The graphics cards for VMs: %s", e or "libvirt is busy")
-        self.wall_cards = time.monotonic(), out
-        return out
+            found = {a: (devs[a].name, max(who, key=lambda w: w[0])[1]) for a, who in has.items() if a in devs}          # max() takes the first of equal ones
+            found.update({a: (d.name, "") for a, d in devs.items() if d.is_gpu and a not in found and d.driver == "vfio-pci"})
+            return found
+
+        def got(found):
+            self.wall_cards, self.wall_cards_asked = (time.monotonic(), found), False
+
+        def failed(e):                          # what was known before stays, and it is asked again soon
+            log.info("The graphics cards for VMs: %s", e)
+            got(self.wall_cards[1])
+        self.wall_cards_asked = True
+        self.bg(work, got, failed=failed)
+        return self.wall_cards[1]
 
     def cards_said(self, cards, found):
-        """What Virt Menu knows about each card's monitors, and what is missing, in one line for each. Without it the person sees only that something isn't there."""
+        """What virtual-virtman knows about each card's monitors, and what is missing, in one line for each. Without it the person sees only that something isn't there."""
         lines, guests = [], self.wall_guests()
         for a, (name, uuid) in cards.items():
             v = self.vm(gpu.URI, uuid) if uuid else None
@@ -1218,7 +1306,7 @@ class WallPages:
             elif not self.wall_addresses.get(uuid, (0, ""))[1]:
                 text = f"in {v['name']}, which isn't on the private network. {ADD_HELPER} on its page Mouse and keyboard connects it."
             elif self.lender and self.lender.trouble:
-                text = f"in {v['name']}. Virt Menu can't listen for its helper: {self.lender.trouble}. A second Virt Menu that is open can be the reason."
+                text = f"in {v['name']}. virtual-virtman can't listen for its helper: {self.lender.trouble}. A second virtual-virtman that is open can be the reason."
             else:
                 self.ask_version(uuid)
                 have = self.helpers_now.get(uuid)

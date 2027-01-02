@@ -274,7 +274,7 @@ def test_it_says_why_there_is_no_picture(cards, words):
 @pytest.mark.parametrize("smooth, act", [(True, "Shut down and start again"), (False, "Make it smooth…")])
 @pytest.mark.parametrize("cards", [[], [N(name="Radeon RX 7600")]])
 def test_single_pictures_say_how_to_get_smooth_ones(cards, smooth, act):
-    """The same for a VM with a card of its own. smooth: whether a start from Virt Menu gives this VM the line."""
+    """The same for a VM with a card of its own. smooth: whether a start from virtual-virtman gives this VM the line."""
     said = []
     app = N(installs_by_hand=(), drivers_by_hand=(), virtual_state=lambda *_a: (virtual_screen.ON, virtual_screen.ON, "SPICE"), gpu_plans=dict, panes={}, cfg={"no_line": []},
             hosts={"here": N(local=True, dom=lambda _u: None)}, vm=lambda *_a: {"state": "running"}, has_line=lambda *_a: False, will_be_smooth=lambda *_a: smooth)
@@ -286,7 +286,7 @@ def test_single_pictures_say_how_to_get_smooth_ones(cards, smooth, act):
 # ---- the beginning of the line
 
 class Door(threading.Thread):
-    """QEMU's side of the sign-in: it takes one user only, which is whoever made the socket and not who runs Virt Menu."""
+    """QEMU's side of the sign-in: it takes one user only, which is whoever made the socket and not who runs virtual-virtman."""
 
     def __init__(self, line, user, says=b"AGREE_UNIX_FD"):
         super().__init__(daemon=True)

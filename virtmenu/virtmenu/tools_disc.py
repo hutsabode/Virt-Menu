@@ -1,8 +1,10 @@
-"""Puts what Red Hat's guest tools install onto the disc of Virt Menu's own helper, so that one program in the VM installs everything. Runs as root.
+"""Puts what Red Hat's guest tools install onto the disc of virtual-virtman's own helper, so that one program in the VM installs everything. Runs as root.
 
 The packages come from the driver disc of virtmenu-drivers, unchanged: Windows only loads drivers that Microsoft has signed, so they can't be made
 here. Three of the four lie on that disc as files. SPICE's agent and the QXL driver are only inside virtio-win-guest-tools.exe. That file is a
 bundle by the WiX Toolset: a program with two cabinets behind it, of which the first holds a list with a checksum for each file in the second.
+
+usbshare's installer for Windows comes from a package of its own, virtmenu-usbshare. It is on the disc when that is installed, with or without the drivers.
 
 The helper's side of this is helper/tools.c."""
 import hashlib
@@ -22,6 +24,7 @@ FOLDER = "/var/lib/virtmenu/tools"                          # the packages, also
 BUNDLE = "virtio-win-guest-tools.exe"
 # The file names that tools.c looks for, and the names that the bundle gives to the same packages (64-bit only, as the helper itself)
 KINDS = {"virtio-win-drivers": "drivers.msi", "spice-driver": "display.msi", "qemu-guest-agent": "agent.msi", "spice-guest-agent": "spice.msi"}
+USBSHARE = "/var/lib/virtmenu/virtmenu-usbshare.msi"      # usbshare for Windows, from the package virtmenu-usbshare
 NEEDED = {"drivers.msi", "agent.msi", "spice.msi"}          # the QXL driver is an extra
 
 
@@ -86,46 +89,75 @@ def swap(new, path):
 
 
 def make():
-    """Make the helper's disc: with the guest tools when virtmenu-drivers is installed, else with the helper alone. It is made anew at every update of
-    either package, so it always has this version's helper. Returns whether the tools are on it.
+    """Make the helper's disc: with the guest tools when virtmenu-drivers is installed, with usbshare when virtmenu-usbshare is, else with the helper
+    alone. It is made anew at every update of these packages, so it always has this version's helper. Returns whether the guest tools are on it.
 
     The plain disc goes in first. Whatever fails after that, the button for the disc works as it did before."""
-    target, disc = P(HELPER_DISC), drivers.disc()
+    target, disc, usbshare = P(HELPER_DISC), drivers.disc(), has_usbshare()
     os.makedirs(os.path.dirname(target), exist_ok=True)
     shutil.copyfile(P(PLAIN), target + ".new")
     os.chmod(target + ".new", 0o644)
     os.replace(target + ".new", target)
     if not disc:
         shutil.rmtree(P(FOLDER), ignore_errors=True)        # they belong to the disc that is gone
-        log("The Deskflow CD has Virt Menu's helper only. With the package virtmenu-drivers, it has the Windows drivers and agents, too.")
+    if not disc and not usbshare:
+        log("The Deskflow CD has virtual-virtman's helper only. With the package virtmenu-drivers, it has the Windows drivers and agents, too.")
         return False
     os.makedirs(os.path.dirname(P(FOLDER)), exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".tools-", dir=os.path.dirname(P(FOLDER))) as work:
-        r = subprocess.run(["bsdtar", "-x", "-f", P(disc), "-C", work, "--no-same-owner", BUNDLE, "virtio-win_license.txt"], capture_output=True, text=True)
-        if not os.path.isfile(f"{work}/{BUNDLE}"):
-            raise GpuError("The driver disc has no guest tools. " + r.stderr.strip()[-200:])
         ready = work + "/tools"
         os.mkdir(ready)
-        for file, path in packages(f"{work}/{BUNDLE}", work).items():
-            shutil.move(path, f"{ready}/{file}")
-        if os.path.isfile(work + "/virtio-win_license.txt"):
-            shutil.move(work + "/virtio-win_license.txt", ready + "/LICENSE.txt")
+        if disc:
+            guest_tools(P(disc), work, ready)
         with open(ready + "/README.txt", "w", encoding="utf-8", newline="\r\n") as f:
-            f.write(ABOUT.format(version=drivers.on_disc() or "unknown"))
+            f.write("virtmenu-helper.exe next to this folder installs these packages.\n" +
+                    (ABOUT.format(version=drivers.on_disc() or "unknown") if disc else "") + (ABOUT_USBSHARE if usbshare else ""))
         os.chmod(ready, 0o755)
         for file in os.listdir(ready):
             os.chmod(f"{ready}/{file}", 0o644)
         # xorriso adds the folder to a copy of the plain disc
-        r = subprocess.run(["xorriso", "-indev", target, "-outdev", work + "/disc.iso", "-joliet", "on", "-map", ready, "/tools", "-commit"],
+        r = subprocess.run(["xorriso", "-indev", target, "-outdev", work + "/disc.iso", "-joliet", "on", "-map", ready, "/tools",
+                            *(["-map", P(USBSHARE), "/tools/usbshare.msi", "-chmod", "0444", "/tools/usbshare.msi", "--"] if usbshare else []), "-commit"],
                            capture_output=True, text=True)
         if r.returncode or not os.path.isfile(work + "/disc.iso"):
-            raise GpuError("The Deskflow CD could not be made with the guest tools. " + r.stderr.strip()[-300:])
+            raise GpuError("The Deskflow CD could not be made with these packages. " + r.stderr.strip()[-300:])
         shutil.copyfile(work + "/disc.iso", target + ".new")        # it may be on another disk, so this is no simple renaming
         os.chmod(target + ".new", 0o644)
         os.replace(target + ".new", target)
-        swap(ready, P(FOLDER))
-    log("The Deskflow CD is ready, with Virt Menu's helper, the Windows drivers, the guest agent and the SPICE tools.")
-    return True
+        if disc:
+            swap(ready, P(FOLDER))
+    log("The Deskflow CD is ready, with virtual-virtman's helper" + (", the Windows drivers, the guest agent, the SPICE tools" if disc else "") +
+        (" and usbshare for Windows." if usbshare else "."))
+    return bool(disc)
+
+
+def guest_tools(disc, work, ready):
+    """Take Red Hat's packages out of the driver disc and put them into the folder ready. work: a folder for what is only needed meanwhile."""
+    r = subprocess.run(["bsdtar", "-x", "-f", disc, "-C", work, "--no-same-owner", BUNDLE, "virtio-win_license.txt"], capture_output=True, text=True)
+    if not os.path.isfile(f"{work}/{BUNDLE}"):
+        raise GpuError("The driver disc has no guest tools. " + r.stderr.strip()[-200:])
+    for file, path in packages(f"{work}/{BUNDLE}", work).items():
+        shutil.move(path, f"{ready}/{file}")
+    if os.path.isfile(work + "/virtio-win_license.txt"):
+        shutil.move(work + "/virtio-win_license.txt", ready + "/LICENSE.txt")
+
+
+def has_usbshare():
+    """Whether the package with usbshare for Windows is installed here."""
+    return os.path.isfile(P(USBSHARE))
+
+
+def copy_for_pc(path):
+    """Copy the disc for a real computer with Windows, which opens such a file with a double click. The new file is complete or not there at all."""
+    try:
+        shutil.copyfile(P(HELPER_DISC), path + ".part")
+        os.replace(path + ".part", path)
+    except OSError as e:
+        try:
+            os.unlink(path + ".part")
+        except OSError:
+            pass
+        raise GpuError(f"The file could not be saved: {e.strerror or e}") from e
 
 
 def on_disc():
@@ -140,7 +172,8 @@ def for_vm(running):
     return {f"tools/{n}": f"{FOLDER}/{n}" for n in names if os.path.isfile(P(f"{FOLDER}/{n}"))}
 
 
-ABOUT = """These are the packages of Red Hat's virtio-win-guest-tools {version}, unchanged. virtmenu-helper.exe next to this folder installs them.
+ABOUT = """
+From Red Hat's virtio-win-guest-tools {version}, unchanged:
 
 drivers.msi   VirtIO drivers            https://github.com/virtio-win/kvm-guest-drivers-windows      BSD, see LICENSE.txt
 agent.msi     QEMU guest agent          https://gitlab.com/qemu-project/qemu                         GPL 2
@@ -148,4 +181,9 @@ spice.msi     SPICE agent               https://gitlab.freedesktop.org/spice/win
 display.msi   QXL display driver        https://gitlab.freedesktop.org/spice/win32/qxl-wddm-dod      Apache 2.0
 
 Fedora's source packages for this version: https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/
+"""
+
+ABOUT_USBSHARE = """
+usbshare.msi  USB Device Share (usbshare), MIT. Its folder in Windows has THIRD-PARTY.txt with the parts by others, among them
+              the USB driver usbip-win2 0.9.8.1, GPL 3: https://github.com/vadimgrn/usbip-win2/tree/v.0.9.8.1
 """

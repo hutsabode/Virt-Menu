@@ -1,8 +1,10 @@
 """VNC from the pictures that the helper sends: a small helper calls the real connection, and a small VNC viewer looks at the result."""
+import os
 import socket
 import struct
 import threading
 import time
+import zlib
 
 import pytest
 
@@ -296,3 +298,64 @@ def test_a_viewer_that_knows_nothing_extra(vm):
 def test_every_key_has_its_own_number():
     assert card_vnc.LINUX[0x45] == 69 and card_vnc.LINUX[0xc6] == 119 and card_vnc.LINUX[0x1e] == 30 and card_vnc.LINUX[0xdb] == 125
     assert len(set(card_vnc.LINUX.values())) >= len(card_vnc.LINUX) - 1
+
+
+# ---------------------------------------------------------------- smaller pictures
+
+def test_a_packed_picture_is_the_same_after_unpacking():
+    p, stream = card_vnc.Packer(), zlib.decompressobj()
+    for px in (bytes(range(256)) * 64, bytes(4 * 3), os.urandom(4 * 40000), bytes([7, 8, 9, 0]) * 90000):
+        out = p.pack(px)
+        want = b"".join(px[i + 2:i + 3] + px[i + 1:i + 2] + px[i:i + 1] for i in range(0, len(px), 4))
+        assert out[0] == 0
+        if len(want) < 12:
+            assert out[1:] == want
+            continue
+        size, at = 0, 1
+        for up in (0, 7, 14):
+            size |= (out[at] & (127 if up < 14 else 255)) << up
+            at += 1
+            if up == 14 or not out[at - 1] & 128:
+                break
+        assert len(out) == at + size and stream.decompress(out[at:]) == want
+
+
+def test_the_quicker_way_is_taken():
+    p = card_vnc.Packer()
+    p.tried = 100
+    p.cost, p.ratio, p.wire = 30e-9, 0.05, 110e6                # a slow computer in a fast network
+    assert not p.worth(100)
+    p.sent(8 << 20, 0.8)                                        # and in a slow one
+    p.sent(8 << 20, 0.8)
+    p.sent(8 << 20, 0.8)
+    assert p.worth(100)
+    p.ratio, p.wire = 0.9, 110e6                                # a film
+    assert not p.worth(100) and p.worth(100 + p.AGAIN + 1)      # but it looks again now and then
+
+
+def test_only_viewers_on_the_network_get_packed_pictures(vm):
+    where, make = vm
+    make(["QXL"], 1)
+    viewer = Viewer(dial(where))
+    viewer.s.sendall(struct.pack(">BxH5i", 2, 5, 0, 7, -223, -258, -314))
+    assert viewer.picture(True) == 10                           # it would fail on any kind that it does not know
+
+
+def test_a_lost_memory_does_not_keep_back_what_comes_over_the_network(vm, tmp_path):
+    (_path, size, end), make = vm
+    make(["Real card"], 1)
+    DOORS.append(card_vnc.Door(str(tmp_path / "gone"), size, end))
+    source = DOORS[-1].look()
+    try:
+        assert source.shared.gone and source.picture()[1] is source.link
+    finally:
+        source.close()
+
+
+def test_a_lost_memory_is_named_when_nothing_comes(vm, tmp_path):
+    (_path, size, end), _make = vm
+    for way in (end, None):                     # with the private network and without
+        door = card_vnc.Door(str(tmp_path / "gone"), size, way)
+        DOORS.append(door)
+        with pytest.raises(GpuError, match="memory for its picture is gone.*Shut the VM down fully"):
+            door.look(wait=0.2)

@@ -30,13 +30,13 @@ cat > "$d/DEBIAN/control" <<C
 Package: virtmenu-ai
 Version: $version
 Architecture: amd64
-Maintainer: Virt Menu <virtmenu@localhost>
+Maintainer: virtual-virtman <virtmenu@localhost>
 Section: admin
 Priority: optional
 Depends: libc6, libstdc++6, libgcc-s1, libssl3t64, zlib1g, libzstd1
 Enhances: virtmenu
 Installed-Size: $(du -sk "$d/usr" | cut -f1)
-Description: the assistant's AI model for Virt Menu, for use without internet
+Description: the assistant's AI model for virtual-virtman, for use without internet
  Holds the language model Qwen3.5 4B and the engine that runs it on the
  processor. Nothing is downloaded, and nothing leaves the computer.
 C

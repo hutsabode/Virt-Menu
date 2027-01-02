@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 if ((Get-CimInstance Win32_OperatingSystem).OperatingSystemSKU -in 98, 99, 100, 101) { 'HOME'; exit 0 }
 Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0
 Remove-NetFirewallRule -Name 'VirtMenu-RDP' -ErrorAction SilentlyContinue
-New-NetFirewallRule -Name 'VirtMenu-RDP' -DisplayName 'Remote Desktop for Virt Menu' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress '@FROM@' -Action Allow | Out-Null
+New-NetFirewallRule -Name 'VirtMenu-RDP' -DisplayName 'Remote Desktop for virtual-virtman' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress '@FROM@' -Action Allow | Out-Null
 Set-Service TermService -StartupType Manual
 Start-Service TermService
 'READY'
@@ -25,7 +25,7 @@ Remove-NetFirewallRule -Name 'VirtMenu-RDP' -ErrorAction SilentlyContinue
 """
 # Ubuntu shares the desktop that is on the VM's own screens, and of those the main one ("mirror-primary"). GNOME's other way, "Remote Login",
 # opens a separate session instead and refuses while the same person is signed in on the screen, so it is not used any more.
-# $1 name, $2 password: made up by Virt Menu for this connection, they have nothing to do with the account. $3 this computer's address.
+# $1 name, $2 password: made up by virtual-virtman for this connection, they have nothing to do with the account. $3 this computer's address.
 # The login is handed over in the service's environment, from a file that only this account can read. The usual place would be the keyring,
 # but that stays locked in a VM that signs in by itself, and GNOME would then ask for its password on the VM's screen at every start.
 GNOME = r"""
@@ -36,7 +36,7 @@ for s in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
 done
 [ -n "$who" ] || { echo NOBODY; exit 0; }
 id=$(id -u "$who"); home=$(getent passwd "$who" | cut -d: -f6)
-# What an older Virt Menu turned on would keep the port for itself. It is known by its folder. Without that account the home is empty,
+# What an older virtual-virtman turned on would keep the port for itself. It is known by its folder. Without that account the home is empty,
 # and the path would be a folder at the top of the disk, which is not ours.
 old=$(getent passwd gnome-remote-desktop | cut -d: -f6)/virtmenu
 if [ "$old" != /virtmenu ] && [ -d "$old" ]; then
@@ -52,7 +52,7 @@ d=$HOME/.config/virtmenu-rdp; s=$HOME/.config/systemd/user/gnome-remote-desktop.
 mkdir -p "$d" "$s"
 [ -s "$d/tls.crt" ] && [ -s "$d/tls.key" ] || openssl req -new -newkey rsa:3072 -days 3650 -nodes -x509 -subj "/CN=$(hostname)" -keyout "$d/tls.key" -out "$d/tls.crt" 2>/dev/null || { echo NOCERT; exit 0; }
 printf "GNOME_REMOTE_DESKTOP_TEST_RDP_USERNAME=%s\nGNOME_REMOTE_DESKTOP_TEST_RDP_PASSWORD=%s\n" "$VM_NAME" "$VM_WORD" > "$d/login"
-printf "# Made by Virt Menu, for Remote Desktop to this screen\n[Service]\nEnvironmentFile=%%h/.config/virtmenu-rdp/login\n" > "$s/virtmenu.conf"
+printf "# Made by virtual-virtman, for Remote Desktop to this screen\n[Service]\nEnvironmentFile=%%h/.config/virtmenu-rdp/login\n" > "$s/virtmenu.conf"
 grdctl rdp set-tls-key "$d/tls.key" && grdctl rdp set-tls-cert "$d/tls.crt" && grdctl rdp set-port "$VM_PORT" && grdctl rdp disable-view-only &&
 gsettings set org.gnome.desktop.remote-desktop.rdp screen-share-mode mirror-primary && grdctl rdp enable &&
 systemctl --user daemon-reload && systemctl --user enable gnome-remote-desktop.service && systemctl --user restart gnome-remote-desktop.service || exit 1
@@ -156,7 +156,7 @@ def turn(dom, on, addresses=(), user="", password=""):
     if "HOME" in words:
         raise GpuError("This is Windows Home, which cannot offer Remote Desktop. Windows Pro can. VNC, SPICE and the card's picture work with both.")
     if "OTHER" in words:
-        raise GpuError("This VM's desktop is not GNOME, so Virt Menu cannot turn Remote Desktop on for you. In KDE, open System Settings, Networking, Remote Desktop "
+        raise GpuError("This VM's desktop is not GNOME, so virtual-virtman cannot turn Remote Desktop on for you. In KDE, open System Settings, Networking, Remote Desktop "
                        "in the VM and turn it on there. Then connect here with the user name that you added there. VNC shows the main screen of every desktop.")
     if "NOBODY" in words:
         raise GpuError("Nobody is signed in on the VM's own screen, and Ubuntu shares only a desktop that is open. Sign in there first, for example over VNC. Then turn it on again.")

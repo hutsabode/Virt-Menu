@@ -3,7 +3,6 @@
 PipeWire's own counter of errors (pw-top) stays at 0 when a VM's sound crackles, because QEMU fills the gaps with silence in time. So the sound itself has
 to be looked at. This happens only when the person asks for it, by pressing Listen or testing the sound. The recording lies in the person's own folder in memory and is deleted at once.
 """
-import json
 import os
 import re
 import signal
@@ -14,6 +13,7 @@ import wave
 from array import array
 
 from .core import HostError
+from .sound_graph import objects_in
 
 # The name of our recorder in PipeWire. The process number is added to it, so that two windows can listen at once.
 NODE = "virtmenu-listen"
@@ -35,7 +35,7 @@ def pw(*args, timeout=10):
 def objects():
     """Everything PipeWire knows now: programs, streams, their ports. Empty when the answer cannot be read."""
     try:
-        return json.loads(pw("pw-dump") or "[]")
+        return list(objects_in(pw("pw-dump")).values())
     except ValueError:
         return []
 
@@ -154,7 +154,7 @@ def record(vm, wait):
             into = next((ports(found, o["id"], "input") for o in found if props(o).get("node.name") == f"{NODE}-{os.getpid()}"), [])
         out = ports(found, vm, "output")
         if not into or not out:
-            raise HostError("PipeWire did not let Virt Menu listen to the VM.")
+            raise HostError("PipeWire did not let virtual-virtman listen to the VM.")
         # A VM with one channel is recorded on both sides
         for i, port in enumerate(into):
             pw("pw-link", str(out[min(i, len(out) - 1)]), str(port))

@@ -4,6 +4,7 @@ import copy
 import ctypes
 import gc
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -11,6 +12,7 @@ import re
 import socket
 import struct
 import subprocess
+import threading
 import time
 import urllib.parse
 import uuid as uuids
@@ -18,15 +20,23 @@ import xml.etree.ElementTree as ET
 
 import libvirt
 
-from . import bootlog, discs, disk_use, display, distro, drivers, firmware, gpu, in_vm, own_files, patient, qemu_line, sound, vm_order
+from . import bootlog, discs, disk_use, display, distro, drivers, firmware, gpu, image_layers, in_vm, newvm, own_files, patient, qemu_line, sound, vm_order
 from .debug import log
-from .gpu import HELPER_DISC, _hostdev_addr  # importing gpu also registers the qemu XML namespace
+from .gpu import FORK_DISC, HELPER_DISC, _hostdev_addr  # importing gpu also registers the qemu XML namespace
 
 libvirt.registerErrorHandler(lambda ctx, err: None, None)   # errors are raised; do not also print
 
 
+def has_door(a):
+    """Whether a new VM gets the text console of second_door.py: every one that can be Linux. Windows and old systems have no use for it. a: the form's answers."""
+    return not HARDWARE.get(a.get("hardware")) and not (a.get("os") or "").startswith(("win", "msdos", "freedos")) and a.get("method") != "vbox"
+
+
 class HostError(Exception):
     pass
+
+
+BEFORE_START = []                               # functions to call before a VM starts, such as that of the file manager, which may have a disk open for changes
 
 
 class CardHeld(HostError):
@@ -53,6 +63,13 @@ def hook_says(error):
     if "hooks/qemu.d/virtmenu " not in text or "virtmenu: " not in text:
         return ""
     return text.rsplit("virtmenu: ", 1)[1].strip()
+
+
+def listed(data, uri, what="vms"):
+    """The VMs of a computer, or its "nets" or "pools", and nothing while they aren't known. data: App.data. There a computer that doesn't answer has a text with the reason in place of its lists, and a
+    page that forgot about that text failed as a whole."""
+    found = data.get(uri)
+    return found.get(what) or () if isinstance(found, dict) else ()
 
 
 def device_taken(error):
@@ -88,6 +105,15 @@ def has_crashed(dom):
     return dom.state() == [libvirt.VIR_DOMAIN_SHUTOFF, libvirt.VIR_DOMAIN_SHUTOFF_CRASHED]
 
 
+def small_reserves():
+    """Let the threads of this program share two stores of memory. Usually each thread gets a store of its own, up to eight for each processor core, and what was in it stays there when a
+    screen is closed: about 30 MB after three screens. Only at the start, before there are threads. -8 is M_ARENA_MAX in glibc's malloc.h, and other C libraries don't have it."""
+    try:
+        ctypes.CDLL("libc.so.6").mallopt(-8, 2)
+    except (OSError, AttributeError):
+        pass
+
+
 def give_back():
     """Return memory that this program no longer uses to the system, instead of keeping it for later."""
     gc.collect()
@@ -105,15 +131,20 @@ def shown(state):
 CONFIG = os.path.join(own_files.config_dir(),
                       "virtmenu", "config.json")
 DELETED = os.path.join(own_files.state_dir(), "virtmenu", "deleted")
+AUTOMATIC = 5900                                # the first port that libvirt itself gives to VNC screens
+FIRST_PORT = AUTOMATIC                          # a setting, see tuning.py. While it is this number, libvirt chooses a port at each start. With another one, each new VM gets a fixed port from there on
+FOR_UBUNTU, STAYS_FREE = 2048, 1024             # MiB that all VMs together leave to Ubuntu, and that stay free of what is free now, see spare_memory()
 OWN_HELPERS = "virtmenu-backup-"                # what backup.py needs for a moment: a paused helper that reads disks, and storage pools. They are no VMs or pools of the person
 DEFAULTS = dict(connections=["qemu:///system"], remotes=[], firmware="uefi", screens="both",
                 cpu="host-passthrough", disk_format="qcow2", interval=2, confirm=True,
-                scaling="fit", lists_at="far", ai_model="normal", text_size=2, list_chars=40, window=None, display="console", bridge_offered=False,
+                scaling="fit", lists_at="far", ai_model="normal", text_size=2, text_follows=True, list_chars=40, window=None, display="console", bridge_offered=False,
                 next_key=None, next_wheel=True,     # the ways to the next VM, see flip.py. None: the Pause key
                 next_here=True,                  # whether this computer is a stop on that way, see here.py
                 next_wheel_here=False,           # whether the wheel's click counts on this computer's desktop, too, see WheelHere there
                 full_on={},                      # {VM: placement.STAYS, placement.FREE, or the name of a monitor for a saved remote desktop}. Without an entry, its place under Arrange counts, see spread.py
                 at_edge={},                      # {VM: what the mouse does at the edge of full screen when the VM has another screen there}, see beyond.py
+                screen_marks={},                 # {VM: {number: [card, name] of its monitor}}, see LendPages.screens_numbered()
+                chosen_screens={},               # {VM or page: which of its monitors to show}, see screen_numbers.py. Without one, it is the main screen
                 spread={},                       # {VM: "here"}, see like_here.py. Older versions kept the monitors of a VM's full screen here, which wall.adopted() brings over
                 no_line=[],                     # the VMs that shall not get QEMU's own line for their screen, see qemu_screen.py
                 joins=[],                       # the VMs whose virtual screen shall join their desktop when they run next, see more_screens.py
@@ -121,8 +152,40 @@ DEFAULTS = dict(connections=["qemu:///system"], remotes=[], firmware="uefi", scr
                 wall={},                         # the page that arranges the screens of all VMs on all monitors, see wall.py
                 desk_word="",                    # the desktop's word for the permission to show this computer's own screen, see desk_cast.py
                 mesh=[],                         # the MeshCentral servers, see mesh_pages.py
+                desk_way="",                     # how pictures get to VMs' monitors: "" by itself, "mesh" films as JPEG, "rdp" as RemoteFX, "vnc" always exactly, see lend.Loan._small()
+                desk_card=False,                 # whether a VM's graphics card draws what is lent to its monitors, see helper/show_card.c. Off until it has proven itself on real cards
+                desk_around=True,                # whether a VM's own desktop stays in sight around this computer's programs on its monitor, see desk_more.py
+                desk_closed=False,               # whether the person turned Move Programs off, see LendPages.set_open()
+                desk_used=False,                 # whether the person has used Move Programs. Before that, no VM's monitor becomes a part of this computer's desktop by itself
+                desk_windows=True,               # each program gets a real window in the VM. Otherwise they are one picture there
+                desk_front="",                   # what is in front on a VM's monitor: "" the window that was clicked last, be it a program from here or one of the VM's, "own" always the programs from here
+                desk_keys="",                    # where Alt+Tab, Send Key's keys and the like go while the mouse is on a VM's monitor: "" to that VM, "own" always to this computer
+                desk_new="",                     # where new windows open while the mouse is on a VM's monitor: "" there, as GNOME does it, "own" on this computer's main monitor
+                volume_places={},                # {what a slider below a screen is about: "here" or "there"}, when the person has chosen which volume it changes, see volume.py
+                volume_yes=[],                   # the other computers whose own volume the person has agreed to change, see volume_pages.may_change()
+                far={},                          # {number: the MeshCentral computers that show this computer's programs as windows}, see far_pages.py
+                far_open=False,                  # the button Move on the Move screen of the MeshCentral computers, see far_pages.far_set_open()
+                cards_failed={},                 # {a card's address: what card_reset.note_failed() keeps of it}. Using such a card again can crash the whole computer
+                far_vm={},                       # {the number of a MeshCentral computer that is a VM of this computer: the VM's uuid}, so that programs go there over the VM's own line
+                far_here={},                     # {the number of a MeshCentral computer that is this one itself: what far.machine() says here}, so that it isn't offered
+                far_ask=False,                   # whether the person at such a computer has to agree before its drives can be used here, see far_drives.py. Off for now, as the user wants it
+                far_name="",                     # the name that the person at such a computer sees with these windows. "": the account's name
+                desk_drag="",                    # what a VM's monitor shows of a window that is dragged there: "" all of it, "still" its old contents, "frame" only a frame, see drag.py
+                program_places={},               # {name: [{app, title, key, part}]}: which program was where, saved on Move Programs, see window_places.py
+                desk_input=True,                 # whether the mouse and keys of a VM count on its monitors that belong to this computer's desktop, see desk_more.py
                 lend_ok={},                      # by uuid: what the person agreed to show on this VM's monitors, see lend_pages.py
-                in_vms={})                       # the VMs that may show a Virt Menu of their own, by uuid: the code and whether it opens by itself, see in_vm.py
+                computers={},                    # {address of a connection: the name of that computer}, for the headings in the lists, see connect.py
+                logins={},                       # {address of a connection: the account that logs in there}, when root manages the VMs, for a repair
+                connect_as="virtmenu",           # who manages the VMs on computers that are connected with Connect: virtmenu, root, or "" for the account that logs in
+                connect_not=[],                  # the computers on the network that the person left out, by their network cards. The button Connect does not offer them again
+                pairing_asked=False,            # whether the person was asked about the port for codes, see ConnectPages.ask_about_port()
+                shared_seen=[],                  # what other computers left for this one and was taken over, so that a computer that the person removes does not come back
+                vms_closed=[],                   # the computers whose VMs are folded away in the list of all VMs
+                cd_folders={},                   # {address of a connection: the folder of the last disc on that computer}, see media_pages.put_in_cd()
+                dosbox="",                       # where DOSBox is, as the person said. Without it, nothing about DOSBox shows, see dos_pages.py
+                tuned={},                        # {"module.NAME": value}: the small settings that the person has changed, see tuning.py
+                root_password="open",            # how often the administrator's password is asked for: permission.OPEN or permission.EACH. "Never" is no setting of ours but a rule of the desktop
+                in_vms={})                       # the VMs that may show a virtual-virtman of their own, by uuid: the code and whether it opens by itself, see in_vm.py
 
 
 def load_config():
@@ -150,10 +213,20 @@ def _in_file():
     return own_files.read_json(CONFIG, {})
 
 
+def changed_outside(key):
+    """A setting that something else than this program has changed in the file since it was last read, or None. Another computer can add its connection, see
+    ssh_there.add_connections(), and the second window on a VM's monitor uses the same file."""
+    now = _in_file().get(key)
+    if not _known or now is None or now == _known.get(key):
+        return None
+    _known[key] = copy.deepcopy(now)
+    return now
+
+
 def save_config(cfg):
     """Save the settings.
 
-    Two Virt Menus can run at once, one here and one on the monitors of a VM (in_vm.py). So each writes only what it changed itself since it last read or
+    Two virtual-virtmans can run at once, one here and one on the monitors of a VM (in_vm.py). So each writes only what it changed itself since it last read or
     wrote, and leaves the rest as the file has it. Otherwise the one that saves last would take back what the other one has saved."""
     if _known:
         now, gone = _in_file(), object()
@@ -204,6 +277,11 @@ HARDWARE = {"older": dict(bus="ide", nic="rtl8139", video="vga", sound="ac97"), 
 
 
 
+def ours(path):
+    """Whether a disc is one of virtual-virtman's own two: where the packages put them, or as bring_ours() copied them to another computer."""
+    return path in (drivers.disc() or drivers.DISC, HELPER_DISC, FORK_DISC) or bool(re.fullmatch(r"virtmenu-(helper|drivers)-[0-9a-f]{12}\.iso", os.path.basename(path)))
+
+
 def disc_drive(found):
     """(drive, disc that is in it now) for the next disc of the person, or ("", "") when the VM needs one more drive. found: from Host.media().
 
@@ -211,7 +289,7 @@ def disc_drive(found):
     two discs stay in, because the person may still be installing from them."""
     drives = [(m["target"], m["path"]) for m in found if m["kind"] == "cdrom"]
     empty = [d for d in drives if not d[1]]
-    theirs = [d for d in drives if d[1] and d[1] not in (drivers.disc(), HELPER_DISC)]
+    theirs = [d for d in drives if d[1] and not ours(d[1])]
     return empty[0] if empty else theirs[-1] if theirs else ("", "")
 
 
@@ -260,10 +338,18 @@ def opts(d):
     return ",".join(f"{k}={bare(v)}" for k, v in d.items() if v not in ("", None))
 
 
+def quiet(uri):
+    """A connection's address for libvirt.open(). ssh gives up there instead of asking for a password."""
+    return uri + ("&" if "?" in uri else "?") + "no_tty=1" if "+ssh:" in uri and "no_tty" not in uri else uri
+
+
 class Host:
     """One libvirt host: this computer or another one. Everything that the pages want from it goes through here."""
     def __init__(self, uri):
         self.uri, self.conn = uri, None
+        self.door = threading.Lock()            # one attempt to connect at a time
+        self.misses, self.rest, self.why = 0, 0, None       # attempts that failed in a row, until when there is no other one, and the last reason
+        self.name = ""                          # what the computer calls itself, once that is known. The address can be a bare number
         self.known_hw = {}                      # VM -> (when, its definition, its hardware list)
         self.titles = {}                        # {UUID: title} of the VMs, "" for none
         self.sound_ways = {}                    # VM -> its way of sound if that is not PipeWire, for offer_pipewire()
@@ -273,6 +359,7 @@ class Host:
     def label(self):
         u = urllib.parse.urlparse(self.uri)
         where = f"{u.username + '@' if u.username else ''}{u.hostname}" if u.hostname else "This computer"
+        where = self.name or where
         return where + (" (user session)" if u.path == "/session" else "")
 
     @property
@@ -283,9 +370,43 @@ class Host:
         """The connection. A lost one is opened again. For the window it is one that gives up after a short time, so that the window never freezes."""
         conn = patient.for_window(self.conn) if self.conn is not None else None
         if conn is None or not conn.isAlive():
-            self.conn = libvirt.open(self.uri)
+            self.conn = libvirt.open(self.uri) if self.local else self._knock(self.conn)
             conn = patient.for_window(self.conn)
         return conn
+
+    LONGEST_REST = 30
+
+    def _knock(self, old):
+        """Connect to another computer. old: the connection that was lost.
+
+        Many parts of the window ask again every second or two. One that is still starting refuses every login, writes each one into its log, and its SSH server shuts out
+        an address that comes too often. So each failure doubles the pause until the next attempt, and in between everybody gets the last reason at once.
+
+        The log gets a reason here, and only when it is another one than before. The error carries "told", so that nobody who gets it writes it down again, see App.bg(). Two computers
+        that were off filled the whole log otherwise, because the parts of the window ask for both by turns."""
+        with self.door:
+            if self.conn is not None and self.conn is not old and self.conn.isAlive():
+                return self.conn                # somebody else was faster
+            if time.monotonic() < self.rest:
+                raise self.why.with_traceback(None)
+            try:
+                # Through SSH it must never wait for a password: there is no terminal for it
+                conn = libvirt.open(quiet(self.uri))
+            except libvirt.libvirtError as e:
+                if not self.why or str(self.why) != str(e):
+                    log.warning("%s doesn't answer: %s", self.label, e)
+                e.told = True
+                self.misses, self.why = self.misses + 1, e
+                self.rest = time.monotonic() + min(2 ** (self.misses + 1), self.LONGEST_REST)
+                raise
+            if self.why:
+                log.info("%s answers again", self.label)
+            self.misses, self.rest, self.why = 0, 0, None
+            return conn
+
+    def try_now(self):
+        """The person wants it, or something was repaired: the next attempt comes without a pause."""
+        self.misses, self.rest = 0, 0
 
     def close(self):
         """Close the connection. One that is broken already is no error."""
@@ -296,18 +417,18 @@ class Host:
                 pass
             self.conn = None
 
-    describe = None                             # makes both hardware lists of a definition: (every part, the short one). See details.py
+    describe = None                             # makes the short list of the hardware in a definition. See details.py
 
     def _hardware(self, d):
-        """The VM's two hardware lists. They are only worked out again when the definition changed. Another computer is not asked every time."""
+        """The short list of the VM's hardware. It is only worked out again when the definition changed. Another computer is not asked every time."""
         uuid = d.UUIDString()
-        at, text, out = self.known_hw.get(uuid, (0, None, ([], [])))
+        at, text, out = self.known_hw.get(uuid, (0, None, []))
         if self.describe is None or not self.local and time.monotonic() - at < 15 and text:
             return out
         now = _try(lambda: d.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))
         if now and now != text:
             root = ET.fromstring(now)
-            out = _try(lambda: self.describe(root, self.local), ([], []))
+            out = _try(lambda: self.describe(root, self.local), [])
             self.titles[uuid] = (root.findtext("title") or "").strip()
             # Looked at whenever a definition is new or different, so a VM that was imported just now is noticed, whichever program did it. A VM that
             # is gone once it is off has nothing that could be saved.
@@ -348,7 +469,7 @@ class Host:
         A VM's "name" is what the person sees everywhere: its title, or libvirt's name when it has none, as in virt-manager. "real" is always
         libvirt's name, for commands and files that go by it. Two VMs can have the same title, but never the same real name."""
         c = self.open()
-        vms = [dict(uuid=d.UUIDString(), real=d.name(), state=_try(lambda d=d: state_of(d)), crashed=bool(_try(lambda d=d: has_crashed(d))), boot=bool(_try(lambda d=d: d.autostart())), **dict(zip(("hw", "short"), self._hardware(d), strict=True)))
+        vms = [dict(uuid=d.UUIDString(), real=d.name(), state=_try(lambda d=d: state_of(d)), crashed=bool(_try(lambda d=d: has_crashed(d))), boot=bool(_try(lambda d=d: d.autostart())), short=self._hardware(d))
                for d in c.listAllDomains() if not d.name().startswith(OWN_HELPERS)]
         for v in vms:
             v["name"] = self.titles.get(v["uuid"]) or v["real"]
@@ -428,7 +549,7 @@ class Host:
          "save": lambda: d.managedSave(0), "forget": lambda: d.managedSaveRemove(0)}[action]()
 
     def drop_empty_usb_drives(self, d):
-        """Before a VM starts: take empty CD drives on USB out of its definition, because it would not start with them. Virt Menu 1.35.0 left such
+        """Before a VM starts: take empty CD drives on USB out of its definition, because it would not start with them. virtual-virtman 1.35.0 left such
         drives behind when a disc was taken out."""
         for disk in self.xml(d.UUIDString()).findall("devices/disk"):
             source = disk.find("source")
@@ -465,7 +586,7 @@ class Host:
         if m:
             return CardHeld(f"{what} is free, but libvirt still has a note that {m[2].strip()} is using it. That VM does not run. Freeing the card starts libvirt's service again, "
                             "so that it looks for itself. VMs that run keep running.", mine)
-        return CardHeld(f"{what} is held by something that Virt Menu could not find. Starting libvirt's service again can free it. VMs that run keep running. If that does not "
+        return CardHeld(f"{what} is held by something that virtual-virtman could not find. Starting libvirt's service again can free it. VMs that run keep running. If that does not "
                         "help, restart this computer.", mine)
 
     def disk_held(self, error, uuid):
@@ -505,6 +626,8 @@ class Host:
     def begin(self, start, uuid="", root=None):
         """Run a function that starts a VM, and put the errors that a person can do something about into plain words. Every start goes through here, because this also refuses the ones
         that must not be. root: what the VM starts with, when that is not its definition."""
+        for let_go in BEFORE_START:
+            let_go()
         if uuid:
             self.refuse_shared(uuid, root)
         try:
@@ -538,7 +661,7 @@ class Host:
             log.info("The console of %s cannot be kept: %s", d.name(), e)
 
     def offers_line(self):
-        """Whether QEMU here can hand a VM's screen to Virt Menu, see qemu_screen.py. Only on this computer, because the line can't go over the network. Asked once."""
+        """Whether QEMU here can hand a VM's screen to virtual-virtman, see qemu_screen.py. Only on this computer, because the line can't go over the network. Asked once."""
         if self.has_offer is None and self.local:
             found = _try(lambda: self.open().getDomainCapabilities(None, None, None, None, 0))
             self.has_offer = qemu_line.offered(found) if found else None      # no answer is no "no", so it is asked again
@@ -561,15 +684,11 @@ class Host:
         except libvirt.libvirtError as e:
             log.info("The screen of %s can't come straight from QEMU: %s", d.name(), e)
 
-    def start_smaller(self, uuid, mib):
-        """Start a VM with less memory."""
-        self.start_once(uuid, mib)
-
-    def start_once(self, uuid, mib=0, without=(), no_usb=()):
+    def start_once(self, uuid, mib=0, without=(), no_usb=(), ports=()):
         """Start a VM differently for this one time. libvirt keeps the saved definition beside the one that runs, and goes back to it when the VM is off.
         mib: this much memory. without: leave out the cards that have these PCI addresses, whole, because the sound part is of no use alone.
-        no_usb: leave out the USB devices of these models, (vendor, product)."""
-        root = self.start_with(uuid, without, no_usb)
+        no_usb: leave out the USB devices of these models, (vendor, product). ports: fixed ports that are taken, for which libvirt chooses others."""
+        root = automatic(self.start_with(uuid, without, no_usb), ports)
         for tag in ("memory", "currentMemory") if mib else ():
             e = root.find(tag)
             if e is None:
@@ -775,23 +894,55 @@ class Host:
         return sorted(out, key=lambda ip: ":" in ip)
 
     def insert_disc(self, uuid, path):
-        """Put a disc image into an empty drive, or into a new USB drive, which also works while the VM is on."""
+        """Put a disc image into an empty drive, or into a new USB drive, which also works while the VM is on. The Deskflow CD goes its own way, see helper_disc_in()."""
+        if path == HELPER_DISC:
+            self.helper_disc_in(uuid, path)
+            return
         drives = [x for x in self.xml(uuid).findall("devices/disk") if x.get("device") == "cdrom"]
         source = lambda x: next(iter(x.find("source").attrib.values()), "") if x.find("source") is not None else ""
-        there = next((x for x in drives if source(x) == path), None)
-        if there is not None:
-            if path == HELPER_DISC:             # a running VM keeps the disc of the Virt Menu that it was put in with
-                self.change_media(uuid, there.find("target").get("dev"), "")
-                if there.find("target").get("bus") == "usb":        # such a drive is gone together with its disc, see change_media()
-                    self.new_usb_drive(uuid, path)
-                else:
-                    self.change_media(uuid, there.find("target").get("dev"), path)
+        if any(source(x) == path for x in drives):
             return
         empty = next((x for x in drives if not source(x)), None)
         if empty is not None:
             self.change_media(uuid, empty.find("target").get("dev"), path)
             return
         self.new_usb_drive(uuid, path)
+
+    def cds(self, uuid):
+        """{drive: the disc in it, or ""} of a VM, as it runs now, or as it will start when it is off."""
+        root = ET.fromstring(self.dom(uuid).XMLDesc(0))
+        # An emptied drive of a running VM can keep a "source" that has nothing but libvirt's own number
+        disc = lambda x: next((s.get(k) for s in x.findall("source") for k in ("file", "dev", "name") if s.get(k)), "")          # noqa: E731
+        return {x.find("target").get("dev"): disc(x) for x in root.findall("devices/disk") if x.get("device") == "cdrom"}
+
+    def helper_disc_in(self, uuid, path):
+        """Put the Deskflow CD into the VM, always as a new USB drive, and make sure that it is really there.
+
+        A new drive is what Windows and Linux notice at once. When the disc went into a drive that had been empty all along, the VM showed nothing new, and the button seemed to do nothing.
+        Every older Deskflow CD goes out, whichever version it is, because they all look alike in the VM and an old one would install an old helper."""
+        if self.local and not os.path.isfile(path):     # said before anything goes out, or the VM would be left without any
+            raise HostError(f"The Deskflow CD is missing on this computer: {path}\nInstall the package virtual-virtman again. It brings the disc.")
+        saved = {x.find("target").get("dev"): next(iter(x.find("source").attrib.values()), "") for x in self.xml(uuid).findall("devices/disk")
+                 if x.get("device") == "cdrom" and x.find("source") is not None}
+        for dev, disc in saved.items():
+            if re.fullmatch(r"virtmenu-(fork-)?helper.*\.iso", os.path.basename(disc)):
+                try:
+                    self.change_media(uuid, dev, "")
+                    log.info("Took an older Deskflow CD out of drive %s: %s", dev, disc)
+                except (libvirt.libvirtError, HostError) as e:      # the new one can go in beside it
+                    log.warning("An older Deskflow CD stays in drive %s: %s", dev, e)
+        try:
+            self.new_usb_drive(uuid, path)
+        except libvirt.libvirtError as e:       # a VM without USB
+            empty = next((dev for dev, disc in self.cds(uuid).items() if not disc), None)
+            if empty is None:
+                raise
+            log.info("No new drive for the Deskflow CD, so it goes into the empty one %s: %s", empty, e)
+            self.change_media(uuid, empty, path)
+        there = self.cds(uuid)
+        log.info("The CD drives now: %s", ", ".join(f"{dev} {disc or 'empty'}" for dev, disc in there.items()))
+        if path not in there.values():
+            raise HostError("libvirt took the Deskflow CD without an error, but the VM does not have it. Please press Copy report and paste it into the chat.")
 
     def put_disc(self, uuid, path):
         """Put in the disc that the person chose: into the drive that disc_drive() names, or into a new one."""
@@ -804,6 +955,94 @@ class Host:
         else:
             self.new_usb_drive(uuid, path)
 
+    # -- the files of another computer ------------------------------------
+
+    def look_into(self, folder):
+        """What is in a folder of the computer that the VMs run on: ([names of folders], [(name of a file, its size)]). libvirt reads it there, so this
+        needs no login of its own and also works where the account for the VMs may not look by itself."""
+        folders, files = [], []
+        with self._folder(folder) as pool:
+            for v in pool.listAllVolumes():
+                kind, size, _used = v.info()
+                if kind == libvirt.VIR_STORAGE_VOL_DIR:
+                    folders.append(v.name())
+                else:
+                    files.append((v.name(), size))
+        return sorted(folders, key=str.casefold), sorted(files, key=lambda f: f[0].casefold())
+
+    def cd_drives(self):
+        """The real CD drives of the computer that the VMs run on, such as /dev/sr0."""
+        found = []
+        for d in _try(lambda: self.open().listAllDevices(libvirt.VIR_CONNECT_LIST_NODE_DEVICES_CAP_STORAGE), []):
+            text = _try(lambda d=d: d.XMLDesc(0))       # a drive on USB can be gone by now
+            drive = ET.fromstring(text).find("capability[@type='storage']") if text else None
+            if drive is not None and drive.findtext("drive_type") == "cdrom" and drive.findtext("block"):
+                found.append(drive.findtext("block"))
+        return sorted(found)
+
+    def bring(self, path, name="", told=lambda _done, _total: None):
+        """Copy a disc image of this computer to the one that the VM runs on, into its storage for disks, where VMs may read. Returns its path there.
+        name: what it is called there. told(done, total) is called on the way.
+
+        One of the same name and size stays and is used. Another one of that name stays, too, and the new file gets a number."""
+        name, size = name or os.path.basename(path), os.path.getsize(path)
+        pool = self.pool_for_new_disks()
+        pool.refresh()
+        there = {v.name(): v for v in pool.listAllVolumes()}
+        stem, end = os.path.splitext(name)
+        for name in (name, *(f"{stem}-{i}{end}" for i in range(2, 9999))):
+            if name not in there:
+                break
+            _kind, full, used = there[name].info()
+            if full == size:
+                if used >= size * 0.9:          # it takes its room only as it arrives. So one with less can be left from a copy that was cut off
+                    return there[name].path()
+                if ours(name):                  # nobody else uses these names. Any other file can be the disk of a VM that is mostly empty, so it is never deleted
+                    there[name].delete()
+                    break
+        root = ET.Element("volume")
+        ET.SubElement(root, "name").text = name
+        ET.SubElement(root, "capacity", unit="bytes").text = str(size)
+        ET.SubElement(root, "allocation").text = "0"
+        ET.SubElement(ET.SubElement(root, "target"), "format", type="raw")
+        vol, sent = pool.createXML(ET.tostring(root, encoding="unicode"), 0), 0
+        try:
+            stream = self.open().newStream(0)
+            vol.upload(stream, 0, size, 0)
+            try:
+                with open(path, "rb") as f:
+                    while some := f.read(1 << 18):
+                        while some:             # libvirt may take only a part at once
+                            n = stream.send(some)
+                            some, sent = some[n:], sent + n
+                        told(sent, size)
+                stream.finish()
+            except BaseException:
+                _try(stream.abort)
+                raise
+        except BaseException:
+            _try(vol.delete)
+            raise
+        return vol.path()
+
+    def bring_ours(self, path, kind, told=lambda _done, _total: None):
+        """The path of virtual-virtman's own disc on the computer that the VM runs on. path: where the packages put it, on every computer. kind: "helper" or "drivers".
+
+        With virtual-virtman installed there, its own disc is taken, because its helper is the one that fits that virtual-virtman. Otherwise ours is copied there once. It gets
+        its checksum in the name, so that a newer one never counts as the old one."""
+        if self.local:
+            return path
+        try:
+            if self._is_there(path):
+                return path
+        except libvirt.libvirtError as e:       # not even the folder is there, so virtual-virtman isn't
+            log.info("%s is not on %s: %s", path, self.label, e)
+        if not os.path.exists(path):
+            raise HostError(f"This disc is neither on this computer nor on {self.label}: {path}\nInstalling virtual-virtman's packages again on one of them brings it back.")
+        with open(path, "rb") as f:
+            mark = hashlib.file_digest(f, "sha256").hexdigest()[:12]
+        return self.bring(path, f"virtmenu-{kind}-{mark}.iso", told)
+
     def new_usb_drive(self, uuid, path):
         """A CD drive on USB with this disc in it. Unlike the other kinds, it can be plugged in while the VM is on. path: an image, or a drive of this
         computer, such as /dev/sr0."""
@@ -814,7 +1053,7 @@ class Host:
         flags = now_and_later(d)
         disk = ET.Element("disk", type="block" if block else "file", device="cdrom")
         ET.SubElement(disk, "driver", name="qemu", type="raw")
-        ET.SubElement(disk, "source", {"dev" if block else "file": path}, **OPTIONAL.get(path in (drivers.disc(), HELPER_DISC), {}))
+        ET.SubElement(disk, "source", {"dev" if block else "file": path}, **OPTIONAL.get(ours(path), {}))
         # Without "removable", QEMU refuses to change or take out the disc while the VM runs.
         ET.SubElement(disk, "target", dev=dev, bus="usb", removable="on")
         ET.SubElement(disk, "readonly")
@@ -836,8 +1075,11 @@ class Host:
         return out
 
     def pool_for_new_disks(self, name=""):
-        """The storage for new disks. Without a name it is "default", which is made and started when it is missing, as virt-manager does."""
+        """The storage for new disks. Without a name it is "default", which is made and started when it is missing, as virt-manager does.
+        name can also be a folder. libvirt makes disks only in a storage pool, so the folder becomes one, unless it is one already. virt-install does the same for every folder that it is given."""
         c = self.open()
+        if name.startswith("/"):
+            return self._folder_as_pool(name)
         if name:
             return c.storagePoolLookupByName(name)
         names = [p.name() for p in c.listAllStoragePools()]
@@ -851,6 +1093,32 @@ class Host:
         p = c.storagePoolLookupByName("default")
         if not p.isActive():
             p.create()
+        return p
+
+    def _folder_as_pool(self, folder):
+        """The storage pool that is this folder. A new one is named after the folder and is there again after a restart. Nothing in the folder changes."""
+        c, real, names = self.open(), os.path.realpath(folder), set()
+        for p in c.listAllStoragePools():
+            names.add(p.name())
+            at = ET.fromstring(p.XMLDesc(0))
+            if at.get("type") in ("dir", "fs", "netfs") and at.findtext("target/path") and os.path.realpath(at.findtext("target/path")) == real:
+                if not p.isActive():
+                    p.create()
+                return p
+        if self.local and not os.path.isdir(real):
+            raise HostError(f"The folder {folder} is not there.")
+        stem = re.sub(r"[^\w.+-]+", "-", os.path.basename(real)).strip("-.") or "disks"
+        name = next(n for n in (stem, *(f"{stem}-{i}" for i in range(2, 9999))) if n not in names)
+        root = ET.Element("pool", type="dir")
+        ET.SubElement(root, "name").text = name
+        ET.SubElement(ET.SubElement(root, "target"), "path").text = real
+        p = c.storagePoolDefineXML(ET.tostring(root, encoding="unicode"))
+        try:
+            p.create()
+        except libvirt.libvirtError:
+            _try(p.undefine)                    # or a pool that can't work would stay in the list
+            raise
+        _try(lambda: p.setAutostart(1))
         return p
 
     def create_volume(self, pool, name, gib, fmt="qcow2", backing=""):
@@ -876,13 +1144,14 @@ class Host:
             raise HostError("Use only letters, numbers, dots, dashes and underscores in the name.")
         if any(d.name() == name for d in self.open().listAllDomains()):
             raise HostError(f"There is already a VM called {name}.")
+        came = a.get("machine_of") if a.get("method") == "vbox" else None      # what read() of virtualbox.py says about a machine that is taken over
         args = ["--name", name, "--memory", str(a["memory"]), "--vcpus", str(a["vcpus"]),
                 "--noautoconsole"]
         if a["virt"] != "auto":
             args += ["--virt-type", a["virt"]]
         elif os.path.exists("/dev/kvm") or not self.local:
             # Windows 9x and DOS programs stumble over what today's processors can do
-            args += ["--cpu", "pentium3,check=none" if a.get("hardware") == "dos" else a["cpu"]]
+            args += ["--cpu", "pentium3,check=none" if a.get("hardware") == "dos" else f"{came['processor']},check=none" if came and came["processor"] else a["cpu"]]
         args += ["--osinfo", f"name={a['os']}" if a.get("os") else "detect=on,require=off"]
         fw = a["firmware"]
         machine = ["--machine", a["machine"]] if a["machine"] != "default" else []
@@ -893,13 +1162,20 @@ class Host:
                            "firmware.feature1.name=enrolled-keys,firmware.feature1.enabled=yes"}
         # For BIOS too it has to be said, because virt-install picks UEFI for systems that ask for it, such as Windows 11
         args += ["--boot", boots.get(fw, "uefi=off")]
+        # virt-install lets the clock make up for lost ticks. ReactOS then hangs while it starts, which was found by trying
+        clock = came and opts({"offset": came["offset"], "rtc_tickpolicy": "" if came["catchup"] else "delay"})
+        if clock:
+            args += ["--clock", clock]
+        if came and not came["acpi"] and fw == "bios":          # UEFI can't do without it
+            args += ["--features", "acpi=off"]
         args += ["--tpm", "backend.type=emulator,backend.version=2.0,model=tpm-crb" if a["tpm"] else "none"]
         old = HARDWARE.get(a.get("hardware"), {})
-        args += ["--network", a["network"] + (f",model={old['nic']}" if old and a["network"] not in ("none", "passt") else "")]
+        net = dict(**newvm.network((came or {}).get("nic") or old.get("nic", ""), a["network"]), mac=self.free_mac((came or {}).get("mac"), a.get("uuid")))
+        args += ["--network", a["network"] + ("," + opts(net) if any(net.values()) and a["network"] not in ("none", "passt") else "")]
         if old:
-            args += ["--video", old["video"], "--sound", old["sound"]]
-        elif a["graphics"] != "none" and self.virtio_display(a):
-            args += ["--video", display.VIRTIO]     # virt-install alone would give Windows, and every system it doesn't know, "qxl"
+            args += ["--video", old["video"], "--sound", (came or {}).get("sound") or old["sound"]]
+        elif a["graphics"] != "none" and (chip := self.chip_for(a)):
+            args += ["--video", chip]               # virt-install alone would give Windows, and every system it doesn't know, "qxl"
         args += self.screens(a["graphics"])
         if a["graphics"] != "none" and self.offers_line():      # virt-install has no option for this kind, so it is written into the XML
             n = args.count("--graphics") + 1
@@ -913,23 +1189,33 @@ class Host:
             args += sound.install_options(voice, name, a.get("sound_uid", os.getuid()))
         for u in a.get("usb") or ():
             args += ["--hostdev", f"0x{u['vendor']}:0x{u['product']}"]
-        return args
+        return args + newvm.machine(a.get("hardware") or "current", bool(clock))
 
-    def virtio_display(self, a):
-        """Whether a new VM gets the virtio display. Otherwise virt-install chooses, which takes "qxl" beside SPICE and "vga" without it.
+    def free_mac(self, mac, uuid=None):
+        """This address of a network card, or "" when another VM has it already, such as when a machine is taken over twice. Two with one address would take the network from each other."""
+        for d in self.open().listAllDomains() if mac else ():
+            text = _try(lambda d=d: d.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE)) if d.UUIDString() != uuid else None
+            if text and any(m.get("address", "").lower() == mac for m in ET.fromstring(text).findall("devices/interface/mac")):
+                return ""
+        return mac or ""
+
+    def chip_for(self, a):
+        """The display that a new VM gets, mostly virtio. "" leaves it to virt-install, which takes "qxl" beside SPICE and "vga" without it.
         Both the name in the form and the disc are looked at, because any disc may go with the hardware of any system."""
         src = (a.get("source") or "").strip()
-        disc = discs.osinfo(src) if self.local and a.get("method") == "iso" and os.path.isfile(src) else ""
-        if not all(map(display.supports_virtio, (a.get("os"), disc))):
-            return False
+        names = a.get("os"), discs.osinfo(src) if self.local and a.get("method") == "iso" and os.path.isfile(src) else ""
+        special = display.text_only(names)
+        if not special and not all(map(display.supports_virtio, names)):
+            return ""
         # An older QEMU on another computer may not have it, and the VM would then not start
         can = _try(lambda: self.open().getDomainCapabilities(None, "x86_64", None if a["machine"] == "default" else a["machine"], None, 0))
-        return not can or display.offered(can)
+        return display.for_text_only(can) if special else display.VIRTIO if not can or display.offered(can) else ""
 
     def screens(self, which):
-        """virt-install's options for the virtual screens. VNC has a port of its own, SPICE on this computer needs none."""
+        """virt-install's options for the virtual screens. libvirt chooses a free port for VNC at each start: a fixed one can be taken by then, also by a VM that another program made.
+        SPICE on this computer needs none."""
         spice = ["--graphics", "spice,listen=none" if self.local else "spice,listen=127.0.0.1", "--audio", "id=1,type=spice"]
-        vnc = ["--graphics", f"vnc,port={self.free_port()},listen=127.0.0.1"] if which in ("both", "vnc") else []
+        vnc = ["--graphics", "vnc,listen=127.0.0.1" + (f",port={port}" if (port := self.new_port()) else "")] if which in ("both", "vnc") else []
         return ["--graphics", "none"] if which == "none" else vnc + (spice if which in ("both", "spice") else [])
 
     def ports(self, but=None):
@@ -944,26 +1230,46 @@ class Host:
                     out.update({int(p): d.name() for p in (g.get("port"), g.get("tlsPort"), g.get("websocket")) if p and int(p) > 0})
         return out
 
-    def free_port(self, but=None, taken=()):
-        """The first port from 5900 up that no screen has."""
+    def new_port(self, but=None, taken=()):
+        """The VNC port for a VM that gets a VNC screen now: 0 for an automatic one, or the first from FIRST_PORT up that no screen has, when the person set another number there."""
+        if FIRST_PORT == AUTOMATIC:
+            return 0
         used = {*self.ports(but), *taken}
-        return next(p for p in range(5900, 65536) if p not in used and (not self.local or port_open(p)))
+        return next(p for p in range(FIRST_PORT, 65536) if p not in used and (not self.local or port_open(p)))
 
     def port_conflict(self, uuid):
-        """(the VNC port that something else uses now, a free one), or None. The VM could not start like that."""
-        if not self.local or self.dom(uuid).isActive():
-            return None
-        for g in self.xml(uuid).findall("devices/graphics"):
-            port = int(g.get("port") or -1)
-            if g.get("type") == "vnc" and g.get("autoport") != "yes" and port > 0 and not port_open(port):
-                return port, self.free_port(uuid)
-        return None
+        """[(kind, port, name of the running VM that has it, or "")] for the fixed VNC and SPICE ports of this VM that are taken now. The VM could not start like that. Other programs are only
+        seen on this computer."""
+        d = self.dom(uuid)
+        if d.isActive():
+            return []
+        # A VM that was saved comes back with the ports that it had then, and not with those of its definition
+        root = ET.fromstring(d.managedSaveGetXMLDesc(0)) if d.hasManagedSaveImage(0) else self.xml(uuid)
+        wanted = [(g.get("type"), p) for g in root.findall("devices/graphics") for p in fixed_ports(g)]
+        on = {}
+        for other in self.open().listAllDomains(libvirt.VIR_CONNECT_LIST_DOMAINS_ACTIVE) if wanted else ():
+            text = _try(lambda other=other: other.XMLDesc(0))
+            title = _try(lambda other=other: other.metadata(libvirt.VIR_DOMAIN_METADATA_TITLE, None), "") or other.name()      # as the lists show it
+            on.update({p: title for g in (ET.fromstring(text).findall("devices/graphics") if text else ()) for p in fixed_ports(g, True)})
+        return [(kind, p, on.get(p, "")) for kind, p in wanted if p in on or self.local and not port_open(p)]
+
+    def free_ports(self, uuid, ports):
+        """Let libvirt choose a free port at each start in place of these fixed ones, from now on."""
+        self.define(automatic(self.xml(uuid), ports))
+
+    def free_saved_ports(self, uuid, ports):
+        """The same for a VM that was saved while it ran: its state has settings of its own. True when it was one."""
+        d = self.dom(uuid)
+        if not d.hasManagedSaveImage(0):
+            return False
+        d.managedSaveDefineXML(ET.tostring(automatic(ET.fromstring(d.managedSaveGetXMLDesc(libvirt.VIR_DOMAIN_XML_SECURE)), ports), encoding="unicode"), 0)
+        return True
 
     def draft_vm(self, a, uuid, discs):
         """The definition of a VM that does not exist yet: a new disk or a real drive, then the given discs. Nothing is made."""
-        pool = ET.fromstring(self.pool_for_new_disks(a.get("pool")).XMLDesc(0)).findtext("target/path")
+        pool = ET.fromstring(self.pool_for_new_disks(a.get("pool") or "").XMLDesc(0)).findtext("target/path")
         name = a["name"].strip()
-        xml = self.virt("virt-install", *self._settings(a), "--uuid", uuid, *(bootlog.options(uuid) if self.local else []), "--import", "--disk",
+        xml = self.virt("virt-install", *self._settings(a), "--uuid", uuid, *(bootlog.options(uuid, has_door(a)) if self.local else []), "--import", "--disk",
                         opts(dict(path=a["disk_path"], **disk_type(a)) if a.get("disk") == "drive" else
                              dict(path=f"{pool}/{name}.{a['format']}", size=a["size"], format=a["format"], **disk_type(a))), "--check", "disk_size=off,path_in_use=off", "--dry-run", "--print-xml")
         root = _first_stage(xml)
@@ -1025,21 +1331,85 @@ class Host:
     def preview(self, a):
         """The definition that create_vm(a) would make, as an element. Nothing is made."""
         name, src, method = a["name"].strip(), a["source"].strip(), a["method"]
-        args = [*self._settings(a), "--uuid", a["uuid"], *(bootlog.options(a["uuid"]) if self.local else [])]
+        args = [*self._settings(a), "--uuid", a["uuid"], *(bootlog.options(a["uuid"], has_door(a)) if self.local else [])]
         args += self._medium(a)
         for extra in a.get("extra_iso", []):
             args += ["--disk", opts(dict(device="cdrom", path=extra))]
         args += self._more_media(a)
         if method == "import":
             args += ["--disk", opts(dict(path=src, **disk_type(a)))] if src else ["--disk", "none"]
+        elif method == "vbox":
+            disks = self.vbox_disks(a)
+            if any(d["bus"] == "scsi" for d in disks):      # VirtualBox's own one of this kind. libvirt alone would take one from the 1990s
+                args += ["--controller", "type=scsi,model=virtio-scsi"]
+            for d in disks:
+                args += ["--disk", opts(dict(path=d["path"], size=d["gib"], format=d["format"], bus=d["bus"], serial=d["serial"]))]
         elif a["disk"] == "new":
-            pool = ET.fromstring(self.pool_for_new_disks(a.get("pool")).XMLDesc(0)).findtext("target/path")
+            pool = ET.fromstring(self.pool_for_new_disks(a.get("pool") or "").XMLDesc(0)).findtext("target/path")
             args += ["--disk", opts(dict(path=f"{pool}/{name}.{a['format']}", size=a["size"], format=a["format"], **self._place(a)))]
         elif a["disk"] in ("existing", "drive") and a["disk_path"]:      # a real drive is given to virt-install by its path, like an image
             args += ["--disk", opts(dict(path=a["disk_path"], **self._place(a)))]
         else:
             args += ["--disk", "none"]
         return _first_stage(self.virt("virt-install", *args, "--check", "disk_size=off,path_in_use=off", "--dry-run", "--print-xml", *(["1"] if method in ("iso", "pxe") and "--import" not in args else [])))
+
+    def vbox_disks(self, a):
+        """The disks of a VM that is taken over from VirtualBox: [dict(path, name, format, gib, bus, serial, layers)]. Nothing is made.
+
+        The first one is connected as the person chose. The others stay as they were, unless another type was chosen for the first: then they all get that one."""
+        m, out = a["machine_of"], []
+        chosen, was = bus_of(a) or m["disks"][0]["bus"], m["disks"][0]["bus"]
+        if a.get("take") != "itself":
+            pool = self.pool_for_new_disks(a.get("pool") or "")
+            info = ET.fromstring(pool.XMLDesc(0))
+            folder, there = info.findtext("target/path"), set(pool.listVolumes())
+            form = a["format"] if info.get("type") in ("dir", "fs", "netfs", "gluster") else "raw"
+        for i, d in enumerate(m["disks"]):
+            bus = d["bus"] if chosen == was else chosen
+            if bus == "ide" and a["machine"] == "q35":      # this chipset has no IDE. The person hears of it for the first disk
+                bus = "sata"
+            one = dict(bus=bus, serial=f"virtmenu{i or ''}" if bus == "nvme" else "", gib=max(1, -(-d["full"] >> 30)), layers=d["layers"], used=d["used"])
+            if a.get("take") == "itself":
+                file = d["layers"][0]["file"]
+                one.update(path=file, format=image_layers.kind_of(file))
+            else:
+                stem = a["name"].strip() + (f"-{i + 1}" if i else "")
+                # A name that is taken, for example by a disk of a VM that was deleted, is left alone
+                name = next(n for n in (f"{stem}.{form}", *(f"{stem}-copy{k or ''}.{form}" for k in range(9999))) if n not in there)
+                there.add(name)
+                one.update(name=name, path=f"{folder}/{name}", format=form)
+            out.append(one)
+        return out
+
+    def create_from_vbox(self, a, xml=None, told=lambda what, done, total: None):
+        """Make a VM out of a machine of VirtualBox. a: as for create_vm(), with "machine_of", what virtualbox.read() gave. told: called as the copy goes on, and may raise
+        image_layers.Stopped. Returns (uuid, "" or why the VM did not start).
+
+        What was copied stays when only the start fails: copying again could take an hour, and the person can put right what is in the way."""
+        c, disks, made = self.open(), self.vbox_disks(a), []
+        text = xml or ET.tostring(self.preview(a), encoding="unicode")      # before the copy, so that a mistake shows at once
+        total = sum(d["used"] for d in disks) or 1
+        before = 0
+        try:
+            if a.get("take") != "itself":
+                pool = self.pool_for_new_disks(a.get("pool") or "")
+                for i, d in enumerate(disks, 1):
+                    what = f"Copying disk {i} of {len(disks)}" if len(disks) > 1 else "Copying the disk"
+                    with image_layers.Disk(d["layers"]) as disk:
+                        made.append(image_layers.write_volume(c, pool, d["name"], disk, d["format"], lambda n, what=what, before=before: told(what, before + n, total)))
+                    before += d["used"]
+            told("Putting the VM together", total, total)
+            dom = self.define(text)
+        except BaseException:
+            for vol in made:
+                _try(lambda vol=vol: vol.delete(0))
+            raise
+        if not a["customize"]:
+            try:
+                self.begin(dom.create, dom.UUIDString())
+            except (HostError, libvirt.libvirtError) as e:
+                return dom.UUIDString(), str(e)
+        return dom.UUIDString(), ""
 
     def upload_volume(self, pool, name, path, gib=0, fmt="raw"):
         """Put a file of ours into a storage pool, which needs no password. gib: make the disk this large afterwards."""
@@ -1068,8 +1438,9 @@ class Host:
         """Create a VM from the form's answers, or from xml, an edited preview() of them. Returns the new VM's UUID."""
         name, args, c = a["name"].strip(), self._settings(a), self.open()
         if self.local:                          # each VM's boot messages go to a file of its own
-            uuid = str(uuids.uuid4())
-            args += ["--uuid", uuid, *bootlog.options(uuid)]
+            # The one from the form, because the plan for its hardware was approved for that uuid before the VM was there, see new_hardware.py
+            uuid = a.get("uuid") or str(uuids.uuid4())
+            args += ["--uuid", uuid, *bootlog.options(uuid, has_door(a))]
         method, src = a["method"], a["source"].strip()
         if method not in ("manual", "pxe") and not src:        # the network needs no file or address
             raise HostError("Choose what to install from first.")
@@ -1089,7 +1460,7 @@ class Host:
             if method == "import":
                 args += ["--disk", opts(dict(path=src, **disk_type(a)))]
             elif a["disk"] == "new":
-                pool = a.get("pool") or self.pool_for_new_disks().name()
+                pool = self.pool_for_new_disks(a.get("pool") or "").name()
                 fmt = a["format"]
                 made = self.create_volume(pool, f"{name}.{fmt}", a["size"], fmt)
                 args += ["--disk", opts({"vol": f"{pool}/{made.name()}", **self._place(a)})]
@@ -1128,16 +1499,6 @@ class Host:
                 self.refuse_plugging(uuid, self.virt("virt-xml", "--build-xml", f"--{flag}", value))
             args.append("--update")
         return self.virt("virt-xml", *args)
-
-    def add_devices(self, uuid, flag, values):
-        """Add several devices to the VM's settings, or none of them when one can't be added: half an IOMMU group would keep the VM from starting."""
-        before = self.xml(uuid)
-        try:
-            for v in values:
-                self.add_device(uuid, flag, v, False)
-        except HostError:
-            self.define(before)
-            raise
 
     def update_device(self, uuid, index, new):
         """Replace the index-th device element in the saved definition."""
@@ -1190,7 +1551,7 @@ class Host:
         if path:
             block = path.startswith("/dev/")
             disk.set("type", "block" if block else "file")
-            ET.SubElement(disk, "source", {"dev" if block else "file": path})
+            ET.SubElement(disk, "source", {"dev" if block else "file": path}, **OPTIONAL.get(ours(path), {}))
         else:
             disk.set("type", "file")
         text = ET.tostring(disk, encoding="unicode")
@@ -1307,18 +1668,6 @@ class Host:
             time.sleep(0.1)
         raise HostError("The VM has not let go of it yet. Eject it inside the VM, then try again.")
 
-    def add_drive(self, uuid, kind):
-        """An empty drive for discs or floppies. Only for a VM that is off."""
-        root = self.xml(uuid)
-        old = "i440fx" in (root.find("os/type").get("machine") or "") or "pc-i" in (root.find("os/type").get("machine") or "")
-        disk = ET.Element("disk", type="file", device=kind)
-        ET.SubElement(disk, "driver", name="qemu", type="raw")
-        bus, prefix = ("fdc", "fd") if kind == "floppy" else ("ide", "hd") if old else ("sata", "sd")
-        ET.SubElement(disk, "target", dev=self._next_target(uuid, prefix), bus=bus)
-        if kind == "cdrom":
-            ET.SubElement(disk, "readonly")
-        self.dom(uuid).attachDeviceFlags(ET.tostring(disk, encoding="unicode"), libvirt.VIR_DOMAIN_AFFECT_CONFIG)
-
     def while_out(self, uuid, m, work):
         """Do something with an image while the VM does not have it, and give it back whatever happens."""
         if not self.dom(uuid).isActive():
@@ -1335,30 +1684,6 @@ class Host:
                 self.plug_stick(uuid, m["path"])
             else:
                 self.change_media(uuid, m["target"], m["path"])
-
-    def node_devices(self, kind):
-        """[(value for virt-xml, label)] of host devices: 'usb_device', 'pci', 'mdev'."""
-        out = []
-        for nd in self.open().listAllDevices():
-            root = ET.fromstring(nd.XMLDesc(0))
-            cap = root.find("capability")
-            if cap is None or cap.get("type") != kind:
-                continue
-            v, p = cap.find("vendor"), cap.find("product")
-            text = " ".join(filter(None, ((v.text if v is not None else "") or "",
-                                          (p.text if p is not None else "") or ""))).strip()
-            if kind == "usb_device":
-                if (cap.findtext("device") or "") == "1" or v is None or v.get("id") == "0x1d6b":
-                    continue                    # root hubs
-                val = f"{v.get('id')}:{p.get('id')}"
-                out.append((val, f"{text or 'USB device'} ({val.replace('0x', '')})"))
-            elif kind == "mdev":
-                out.append((nd.name(), nd.name()))
-            else:
-                n = [int(cap.findtext(t) or 0) for t in ("domain", "bus", "slot", "function")]
-                addr = "%04x:%02x:%02x.%x" % tuple(n)
-                out.append((nd.name(), f"{addr} {text}"))
-        return sorted(set(out), key=lambda x: x[1].lower())
 
     def node_group(self, name):
         """The names of all devices that go to a VM together with this one, itself included, as libvirt's IOMMU group. Bridges stay where they are."""
@@ -1455,10 +1780,9 @@ def own_bridge(net):
     return made.get("name", "") if made is not None and (way is None or way.get("mode") != "bridge") else ""
 
 
-def pci_of_node(name):
-    """The PCI address in libvirt's name of a device: pci_0000_05_00_0 is 0000:05:00.0."""
-    dom, bus, slot, fn = name.split("_")[1:]
-    return f"{dom}:{bus}:{slot}.{fn}"
+def node_of_pci(address):
+    """libvirt's name for a PCI device of this computer. address: such as 0000:0a:00.1"""
+    return "pci_" + address.replace(":", "_").replace(".", "_")
 
 
 def _try(fn, default=None):
@@ -1476,7 +1800,7 @@ def bus_of(a):
 def disk_type(a):
     """The options for how the main disk of a new VM is connected."""
     bus = bus_of(a)
-    return {"bus": bus, "serial": "virtmenu" if bus == "nvme" else ""}      # an NVMe disk must have a number
+    return {"bus": bus, "serial": "virtmenu" if bus == "nvme" else "", **newvm.disk()}      # an NVMe disk must have a number
 
 
 def _first_stage(xml):
@@ -1493,9 +1817,9 @@ def _first_stage(xml):
 
 
 def spare_memory(kib, held):
-    """MiB that one more VM can have. 2 GiB stay for Ubuntu beside all VMs, and 1 GiB of what is free now, so that nothing has to be closed.
+    """MiB that one more VM can have. FOR_UBUNTU stays for Ubuntu beside all VMs, and STAYS_FREE of what is free now, so that nothing has to be closed.
     kib: /proc/meminfo. held: GiB of the running VMs. They take it bit by bit, so what they may still take is not free."""
-    return max(0, int(min(kib["MemAvailable"] / 1024 - 1024, kib["MemTotal"] / 1024 - held * 1024 - 2048)))
+    return max(0, int(min(kib["MemAvailable"] / 1024 - STAYS_FREE, kib["MemTotal"] / 1024 - held * 1024 - FOR_UBUNTU)))
 
 
 def port_open(port):
@@ -1514,16 +1838,33 @@ def has_chip(root):
     return any(v.find("model") is None or v.find("model").get("type") != "none" for v in root.findall("devices/video"))
 
 
-def set_vnc(root, port):
-    """Give a VM a VNC screen on this port. SPICE gives up its own port, which it could take from another VM's VNC."""
+def fixed_ports(screen, running=False):
+    """The ports that a display asks for. running: it is from a VM that runs, where the ones that libvirt chose count as well."""
+    return [int(p) for p in (screen.get("port"), screen.get("tlsPort"), screen.get("websocket")) if p and int(p) > 0 and (running or screen.get("autoport") != "yes" or p == screen.get("websocket"))]
+
+
+def automatic(root, ports):
+    """Every display that wants one of these ports gets free ones from libvirt at each start instead. The others keep theirs."""
+    for g in root.findall("devices/graphics"):
+        if {*fixed_ports(g)} & {*ports}:
+            if g.get("websocket") and int(g.get("websocket")) > 0:
+                g.set("websocket", "-1")
+            g.attrib.pop("tlsPort", None)
+            g.set("port", "-1")
+            g.set("autoport", "yes")
+    return root
+
+
+def set_vnc(root, port=0):
+    """Give a VM a VNC screen on this port, or without one on a free port that libvirt chooses at each start. SPICE gives up its own port, which it could take from another VM's VNC."""
     devs = root.find("devices")
     vnc = next((g for g in devs.findall("graphics") if g.get("type") == "vnc"), None)
     if vnc is None:
         vnc = ET.Element("graphics", type="vnc", listen="127.0.0.1")
         first = devs.find("graphics")
         devs.insert(list(devs).index(first) if first is not None else len(devs), vnc)
-    vnc.set("port", str(port))
-    vnc.set("autoport", "no")
+    vnc.set("port", str(port or -1))
+    vnc.set("autoport", "no" if port else "yes")
     for g in devs.findall("graphics"):
         if g.get("type") == "spice" and g.get("autoport") == "yes" and g.get("listen", "127.0.0.1") in ("127.0.0.1", "localhost"):
             for k in ("port", "tlsPort", "autoport", "listen"):

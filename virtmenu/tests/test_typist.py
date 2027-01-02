@@ -127,7 +127,7 @@ def test_ctrl_v_belongs_to_the_vm_otherwise(two):
     assert not hit(t, "v")
     app.takes = False
     assert not hit(t, "v", CONTROL | Gdk.ModifierType.SHIFT_MASK) and not hit(t, "v", Gdk.ModifierType(0))
-    app.front = False                           # the keys go to a field of Virt Menu
+    app.front = False                           # the keys go to a field of virtual-virtman
     assert not hit(t, "v")
     app.front, app.view.node = True, "rdpview|x"
     assert not hit(t, "v")

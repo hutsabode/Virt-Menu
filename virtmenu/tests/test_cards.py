@@ -10,6 +10,7 @@ from gi.repository import GLib, Gtk  # noqa: E402
 if not Gtk.init_check()[0]:
     pytest.skip("needs a desktop", allow_module_level=True)
 
+from virtmenu import cards  # noqa: E402
 from virtmenu.cards import Card, CardPlace, ask_card, choose_path, yes_or_cancel  # noqa: E402
 from virtmenu.ui import make_menu  # noqa: E402
 
@@ -95,13 +96,13 @@ def test_the_buttons_of_a_question():
     assert yes_or_cancel(open_ended, "Bring it back", enter=None).get_style_context().has_class("suggested-action") and open_ended.default is None
 
 
-def choose(w, answer, before=lambda files: None, **how):
-    """What choose_path() gives when the person clicks this answer."""
+def choose(w, answer, before=lambda files: None, load=100, **how):
+    """What choose_path() gives when the person clicks this answer. load: how long the list of files may take to be there, in ms."""
     def click():
         card = w.cards[-1]
         before(card.files)
         GLib.timeout_add(400, lambda: card.response(answer) and False)
-    GLib.timeout_add(100, lambda: click() and False)
+    GLib.timeout_add(load, lambda: click() and False)
     found = choose_path("Which one?", w, **how)
     assert not w.cards
     return found
@@ -116,6 +117,34 @@ def test_choosing_a_folder_or_files(tmp_path):
     assert choose(w, OK, mark, several=True, **one) == [str(tmp_path / "a.iso")]
     assert choose(w, OK, folder=str(tmp_path)) == str(tmp_path), "the folder where it begins is chosen until the person goes elsewhere"
     assert choose(w, OK, action=Gtk.FileChooserAction.SAVE, folder=str(tmp_path), name="b.csv") == os.path.join(tmp_path, "b.csv")
+
+
+def test_saving_with_a_marked_folder_puts_the_file_into_it(tmp_path):
+    """GTK gives the folder itself then. The settings' backup failed that way, and its folder stayed empty."""
+    (tmp_path / "mine").mkdir()
+    save = dict(action=Gtk.FileChooserAction.SAVE, folder=str(tmp_path), name="b.csv")
+
+    def mark(files):
+        lists = [v for v in cards._all_in(files, Gtk.TreeView) if v.get_mapped()]
+        row = next(r for v in lists for r in v.get_model() if "mine" in [x for x in r if isinstance(x, str)])
+        view = next(v for v in lists if v.get_model() is row.model)
+        view.set_cursor(row.path, None, False)
+        view.grab_focus()
+        GLib.timeout_add(200, lambda: marked.append(files.get_filename()) and False)
+    marked = []
+    assert choose(Window(), OK, mark, load=1200, **save) == str(tmp_path / "mine" / "b.csv")
+    assert marked == [str(tmp_path / "mine")], "GTK does it differently now, and FileCard.get_filename() can be simpler"
+
+
+def test_saving_without_a_name_asks_for_one(tmp_path):
+    """The card stays open and says what is missing. It used to close, and nothing happened."""
+    w, said = Window(), []
+
+    def empty(files):
+        files.set_current_name("")
+        GLib.timeout_add(600, lambda: said.append(w.cards[-1].hint.get_text()) or w.cards[-1].response(CANCEL))
+    assert choose(w, OK, empty, action=Gtk.FileChooserAction.SAVE, folder=str(tmp_path), name="b.csv") is None
+    assert "Type a name" in said[0]
 
 
 def test_a_menu_has_lines_and_grey_entries():

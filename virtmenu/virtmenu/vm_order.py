@@ -1,7 +1,7 @@
 """The order of the VMs in every list: the one that was created first is at the top, a new one comes at the bottom.
 
-libvirt does not record when a VM was created, so Virt Menu writes the order down itself. A VM that it has not seen before goes to
-the end. Only for those that were there before Virt Menu began with this, the files of each VM have to tell its age, and that is an
+libvirt does not record when a VM was created, so virtual-virtman writes the order down itself. A VM that it has not seen before goes to
+the end. Only for those that were there before virtual-virtman began with this, the files of each VM have to tell its age, and that is an
 estimate. The person can correct it with a right click on a VM.
 """
 import glob

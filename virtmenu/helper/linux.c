@@ -35,6 +35,8 @@
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
+#include "far.h"
+#include "plain.h"
 #include "stills.h"
 #include "share.h"
 #include "desk.h"
@@ -643,19 +645,25 @@ static int read_with_gl(const struct buffer *b, uint32_t x, uint32_t y, uint32_t
     return err == GL_NO_ERROR;
 }
 
-/* Works for plain buffers only, which is what virtual and very simple cards use. */
+static const char *plain_why = "";                 /* what stood in the way the last time, for the log. Without it "cannot be read" could mean anything */
+
+/* Works for plain buffers only, which is what virtual and very simple cards use, and desktops that are drawn by the processor. See plain.h. */
 static int read_plain(const struct buffer *b, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *out)
 {
-    if ((b->modifier != DRM_FORMAT_MOD_LINEAR && b->modifier != DRM_FORMAT_MOD_INVALID) ||
-        (b->format != DRM_FORMAT_XRGB8888 && b->format != DRM_FORMAT_ARGB8888))
-        return 0;
+    int kind = plain_kind(b->format), fast = __builtin_cpu_supports("sse4.1");
+    plain_why = !kind ? "unknown colours" : "not a plain layout";
+    if ((b->modifier != DRM_FORMAT_MOD_LINEAR && b->modifier != DRM_FORMAT_MOD_INVALID) || !kind) return 0;
     size_t size = b->offset[0] + (size_t)b->pitch[0] * b->h;
     uint8_t *m = mmap(NULL, size, PROT_READ, MAP_SHARED, b->fd[0], 0);
-    if (m == MAP_FAILED) return 0;
+    if (m == MAP_FAILED) { plain_why = strerror(errno); return 0; }
     struct dma_buf_sync s = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
     ctl(b->fd[0], DMA_BUF_IOCTL_SYNC, &s);
-    for (uint32_t i = 0; i < h; i++)
-        memcpy(out + (size_t)i * w * 4, m + b->offset[0] + (size_t)(y + i) * b->pitch[0] + (size_t)x * 4, (size_t)w * 4);
+    for (uint32_t i = 0; i < h; i++) {
+        uint8_t *to = out + (size_t)i * w * 4;
+        const uint8_t *from = m + b->offset[0] + (size_t)(y + i) * b->pitch[0] + (size_t)x * 4;
+        if (fast) stream_row(to, from, (size_t)w * 4); else memcpy(to, from, (size_t)w * 4);
+        plain_row((uint32_t *)(void *)to, w, kind);
+    }
     s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
     ctl(b->fd[0], DMA_BUF_IOCTL_SYNC, &s);
     munmap(m, size);
@@ -900,7 +908,7 @@ static void copy_screen(struct screen *s)
             }
             keep_look(spot, last, w, h);
         } else {
-            note("This card's picture format (%.4s, layout %llx) cannot be read.", (char *)&b.format, (unsigned long long)b.modifier);
+            note("This card's picture format (%.4s, layout %llx) cannot be read: %s.", (char *)&b.format, (unsigned long long)b.modifier, plain_why);
             fails++;
             unread++;
         }
@@ -1459,6 +1467,17 @@ static void plug_name(int fd, uint32_t crtc, char *name, size_t size)
     }
 }
 
+/* Reads a block of data that the kernel keeps, such as the EDID, and returns its size, or 0. The kernel only fills the memory when it is asked with exactly the right size, and
+ * otherwise says no more than that size, without an error. So it is asked twice. */
+static uint32_t read_blob(int fd, uint32_t id, void *to, uint32_t room)
+{
+    struct drm_mode_get_blob b = {.blob_id = id};
+    if (ctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &b) || !b.length || b.length > room) return 0;
+    uint32_t size = b.length;
+    b.data = PTR(to);
+    return ctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &b) || b.length != size ? 0 : size;      /* another monitor can have come in between */
+}
+
 /* What the monitor on this output calls itself, such as "LG TV SSCR2", or "". The monitor tells its card that in a block of 128 bytes (EDID),
  * which has room for four notes. Only a note that starts with three zeros and 0xfc is its name. The kernel keeps the block, so the monitor
  * itself is not asked, which could make it flicker. */
@@ -1480,9 +1499,8 @@ static void monitor_name(int fd, uint32_t crtc, char name[32])
         for (uint32_t j = 0; j < c.count_props && j < 64; j++) {
             struct drm_mode_get_property q = {.prop_id = props[j]};
             uint8_t edid[2048];
-            struct drm_mode_get_blob b = {.blob_id = (uint32_t)values[j], .length = sizeof edid, .data = PTR(edid)};
             if (ctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &q) || strcmp(q.name, "EDID") || !values[j]) continue;
-            if (ctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &b) || b.length < 128 || b.length > sizeof edid) return;
+            if (read_blob(fd, (uint32_t)values[j], edid, sizeof edid) < 128) return;
             for (const uint8_t *n = edid + 54; n < edid + 126; n += 18) {
                 if (n[0] || n[1] || n[2] || n[3] != 0xfc) continue;
                 int at = 0;
@@ -1498,12 +1516,19 @@ static void monitor_name(int fd, uint32_t crtc, char name[32])
 
 static int take_places(const struct monitor *list, int n, int afresh, uint32_t *made);
 
+static void plug_marks(int fd, uint32_t crtc, uint32_t *id, char edid[17]);
+
 /* desk: where the monitor sits on the desktop, or NULL */
 static int shoot_plane(int fd, const char *node, const struct plane *p, uint32_t index, const struct desk *desk)
 {
     struct buffer b;
-    char name[64], text[200];
+    char name[64], text[200], edid[17];
     int ok = 0;
+    uint32_t id;
+    plug_marks(fd, p->crtc, &id, edid);             /* All Shot finds the monitor in the arrangement by this */
+    memset(link_marks, 0, sizeof link_marks);
+    size_t marks = *edid ? (size_t)snprintf(link_marks, sizeof link_marks, "E=%s", edid) + 1 : 0;
+    memcpy(link_marks + marks, "C=1", 3);           /* the kernel's picture is the finished one, so a window that covers the monitor is in it */
     plug_name(fd, p->crtc, name, sizeof name);
     if (!get_buffer(fd, p->fb, &b)) {
         snprintf(text, sizeof text, "%s: the graphics driver does not let the screen be read.", name);
@@ -2030,9 +2055,8 @@ static void plug_marks(int fd, uint32_t crtc, uint32_t *id, char edid[17])
         for (uint32_t j = 0; j < c.count_props && j < 64; j++) {
             struct drm_mode_get_property q = {.prop_id = props[j]};
             uint8_t all[2048];
-            struct drm_mode_get_blob b = {.blob_id = (uint32_t)values[j], .length = sizeof all, .data = PTR(all)};
             if (ctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &q) || strcmp(q.name, "EDID") || !values[j]) continue;
-            if (ctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &b) || b.length < 128 || b.length > sizeof all) return;
+            if (read_blob(fd, (uint32_t)values[j], all, sizeof all) < 128) return;
             for (int k = 0; k < 8; k++) snprintf(edid + 2 * k, 3, "%02x", all[8 + k]);
         }
         return;
@@ -2882,21 +2906,94 @@ static int run_boot(void)
     for (;;) pause();                               /* once for each start of the VM */
 }
 
+/* Writes one file for a network service, only for this start of the VM. It goes to its place in one step, so nobody reads half of it. */
+static int put_file(const char *path, mode_t mode, const char *text)
+{
+    char part[256];
+    snprintf(part, sizeof part, "%s.part", path);   /* neither service reads names with this end */
+    int f = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, mode);
+    size_t n = strlen(text);
+    if (f < 0) return 0;
+    int ok = write(f, text, n) == (ssize_t)n;
+    close(f);
+    return ok && !rename(part, path);
+}
+
+#define NM_FILES "/run/NetworkManager/system-connections"
+#define NETWORKD_FILES "/run/systemd/network"
+
+/* Tells the VM's network services the address of the private card, before they start. Returns how many such cards there are.
+ *
+ * They would ask for one over DHCP. The computer outside answers that, but when its firewall is in the way or its network was made anew, no answer comes.
+ * Then NetworkManager-wait-online holds up the whole start for a minute, and the desktop with it. give_address() alone does not help: systemd-networkd takes
+ * away addresses that it did not give itself. The card's address is known anyway, because it ends with the same number as the hardware address.
+ *
+ * Both files lie in /run, so nothing on the VM's disk changes, and they are gone at the next start or without the helper. A service that does not run, or that
+ * leaves the card alone, never reads its file. Whoever wants other settings for the card gives his own profile in NetworkManager a priority above 1, or his file
+ * for systemd-networkd a name before ours. */
+static int settle_cards(void)
+{
+    static const struct { const char *start, *net; } ways[] = {     /* the same as in stills.c */
+        {"52:54:00:76:6d:", "10.213.77"}, {"52:54:00:76:6e:", "10.213.79"}, {"52:54:00:61:73:", "10.213.78"}};
+    int found = 0;
+    DIR *d = opendir("/sys/class/net");
+    if (!d) return 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        char path[320], mac[32] = "", file[128], text[768];
+        unsigned number;
+        snprintf(path, sizeof path, "/sys/class/net/%s/device", e->d_name);
+        if (e->d_name[0] == '.' || access(path, F_OK)) continue;        /* a bridge or VLAN in the VM can have the same address, but is no card */
+        snprintf(path, sizeof path, "/sys/class/net/%s/address", e->d_name);
+        if (!slurp(path, mac, sizeof mac)) continue;
+        mac[17] = 0;
+        for (size_t i = 0; i < sizeof ways / sizeof *ways; i++) {
+            if (strncasecmp(mac, ways[i].start, 15) || sscanf(mac + 15, "%2x", &number) != 1 || number < 2 || number > 250) continue;
+            found++;
+            mkdir("/run/NetworkManager", 0755);
+            mkdir(NM_FILES, 0700);
+            snprintf(file, sizeof file, NM_FILES "/virtmenu-%zu-%u.nmconnection", i, number);
+            /* The priority puts it before a general profile for every wired card, which would ask over DHCP again. The number of the profile is made from the address,
+             * so that NetworkManager knows it again at the next start. */
+            snprintf(text, sizeof text, "[connection]\nid=Virt Menu's private network\nuuid=76697274-6d65-4e75-8%03zx-5254%02x%02x%02x%02x\ntype=ethernet\nautoconnect-priority=1\n\n"
+                     "[ethernet]\nmac-address=%s\n\n[ipv4]\nmethod=manual\naddress1=%s.%u/24\nnever-default=true\n\n[ipv6]\nmethod=disabled\n",
+                     i, 0u, i == 2 ? 0x61u : 0x76u, i == 2 ? 0x73u : i ? 0x6eu : 0x6du, number, mac, ways[i].net, number);
+            int ok = put_file(file, 0600, text);    /* NetworkManager refuses a file that others may read */
+            mkdir(NETWORKD_FILES, 0755);
+            snprintf(file, sizeof file, NETWORKD_FILES "/05-virtmenu-%zu-%u.network", i, number);
+            snprintf(text, sizeof text, "# Written by Virt Menu's helper for this start of the VM\n[Match]\nMACAddress=%s\nKind=!*\n\n[Link]\nRequiredForOnline=no\n\n"
+                     "[Network]\nDHCP=no\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nAddress=%s.%u/24\n", mac, ways[i].net, number);
+            ok = put_file(file, 0644, text) && ok;
+            note(ok ? "The private network card %s has a fixed address, so that the start does not wait for it." : "The address of the private network card %s could not be fixed.", e->d_name);
+        }
+    }
+    closedir(d);
+    /* Fedora's SELinux lets NetworkManager read only files with the right label */
+    if (found && !access("/sys/fs/selinux/enforce", F_OK) && system("restorecon -R /run/NetworkManager " NETWORKD_FILES)) { /* harmless without SELinux tools */ }
+    return found;
+}
+
 /* The live picture, the still ones the shared mouse and the watch over the start run apart from each other, and each is started again when it ends. */
 static int serve(void)
 {
-    enum { PARTS = 5 };
+    enum { PARTS = 7, SHOW = 4, LINE, DRIVES };
+    int line = far_ready() && far_secret(), alone = far_alone();      /* see far.h. On a computer that is no VM, nothing else has any work */
     pid_t part[PARTS] = {0}, self = getpid();
     setenv("EGL_LOG_LEVEL", "fatal", 0);            /* Mesa would fill the journal about cards that are not its own */
+    /* First, because the network services start soon after this. The driver of the card can still be on its way. Looking on for a moment does not hold up the
+     * picture, because it happens beside it. */
+    if (!alone && !settle_cards() && !fork()) {
+        for (int i = 0; i < 50 && !settle_cards(); i++) nap(200);
+        _exit(0);
+    }
     drop_old_helper();
     for (;;) {
         for (int i = 0; i < PARTS; i++) {
-            if (part[i] > 0) continue;
+            if (part[i] > 0 || (i >= LINE && !line) || (alone && i < SHOW)) continue;
             part[i] = fork();
             if (part[i]) continue;
             prctl(PR_SET_PDEATHSIG, SIGKILL);
             if (getppid() != self) _exit(1);
-            _exit(i == 4 ? run_show() : i == 3 ? run_boot() : i == 2 ? run_share() : i ? run_stills() : run(NULL));
+            _exit(i >= LINE ? run_line(i == DRIVES) : i == SHOW ? run_show() : i == 3 ? run_boot() : i == 2 ? run_share() : i ? run_stills() : run(NULL));
         }
         pid_t gone = wait(NULL);
         for (int i = 0; i < PARTS; i++)
@@ -2974,10 +3071,18 @@ static int bootlog(int on)
     return 0;
 }
 
+/* For "far on": the helper as a service, or started anew so that it reads the new settings. One that was there already stays as it is, unless it is older. */
+static int far_put_in(void)
+{
+    if (access(UNIT, F_OK)) far_mark_alone(1);
+    return install();
+}
+
 static int uninstall(void)
 {
     if (!access(GRUB, F_OK)) bootlog(0);
     if (system("systemctl disable --now virtmenu-helper.service")) { /* it may never have been started */ }
+    if (system("rm -f " NM_FILES "/virtmenu-*.nmconnection " NETWORKD_FILES "/05-virtmenu-*.network")) { /* they would be gone with the next start anyway */ }
     unlink(UNIT);
     unlink(EXE);
     printf("The helper is removed. Virt Menu cannot show this VM's graphics card now, and All Shot cannot take pictures of it.\n");
@@ -2991,8 +3096,10 @@ int main(int argc, char **argv)
     if (!strcmp(what, "run")) return argc > 2 ? run(argv[2]) : serve();
     if (!strcmp(what, "share")) return run_share();
     if (!strcmp(what, "show")) return run_show();
-    if (!strcmp(what, "install")) return install();
+    if (!strcmp(what, "install")) { far_mark_alone(0); return install(); }     /* somebody wants all of it */
     if (!strcmp(what, "uninstall")) return uninstall();
+    if (!strcmp(what, "line")) return run_line(0);
+    if (!strcmp(what, "far")) return far_command(argc - 2, (const char *const *)argv + 2, far_put_in, uninstall);
     if (!strcmp(what, "bootlog") && argc > 2) return bootlog(!strcmp(argv[2], "on"));
     fprintf(stderr, "Use: virtmenu-helper [install | uninstall | bootlog on | bootlog off]\n");
     return 2;

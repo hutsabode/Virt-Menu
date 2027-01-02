@@ -159,6 +159,9 @@ class Desk(Drawing):
         self.shots = {}                         # {key: small picture of what the monitor shows}
         self.ghost = None                       # a screen from the rows that is in the hand above here: (x, y, its texts, colour, small picture or None)
 
+    aside = ["Drag these", "into place"]        # above the monitors that wait beside the desk
+    spare = 0.5, 1                              # room for how many more monitors on each side: usually, and while some wait beside the desk
+
     def high_for(self, width):
         return round(max(LEAST, min(TALL, width * 0.45)))
 
@@ -182,14 +185,17 @@ class Desk(Drawing):
         """One monitor in words, for a screen reader."""
         return f"{p.name}, {'waits for its place' if p.where is None else f'at {p.where[0]}, {p.where[1]}'}, shows {self.texts.get(p.key, (('nothing',), None))[0][0]}"
 
+    def room(self):
+        """The part of the drawing that the monitors can use: something with a width and a height, from the upper left corner. All of it, unless a page needs a part for something else."""
+        return self.get_allocation()
+
     def lay(self):
         """Work out the scale and where everything is. The desk is on the left. What waits for its place is on the right, as large as there is room for."""
-        a = self.get_allocation()
+        a = self.room()
         waiting = [p for p in self.found if p.where is None]
         side = self.beside(a.width) if waiting else 0
-        x, y, w, h = wall.bounds(self.found, 0.5)
-        if waiting:                             # there must be room on the desk for one that comes from the side
-            x, y, w, h = wall.bounds(self.found, 1)
+        # With some that wait, there must be room on the desk for one that comes from the side
+        x, y, w, h = wall.bounds(self.found, self.spare[bool(waiting)])
         self.scale = min((a.width - side - 16) / w, (a.height - 16) / h)
         self.origin = 8 + (a.width - side - 16 - w * self.scale) / 2 - x * self.scale, 8 + (a.height - 16 - h * self.scale) / 2 - y * self.scale
         self.places = {p.key: self.rect(wall.area(p)) for p in self.found if p.where is not None}
@@ -345,12 +351,12 @@ class Desk(Drawing):
     # -- the picture
 
     def _draw(self, _w, cr):
-        side, a, ink = self.lay(), self.get_allocation(), self.ink()
+        side, a, ink = self.lay(), self.room(), self.ink()
         thin = (ink.red, ink.green, ink.blue, 0.10)
         self.box(cr, (1, 1, a.width - side - 2, a.height - 2), (ink.red, ink.green, ink.blue, 0.03), thin)
         self._grid(cr, a.width - side, a.height, thin)
         if side:
-            self.words(cr, (a.width - side + 4, 2, side - 8, 56), ["Drag these", "into place"], (ink.red, ink.green, ink.blue, 1))
+            self.words(cr, (a.width - side + 4, 2, side - 8, 56), self.aside, (ink.red, ink.green, ink.blue, 1))
         carried = self.drag[0].key if self.drag and self.drag[4] and self.carries is not None else None
         held = self.drag[0] if self.drag and self.drag[4] and self.carries is None else None
         for p in self.found:

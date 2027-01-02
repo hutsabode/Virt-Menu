@@ -1,8 +1,12 @@
 #!/bin/sh
 # Installed by virtmenu. Hands hardware to a VM as it starts and takes it back
 # when it stops. Does nothing for VMs without passthrough.
+# "started" is for VMs with cores of their own: QEMU runs by then, but the VM's
+# system does not yet. This computer's programs leave those cores now, see
+# virtmenu/cores.py. libvirt would stop the VM if this failed, so it never does.
 [ -x /usr/sbin/virtmenu-gpu ] || exit 0
 case "$2/$3" in
     prepare/begin|release/end) exec /usr/sbin/virtmenu-gpu hook "$@" >&2 ;;
+    started/begin) /usr/sbin/virtmenu-gpu hook "$@" >&2 || true ;;
 esac
 exit 0

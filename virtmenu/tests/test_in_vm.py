@@ -1,4 +1,4 @@
-"""Virt Menu on a VM's monitors: who gets in, what goes over the connection, and that two Virt Menus keep each other's settings."""
+"""virtual-virtman on a VM's monitors: who gets in, what goes over the connection, and that two virtual-virtmans keep each other's settings."""
 import base64
 import json
 import os
@@ -60,7 +60,7 @@ def answer(s):
 
 
 def test_the_page_and_nothing_beside_it(web):
-    assert b"Connecting to Virt Menu" in answer(ask(web, "/"))
+    assert b"Connecting to virtual-virtman" in answer(ask(web, "/"))
     assert b"class RFB" in answer(ask(web, "/core/rfb.js")) and b"text/javascript" in answer(ask(web, "/window.js"))
     for path in ("/../in_vm.py", "/..%2fin_vm.py", "/nothing.js", "//etc/passwd", "/core"):
         assert b" 404 " in answer(ask(web, path)), path
@@ -246,7 +246,7 @@ def test_the_icon_in_windows():
 
 
 class Helper:
-    """Virt Menu's own helper in a VM, as in_vm.py sees it."""
+    """virtual-virtman's own helper in a VM, as in_vm.py sees it."""
 
     def __init__(self, can=1, works=True):
         self.can, self.works, self.asked = can, works, []
@@ -278,7 +278,7 @@ def test_no_agent():
 
 @pytest.mark.skipif(not in_vm.there(), reason="needs Xvnc")
 def test_a_real_screen(tmp_path, monkeypatch):
-    """The screen starts, speaks VNC, and lets nobody on it without the key. The second Virt Menu itself is a stand-in."""
+    """The screen starts, speaks VNC, and lets nobody on it without the key. The second virtual-virtman itself is a stand-in."""
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(in_vm.sys, "executable", "/bin/cat")        # ends at once: it cannot read "-c"
     s = in_vm.Session("u")

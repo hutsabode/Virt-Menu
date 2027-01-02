@@ -1,15 +1,15 @@
-"""Takes the click with the wheel away from this computer's desktop, and tells Virt Menu about it. This part runs as root, as a service.
+"""Takes the click with the wheel away from this computer's desktop, and tells virtual-virtman about it. This part runs as root, as a service.
 
 With Wayland no program sees the clicks that go to another one, and GNOME has no shortcuts for mouse buttons. So this works one layer below, in the
-kernel, which has a table for each USB and Bluetooth mouse: which button of the device is which button of the system. While Virt Menu wants the click,
+kernel, which has a table for each USB and Bluetooth mouse: which button of the device is which button of the system. While virtual-virtman wants the click,
 the table says that the button under the wheel is a key that means nothing. No program reacts to that one, and only this service listens for it.
 
 The other way would be to read the whole mouse and pass on everything but this click. Then every movement would go through this program, and an error
 here would leave the person without a mouse. This way, moving, scrolling and all other buttons never come near it. All that can get stuck is the click
-itself, and three things put it back: the end of the connection to Virt Menu, however that ends, the end of this service, and its next start. The
+itself, and three things put it back: the end of the connection to virtual-virtman, however that ends, the end of this service, and its next start. The
 table is also new each time the mouse is plugged in or the computer starts.
 
-Only the standard library is used, and nothing of the rest of Virt Menu, because it runs as root. What it gives away is small: a connection says
+Only the standard library is used, and nothing of the rest of virtual-virtman, because it runs as root. What it gives away is small: a connection says
 "take the click", and every click then sends one byte. Only the person who turned this on may connect."""
 import errno
 import fcntl
@@ -138,7 +138,7 @@ class Mice:
 
 
 def serve(uid, path=SOCKET):
-    """Wait for Virt Menu, and take the click for as long as it is connected. uid: whose Virt Menu may do that."""
+    """Wait for virtual-virtman, and take the click for as long as it is connected. uid: whose virtual-virtman may do that."""
     put_back()
     watch = selectors.DefaultSelector()
     mice, who, looked = Mice(watch), None, 0.0
@@ -166,7 +166,7 @@ def serve(uid, path=SOCKET):
                     if asks not in (uid, 0):
                         new.close()
                         continue
-                    if who:                     # a second Virt Menu: the one that came last is in use
+                    if who:                     # a second virtual-virtman: the one that came last is in use
                         watch.unregister(who)
                         who.close()
                     who = new

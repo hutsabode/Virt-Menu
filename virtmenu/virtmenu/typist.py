@@ -22,7 +22,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from . import copying, core, share_keys  # noqa: E402
 from .cards import ask_card, yes_or_cancel
-from .ui import Form, label  # noqa: E402
+from .ui import BETWEEN, Form, OnOff, label  # noqa: E402
 
 # ------------------------------------------------ from text to keys
 
@@ -284,15 +284,15 @@ class Typist:
         dlg = ask_card("Type the copied text", self.app)
         go = yes_or_cancel(dlg, "Type it")
         form, lines = Form(), text.count("\n") + 1
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        box.add(label(f"Virt Menu presses the keys for the {len(text)} copied characters on the keyboard of {view.title}. Click the field in the VM first."))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN)
+        box.add(label(f"virtual-virtman presses the keys for the {len(text)} copied characters on the keyboard of {view.title}. Click the field in the VM first."))
         names, here = layouts(), layout_here()
         there = form.combo("layout", "The VM's keyboard", [("", f"The same as here ({dict(names).get(here, here)})"), *names], kept.get(uuid, ""),
                            "If wrong signs come out, choose the keyboard that is set in the VM. Setup programs often start with English (US).")
         special = label("")
         special.set_max_width_chars(70)
         special.set_line_wrap(True)
-        dash = Gtk.CheckButton(label="Type the dashes of the product key, too", no_show_all=True)
+        dash = OnOff("Type the dashes of the product key, too", no_show_all=True)
         dash.set_visible(bool(KEY.fullmatch(text)))
         for w in (form, dash, special):
             box.add(w)
@@ -335,7 +335,7 @@ class Typist:
     def run(self, view, presses, doing=""):
         """Press the keys in the background."""
         if self.busy:
-            self.app.say("Virt Menu is still typing. Esc in the VM's screen stops it.")
+            self.app.say("virtual-virtman is still typing. Esc in the VM's screen stops it.")
             return
         uuid, host = view.desk.uuid, self.app.hosts[view.desk.uri]
         self.busy = uuid

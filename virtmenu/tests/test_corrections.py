@@ -119,7 +119,12 @@ def test_message_of_our_hook_comes_without_the_command_line():
 
 def test_advice_about_sound_opens_the_sound_page():
     """The button led to the overview, because the pages of devices are called sound-1 and so on."""
-    from virtmenu.details import first_of
-    assert first_of("sound", ["disk-vda", "audio-1", "sound-1"]) == "sound-1"
-    assert first_of("sound", ["disk-vda", "audio-1"]) == "audio-1"
-    assert first_of("sound", ["disk-vda"]) == first_of("disk-gone", ["disk-vda"]) == "overview"
+    import xml.etree.ElementTree as ET
+
+    from virtmenu.vm_hardware import place
+
+    def vm(inside):
+        return ET.fromstring(f"<domain><devices><disk device='disk'><target dev='vda' bus='virtio'/></disk>{inside}</devices></domain>")
+    assert place(vm("<audio type='pipewire'/><sound model='ich9'/>"), "sound") == "sound-1"
+    assert place(vm("<audio type='pipewire'/>"), "sound") == "audio-1"
+    assert place(vm("<audio type='none'/>"), "sound") == place(vm(""), "disk-gone") == ""

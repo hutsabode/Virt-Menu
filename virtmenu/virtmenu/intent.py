@@ -1,7 +1,7 @@
 """Compares what this computer's settings want for the graphics cards with what is really in effect.
 
 People name cards for VMs in many places: kernel options, modprobe.d, driverctl, lists of modules, hooks. Some of
-these are not read any more, or come too late. The way out is always the same: give the card to a VM in Virt Menu.
+these are not read any more, or come too late. The way out is always the same: give the card to a VM in virtual-virtman.
 """
 import glob
 import os
@@ -52,7 +52,7 @@ def ids_wanted():
 
 
 def wanted(devs):
-    """{address: [where it says that this device is for VMs]}, leaving out Virt Menu's own setup."""
+    """{address: [where it says that this device is for VMs]}, leaving out virtual-virtman's own setup."""
     out, ids = {}, ids_wanted()
     for a, d in devs.items():
         if f"{d.vendor}:{d.device}" in ids:
@@ -136,7 +136,7 @@ def hook_notes(devs):
     for path, text in hooks():
         found = {f"{a}:{b}:{c}.{d}" for a, b, c, d in re.findall(r"([0-9a-f]{4})[_:]([0-9a-f]{2})[_:]([0-9a-f]{2})[_.]([0-7])", text)}
         mine = [devs[a] for a in sorted(found) if a in devs]
-        said = f"Your own hook {path} hands over {', '.join(d.name for d in mine) or 'hardware'} when a VM starts. Virt Menu leaves it alone."
+        said = f"Your own hook {path} hands over {', '.join(d.name for d in mine) or 'hardware'} when a VM starts. virtual-virtman leaves it alone."
         for driver in re.findall(r"modprobe\s+(?:-\w+\s+)*-r\s+([\w-]+)", text):
             others = [d for d in devs.values() if d.driver == driver and d.addr not in found and d.is_gpu]
             if others:
@@ -207,7 +207,7 @@ def notes(devs=None):
     out = []
     for card, taken, why, state, fresh in stuck(devs):
         more = "\n".join([f"{d.name} ({d.addr}) has the driver {d.driver}." for d in taken] + ["•  " + w for w in why] +
-                         [f"At startup the first driver that fits a card gets it. When a VM has the card in Virt Menu, {HOST} leaves it alone from the start, and "
+                         [f"At startup the first driver that fits a card gets it. When a VM has the card in virtual-virtman, {HOST} leaves it alone from the start, and "
                           "any VM can take it when it starts."])
         if state == "wait":
             out.append(("warn", f"{card.name} is still with {HOST}'s driver {card.driver}. {' and '.join(fresh)} changed after the last start, "
@@ -215,7 +215,7 @@ def notes(devs=None):
         elif state == "image":
             out.append(("warn", f"{card.name} is meant for VMs, but {' and '.join(fresh)} changed after the startup image for {', '.join(behind(fresh))} was made, so a restart is not enough.", "images", more + "\n" + KERNELS))
         else:
-            out.append(("warn", f"{card.name} is meant for VMs, but {HOST}'s driver {card.driver} takes it at every start. Give it to a VM in Virt Menu, which fixes that for all VMs.", "gpu-home", more))
+            out.append(("warn", f"{card.name} is meant for VMs, but {HOST}'s driver {card.driver} takes it at every start. Give it to a VM in virtual-virtman, which fixes that for all VMs.", "gpu-home", more))
     old = other_kernels(devs)
     if old and not any(where == "images" for _l, _t, where, _m in out):
         out.append(("warn", f"The startup image for {', '.join(old)} does not have your settings for VMs yet. If you start that kernel, {HOST} can take the card.",

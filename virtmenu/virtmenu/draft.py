@@ -6,7 +6,7 @@ from gi.repository import GLib, Gtk, Pango
 from . import drivers, gpu, vital
 from .advice import tip
 from .distro import HOST
-from .ui import Facts, Scroll, button, label, narrow, roomy, row
+from .ui import EDGE, BETWEEN, Facts, Scroll, button, label, narrow, roomy, row
 
 NEEDS = "dialog-warning-symbolic"
 OVERVIEW = "finish"                             # the part with everything, and with the whole XML
@@ -17,7 +17,7 @@ DRIVER_DISC = ("driver_disc", "Put the driver disc in a second CD drive")
 
 def driver_tick(form, given):
     """The tick for the driver disc. It follows the disk type until the person changes it. Returns what to call with (suggested, a word about it)."""
-    w = form.check(*DRIVER_DISC, given.get("driver_disc", False), "Fedora's VirtIO drivers and Virt Menu's helper, on one disc.")
+    w = form.check(*DRIVER_DISC, given.get("driver_disc", False), "Fedora's VirtIO drivers and virtual-virtman's helper, on one disc.")
     state = dict(own="driver_disc" in given, quiet=False)
     w.connect("toggled", lambda _w: state["quiet"] or state.update(own=True))
 
@@ -50,7 +50,7 @@ class Draft(Gtk.Box):
         self.as_kept, self.settled = None, time.monotonic() + 2.5       # until then, fields are filled in by the program
         self.connect("destroy", lambda *_: setattr(self, "alive", False))
         self.step = label("", "dim-label")
-        top = Gtk.Box(spacing=12, margin=10, margin_start=28)
+        top = Gtk.Box(spacing=12, margin=10, margin_start=EDGE)
         # One below the other. Side by side, a part with a long name left the title so little room that it broke after every few letters.
         words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
         words.pack_start(label(title, "page-title" if intro else "section"), False, False, 0)
@@ -62,14 +62,14 @@ class Draft(Gtk.Box):
         for w in top.get_children()[1:]:
             w.set_valign(Gtk.Align.CENTER)      # beside two lines of text, the buttons would grow as high as those
         self.pack_start(top, False, False, 0)
-        self.head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=28, margin_end=28)
+        self.head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=EDGE, margin_end=EDGE)
         self.about = label(intro)
         self.heard = label("")                  # what say() was told last. It stays in sight on every part, because it can be a warning
         self.heard.set_no_show_all(True)
         # Both texts stand outside of what scrolls sideways, which would cut off their last lines.
         for w in (self.about, self.heard):
-            w.set_margin_start(28)
-            w.set_margin_end(28)
+            w.set_margin_start(EDGE)
+            w.set_margin_end(EDGE)
             w.set_margin_bottom(8)
         if intro:
             self.pack_start(self.about, False, False, 0)
@@ -85,7 +85,7 @@ class Draft(Gtk.Box):
         self.missing.set_no_show_all(True)
         self.first = None                       # (part, what is still to do there)
         self.bar = row(self.back, self.next)
-        self.bar.set_margin_start(28)
+        self.bar.set_margin_start(EDGE)
         self.bar.set_margin_top(8)
         self.bar.set_margin_bottom(10)
         self.pack_start(narrow(self.bar), False, False, 0)
@@ -111,7 +111,7 @@ class Draft(Gtk.Box):
 
     def add_part(self, key, icon, title, question, *widgets, wrap=None):
         """wrap(page): what to show in place of the plain page, for example with a tab for its XML."""
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=28, margin_top=12)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN, margin=EDGE, margin_top=12)
         box.pack_start(label(title, "section" if self.intro else "page-title"), False, False, 0)
         if question:
             box.pack_start(label(question), False, False, 0)

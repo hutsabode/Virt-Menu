@@ -20,10 +20,16 @@ NEVER = re.compile(r"\b(ms-?dos|freedos|dos|mac ?os ?x?|solaris|opensolaris|open
 # The first version with a driver in its kernel. Linux has it since 4.2, but each distribution turned it on at a time of its own. The dates come from
 # libosinfo's database, from Ubuntu's and Debian's kernels, and for the BSDs from the manual pages virtio_gpu(4) and viogpu(4).
 SINCE = [(re.compile(rf"\b(?:{names})(?: enterprise)?(?: linux)?(?: server)?(?: core)?[ -]?(\d+(?:\.\d+)?)"), first) for names, first in (
-    ("ubuntu", 16.04), ("debian(?: gnu/linux)?", 9), ("fedora", 24), ("mageia", 6), ("slackware", 14.2), ("altlinux|alt linux", 8), ("freebsd", 14), ("openbsd", 7.4), ("netbsd", 11),
+    ("ubuntu", 16.04), ("debian(?: gnu/linux)?", 9), ("fedora", 24), ("mageia", 6), ("slackware", 14.2), ("altlinux|alt linux", 8), ("freebsd", 14), ("openbsd", 7.4),
     ("rhel(?:-atomic)?|red hat enterprise|centos|scientific|scientificlinux|ol|oel|oracle|asianux", 8))]
 # SUSE's numbers went 13.2, 42.1, 42.2, 15.0, so they cannot be compared like the others
 OLD_SUSE = re.compile(r"\bopensuse(?: leap)? ?(1[0-3]\.\d|42\.1)|\b(?:sle[sd]|suse linux enterprise (?:server|desktop)) ?(?:9|10|11|12(?!\.[2-9]| ?sp ?[2-9]|-unknown))(?!\d)")
+
+
+# NetBSD has a driver since version 11, but only for its text console: viogpu(4) says so, and in a test its desktop stayed black on virtio. On VMware's chip its desktop offers every size, and on
+# plain VGA it shows as well, with UEFI only at 1024x768.
+TEXT_ONLY = re.compile(r"\bnetbsd")
+VMWARE = "vmvga"
 
 
 def plain(name):
@@ -36,9 +42,19 @@ def supports_virtio(name):
     """Whether this system has a driver for the virtio display. name: as in virt-install, in libvirt's XML or in words. An unknown one counts as
     yes, because the chip then still works as plain VGA."""
     name = plain(name)
-    if OLD_WINDOWS.search(name) or NEVER.search(name) or OLD_SUSE.search(name):
+    if OLD_WINDOWS.search(name) or TEXT_ONLY.search(name) or NEVER.search(name) or OLD_SUSE.search(name):
         return False
     return not any((m := pattern.search(name)) and float(m[1]) < first for pattern, first in SINCE)
+
+
+def text_only(names):
+    """Whether one of these names is a system that shows its desktop only without the virtio display."""
+    return any(TEXT_ONLY.search(plain(n)) for n in names)
+
+
+def for_text_only(capabilities):
+    """The chip for such a system. VMware's only when this QEMU is known to have it, or the VM would not start."""
+    return VMWARE if capabilities and VMWARE in [v.text for v in ET.fromstring(capabilities).findall("devices/video/enum[@name='modelType']/value")] else FALLBACK
 
 
 def offered(capabilities):

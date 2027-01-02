@@ -13,11 +13,6 @@ VM = """<domain type='kvm'><name>a</name><uuid>1</uuid><memory>5</memory><vcpu>2
 <hostdev type='pci'><source><address domain='0x0000' bus='0x0a' slot='0x00' function='0x1'/></source></hostdev></devices></domain>"""
 
 
-def test_the_list_has_every_device_in_order():
-    keys = [k for k, _t, _i in details.hardware(ET.fromstring(VM), False)]
-    assert keys == ["overview", "cpu", "memory", "firmware", "boot", "disk-vda", "disk-sda", "interface-52:54:00:00:00:01", "hostdev-0000:0a:00.1", "input-1", "input-2", "controller-1"]
-
-
 def test_names_of_devices_stay_when_another_one_goes():
     devs = ET.fromstring(VM).find("devices")
     before = details.device_keys(list(devs))
@@ -48,21 +43,3 @@ def test_the_ai_hears_what_is_chosen_now():
     for talk in ((), (("you", "x", "x"), ("assistant", "y", json.dumps(dict(reply="y", vm=dict(name="old", memory_gib=8)))))):
         vm = json.loads(ai_pages.with_present(talk, now, cards)[-1][2])["vm"]
         assert (vm["name"], vm["memory_gib"], vm["graphics_card"], vm["internet"]) == ("n", 24, "card2", False)
-
-
-def test_a_passed_through_card_is_listed_by_maker_and_what_it_does(monkeypatch):
-    from types import SimpleNamespace as Dev
-    pci = "<hostdev type='pci'><source><address domain='0x0000' bus='0x{}' slot='0x00' function='0x{}'/></source></hostdev>"
-
-    def dev(addr, vendor, cls):
-        return addr, Dev(addr=addr, vendor=vendor, cls=cls, is_gpu=cls == 0x0300, name="long name")
-    there = dict([dev("0000:01:00.0", "10de", 0x0300), dev("0000:01:00.1", "10de", 0x0403), dev("0000:04:00.0", "1002", 0x0300), dev("0000:07:00.0", "144d", 0x0108),
-                  dev("0000:09:00.0", "10de", 0x0300)])
-    monkeypatch.setattr(details.gpu, "scan", lambda: there)
-
-    def names(*at):
-        root = details.core.ET.fromstring("<domain><devices><sound model='ich9'/>" + "".join(pci.format(*a) for a in at) + "</devices></domain>")
-        return [t for k, t, _i in details.hardware(root, True) if k.startswith("hostdev")]
-    assert names(("01", 0), ("01", 1), ("04", 0)) == ["Graphics Card: NVIDIA", "Sound Card: NVIDIA", "Graphics Card: AMD"]
-    assert names(("01", 0), ("09", 0)) == ["Graphics Card: NVIDIA (01:00.0)", "Graphics Card: NVIDIA (09:00.0)"]
-    assert names(("07", 0)) == ["long name (07:00.0)"]

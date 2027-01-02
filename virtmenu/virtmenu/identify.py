@@ -1,6 +1,6 @@
 """Identify: which of the VM's screens is which.
 
-For a few seconds, a label stands on each screen that Virt Menu shows, with the name of the VM, because it is easy to have another one open
+For a few seconds, a label stands on each screen that virtual-virtman shows, with the name of the VM, because it is easy to have another one open
 than one thinks, and with its number, the monitor's own name, the graphics card and the resolution. It is the same for every VM and every display, in the window and in full screen.
 
 What a label says is worked out by plain functions without GTK, so that it can be tested. What monitor hangs on which card can only be known
@@ -75,11 +75,11 @@ def of_other(kind, size, main, known, has_card, helper):
         ["Simulated screen" if has_card else "Screen 1, main", "No real monitor" if has_card else "Simulated screen, no real monitor"] + \
         ([f"{size[0]} x {size[1]}"] if size else [])
     # Without the helper nobody can say more, and the person has to know that the others exist.
-    return lines + (["The others are not known, because Virt Menu's helper in the VM does not answer"] if has_card and not helper else [])
+    return lines + (["The others are not known, because virtual-virtman's helper in the VM does not answer"] if has_card and not helper else [])
 
 
 class Label(Gtk.Window):
-    """One label. It is a small window of its own, because RDP draws over everything inside Virt Menu's window. The mouse goes through it.
+    """One label. It is a small window of its own, because RDP draws over everything inside virtual-virtman's window. The mouse goes through it.
 
     It is almost transparent, so that the VM's screen stays visible behind it. That screen can be light or dark, so the letters are white with a
     dark outline, which can be read on both. GTK's own labels cannot have an outline, so the text is drawn here."""
@@ -168,7 +168,7 @@ def broken(lines):
 
 
 class Identify:
-    """The entry "Identify" for the window of Virt Menu."""
+    """The entry "Identify" for the window of virtual-virtman."""
     labels, labels_until, labels_clock = (), 0.0, None
 
     def identify(self, view):

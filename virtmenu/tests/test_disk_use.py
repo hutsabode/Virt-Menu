@@ -258,7 +258,7 @@ def test_a_fault_of_the_check_stops_no_healthy_vm(tmp_path, monkeypatch, img):
     def denied(*_):
         raise PermissionError(13, "Permission denied", "/sys/x")
     monkeypatch.setattr(disk_use, "ubuntus", denied)
-    with pytest.raises(gpu.GpuError, match="a has a real drive, and Virt Menu could not find out .*Permission denied"):
+    with pytest.raises(gpu.GpuError, match="a has a real drive, and virtual-virtman could not find out .*Permission denied"):
         disk_use.gate(dom(drive("sda")))
     # A drive that is pulled out during the look has no holders any more
     blocks = tmp_path / "block"

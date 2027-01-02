@@ -1,6 +1,6 @@
 # Sources
 
-Where Virt Menu's compendium of motherboards, graphics cards and guest systems comes from. Updated 2026-12-22.
+Where virtual-virtman's compendium of motherboards, graphics cards and guest systems comes from. Updated 2026-12-22.
 
 ## Places where people share their experience
 
@@ -154,4 +154,4 @@ Well known, but we could not open them from here to check:
 110. vfio-users list: Intel 55x0 chipset and VT-d. <https://listman.redhat.com/archives/vfio-users/2016-March/001962.html> Used for: Interrupt protection is broken in this chipset.
 111. vfio-users list: Z170X IOMMU groups. <https://listman.redhat.com/archives/vfio-users/2016-September/003068.html> Used for: Chipset slots share one group.
 
-The start-up logs come from [linuxhw/Dmesg](https://github.com/linuxhw/Dmesg) by the Linux Hardware Project, licence CC-BY-4.0, snapshot of January 2025. Virt Menu holds counts made from them, not the logs.
+The start-up logs come from [linuxhw/Dmesg](https://github.com/linuxhw/Dmesg) by the Linux Hardware Project, licence CC-BY-4.0, snapshot of January 2025. virtual-virtman holds counts made from them, not the logs.

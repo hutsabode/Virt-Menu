@@ -91,7 +91,7 @@ def test_next_vm_goes_round_in_list_order():
 
 
 def test_the_helpers_log_is_repeated_only_once():
-    """The helper sends its whole log again after a new connection. Only what is new may reach the log of Virt Menu."""
+    """The helper sends its whole log again after a new connection. Only what is new may reach the log of virtual-virtman."""
     from virtmenu.picture import fresh_lines
     log = ["1.0 a", "2.0 b", "3.0 c"]
     assert fresh_lines(log, "") == log

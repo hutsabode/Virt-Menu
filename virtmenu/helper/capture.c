@@ -290,19 +290,25 @@ static size_t slot_bytes(UINT w, UINT h)
 
 /* The parts of Windows' desktop (sources), the monitors that show them (targets), and how they are joined (paths). DXGI and the older functions
  * leave out a monitor that only repeats another one's picture, but here it is. NULL: Windows does not tell. The caller frees both lists. */
-static DISPLAYCONFIG_PATH_INFO *display_paths(UINT32 *paths, DISPLAYCONFIG_MODE_INFO **mode, UINT32 *modes)
+static DISPLAYCONFIG_PATH_INFO *read_paths(UINT32 which, UINT32 *paths, DISPLAYCONFIG_MODE_INFO **mode, UINT32 *modes)
 {
     *mode = NULL;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, paths, modes) || !*paths)
+    if (GetDisplayConfigBufferSizes(which, paths, modes) || !*paths)
         return NULL;
     DISPLAYCONFIG_PATH_INFO *path = calloc(*paths, sizeof *path);
     *mode = calloc(*modes ? *modes : 1, sizeof **mode);
-    if (path && *mode && !QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, paths, path, modes, *mode, NULL))
+    if (path && *mode && !QueryDisplayConfig(which, paths, path, modes, *mode, NULL))
         return path;
     free(path);
     free(*mode);
     *mode = NULL;
     return NULL;
+}
+
+/* Only what is in use now, which is what most of this file needs. */
+static DISPLAYCONFIG_PATH_INFO *display_paths(UINT32 *paths, DISPLAYCONFIG_MODE_INFO **mode, UINT32 *modes)
+{
+    return read_paths(QDC_ONLY_ACTIVE_PATHS, paths, mode, modes);
 }
 
 /* The place and size of the part of the desktop that a path shows, or NULL. */
@@ -801,6 +807,103 @@ static int drop_virtual(LONG *bad)
     return count;
 }
 
+static BOOL same_card(LUID a, LUID b)
+{
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+/* Puts the virtual cards' monitors on the desktop, to the right of the others, which stay exactly as they are. This is the opposite of drop_virtual().
+ *
+ * It names them itself, because "extend" (SDC_TOPOLOGY_EXTEND) means the last extended desktop that Windows remembers. When the card has several monitors,
+ * that is the one that drop_virtual() saved: the card's monitors extend the desktop, and the virtual one is off. Windows then says that all went well, and
+ * the virtual screen stays off and black. With one monitor on the card nothing was extended there, so Windows works out a new arrangement with both.
+ *
+ * Returns how many it added, 0 if none is off or one is duplicated, or -1 with the reason in bad. */
+static int add_virtual(LONG *bad)
+{
+    UINT32 paths, modes, left = 0, was;
+    int count = 0;
+    BOOL twice = FALSE;
+    LONG edge = 0;
+    DISPLAYCONFIG_MODE_INFO *had;
+    /* Every way in which an outlet could be joined to a part of the desktop, with those in use marked. An outlet that is off is there several times. */
+    DISPLAYCONFIG_PATH_INFO *path = read_paths(QDC_ALL_PATHS, &paths, &had, &modes);
+    DISPLAYCONFIG_PATH_INFO *use = path ? calloc(paths, sizeof *use) : NULL;
+    DISPLAYCONFIG_MODE_INFO *mode = path ? calloc(modes + paths, sizeof *mode) : NULL;      /* room for one more size per path */
+    if (use && mode) {
+        DISPLAYCONFIG_SOURCE_MODE like = {.width = 1920, .height = 1080, .pixelFormat = DISPLAYCONFIG_PIXELFORMAT_32BPP};
+        memcpy(mode, had, modes * sizeof *mode);
+        for (UINT32 i = 0; i < paths; i++) {        /* first what is in use, unchanged */
+            const DISPLAYCONFIG_SOURCE_MODE *s = source_of(&path[i], mode, modes);
+            if (!(path[i].flags & DISPLAYCONFIG_PATH_ACTIVE))
+                continue;
+            if (s && s->position.x + (LONG)s->width > edge)
+                edge = s->position.x + (LONG)s->width;
+            if (s && !s->position.x && !s->position.y) {
+                like.width = s->width;              /* as large as the main one. size_virtual() makes it exact afterwards */
+                like.height = s->height;
+            }
+            use[left++] = path[i];
+        }
+        was = left;
+        /* One that repeats another one's picture has to be taken apart first, which the caller does with SDC_TOPOLOGY_EXTEND. */
+        for (UINT32 i = 0; i < was; i++) {
+            const DISPLAYCONFIG_SOURCE_MODE *s = source_of(&use[i], mode, modes);
+            for (UINT32 j = 0; s && !twice && path_is_virtual(&use[i]) && j < was; j++) {
+                const DISPLAYCONFIG_SOURCE_MODE *o = source_of(&use[j], mode, modes);
+                twice = j != i && o && o->position.x == s->position.x && o->position.y == s->position.y;
+            }
+        }
+        for (UINT32 i = 0; was && !twice && i < paths; i++) {
+            BOOL taken = !path[i].targetInfo.targetAvailable || !path_is_virtual(&path[i]);
+            /* Not twice the same outlet, and not two outlets with one picture, which would be duplicating. */
+            for (UINT32 j = 0; !taken && j < left; j++)
+                taken = (same_card(use[j].targetInfo.adapterId, path[i].targetInfo.adapterId) && use[j].targetInfo.id == path[i].targetInfo.id) ||
+                        (same_card(use[j].sourceInfo.adapterId, path[i].sourceInfo.adapterId) && use[j].sourceInfo.id == path[i].sourceInfo.id);
+            if (taken)
+                continue;
+            DISPLAYCONFIG_PATH_INFO *p = &use[left++];
+            *p = path[i];
+            p->flags |= DISPLAYCONFIG_PATH_ACTIVE;
+            p->sourceInfo.modeInfoIdx = modes;
+            p->targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;        /* Windows chooses the signal */
+            p->targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+            p->targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
+            p->targetInfo.refreshRate = (DISPLAYCONFIG_RATIONAL){0};
+            p->targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+            mode[modes] = (DISPLAYCONFIG_MODE_INFO){.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, .id = p->sourceInfo.id, .adapterId = p->sourceInfo.adapterId};
+            mode[modes].sourceMode = like;
+            mode[modes++].sourceMode.position = (POINTL){edge, 0};
+            edge += (LONG)like.width;
+            count++;
+        }
+        /* It is saved, so that Windows doesn't go back when a monitor sleeps or wakes. drop_virtual() saves the other arrangement again afterwards. */
+        if (count && (*bad = SetDisplayConfig(left, use, modes, mode, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE)))
+            count = -1;
+    }
+    free(use);
+    free(mode);
+    free(path);
+    free(had);
+    return count;
+}
+
+/* The desktop shall use the virtual screen besides the card's. Returns 0, or why Windows refused. */
+static LONG extend_all(void)
+{
+    LONG bad = 0;
+    int added = add_virtual(&bad);
+    if (added > 0)
+        return 0;
+    if (added < 0)
+        note("Windows refused the virtual screen beside the card's (%ld), so the older way is tried.", bad);
+    /* The same as "Extend these displays" in the settings. It also takes screens apart that were duplicated. */
+    LONG r = SetDisplayConfig(0, NULL, 0, NULL, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+    if (!r && !added && add_virtual(&bad) < 0)      /* that can have brought back the arrangement without the virtual screen */
+        note("Windows refused the virtual screen beside the card's (%ld).", bad);
+    return r;
+}
+
 /* Gives the virtual screens beside the card's the size of the card's first one, so that the VM looks the same in every kind of display. */
 static void size_virtual(const struct source *s)
 {
@@ -838,7 +941,7 @@ static void draw_card(void)
     struct source s = {0};
     wchar_t there[32];
     BOOL ready = FALSE;
-    LONG r = SetDisplayConfig(0, NULL, 0, NULL, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+    LONG r = extend_all();
     if (r) {
         note("The virtual screen could not repeat the card's picture (%ld).", r);
         return;
@@ -900,8 +1003,7 @@ static void only_card(LONG wish)
     struct source s;
     if (wish == ONLY_BOTH) {
         repeat_stop();                              /* the person wants to use that screen */
-        /* The same as "Extend these displays" in the settings, also when they were duplicated. Windows knows where each screen was. */
-        LONG r = SetDisplayConfig(0, NULL, 0, NULL, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+        LONG r = extend_all();                      /* also when they were duplicated */
         note(r ? "The virtual screen could not be brought back (%ld)." : "The desktop uses all screens again, the virtual one as well.", r);
         if (!r && find_source(&s, 0, TRUE)) {
             size_virtual(&s);
@@ -1057,6 +1159,16 @@ void play(const struct pic_input *e)
         SendInput(1, &in, sizeof in);
     }
 }
+
+/* For show_windows.c, in its own process: the mouse and keys that belong to what is seen around the host's programs. A window of show_windows.c leaves them to the program beneath,
+ * and doesn't send them back to where they came from. */
+void play_beneath(const struct pic_input *e)
+{
+    from_picture = TRUE;
+    play(e);
+}
+
+int play_holds(int button) { return button > 0 && button < 6 && held_button[button]; }
 
 /* A window that vanished cannot let go of its keys. */
 void let_go(void)

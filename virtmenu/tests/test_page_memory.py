@@ -28,6 +28,6 @@ def test_the_contents_of_a_page_hear_that_it_closed():
 def test_everything_that_scrolls_takes_its_contents_along():
     """One of GTK's own would bring the fault back, only in one place, where nobody notices it."""
     folder = os.path.dirname(virtmenu.__file__)
-    own = [f for f in sorted(os.listdir(folder)) if f.endswith(".py")
+    own = [f for f in sorted(os.listdir(folder)) if f.endswith(".py") and f != "mesh_screen_check.py"      # that one runs by itself on other computers, with GTK 4
            and re.search(r"Gtk\.ScrolledWindow\(|class (?!Scroll\()\w+\(Gtk\.ScrolledWindow", open(os.path.join(folder, f), encoding="utf-8").read())]
     assert own == []

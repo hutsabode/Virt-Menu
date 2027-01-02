@@ -4,7 +4,7 @@ import time
 from gi.repository import GLib, Gtk, Pango
 
 from .here import computer
-from .ui import Scroll, button, clear, label, row
+from .ui import EDGE, Scroll, button, clear, label, row
 
 # What the page offers while nothing was asked yet. A click only writes the words into the line, so that they can be changed before they are sent.
 EXAMPLES = {"vm": ("Is this VM set up well?", "Give it more memory", "The monitor stays dark"),
@@ -21,7 +21,7 @@ class AiRoom(Gtk.Box):
 
     def __init__(self, app):
         """Build the page. The talk scrolls, so that no answer can make the window larger, and the line below it always stays in sight."""
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=16, margin_start=28, margin_end=28)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=16, margin_start=EDGE, margin_end=EDGE)
         self.app, self.shown = app, None
         head = Gtk.Box(spacing=8)
         self.about = label("")
@@ -96,6 +96,7 @@ class AiRoom(Gtk.Box):
                 b.set_halign(Gtk.Align.START)
                 self.lines.pack_start(b, False, False, 0)
         self.lines.show_all()
+        self.app.advice.news()                  # the answers are also among the messages
         # The new lines have their height only after the next layout, so going to the end has to wait for it.
         GLib.timeout_add(60, lambda: self.scroll.get_vadjustment().set_value(self.scroll.get_vadjustment().get_upper()) and False)
 

@@ -10,7 +10,7 @@ from . import compare, core, debug, host_sound, sound
 from .distro import HOST
 from .gpu import URI
 from .sound import LD_CONF, LD_TEXT, NAMES, change, current, found, least_lag, rows, survey
-from .ui import Options, button, label, pretty, row
+from .ui import BETWEEN, Options, button, label, pretty, row
 
 
 class SoundPages:
@@ -21,7 +21,7 @@ class SoundPages:
     asking_sound = False                        # the question is being prepared or shown
 
     def ask_about_sound(self, uri):
-        """Ask about one VM of this computer whose sound settings crackle or belong to another computer, whether Virt Menu made it or not.
+        """Ask about one VM of this computer whose sound settings crackle or belong to another computer, whether virtual-virtman made it or not.
 
         This is called at every look at the VMs, so the next VM gets its turn after this one. Nothing is changed without a yes. A no is remembered
         with what was asked, so the same question never comes twice, and a different fault of the same VM can still be told."""
@@ -50,8 +50,8 @@ class SoundPages:
             name = old.findtext("name")
             before, after = (pretty(ET.tostring(x, encoding="unicode")) for x in (old, new))
             change_ = compare.Change(name, before, after, compare.check_xml, "xml", "The VM's definition in libvirt.")
-            yes = compare.review(self, f"Change the sound settings of {name}?", " ".join(sound.FAULTS[w] for w in wrong) + " Virt Menu can correct that in this VM's settings. "
-                                 "A VM that runs now gets the change after it was shut down and started again. If you leave it, Virt Menu won't ask about this again.",
+            yes = compare.review(self, f"Change the sound settings of {name}?", " ".join(sound.FAULTS[w] for w in wrong) + " virtual-virtman can correct that in this VM's settings. "
+                                 "A VM that runs now gets the change after it was shut down and started again. If you leave it, virtual-virtman won't ask about this again.",
                                  [change_], "Change it", refuse="Leave it as it is")
             known[uuid] = sorted({*known.get(uuid, ()), *wrong})
             self.save()
@@ -118,7 +118,7 @@ class SoundPages:
             now = "\n".join(f"•  {', '.join(names)}: the sound {what}." for what, names in ways.items())
             yes = compare.review(self, "Let these VMs play through PipeWire?" if len(vms) > 1 else f"Let {vms[0][2]} play through PipeWire?",
                                  f"{now}\n\nPipeWire works on this computer. With it you hear a VM whenever it runs, however its screen is shown. A VM that runs now gets the change after it was shut "
-                                 f"down and started again. {'What you untick' if len(vms) > 1 else 'If you leave it, it'} stays as it is, and Virt Menu won't ask about that again.",
+                                 f"down and started again. {'What you untick' if len(vms) > 1 else 'If you leave it, it'} stays as it is, and virtual-virtman won't ask about that again.",
                                  changes, "Use PipeWire", refuse="Leave them as they are" if len(vms) > 1 else "Leave it as it is", tick=True)
             for u, way, *_ in vms:
                 self.sound_way_chosen(u, way)
@@ -172,7 +172,7 @@ class SoundPages:
 
     def sound_box(self, uri, uuid, root):
         """How the sound of a VM reaches this computer: the choices, what is in the way of each, and the fix."""
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=12)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN, margin_top=12)
         box.pack_start(label("How its sound reaches you", "section"), False, False, 0)
         now, h = current(root), self.hosts[uri]
         if uri != URI:
@@ -217,6 +217,7 @@ class SoundPages:
         choice.fill(rows())
         for w in (choice, state, trouble, row(button("Use this way", save, "suggested-action"), button("Check again", lambda: self.survey_sound(show, True)))):
             box.pack_start(w, False, False, 0)
+        box.pack_start(self.sound_places_box(root.findtext("name")), False, False, 0)
         GLib.idle_add(lambda: self.survey_sound(show) and False)
         return box
 
@@ -271,7 +272,7 @@ class SoundPages:
 
         if fix in ("start", "again"):
             commands = host_sound.START if fix == "start" else host_sound.AGAIN
-            if self.ask("Start PipeWire?" if fix == "start" else "Start PipeWire again?", "Virt Menu runs this in your session:\n\n" + "\n".join(commands) +
+            if self.ask("Start PipeWire?" if fix == "start" else "Start PipeWire again?", "virtual-virtman runs this in your session:\n\n" + "\n".join(commands) +
                         "\n\nSound that plays now stops for a moment. Programs that stay silent have to be started again.", "Start it"):
                 session(commands)
             return
@@ -284,7 +285,7 @@ class SoundPages:
                 text = "Programs made for PulseAudio keep working: PipeWire answers them in its place.\n\n" + text
                 if own := host_sound.own_settings():
                     text += f"These settings of PulseAudio were changed by hand and are not carried over, but they stay on the disk: {', '.join(own)}\n\n"
-            text += "Then Virt Menu runs this in your session:\n\n" + "\n".join(after) + "\n\nSound that plays now stops. Programs that stay silent have to be started again. " + (
+            text += "Then virtual-virtman runs this in your session:\n\n" + "\n".join(after) + "\n\nSound that plays now stops. Programs that stay silent have to be started again. " + (
                 "You can go back on this page." if on and plan["remove"] else "")
             if self.ask("Set up PipeWire as this computer's sound system?" if on else "Go back to PulseAudio?", text.strip(), "Set it up" if on else "Go back"):
                 self.root_steps("Setting up the sound", [(["sound-host", "on" if on else "off"], None)], lambda _o: session(after, ("pulseaudio",) if on else ("pipewire-pulse",)))
@@ -294,7 +295,7 @@ class SoundPages:
         """Make a kind of sound work on this computer, after the person agreed to exactly that."""
         if fix == "start":
             commands = "systemctl --user enable --now pipewire.socket pipewire.service wireplumber.service"
-            if self.ask("Start PipeWire?", f"Virt Menu runs this in your session:\n\n{commands}\n\nPipeWire is {HOST}'s own sound system. It then starts by itself every time you sign in.",
+            if self.ask("Start PipeWire?", f"virtual-virtman runs this in your session:\n\n{commands}\n\nPipeWire is {HOST}'s own sound system. It then starts by itself every time you sign in.",
                         "Start it"):
                 self.bg(lambda: subprocess.run(commands.split(), check=True, capture_output=True), lambda _r: GLib.timeout_add(1500, lambda: then() and False), "Starting PipeWire")
             return

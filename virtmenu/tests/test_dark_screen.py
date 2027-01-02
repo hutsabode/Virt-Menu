@@ -55,19 +55,17 @@ def test_a_dark_screen_says_what_the_vm_does(state, first, says):
 
 
 @needs_screen
-@pytest.mark.parametrize("empty, first, text, page", (
-    (0, False, 0, 450),         # no text: the picture has its full size
-    (0, False, 40, 450),        # a short text has room below it
-    (200, False, 150, 350),     # a flat picture gives its empty part, and only as much as the text needs
-    (30, False, 150, 420),      # it never gets smaller for an ordinary text
-    (0, True, 150, 350),        # but for instructions that were just asked for
-    (0, True, 900, 250),        # and even then it keeps half of the height
+@pytest.mark.parametrize("below, page", (
+    (0, 450),           # nothing has to stay in sight: the picture has its full size
+    (40, 450),          # there is room for it below the picture
+    (150, 350),         # the picture gives as much as the buttons and the USB devices need
+    (900, 250),         # and it always keeps half of the height
 ))
-def test_a_text_below_the_picture_can_be_read(empty, first, text, page):
+def test_what_is_below_the_picture_stays_in_sight(below, page):
     """The place of the picture is 800 x 450 in a window that is 500 high, so 50 are left below it."""
     shown, notes = Gtk.DrawingArea(), Gtk.DrawingArea()
-    notes.set_size_request(-1, max(text, 1))
-    box = screens.PageBox(shown, (notes,), lambda _w: 450, lambda _w: (text, empty, first))
+    notes.set_size_request(-1, max(below, 1))
+    box = screens.PageBox(shown, (notes,), lambda _w: 450, lambda _w: below)
     w = Gtk.OffscreenWindow()
     w.add(box)
     w.set_default_size(800, 500)
@@ -77,3 +75,19 @@ def test_a_text_below_the_picture_can_be_read(empty, first, text, page):
     box.size_allocate(r)
     assert shown.get_allocated_height() == page
     w.destroy()
+
+
+@needs_screen
+@pytest.mark.parametrize("devices", (0, 1, 30))
+def test_no_message_and_no_device_changes_the_room_for_the_list(devices):
+    """The person: the list of USB devices is right below the buttons, and nothing may move it."""
+    from tests.test_usb_panel import App as Small, dev, panel
+    p = panel(Small())
+    p.show_all()
+    before = p.least()
+    p.fill([dev(f"Device {i}", f"1-{i}") for i in range(devices)])
+    p.result = "A long text. " * 50
+    p.dress()
+    assert p.least() == before
+    p.title.set_active(False)
+    assert p.least() < before / 2               # folded, it is only the heading, and the picture gets the rest

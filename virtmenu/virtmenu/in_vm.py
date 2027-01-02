@@ -1,10 +1,10 @@
-"""Virt Menu's window on the monitors of a VM: a second Virt Menu that runs here and shows there.
+"""virtual-virtman's window on the monitors of a VM: a second virtual-virtman that runs here and shows there.
 
 Why a second one and not a copy of the first window's picture: while a VM fills this computer's monitors in full screen, a copy would show that VM and
 no menu. The second one goes its own way, so somebody can start and switch VMs there while the first window stays as it is.
 
 How it works, from here to there:
-- Each VM that has this turned on gets a screen of its own in this computer's memory (Xvnc). The second Virt Menu draws on that, as on any other screen.
+- Each VM that has this turned on gets a screen of its own in this computer's memory (Xvnc). The second virtual-virtman draws on that, as on any other screen.
 - The VM's own web browser shows it. Windows and Linux both have one, so nothing has to be installed in the VM, and it is the same in both.
 - The way between them is the private network that ends inside this computer, which the VM's helper uses, too. Nothing listens on any other network.
 
@@ -20,7 +20,6 @@ import json
 import os
 import re
 import secrets
-import select
 import shutil
 import socket
 import struct
@@ -29,11 +28,11 @@ import sys
 import threading
 import time
 
+from . import lend, x_screen
 from .debug import log
-from .lend import CAN_ICON
 from .names import ADD_HELPER
 
-SHOWN_IN = os.environ.get("VIRTMENU_IN_VM", "")     # in the second Virt Menu: the VM that shows it. Empty in the usual one
+SHOWN_IN = os.environ.get("VIRTMENU_IN_VM", "")     # in the second virtual-virtman: the VM that shows it. Empty in the usual one
 PORT = 47801                    # within the range that gpu.link_firewall() opens. The pictures use 47800 and the VM's number, which is at least 2
 SERVER = "Xvnc"
 PACKAGE = "tigervnc-standalone-server"
@@ -43,7 +42,7 @@ LETTERS = "abcdefghjkmnpqrstuvwxyz23456789"         # none that look like anothe
 MOST_LINES = 40                 # connections of one VM at a time. A browser opens a few, and a program that opens thousands must not stop this one
 MOST_ASKED = 1 << 20            # bytes in one message from the browser. Keys and the mouse need a few, copied text more
 # These settings stay as the first window has them. The second one is not where it is, and must not take its display away. See for_second().
-OWN = ("window", "chosen_views", "next_here", "next_wheel_here", "in_vms")
+OWN = ("window", "chosen_views", "chosen_screens", "next_here", "next_wheel_here", "in_vms")
 
 
 def new_code():
@@ -57,9 +56,9 @@ def plain(code):
 
 
 def for_second(cfg):
-    """The settings for the second Virt Menu. The display that was chosen for a VM in the first window doesn't count there: SPICE and Direct Access serve one
+    """The settings for the second virtual-virtman. The display that was chosen for a VM in the first window doesn't count there: SPICE and Direct Access serve one
     window at a time. This computer's own desktop is no stop there either, because it can't be shown in a VM."""
-    cfg.update(window=None, chosen_views={}, next_here=False, next_wheel_here=False)
+    cfg.update(window=None, chosen_views={}, chosen_screens={}, next_here=False, next_wheel_here=False)
     return cfg
 
 
@@ -108,14 +107,14 @@ class Web:
             try:
                 self.door = socket.create_server((self.host, self.port), backlog=16)
                 self.port, said = self.door.getsockname()[1], ""
-                log.info("Virt Menu in a VM: waiting at %s port %d", self.host, self.port)
+                log.info("virtual-virtman in a VM: waiting at %s port %d", self.host, self.port)
                 while not self.closed:
                     s, peer = self.door.accept()
                     threading.Thread(target=self._serve, args=(s, peer[0]), daemon=True, name="in vm page").start()
             except OSError as e:
                 if not self.closed and str(e) != said:      # one line for each reason, and not one each second
                     said = str(e)
-                    log.info("Virt Menu in a VM: no door at %s yet: %s", self.host, e)
+                    log.info("virtual-virtman in a VM: no door at %s yet: %s", self.host, e)
                 time.sleep(1)
 
     def close(self, address=None):
@@ -144,7 +143,7 @@ class Web:
                 s.settimeout(10)
                 self._answer(s, address)
         except (OSError, ValueError, struct.error) as e:
-            log.debug("Virt Menu in a VM: %s", e)
+            log.debug("virtual-virtman in a VM: %s", e)
         finally:
             with self.turn:
                 mine.discard(s)
@@ -171,7 +170,7 @@ class Web:
             uuid, code = self.allowed().get(address, ("", ""))
             if not code or not hmac.compare_digest(plain(code), plain(path.rpartition("/")[2])):
                 time.sleep(1)                   # so that trying codes takes for ever
-                log.warning("Virt Menu in a VM: a wrong code from %s", address)
+                log.warning("virtual-virtman in a VM: a wrong code from %s", address)
                 return self._say(s, "200 OK", b"code")
             if path.startswith("/ask/"):
                 return self._say(s, "200 OK", b"yes" if there() else b"missing")
@@ -186,7 +185,7 @@ class Web:
 
     @staticmethod
     def _say(s, state, body, kind="text/plain; charset=utf-8"):
-        # The last three lines: always the version that this Virt Menu has, never a guess about what a file is, and never inside another page.
+        # The last three lines: always the version that this virtual-virtman has, never a guess about what a file is, and never inside another page.
         s.sendall(f"HTTP/1.1 {state}\r\nContent-Type: {kind}\r\nContent-Length: {len(body)}\r\nConnection: close\r\nCache-Control: no-store\r\n"
                   "X-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self' data: ws: 'unsafe-inline'; frame-ancestors 'none'\r\n\r\n".encode() + body)
 
@@ -198,7 +197,7 @@ class Web:
         try:
             screen = self.session(uuid).open()
         except (OSError, RuntimeError) as e:
-            log.warning("Virt Menu in a VM: the screen did not start: %s", e)
+            log.warning("virtual-virtman in a VM: the screen did not start: %s", e)
             return self._say(s, "503 Service Unavailable", b"The screen did not start.")
         with screen:
             sign = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
@@ -233,7 +232,7 @@ class Web:
                 data = bytes(left[:n])
                 del left[:n]
                 return data
-            log.info("Virt Menu in a VM: the screen is open in %s", uuid)
+            log.info("virtual-virtman in a VM: the screen is open in %s", uuid)
             try:
                 while True:
                     kind, data = message(read)
@@ -252,7 +251,7 @@ class Web:
         return None
 
 
-# ------------------------------------------------ the screen in memory, and the second Virt Menu on it
+# ------------------------------------------------ the screen in memory, and the second virtual-virtman on it
 
 def folder(uuid):
     """Where the connection to the screen of this VM is. Only the person may look into it."""
@@ -263,17 +262,8 @@ def folder(uuid):
     return path
 
 
-def permit(path):
-    """Write the file that lets a program onto this screen, in the format of the X server. Without it every user of this computer could use the screen."""
-    key = secrets.token_bytes(16)
-    with open(path, "wb", opener=lambda p, f: os.open(p, f, 0o600)) as f:
-        # The same key twice: for any computer, which GTK understands, and for this one by its name, which python3-xlib insists on
-        for family, name in ((0xffff, b""), (256, socket.gethostname().encode())):
-            f.write(struct.pack(">H", family) + b"".join(struct.pack(">H", len(x)) + x for x in (name, b"", b"MIT-MAGIC-COOKIE-1", key)))
-
-
 class Session:
-    """The screen of one VM with its Virt Menu. It starts when somebody opens the page the first time, and then stays, so that closing the browser does not
+    """The screen of one VM with its virtual-virtman. It starts when somebody opens the page the first time, and then stays, so that closing the browser does not
     end what was begun there, such as the installation of a VM. Several browser windows of the VM show the same screen, on as many monitors as one likes."""
     SIZE = "1600x900"           # until the browser has said how large its window is
 
@@ -309,19 +299,19 @@ class Session:
         for old in (self.at, key):
             if os.path.lexists(old):
                 os.unlink(old)
-        permit(key)
+        x_screen.permit(key)
         number, tell = os.pipe()
         try:
             # It picks a free screen number itself and tells it. No network port: only the file in the person's own folder leads in.
-            # "-terminate" ends it with the last program on it, so nothing stays when Virt Menu crashes.
+            # "-terminate" ends it with the last program on it, so nothing stays when virtual-virtman crashes.
             self.server = subprocess.Popen([SERVER, "-displayfd", str(tell), "-geometry", self.SIZE, "-depth", "24", "-rfbport", "-1", "-rfbunixpath", self.at,
                                             "-rfbunixmode", "0600", "-SecurityTypes", "None", "-AlwaysShared", "-auth", key, "-nolisten", "tcp", "-terminate",
-                                            "-desktop", "Virt Menu"],
+                                            "-desktop", "virtual-virtman"],
                                            pass_fds=(tell,), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
             os.close(tell)
             tell = None
             threading.Thread(target=self._words, args=(self.server,), daemon=True, name="in vm words").start()
-            screen = self._number(number)
+            screen = x_screen.number(number, SERVER)
         except BaseException:
             self._end()
             raise
@@ -332,26 +322,12 @@ class Session:
         mine, its = socket.socketpair()
         env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "GDK_SCALE", "GDK_DPI_SCALE", "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN")}
         env.update(DISPLAY=f":{screen}", XAUTHORITY=key, GDK_BACKEND="x11", VIRTMENU_IN_VM=self.uuid, VIRTMENU_LINE=str(its.fileno()), VIRTMENU_LOOK=json.dumps(self.look))
-        go = f"import sys; sys.path.insert(0, {os.path.dirname(os.path.dirname(os.path.abspath(__file__)))!r}); from virtmenu.app import main; sys.exit(main())"
+        go = f"import sys; sys.path.insert(0, {os.path.dirname(os.path.dirname(os.path.abspath(__file__)))!r}); from virtmenu import ahead; ahead.install(); from virtmenu.app import main; sys.exit(main())"
         with its:
             self.program = subprocess.Popen([sys.executable, "-c", go], env=env, pass_fds=(its.fileno(),), stdin=subprocess.DEVNULL)
         self.line = mine
         threading.Thread(target=self._listen, args=(mine,), daemon=True, name="in vm line").start()
-        log.info("Virt Menu in a VM: started for %s on screen %s", self.uuid, screen)
-
-    @staticmethod
-    def _number(fd):
-        """The number of the screen, as soon as it is ready. Nothing comes when it could not start."""
-        got = b""
-        until = time.monotonic() + 15
-        while not got.endswith(b"\n"):
-            if not select.select([fd], [], [], max(0, until - time.monotonic()))[0]:
-                raise RuntimeError(f"{SERVER} did not answer")
-            part = os.read(fd, 32)
-            if not part:
-                raise RuntimeError(f"{SERVER} ended at once")
-            got += part
-        return int(got)
+        log.info("virtual-virtman in a VM: started for %s on screen %s", self.uuid, screen)
 
     @staticmethod
     def _words(server):
@@ -361,7 +337,7 @@ class Session:
                 log.info("%s: %s", SERVER, line.strip()[:300])
 
     def _listen(self, line):
-        """Answer the second Virt Menu. This line also tells it when this program is gone, however that ended: it closes then, too."""
+        """Answer the second virtual-virtman. This line also tells it when this program is gone, however that ended: it closes then, too."""
         try:
             with line.makefile("r") as words:
                 for text in words:
@@ -374,10 +350,10 @@ class Session:
                     port = self.door(uuid) if self.door else 0
                     line.sendall((json.dumps({"door": uuid, "port": port or 0}) + "\n").encode())
         except (OSError, ValueError, KeyError) as e:
-            log.info("Virt Menu in a VM: the line ended: %s", e)
+            log.info("virtual-virtman in a VM: the line ended: %s", e)
 
     def _end(self):
-        """Both programs, the second Virt Menu first, so that it can still write down a VM that somebody was putting together."""
+        """Both programs, the second virtual-virtman first, so that it can still write down a VM that somebody was putting together."""
         if self.line:
             try:
                 self.line.shutdown(socket.SHUT_RDWR)
@@ -454,13 +430,13 @@ class Rooms:
             t.join(6)
 
 
-# ------------------------------------------------ in the second Virt Menu
+# ------------------------------------------------ in the second virtual-virtman
 
 class Line:
-    """The second Virt Menu's end of the line to the first one."""
+    """The second virtual-virtman's end of the line to the first one."""
 
     def __init__(self, fd, gone):
-        """gone: called from another thread once the first Virt Menu has ended or closed the line."""
+        """gone: called from another thread once the first virtual-virtman has ended or closed the line."""
         os.set_inheritable(fd, False)
         self.sock, self.gone, self.answers, self.news = socket.socket(fileno=fd), gone, {}, threading.Condition()
         threading.Thread(target=self._listen, daemon=True, name="line").start()
@@ -486,12 +462,12 @@ class Line:
             return self.answers.get(uuid, 0)
 
     def start_after(self, uuid, others):
-        """Let the first Virt Menu shut the others down and then start this VM. One of the others shows this window, so this program ends before that is done."""
+        """Let the first virtual-virtman shut the others down and then start this VM. One of the others shows this window, so this program ends before that is done."""
         self.sock.sendall((json.dumps({"start": uuid, "after": others}) + "\n").encode())
 
 
 class FarDoor:
-    """Stands in for card_vnc.Door in the second Virt Menu. A VM's helper sends the picture of its graphics card once, to the first Virt Menu. That one offers
+    """Stands in for card_vnc.Door in the second virtual-virtman. A VM's helper sends the picture of its graphics card once, to the first virtual-virtman. That one offers
     the main screen as an ordinary VNC server on this computer, and this leads there."""
 
     def __init__(self, line, uuid):
@@ -503,7 +479,7 @@ class FarDoor:
         from .gpu import GpuError
         self.port = self.line.port(self.uuid)
         if not self.port:
-            raise GpuError("Virt Menu on the computer itself has no picture of this VM's main screen.")
+            raise GpuError("virtual-virtman on the computer itself has no picture of this VM's main screen.")
         s = socket.create_connection(("127.0.0.1", self.port), 3)
         try:
             s.settimeout(wait + 9)              # the server waits up to ten seconds for a picture
@@ -521,12 +497,12 @@ class FarDoor:
         return s
 
     def close(self):
-        pass                                    # the first Virt Menu looks after the real one
+        pass                                    # the first virtual-virtman looks after the real one
 
 
 # ------------------------------------------------ the icon in the VM
 
-NAME = "Virt Menu"
+NAME = "virtual-virtman"
 ICON_HELPER = "2.8.0"                           # the first helper that can put the icon into its VM
 SCRIPT, ENTRY, START, PICTURE = ("/usr/local/bin/virtmenu-window", "/usr/share/applications/virtmenu-window.desktop", "/etc/xdg/autostart/virtmenu-window.desktop",
                                  "/usr/share/icons/hicolor/scalable/apps/virtmenu-window.svg")
@@ -542,7 +518,7 @@ def linux_files(url, start):
     """{path: (contents, mode)} of the icon in a Linux VM. Chrome and its relatives can show the page as a window of its own, without tabs. Firefox can't,
     so it gets a new window."""
     script = f"""#!/bin/sh
-# Opens Virt Menu, which runs on the computer that this VM is on. Virt Menu's page "On this VM's monitors" put this here and takes it away again.
+# Opens virtual-virtman, which runs on the computer that this VM is on. virtual-virtman's page "On this VM's monitors" put this here and takes it away again.
 for b in google-chrome google-chrome-stable chromium chromium-browser microsoft-edge brave-browser; do
     command -v "$b" >/dev/null && exec "$b" --app='{url}'
 done
@@ -595,14 +571,14 @@ def _powershell(agent, script):
 def put_icon(agent, url, start, helper=None):
     """Put the icon into a running VM. start: it also opens by itself when somebody signs in. Returns where the icon is, in words.
 
-    The guest agent does it when the VM has one. Otherwise Virt Menu's own helper does, which is a lend.Guest, or None when that isn't there."""
+    The guest agent does it when the VM has one. Otherwise virtual-virtman's own helper does, which is a lend.Guest, or None when that isn't there."""
     system = agent.system()
     if not system:
-        if helper and helper.can & CAN_ICON:
+        if helper and helper.can & lend.CAN_ICON:
             if not helper.icon(url, start):
                 raise RuntimeError("The helper in the VM could not make the icon. Its log says why, see Debug report.")
             return "on the desktop in Windows, among the programs in Linux"
-        raise RuntimeError(f"Virt Menu's helper in the VM does not do it yet: that takes version {ICON_HELPER}, which {ADD_HELPER} brings. The VM has no guest agent that could do it instead. "
+        raise RuntimeError(f"virtual-virtman's helper in the VM does not do it yet: that takes version {ICON_HELPER}, which {ADD_HELPER} brings. The VM has no guest agent that could do it instead. "
                            "Or open the address by hand in the VM's browser.")
     if system[0] == "windows":
         _powershell(agent, windows_script(url, start))
@@ -621,7 +597,7 @@ def put_icon(agent, url, start, helper=None):
 
 def take_icon(agent, helper=None):
     """Take the icon out again. Returns False when nobody in the VM can do it. The helper is asked in any case, because it could have been the one that made it."""
-    system, gone = agent.system(), bool(helper and helper.can & CAN_ICON and helper.icon(""))
+    system, gone = agent.system(), bool(helper and helper.can & lend.CAN_ICON and helper.icon(""))
     if not system:
         return gone
     if system[0] == "windows":

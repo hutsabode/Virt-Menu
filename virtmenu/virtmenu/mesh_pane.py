@@ -15,12 +15,14 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
-from . import mesh  # noqa: E402
+from . import mesh, screen_text  # noqa: E402
 from .debug import log  # noqa: E402
 from .displays import ACTUAL, FIT, HoldKeys, Pane  # noqa: E402
 from .miniatures import decoded  # noqa: E402
 from .ui import monitors, point_with  # noqa: E402
 from .wall import middles, nearest_spot  # noqa: E402
+from .screen_numbers import found, kept, read  # noqa: E402
+from .which_screen import shrunk  # noqa: E402
 
 # GTK's name of a key -> (its number in Windows, whether Windows calls it "extended": the keys that keyboards got later, beside the number pad).
 NAMED = {"BackSpace": (8, 0), "Tab": (9, 0), "ISO_Left_Tab": (9, 0), "Return": (13, 0), "KP_Enter": (13, 1), "Escape": (27, 0), "space": (32, 0),
@@ -143,6 +145,8 @@ class MeshPane(Pane):
         self.dirty = None                       # what has to be drawn again: x, y, right, bottom. None while nothing waits
         self.displays, self.alone, self.on_monitors = [], None, lambda: None
         self.places, self.avoid, self.said, self.why, self.told = {}, here, "", "", False      # avoid: choose the monitor for the person, until they choose one
+        # kept: what the person chose, also an earlier time, see screen_numbers.py. fixed: the arrangement says which monitor, so nothing else counts. tried: see _recalled()
+        self.kept, self.fixed, self.tried = None, display is not None, None
         self.line = Gtk.Label(wrap=True, no_show_all=True, margin=4)
         self.pack_start(self.line, False, False, 0)
         self.reorder_child(self.line, 0)
@@ -160,6 +164,10 @@ class MeshPane(Pane):
         self.link.start()
         if here:
             GLib.timeout_add(1000, self._step_aside)
+
+    def carrier(self, take, say):
+        """See Pane.carrier()."""
+        return screen_text.Mesh(self, take, say)
 
     # -- what comes, in the thread of the connection -----------------------
 
@@ -235,10 +243,12 @@ class MeshPane(Pane):
         elif what == "displays":
             every, now = got
             self.displays, self.alone = [d for d in every if d != mesh.ALL], None if now == mesh.ALL else now
+            self._recalled()
             self._step_aside()
             self.on_monitors()
         elif what == "places":
             self.places = got
+            self._recalled()
         return False
 
     def _write(self):
@@ -264,7 +274,7 @@ class MeshPane(Pane):
                 self.link.show(other)
                 self.on_monitors()
                 if not self.told:               # said once. The line goes away again, because in full screen it takes room from the picture
-                    self.told, self.why = True, ("This is the computer you are at, so you see its other monitor. The one that Virt Menu is on would show itself again and again. "
+                    self.told, self.why = True, ("This is the computer you are at, so you see its other monitor. The one that virtual-virtman is on would show itself again and again. "
                                                  "Beside “Full screen” you can choose any of them, or all.")
                     self._write()
                     GLib.timeout_add_seconds(15, self._said_enough)
@@ -412,9 +422,39 @@ class MeshPane(Pane):
         """[(number or None, name)] of the screens to choose from, None for all in one picture. The same as for a VM, see ScreenView.screens()."""
         return [(None, "All screens"), *((d, f"Screen {n}") for n, d in enumerate(self.displays, 1))]
 
+    def recall(self, said):
+        """Show what the person chose the last time, as soon as the other computer has told its monitors."""
+        if read(said) and not self.fixed:
+            self.kept, self.avoid = said, False
+
+    def to_keep(self):
+        """The choice for the settings. Without one, the other computer decides."""
+        return self.kept
+
+    def _recalled(self):
+        """Go to the chosen monitor. Its place tells which one it is, and its number when no monitor is at that place, for example after a change of size. Each state is tried only
+        once: a computer that answers with another monitor would otherwise be asked for ever."""
+        choice, state = read(self.kept), (list(self.displays), dict(self.places))
+        if not choice or not self.displays or state == self.tried:
+            return
+        self.tried, (number, mark) = state, choice
+        if number is not None:
+            at = found(number, mark, {n: tuple(p) for n, p in self.places.items() if n in self.displays})
+            number = at if at is not None else number if number in self.displays else self.alone
+        if number != self.alone:
+            self.alone = number
+            self.link.show(mesh.ALL if number is None else number)
+            self.on_monitors()
+
+    def small(self, number, width):
+        """A small picture of this monitor, see PicturePane.small(). Only what shows now has one, because nothing else is sent."""
+        with self.lock:
+            return shrunk(self.picture, *self.size, width) if self.picture and number == self.alone else None
+
     def show_only(self, number):
         """What the person chose. From then on nothing is chosen for them."""
         self.avoid, self.alone = False, number
+        self.kept = kept(number, self.places.get(number))
         if self.why:
             self._said_enough()
         self.link.show(mesh.ALL if number is None else number)

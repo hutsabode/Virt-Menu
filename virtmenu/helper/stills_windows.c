@@ -10,6 +10,10 @@
 #include <dxgi1_2.h>
 #include <stdio.h>
 #include "stills.h"
+#include "show.h"
+#include "through.h"
+
+void mark_monitor(struct place *t, const wchar_t *device);         /* show_windows.c */
 
 /* Lock screen, password prompts and the normal desktop are separate; follow the one that shows. */
 static void follow_desktop(void)
@@ -103,9 +107,43 @@ static BYTE *copy_with_gdi(const RECT *r)
     return out;
 }
 
+/* Virt Menu can cover a monitor, or parts of it, with another picture, see show.h. Windows leaves that out of every copy. What a person in front of the monitor sees has
+ * it, so it is laid over the copy here. Asking takes a moment, but only when there is such a window at all. */
+static void lay_cover_over(BYTE *px, const RECT *r)
+{
+    size_t w = (size_t)(r->right - r->left), h = (size_t)(r->bottom - r->top), size = sizeof(struct cover) + w * h * 4;
+    HWND boss = FindWindowExW(HWND_MESSAGE, NULL, L"VirtMenuShow", NULL);
+    DWORD_PTR there = 0;
+    if (!boss) return;
+    HANDLE memory = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(size >> 32), (DWORD)size, SHOW_COPY_MEMORY);
+    if (memory && GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(memory); memory = NULL; }       /* somebody else's, who could read along */
+    struct cover *c = memory ? MapViewOfFile(memory, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, 0) : NULL;
+    if (c) {
+        c->x = r->left; c->y = r->top; c->w = (int32_t)w; c->h = (int32_t)h;
+        if (SendMessageTimeoutW(boss, SHOW_COPY, 0, 0, SMTO_ABORTIFHUNG, 2000, &there) && there) {
+            uint32_t *to = (uint32_t *)px;
+            for (size_t i = 0; i < w * h; i++) if (c->pixels[i] >> 24) to[i] = c->pixels[i];
+            note("Another picture covers this monitor, or a part of it.");
+        }
+        UnmapViewOfFile(c);
+    }
+    if (memory) CloseHandle(memory);
+}
+
+/* What tells this monitor from all others, for All Shot. device: Windows' name for it, such as \\.\DISPLAY1. */
+static void say_marks(const wchar_t *device)
+{
+    struct place p = {0};
+    mark_monitor(&p, device);                       /* writes behind the zero that ends the name, which is empty here */
+    size_t at = 0;
+    memset(link_marks, 0, sizeof link_marks);
+    if (!strncmp(p.name + 1, "E=", 2)) at = (size_t)snprintf(link_marks, sizeof link_marks, "%.18s", p.name + 1) + 1;
+    if (!link_beneath) memcpy(link_marks + at, "C=1", 3);
+}
+
 static uint32_t done;
 
-static void shoot(IDXGIAdapter1 *adapter, IDXGIOutput *output, const RECT *r, BOOL turned, const char *card)
+static void shoot(IDXGIAdapter1 *adapter, IDXGIOutput *output, const RECT *r, BOOL turned, const char *card, const wchar_t *device)
 {
     int w = r->right - r->left, h = r->bottom - r->top;
     char text[200];
@@ -113,6 +151,8 @@ static void shoot(IDXGIAdapter1 *adapter, IDXGIOutput *output, const RECT *r, BO
     const char *how = px ? "directly" : "by screen copying";
     if (!px) px = copy_with_gdi(r);
     if (px) {
+        if (!link_beneath) lay_cover_over(px, r);
+        say_marks(device);
         link_picture(done++, (uint32_t)w, (uint32_t)h, r->left, r->top, card, px);
         note("Monitor %u, %dx%d on %s, copied %s.", done, w, h, card, how);
         free(px);
@@ -124,8 +164,10 @@ static void shoot(IDXGIAdapter1 *adapter, IDXGIOutput *output, const RECT *r, BO
 
 static BOOL CALLBACK each_monitor(HMONITOR m, HDC dc, RECT *r, LPARAM unused)
 {
-    (void)m; (void)dc; (void)unused;
-    shoot(NULL, NULL, r, FALSE, "Monitor");
+    MONITORINFOEXW about = {.cbSize = sizeof about};
+    (void)dc; (void)unused;
+    GetMonitorInfoW(m, (MONITORINFO *)&about);
+    shoot(NULL, NULL, r, FALSE, "Monitor", about.szDevice);
     return TRUE;
 }
 
@@ -145,7 +187,7 @@ static void shoot_all(void)
                 DXGI_OUTPUT_DESC od;
                 IDXGIOutput_GetDesc(o, &od);
                 if (od.AttachedToDesktop)
-                    shoot(a, o, &od.DesktopCoordinates, od.Rotation > DXGI_MODE_ROTATION_IDENTITY, card);
+                    shoot(a, o, &od.DesktopCoordinates, od.Rotation > DXGI_MODE_ROTATION_IDENTITY, card, od.DeviceName);
                 IDXGIOutput_Release(o);
             }
             IDXGIAdapter1_Release(a);

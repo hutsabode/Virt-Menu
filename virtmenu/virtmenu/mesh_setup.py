@@ -9,7 +9,7 @@
 
 It goes into /var/www/meshcentral. An install that an older version of this file put into /opt/meshcentral moves there, with its accounts and computers.
 
-Works by itself and as a part of Virt Menu. It needs nothing but Python, so it can be copied to a computer without Virt Menu.
+Works by itself and as a part of virtual-virtman. It needs nothing but Python, so it can be copied to a computer without virtual-virtman.
 
 The idea, after "NGINX Reverse-Proxy Setup" in MeshCentral's guide: nginx has the ports 80 and 443, the certificate and the encryption.
 MeshCentral only listens on 127.0.0.1, and nginx passes on what comes for this one name.
@@ -22,15 +22,18 @@ What it is careful about:
 - certbot is used as it is here, from Ubuntu or as a snap. A certificate that exists is used, and how it is renewed is not changed.
 - Every step looks first whether it is done already, so running it again is safe, for example after the DNS entry was made.
 - MeshCentral runs as a user of its own without rights, not as root.
-- Linux computers get the MeshCentral project's own newer agent, because the one that this server hands out by itself can't show a Wayland desktop. The
-  server checks each file against the fingerprint below. --wayland off goes back to the older one.
+- Linux computers get a newer agent, because the one that this server hands out by itself can't show a Wayland desktop. It is the MeshCentral
+  project's own test build, unchanged: our additions to other people's software stay outside of it. What we add is a restart rule and a check for the computers,
+  see mesh_screen_check.py. --wayland off takes the older one.
 - The accounts and computers are in MeshCentral's built-in database, or in MySQL or MariaDB if the person chooses so: --database existing or new. A
   server moves there with everything in it, after a copy of its data was put aside. A database that holds a MeshCentral already is never written over.
 - Nobody can make an account by themselves. Each account has to set up two-step sign-in, unless the person chooses otherwise: --two-step off.
 """
 import argparse
+import base64
 import contextlib
 import getpass
+import hashlib
 import json
 import os
 import pwd
@@ -45,7 +48,7 @@ import time
 VERSION = "1.3.3"                               # the MeshCentral that this was tested with
 NODE = (22, 21, 1)                              # the oldest Node.js that it runs on
 HOME = "/var/www/meshcentral"
-OLD = "/opt/meshcentral"                        # where it went until Virt Menu 1.44
+OLD = "/opt/meshcentral"                        # where it went until virtual-virtman 1.44
 DATA = f"{HOME}/meshcentral-data"
 USER = "meshcentral"
 UNIT = "/etc/systemd/system/meshcentral.service"
@@ -61,7 +64,7 @@ NAME = re.compile(r"(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,
 ACCOUNT = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
-# What the person has to know before they turn it off, here and in Virt Menu
+# What the person has to know before they turn it off, here and in virtual-virtman
 RISK = "Without it, the password alone opens the server from anywhere on the internet, and with it every computer that has an agent."
 
 
@@ -71,7 +74,10 @@ SQL = {"mysql": "mySQL", "mariadb": "mariaDB"}  # the two that this file can set
 SHOWN = {"": "the built-in database", "mysql": "MySQL", "mariadb": "MariaDB", "postgres": "PostgreSQL", "mongodb": "MongoDB", "sqlite3": "SQLite", "acebase": "AceBase"}
 NEW_DB = f"{DATA}/new-database.json"            # the sign-in of a database that this file made, until config.json has it
 DB_NAME = re.compile(r"[A-Za-z0-9_]{1,64}")     # MeshCentral puts the name into its commands without quotes
-# What the person has to know about each choice, here and in Virt Menu
+# What the person has to know before they turn the updates off, here and in virtual-virtman
+LOCKED = ("Security fixes for MeshCentral then don't come either, and the server can be reached from the internet. So allow updates again from time to time. Your agent for Linux "
+          "stays in any case: an update of the server doesn't replace it.")
+# What the person has to know about each choice, here and in virtual-virtman
 KEYS = ("The computers in it only come back if this server also has the keys that it had then: the old meshcentral-data folder. Without them their agents refuse this server. "
         "The accounts work either way.")
 BACK = "The built-in database is as it was when the server left it. What was added since then stays behind in MySQL."
@@ -81,14 +87,27 @@ BACK = "The built-in database is as it was when the server left it. What was add
 # MeshCentral can be given a list of other agent files (agentDownloads.manifest): it fetches them from this release, compares size and SHA384, and updates the
 # computers that have the older agent by itself. Files that are not in the list stay as they are, so Windows and Mac keep theirs.
 OLD_AGENT = "legacy-1.2.6"
-WAYLAND = "wayland-agents.json"                 # our list, in the data folder
+WAYLAND = "wayland-agents.json"                 # the list, in the data folder
+# The same list under another name. This is what a new server gets. A server with the first name was set up when that stood for an agent changed by us. It keeps what it
+# has until the person decides, because a computer whose screen goes away may be far from them.
+PROJECT = "wayland-agents-project.json"
 WAYLAND_AGENTS = {"schemaVersion": 1, "releases": [{"repository": "Ylianst/MeshAgent", "tag": "testing-sep2026", "files": [
     {"filename": name, "asset": name, "size": size, "sha384": mark} for name, size, mark in (
         ("meshagent_x86-64", 4101496, "2ec618fb3dc599fdf35f4f9ca2cc7d2b8eac6f253e95227c4292c0bcd79dbbf7f5cbaf153fa05192f17842fa3c5972af"),
         ("meshagent_aarch64", 3691176, "2a1f4238f70f905fc24b3a4c1e18c9bdf7b5018f1ff538602299142eae1bb79301cf85952675480dd1b6474220b14a62"),
         ("meshagent_armhf", 3442360, "da7ca8499ebd0583f479fa4f0f784161bc443f75f0cfa6e7254cff222c25cb4646d0adbff5723beb9f82c8b67c444b8c"))]}]}
-# What the person has to know about it, here and in Virt Menu
-TRIAL = ("It is a test version by the MeshCentral project. All Linux computers of this server get it, and an agent runs with full rights. If one of them makes trouble, "
+# Until 1.125.0 there was an agent here that we had changed. It isn't handed out any more, because we leave other people's programs as they are. A server that has it in
+# the folder "agents" of its data goes on with it, and nothing here touches it, until the person chooses another one. MeshCentral hands out what is in there before anything else.
+# The check for a computer whose screen stays away. The server hands it out at /c, so that one short line in MeshCentral's Terminal can fetch and run it there.
+# It is a file beside this one, or inside of it in the script that works by itself.
+CHECK = ""
+CHECK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mesh_screen_check.py")
+PUBLIC = f"{HOME}/meshcentral-web/public"       # what is in here is on the server's web site. MeshCentral looks for this folder only when it starts
+# MeshCentral's own agent needs our rule beside it, which the server can't put there by itself
+RULE_HINT = ("The agent can end when a screen is opened and closed quickly, and the computer then stays away. To have it start again by itself, run this once in the "
+             "computer's Terminal tab, as root")
+# What the person has to know about it, here and in virtual-virtman
+TRIAL = ("It is a test version of MeshCentral's agent. All Linux computers of this server get it, and an agent runs with full rights. If one of them makes trouble, "
          "go back to the older agent here.")
 
 
@@ -97,7 +116,7 @@ class Stop(Exception):
 
 
 def say(text):
-    """One line for the person, at once: the window of Virt Menu shows them as they come."""
+    """One line for the person, at once: the window of virtual-virtman shows them as they come."""
     print(text, flush=True)
 
 
@@ -280,10 +299,12 @@ server {{
 """
 
 
-def settings(name, port, old=None, two_step=None, wayland=None):
+def settings(name, port, old=None, two_step=None, wayland=None, updates=None):
     """MeshCentral's config.json. old: the one that is there. What the person added to it stays, and so do their choices about accounts.
     two_step: whether every account must have a second step, None to leave it as it is, and on at the first time.
-    wayland: whether Linux computers get the newer agent, None to leave it as it is, and on when nobody decided yet."""
+    wayland: "project" for the newer agent, "off" for the older one. None leaves it as it is, and is project
+    when nobody decided yet.
+    updates: who may update the server, see set_updates(). None leaves it as it is, and only a person can at the first time."""
     out = json.loads(json.dumps(old)) if old else {}
     s, d = out.setdefault("settings", {}), out.setdefault("domains", {}).setdefault("", {})
     s.update({
@@ -304,12 +325,51 @@ def settings(name, port, old=None, two_step=None, wayland=None):
     rules.setdefault("force2factor", True)
     if two_step is not None:
         rules["force2factor"] = two_step
+    if updates is not None:
+        set_updates(s, d, updates)
     # An empty name means that the person said no, which is not the same as nobody having been asked. A list of their own stays, unless they decide here.
     agents = s.setdefault("agentDownloads", {})
-    agents.setdefault("manifest", WAYLAND)
+    agents.setdefault("manifest", PROJECT)
     if wayland is not None:
-        agents["manifest"] = WAYLAND if wayland else ""
+        agents["manifest"] = {"project": PROJECT, "off": ""}[wayland]
     return out
+
+
+def set_updates(s, d, updates):
+    """Who may update the server, in its settings s and its site's d. "off": nobody, "button": a person, on the server's page, "auto": also the server itself,
+    at night. MeshCentral takes the names in any case, so an older spelling of the person's own is looked for."""
+    for key in [k for k in s if k.lower() == "selfupdate"]:
+        del s[key]
+    s["selfUpdate"] = updates == "auto"
+    key = next((k for k in d if k.lower() == "myserver"), "myServer")
+    now = d.get(key, True)
+    if now is False:                            # the person hid the whole page, so there is no button either
+        return
+    now = now if isinstance(now, dict) else {}
+    # As soon as one of these is written down, MeshCentral takes each one that is missing as "no", so all of them have to be there
+    full = {k: next((v for o, v in now.items() if o.lower() == k.lower()), not now) for k in ("Backup", "Restore", "Upgrade", "ErrorLog", "Console", "Trace", "Config")}
+    full["Upgrade"] = updates != "off"
+    if all(full.values()):
+        d.pop(key, None)
+    else:
+        d[key] = full
+
+
+def drop_agent():
+    """Takes the agent that we had changed out of the server's folder for agents, because the person chose another one. Returns whether there was one. A file that the person
+    put there stays: the note beside it has the fingerprint of the one that came from here."""
+    path, note = f"{DATA}/agents/meshagent_x86-64", f"{DATA}/agents/.virtmenu"
+    try:
+        with open(path, "rb") as f:
+            there = hashlib.sha384(f.read()).hexdigest()
+    except FileNotFoundError:
+        return False
+    if there != read(note).strip():
+        say(f"There is an agent of your own in {path}. It stays, and Linux computers get that one.")
+        return False
+    os.unlink(path)
+    os.unlink(note)
+    return True
 
 
 def old_agents():
@@ -361,7 +421,7 @@ def look(name):
     if not NAME.fullmatch(name):
         raise Stop(f"“{name}” is not a name for a server. Example: mesh.example.com")
     if not shutil.which("apt-get"):             # the folders of nginx, the packages and the database are all laid out in Ubuntu's way here
-        raise Stop("This setup puts a MeshCentral server on Ubuntu and its relatives only. A server that runs elsewhere works with Virt Menu on any system: connect to it. Nothing was changed.")
+        raise Stop("This setup puts a MeshCentral server on Ubuntu and its relatives only. A server that runs elsewhere works with virtual-virtman on any system: connect to it. Nothing was changed.")
     if not shutil.which("nginx") or not os.path.isdir("/etc/nginx"):
         raise Stop("nginx is not installed on this computer as an Ubuntu package. If yours runs in a container, such as Nginx Proxy Manager, this setup can't add a site to it. "
                    "Nothing was changed.")
@@ -389,11 +449,11 @@ def look(name):
     if wrapped1 or wrapped2:
         raise Stop("Your nginx gets its visitors through another proxy (proxy_protocol). This setup doesn't handle that. Nothing was changed.")
     if os.path.lexists(HOME) and not ours(f"{HOME}/.virtmenu") and (os.path.islink(HOME) or not os.path.isdir(HOME) or os.listdir(HOME)):
-        raise Stop(f"There is something in {HOME} already that this setup didn't put there" + (", and it looks like a MeshCentral. If that one works, you don't need this setup: connect Virt Menu "
+        raise Stop(f"There is something in {HOME} already that this setup didn't put there" + (", and it looks like a MeshCentral. If that one works, you don't need this setup: connect virtual-virtman "
                    "to it. To start anew" if os.path.isdir(f"{HOME}/meshcentral-data") or os.path.isdir(f"{HOME}/node_modules") else ". To go on") +
                    f", move it out of the way:  sudo mv {HOME} {HOME}.old  and run this again. Nothing was changed.")
     if os.path.lexists(UNIT) and not ours(UNIT):
-        raise Stop(f"This computer has a service named meshcentral already, and this setup didn't make it: {UNIT}. If that MeshCentral works, connect Virt Menu to it. Otherwise take it away "
+        raise Stop(f"This computer has a service named meshcentral already, and this setup didn't make it: {UNIT}. If that MeshCentral works, connect virtual-virtman to it. Otherwise take it away "
                    f"first:  sudo systemctl disable --now meshcentral  and  sudo rm {UNIT}  Nothing was changed.")
     try:
         found = sorted({a[4][0] for a in socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP)})
@@ -498,7 +558,25 @@ def moved():
         say(f"{OLD} is gone. Everything is in {HOME} now.")
 
 
-def server(name, port, two_step=None, wayland=None):
+def hand_out(chosen):
+    """Which agent Linux computers get. chosen: the manifest in the server's settings. Returns whether anything changed."""
+    changed = False
+    if chosen in (WAYLAND, PROJECT):
+        newer = not old_agents()
+        if chosen == WAYLAND and os.path.exists(f"{DATA}/agents/meshagent_x86-64"):
+            say("Linux computers go on getting the agent that this server has now. To hand out MeshCentral's own, run this with --wayland project.")
+        elif not newer:
+            say("Linux computers get the newer agent, which can show Wayland desktops, as the MeshCentral project made it.")
+        else:
+            say("This MeshCentral brings newer agents itself, so it hands out its own.")
+        # The list goes before the server's own one. With a newer server it would hold back the other kinds of computers, so it stays empty then
+        changed = write(f"{DATA}/{chosen}", json.dumps({"schemaVersion": 1, "releases": []} if newer else WAYLAND_AGENTS, indent=2) + "\n", 0o600, USER)
+    if chosen != WAYLAND:                       # a server that was set up with our agent keeps it, until the person chooses
+        changed |= drop_agent()
+    return changed
+
+
+def server(name, port, two_step=None, wayland=None, updates=None):
     """The program itself, its user, its settings and its service."""
     try:
         pwd.getpwnam(USER)
@@ -522,18 +600,17 @@ def server(name, port, two_step=None, wayland=None):
         as_user("npm", "install", "--no-audit", "--no-fund", "--loglevel=error", f"meshcentral@{VERSION}")
     old = read(f"{DATA}/config.json")
     try:
-        new = settings(name, port, json.loads(old) if old else None, two_step, wayland)
+        new = settings(name, port, json.loads(old) if old else None, two_step, wayland, updates)
     except ValueError as e:
         raise Stop(f"{DATA}/config.json has a mistake in it: {e}") from e
-    changed = False
-    agents = new["settings"]["agentDownloads"]
-    if agents["manifest"] == WAYLAND:
-        if old_agents():
-            changed = write(f"{DATA}/{WAYLAND}", json.dumps(WAYLAND_AGENTS, indent=2) + "\n", 0o600, USER)
-            say("Linux computers get the newer agent, which can show Wayland desktops.")
-        else:
-            del agents["manifest"]              # this MeshCentral has agents of its own that are newer
-            say("This MeshCentral brings newer agents itself, so it hands out its own.")
+    changed = hand_out(new["settings"]["agentDownloads"]["manifest"])
+    if check := (base64.b64decode(CHECK).decode() if CHECK else read(CHECK_FILE)):
+        new_folder = not os.path.isdir(PUBLIC)
+        for d in (os.path.dirname(PUBLIC), PUBLIC):
+            os.makedirs(d, mode=0o755, exist_ok=True)
+        # The program's own text goes in front of it: from a pipe it can't read itself, and it needs that to go on after the agent's restart
+        write(f"{PUBLIC}/c", f"SOURCE = {check!r}\nexec(compile(SOURCE, 'mesh-screen-check', 'exec'))\n", 0o644, USER)
+        changed |= new_folder                   # a change of the file alone needs no restart
     changed |= write(f"{DATA}/config.json", json.dumps(new, indent=2) + "\n", 0o600, USER)
     if write(UNIT, SERVICE):
         run("systemctl", "daemon-reload")
@@ -761,7 +838,7 @@ def database(choice, given=None, take=False):
     mine = accounts()
     if filled and mine and not take:
         raise Stop(f"Both have accounts: this server, and the database with {in_words(there['count'])}. They can't be joined. To go on with the ones in the database and leave this server's "
-                   "behind, tick “Use what is in the database” in Virt Menu, or add --take to the command. Nothing was changed.")
+                   "behind, tick “Use what is in the database” in virtual-virtman, or add --take to the command. Nothing was changed.")
     if filled:
         say(f"Using what is in the database. {KEYS}")
         return switch(new)
@@ -905,18 +982,18 @@ def answers(port, seconds):
     return False
 
 
-def install(name, user="", password="", hosts=False, replace=False, two_step=None, wayland=None, store="", way=None, take=False):
+def install(name, user="", password="", hosts=False, replace=False, two_step=None, wayland=None, store="", way=None, take=False, updates=None):
     """All steps, one after the other. Without a DNS entry it stops after the server, and goes on from there the next time. store, way, take: see database()."""
     now = look(name)
     if now["taken"] and not replace:
-        raise Stop(f"nginx has a site for {name} already: {now['taken']}. To have MeshCentral's take its place, tick “Replace the site” in Virt Menu, or add --replace to the command. Yours is "
+        raise Stop(f"nginx has a site for {name} already: {now['taken']}. To have MeshCentral's take its place, tick “Replace the site” in virtual-virtman, or add --replace to the command. Yours is "
                    "kept and can be put back. Nothing was changed.")
     say("nginx is here" + (f", and its site for {name} will be replaced." if now["taken"] else f", and none of its sites uses {name}."))
     programs()
     move()
     port = free_port()
     was_up = run("systemctl", "is-active", "meshcentral", check=False).returncode == 0
-    changed = server(name, port, two_step, wayland)
+    changed = server(name, port, two_step, wayland, updates)
     try:
         changed |= bool(database(store, way, take))
         account(user, password)
@@ -957,6 +1034,12 @@ def install(name, user="", password="", hosts=False, replace=False, two_step=Non
         say(f"\nNote: this computer doesn't reach {name} itself, because many routers don't lead back in. Other computers do. To put the name into /etc/hosts here, run this again with --hosts.")
     if two_step is False:
         say(f"\nTwo-step sign-in is not required now. {RISK} To require it again, run this with --two-step on.")
+    if os.path.exists(f"{PUBLIC}/c"):
+        say(f"\nIf a Linux computer shows no screen, open its Terminal tab in MeshCentral and run:  wget -qO- https://{name}/c | python3")
+        if json.loads(read(f"{DATA}/config.json"))["settings"]["agentDownloads"]["manifest"] == PROJECT:
+            say(f"\n{RULE_HINT}:  wget -qO- https://{name}/c | python3 - rule")
+    if updates == "off":
+        say(f"\nThe server is not updated any more. {LOCKED} To allow it again, run this with --updates button.")
     say(f"\nMeshCentral is ready: https://{name}/")
 
 
@@ -1040,17 +1123,20 @@ def main(argv):
     p.add_argument("name", nargs="?", default="")
     p.add_argument("--data", action="store_true", help="with remove: delete the accounts and settings, too")
     p.add_argument("--hosts", action="store_true", help="put the name into this computer's /etc/hosts")
-    p.add_argument("--stdin", action="store_true", help="read the account from standard input as JSON, as Virt Menu does")
+    p.add_argument("--stdin", action="store_true", help="read the account from standard input as JSON, as virtual-virtman does")
     p.add_argument("--two-step", choices=("on", "off"), help="whether every account must have two-step sign-in. Works on a server that is there, too")
     p.add_argument("--replace", action="store_true", help="take the place of a site that nginx has for this name already. It is kept, and remove puts it back")
-    p.add_argument("--wayland", choices=("on", "off"), help="whether Linux computers get the newer agent, which can show Wayland desktops. On unless you turn it off")
+    p.add_argument("--updates", choices=("off", "button", "auto"), help="who may update the server. off: nobody. button: you, on its page My Server. auto: also the "
+                   "server itself, at night. Left as it is unless you choose, and a new server starts with button. With off, security fixes don't come either")
+    p.add_argument("--wayland", choices=("project", "off"), help="which agent Linux computers get. project: a newer one that can show Wayland desktops, "
+                   "as the MeshCentral project made it. off: the older one. A new server gets project, and one that is here keeps what it has")
     p.add_argument("--database", choices=("existing", "new", "builtin"), help="where the accounts and computers are kept. existing: a MySQL or MariaDB database that you have. new: one that "
                    "is made here. builtin: MeshCentral's own file. Without this it stays as it is. An empty database gets everything that the server has now")
     p.add_argument("--database-name", default="", help="with --database new: its name, meshcentral if you don't say")
     p.add_argument("--take", action="store_true", help="with --database existing: use the accounts and computers in it, and leave this server's present ones behind")
     a = p.parse_args(argv)
     choice = {"on": True, "off": False}
-    name, two_step, wayland = a.name.strip().lower(), choice.get(a.two_step), choice.get(a.wayland)
+    name, two_step, wayland = a.name.strip().lower(), choice.get(a.two_step), a.wayland
     if os.geteuid():
         say("Run this with sudo.")
         return 1
@@ -1085,7 +1171,7 @@ def main(argv):
                 user, password = ask_account(bool(way))
                 if user and two_step is None:
                     two_step = ask_two_step()
-            install(name, user, password, a.hosts, a.replace, two_step, wayland, a.database, {**way, **({"database": a.database_name} if a.database_name else {})}, a.take)
+            install(name, user, password, a.hosts, a.replace, two_step, wayland, a.database, {**way, **({"database": a.database_name} if a.database_name else {})}, a.take, a.updates)
     except Stop as e:
         say(f"\n{e}")
         return 1

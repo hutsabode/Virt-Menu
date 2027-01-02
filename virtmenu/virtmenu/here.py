@@ -1,17 +1,19 @@
 """This computer as one more stop on the way through the VMs: VM, VM, this computer, and the first VM again.
 
-Its screen is the real desktop and not a picture of it. A picture would show Virt Menu, which shows the picture, and so on without an end. So at this
-computer's turn, Virt Menu's window gets out of the way.
+Its screen is the real desktop and not a picture of it. A picture would show virtual-virtman, which shows the picture, and so on without an end. So at this
+computer's turn, virtual-virtman's window gets out of the way.
 
-The way back needs the key while Virt Menu is not in front. With Wayland no program sees the keys of another one, so only the desktop can listen for
+The way back needs the key while virtual-virtman is not in front. With Wayland no program sees the keys of another one, so only the desktop can listen for
 it. GNOME takes a shortcut of its own for that, which calls this window over D-Bus. Three rules keep that from being a nuisance:
-- The shortcuts are there only while Virt Menu runs and is not in front. In front it sees the key itself, and with it how long it stays down.
+- The shortcuts are there only while virtual-virtman runs and is not in front. In front it sees the key itself, and with it how long it stays down.
 - A key that already does something on this desktop is left alone, and the page Next VM says so.
 - What a crash left behind is taken away at the next start.
 The click with the wheel belongs to the desktop's programs there. The person can have it taken from them, see WheelHere and wheel_root.py."""
+import functools
 import os
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import gi
 
@@ -27,10 +29,10 @@ INTERFACE = f"<node><interface name='{NAME}'><method name='Next'/></interface></
 MEDIA = "org.gnome.settings-daemon.plugins.media-keys"
 OWN = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/virtmenu-next-{}/"
 OTHERS = ("org.gnome.desktop.wm.keybindings", "org.gnome.shell.keybindings", "org.gnome.mutter.keybindings", "org.gnome.mutter.wayland.keybindings", MEDIA)
-# busctl is part of systemd and answers in a few milliseconds, where a second Virt Menu would take a second to start. Nothing is started when the
+# busctl is part of systemd and answers in a few milliseconds, where a second virtual-virtman would take a second to start. Nothing is started when the
 # window is gone.
 COMMAND = f"busctl --user --auto-start=no call {NAME} {PATH} {NAME} Next"
-LOOK = 400                                      # milliseconds between two looks at whether Virt Menu is in front
+LOOK = 400                                      # milliseconds between two looks at whether virtual-virtman is in front
 
 
 def computer():
@@ -47,10 +49,15 @@ def accelerator(key):
     return Gtk.accelerator_name(keyval, Gdk.ModifierType(mods)) if keyval else ""
 
 
+@functools.lru_cache(4096)
+def meaning(words):
+    """(key, modifiers) of a shortcut. Kept, because all shortcuts of the desktop are compared each time. Only on the window's thread: GTK reads the keyboard for it."""
+    return tuple(Gtk.accelerator_parse(words))
+
+
 def same(a, b):
     """Whether two ways of writing a shortcut mean the same one. "<Primary>" and "<Control>" do, for example."""
-    a, b = Gtk.accelerator_parse(a), Gtk.accelerator_parse(b)
-    return bool(a.accelerator_key) and tuple(a) == tuple(b)
+    return bool(meaning(a)[0]) and meaning(a) == meaning(b)
 
 
 def settings(schema, path=None):
@@ -62,10 +69,15 @@ def settings(schema, path=None):
 
 
 class Shortcuts:
-    """The key and Ctrl+F11 as shortcuts of the desktop, while they are needed."""
+    """The key and Ctrl+F11 as shortcuts of the desktop, while they are needed.
+
+    Each time virtual-virtman comes to the front or leaves it, the desktop's shortcuts are read and changed. The desktop can take a second for that, just when the person goes on to another window.
+    So worker does it, one after the other in the order that it was asked for, and the window only compares."""
 
     def __init__(self):
         self.there = False
+        self.worker = ThreadPoolExecutor(1, thread_name_prefix="shortcuts")
+        self.known = None                       # what used() found last
         # The settings can be there without the desktop that follows them, because other desktops use parts of GNOME.
         self.media = settings(MEDIA) if "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":") else None
         self.put([])                            # a crash may have left them
@@ -73,30 +85,70 @@ class Shortcuts:
     def own(self, path):
         return path.startswith(OWN.split("{")[0])
 
-    def taken_by(self, key):
-        """What this shortcut does on the desktop already, in the desktop's own words. Empty when it is free."""
+    def used(self):
+        """[(what it does, in the desktop's own words, [its shortcuts])] of the whole desktop, without ours. From any thread: it only reads."""
+        found = []
         for schema in OTHERS:
             s = settings(schema)
             for name in s.list_keys() if s else ():
                 value = s.get_value(name)
-                if value.get_type_string() in ("as", "s") and name != "custom-keybindings" and any(same(k, key) for k in (value.unpack() if value.get_type_string() == "as" else [value.unpack()])):
-                    return name.replace("-", " ")
+                if value.get_type_string() in ("as", "s") and name != "custom-keybindings":
+                    found.append((name.replace("-", " "), value.unpack() if value.get_type_string() == "as" else [value.unpack()]))
         for path in self.media.get_strv("custom-keybindings") if self.media else ():
             s = settings(MEDIA + ".custom-keybinding", path)
-            if not self.own(path) and s and same(s.get_string("binding"), key):
-                return s.get_string("name")
-        return ""
+            if not self.own(path) and s:
+                found.append((s.get_string("name"), [s.get_string("binding")]))
+        self.known = found
+        return found
+
+    def taken_by(self, key, used=None):
+        """What this shortcut does on the desktop already, in the desktop's own words. Empty when it is free. used: what used() found, if that was looked up already."""
+        return next((name for name, keys in (self.used() if used is None else used) if any(same(k, key) for k in keys)), "")
+
+    def change(self, on, free):
+        """Put the shortcuts on the desktop, or take them away, without a wait. free(used): which ones to put there."""
+        self.there = on                         # from now on, so that the next look doesn't ask for the same again
+
+        def write(keys):
+            self.worker.submit(self._safely, self.put, keys)
+
+        def compare(used):
+            if self.there:                      # otherwise the window came back to the front meanwhile, and the shortcuts are not wanted any more
+                write(free(used))
+            return False
+        if not self.media:                      # another desktop, where nothing can be put
+            return
+        if on:
+            self.worker.submit(self._safely, lambda: GLib.idle_add(compare, self.used(), priority=GLib.PRIORITY_DEFAULT))
+        else:
+            write([])
+
+    @staticmethod
+    def _safely(fn, *args):
+        """Nobody waits for the worker, so nobody else would hear of an error."""
+        try:
+            fn(*args)
+        except Exception:
+            log.exception("The shortcuts for the way back from the desktop")
+
+    def end(self):
+        """The program ends: take the shortcuts away, and wait for that. Without an answer from the desktop it ends all the same, and the next start takes them away."""
+        self.change(False, None)
+        try:
+            self.worker.submit(lambda: None).result(3)
+        except TimeoutError:
+            log.warning("The desktop did not take the shortcuts away in time")
+        self.worker.shutdown(wait=False, cancel_futures=True)
 
     def put(self, keys):
-        """Have these shortcuts and no others. Each gets a place of its own in GNOME's list, which keeps the person's own ones as they are."""
-        self.there = bool(keys)
+        """Have these shortcuts and no others. Each gets a place of its own in GNOME's list, which keeps the person's own ones as they are. The desktop can take a second for it, see change()."""
         if not self.media:
             return
         old = self.media.get_strv("custom-keybindings")
         paths = [OWN.format(i) for i in range(len(keys))]
         for path, key in zip(paths, keys, strict=True):
             s = settings(MEDIA + ".custom-keybinding", path)
-            s.set_string("name", "Virt Menu: next screen")
+            s.set_string("name", "virtual-virtman: next screen")
             s.set_string("command", COMMAND)
             s.set_string("binding", key)
         new = [p for p in old if not self.own(p)] + paths
@@ -110,8 +162,8 @@ class Shortcuts:
 
 
 class WheelHere:
-    """The click with the wheel on the desktop, while Virt Menu is not in front. The service of wheel_root.py takes it away from the mouse for as long as we are
-    connected, and sends a byte for each click. If Virt Menu ends in whatever way, the connection ends with it, and the click is back with the desktop."""
+    """The click with the wheel on the desktop, while virtual-virtman is not in front. The service of wheel_root.py takes it away from the mouse for as long as we are
+    connected, and sends a byte for each click. If virtual-virtman ends in whatever way, the connection ends with it, and the click is back with the desktop."""
 
     def __init__(self, clicked):
         """clicked: what to do at each click."""
@@ -168,7 +220,7 @@ class Here:
     shortcuts = bus_name = None
 
     def start_here(self):
-        """Listen for the shortcut's call, and put it on the desktop whenever Virt Menu is not in front."""
+        """Listen for the shortcut's call, and put it on the desktop whenever virtual-virtman is not in front."""
         self.shortcuts = Shortcuts()
         self.wheel_here = WheelHere(self.from_desktop)
         if in_vm.SHOWN_IN:                      # on the monitors of a VM. The desktop's shortcuts belong to the first window
@@ -180,21 +232,21 @@ class Here:
 
         def got(bus, _name):
             bus.register_object(PATH, Gio.DBusNodeInfo.new_for_xml(INTERFACE).interfaces[0], called, None, None)
-        # A second Virt Menu does not get the name, and the shortcut then goes on calling the first one.
+        # A second virtual-virtman does not get the name, and the shortcut then goes on calling the first one.
         self.bus_name = Gio.bus_own_name(Gio.BusType.SESSION, NAME, Gio.BusNameOwnerFlags.DO_NOT_QUEUE, got, None, None)
         self.looking = GLib.timeout_add(LOOK, self.look_front)
         self.connect("destroy", self.stop_here)
 
     def stop_here(self, *_):
-        """The window closes. No look may follow, or it would find Virt Menu not in front and put the shortcuts back for good."""
+        """The window closes. No look may follow, or it would find virtual-virtman not in front and put the shortcuts back for good."""
         GLib.source_remove(self.looking)
         self.closed = True
-        self.shortcuts.put([])
+        self.shortcuts.end()
         self.wheel_here.want(False)
         Gio.bus_unown_name(self.bus_name)
 
     def in_front(self):
-        """Whether the keys come to Virt Menu now: to one of its windows, or to FreeRDP inside of it."""
+        """Whether the keys come to virtual-virtman now: to one of its windows, or to FreeRDP inside of it."""
         if time.monotonic() - self.leaving < 1:
             return False                        # on its way out, see to_desktop()
         if any(w.is_active() for w in Gtk.Window.list_toplevels()):
@@ -205,19 +257,20 @@ class Here:
         except Exception:                       # the session of Remote Desktop is just closing
             return False
 
-    def wanted_shortcuts(self):
-        """[(shortcut, what it does on this desktop already)] for the ways back."""
+    def wanted_shortcuts(self, used=None):
+        """[(shortcut, what it does on this desktop already)] for the ways back. used: what Shortcuts.used() found, if that was looked up already."""
+        used = self.shortcuts.used() if used is None else used
         keys = [accelerator(flip.key_of(self.cfg)), "<Primary>F11", "<Primary><Super>F11"]
-        return [(k, self.shortcuts.taken_by(k)) for i, k in enumerate(keys) if k and not any(same(k, other) for other in keys[:i])]
+        return [(k, self.shortcuts.taken_by(k, used)) for i, k in enumerate(keys) if k and not any(same(k, other) for other in keys[:i])]
 
     def look_front(self):
-        """Virt Menu came to the front or left it: take the shortcuts off the desktop, or put them there."""
+        """virtual-virtman came to the front or left it: take the shortcuts off the desktop, or put them there."""
         if self.closed:                         # to_desktop() asks for a look of its own, which can come late
             return False
         try:
             want = self.cfg["next_here"] and not self.in_front()
             if want != self.shortcuts.there:
-                self.shortcuts.put([k for k, other in self.wanted_shortcuts() if not other] if want else [])
+                self.shortcuts.change(want, lambda used: [k for k, other in self.wanted_shortcuts(used) if not other])
             # While the mouse is on another computer or in a VM of the shared mouse, the click belongs there.
             self.wheel_here.want(want and self.cfg["next_wheel_here"] and not share.running().get("inside"))
         except Exception:                       # the next look can work. GLib would end the timer
@@ -235,6 +288,7 @@ class Here:
         this computer. One that is off is passed by, but it keeps its place, so that the way can begin at its page. MeshCentral computers have a round of their own, see stops_from()."""
         vms = [(f"screen|{uri}|{v['uuid']}", v["name"], v["state"] == "running") for uri in self.hosts if isinstance(self.data.get(uri), dict) for v in self.data[uri]["vms"]
                if v["uuid"] != in_vm.SHOWN_IN or self.own_shown]          # not the VM that shows this very window
+        vms += [(f"dos|{m['uuid']}", m["name"], on) for m, on in self.dos]       # they have a list of their own, and one that runs is a stop like any other
         return [*vms, *([(HERE, computer(), True)] if self.cfg["next_here"] else [])]
 
     def stops_from(self, page):
@@ -254,7 +308,7 @@ class Here:
     def marked_stop(self):
         """The stop that is highlighted in the list on the right, or None."""
         node = self.chosen()                    # without a click in the list, it is the computer that the open page is about
-        return node.replace("vm|", "screen|", 1) if node and node.split("|")[0] in ("vm", "mesh", HERE) else None
+        return node.replace("vm|", "screen|", 1) if node and node.split("|")[0] in ("vm", "mesh", "dos", HERE) else None
 
     def mark_stop(self, page):
         """The highlight goes along with the key, so that the list always says where the next press goes on from. The page beside the list stays as it is, because what the key
@@ -282,8 +336,9 @@ class Here:
         # The desktop needs a moment to take the keyboard away from here. The shortcuts do not wait for that, or a quick second press would be lost.
         self.leaving = time.monotonic()
         self.look_front()
-        ways = [k for k, other in self.wanted_shortcuts() if not other] if self.shortcuts.media else []
-        way = f"{flip.ways(self.cfg)}: next VM" if ways and same(ways[0], accelerator(flip.key_of(self.cfg))) else f"{flip.FIXED}: next VM" if ways else "Virt Menu is in the dock"
+        # What the last look found is enough for the words on the label. Before the first one, the desktop has to be asked
+        ways = [k for k, other in self.wanted_shortcuts(self.shortcuts.known) if not other] if self.shortcuts.media else []
+        way = f"{flip.ways(self.cfg)}: next VM" if ways and same(ways[0], accelerator(flip.key_of(self.cfg))) else f"{flip.FIXED}: next VM" if ways else "virtual-virtman is in the dock"
         self.unlabel()
         self.labels = [identify.Label(self, computer(), ["This computer", way], lambda: (area.x, area.y, area.width, area.height),
                                       self.full.height if self.full else 0)]      # in the same place as on the VMs

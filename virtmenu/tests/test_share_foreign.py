@@ -337,18 +337,18 @@ def test_a_new_vm_does_not_end_up_in_the_square_of_a_deleted_one(monkeypatch, tm
     share.place(config, "gone", "windows11", "10.213.77.4", [1, 0])
     share.place(config, "here", "win11", "10.213.77.3", [2, 0])
     share.place(config, "other:A:nas", "nas", "", [3, 0])
-    share.place(config, "new", "windows11-AMDGPU", "10.213.77.4", [-1, 0])      # it got the number that the deleted one had
+    share.place(config, "new", "win-amd", "10.213.77.4", [-1, 0])      # it got the number that the deleted one had
     assert set(config["vms"]) == {"here", "other:A:nas", "new"}
     config["vms"]["other:A:nas"]["vm"] = "here"
     share.save(config)
-    share.titled({"new": "windows11-AMDGPU"})
+    share.titled({"new": "win-amd"})
     assert len(share.load()["vms"]) == 3, "one title says nothing about the other VMs"
-    share.titled({"new": "windows11-AMDGPU"}, True)
+    share.titled({"new": "win-amd"}, True)
     assert set(share.load()["vms"]) == {"other:A:nas", "new"} and "vm" not in share.load()["vms"]["other:A:nas"]
 
 
 def test_a_vm_twice_and_another_one_without_a_square(monkeypatch, tmp_path):
-    """As it really happened: win11 joined with the helper and with Deskflow, and windows11-AMDGPU was connected but in no square."""
+    """As it really happened: win11 joined with the helper and with Deskflow, and win-amd was connected but in no square."""
     from virtmenu import share_others_pages as pages
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setattr(share, "keep_running", lambda *_: None)
@@ -368,7 +368,7 @@ def test_a_vm_twice_and_another_one_without_a_square(monkeypatch, tmp_path):
             return {"52:54:00:00:00:09": ("win11", "Win11 Nvidia Display")}
 
         def vm_list(self, _uri):
-            return [("studio", "ubuntu-studio-26.04"), ("win11", "Win11 Nvidia Display"), ("amd", "windows11-AMDGPU")]
+            return [("studio", "ubuntu-studio-26.04"), ("win11", "Win11 Nvidia Display"), ("amd", "win-amd")]
 
         def link_address(self, uuid):
             return {"studio": "10.213.77.4", "win11": "10.213.77.2", "amd": "10.213.77.8"}[uuid]
@@ -382,13 +382,13 @@ def test_a_vm_twice_and_another_one_without_a_square(monkeypatch, tmp_path):
     w.recognise_screens()
     config = share.load()
     assert share.doubles(config["vms"], status["vms"]) == {flow} and config["vms"]["win11"]["name"] == "Win11 Nvidia Display"
-    assert w.unplaced_vms(config, status) == [("amd", "windows11-AMDGPU", "10.213.77.8")]
+    assert w.unplaced_vms(config, status) == [("amd", "win-amd", "10.213.77.8")]
     w.vm_list = lambda _uri: None               # the window has just opened, and the list of VMs is not there yet
     w.place_new()
     assert "amd" not in share.load()["vms"]
     del w.vm_list
     w.place_new()
-    assert share.load()["vms"]["amd"]["address"] == "10.213.77.8" and "windows11-AMDGPU" in w.said, "the helper is all that it needs"
+    assert share.load()["vms"]["amd"]["address"] == "10.213.77.8" and "win-amd" in w.said, "the helper is all that it needs"
     config = share.load()
     share.remove(config, "amd")
     share.save(config)
@@ -402,17 +402,17 @@ def test_a_vm_twice_and_another_one_without_a_square(monkeypatch, tmp_path):
     del config["vms"]["amd"]
     square = share.add_empty(config, (-2, 0))
     share.save(config)
-    w.square_vm(square, "amd", "windows11-AMDGPU")
+    w.square_vm(square, "amd", "win-amd")
     config = share.load()
-    assert config["vms"]["amd"] == {"name": "windows11-AMDGPU", "address": "10.213.77.8", "spot": [-2, 0]} and not config["empty"]
+    assert config["vms"]["amd"] == {"name": "win-amd", "address": "10.213.77.8", "spot": [-2, 0]} and not config["empty"]
     assert w.went == "others|amd" and pages.unplaced(status, config) == []
     # Add Deskflow shows a new one in the grid, once, and leaves alone who only renews the helper
     config["vms"].pop("amd")
     share.save(config)
     w.went = ""
-    w.helper_added("amd", "windows11-AMDGPU")
+    w.helper_added("amd", "win-amd")
     assert w.show_in_grid("amd") and w.went == "others|amd" and not w.show_in_grid("amd")
-    w.helper_added("amd", "windows11-AMDGPU")
+    w.helper_added("amd", "win-amd")
     assert not w.show_in_grid("amd")
     config = share.load()
 

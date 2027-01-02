@@ -16,7 +16,7 @@ def keep(uuid, title, password, what="Remote Desktop of"):
     if not Secret:
         return False
     try:
-        return Secret.password_store_sync(SCHEMA, {"vm": uuid}, Secret.COLLECTION_DEFAULT, f"Virt Menu: {what} {title}", password, None)
+        return Secret.password_store_sync(SCHEMA, {"vm": uuid}, Secret.COLLECTION_DEFAULT, f"virtual-virtman: {what} {title}", password, None)
     except GLib.Error as e:
         log.info("Keyring: %s", e.message)
         return False
@@ -40,3 +40,34 @@ def forget(uuid):
             Secret.password_clear_sync(SCHEMA, {"vm": uuid}, None)
         except GLib.Error as e:
             log.info("Keyring: %s", e.message)
+
+
+def every():
+    """All passwords that virtual-virtman keeps: [{"vm", "label", "password"}], for the backup of the settings. Asks the person to open the keyring when it is locked.
+    Raises OSError when it stays locked, because a backup without the passwords must not look like one that has them."""
+    if not Secret:
+        return []
+    try:
+        flags = Secret.SearchFlags.ALL | Secret.SearchFlags.UNLOCK | Secret.SearchFlags.LOAD_SECRETS
+        out = []
+        for item in Secret.password_search_sync(SCHEMA, {}, flags, None):
+            value = item.retrieve_secret_sync(None)
+            if value is None:
+                raise OSError("The keyring with the saved passwords stayed locked.")
+            out.append({"vm": item.get_attributes()["vm"], "label": item.get_label(), "password": value.get_text()})
+        return sorted(out, key=lambda x: x["vm"])
+    except GLib.Error as e:
+        log.info("Keyring: %s", e.message)
+        raise OSError(f"The keyring with the saved passwords did not answer: {e.message}") from e
+
+
+def put_back(items):
+    """Store what every() gave. Raises OSError when the keyring does not take one."""
+    if items and not Secret:
+        raise OSError("There is no keyring here.")
+    try:
+        for x in items:
+            if not Secret.password_store_sync(SCHEMA, {"vm": x["vm"]}, Secret.COLLECTION_DEFAULT, x["label"], x["password"], None):
+                raise OSError("The keyring did not take a password.")
+    except GLib.Error as e:
+        raise OSError(f"The keyring did not take the passwords: {e.message}") from e

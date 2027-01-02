@@ -10,7 +10,7 @@ from gi.repository import Gdk, GLib, Gtk, GtkSource, Pango
 from . import distro, explain, gpu, intent
 from .distro import HOST
 from .cards import ask_card
-from .ui import Scroll, XmlEditor, button, label, pretty, row
+from .ui import BETWEEN, Scroll, XmlEditor, button, label, pretty, row
 
 
 @dataclasses.dataclass
@@ -57,12 +57,12 @@ SKIPPED = {
 }
 
 
-DRIVERCTL = ("A saved setting of driverctl for this hardware. Virt Menu's own rule replaces it, so the file goes away. Undo brings it back.",
+DRIVERCTL = ("A saved setting of driverctl for this hardware. virtual-virtman's own rule replaces it, so the file goes away. Undo brings it back.",
              "driverctl may then give the hardware to the driver in this file, if it runs at startup.")
 
 
-OWN_HOOK = ("Your own hook for this VM. Virt Menu does this step now, so the file is set aside. Undo brings it back. Skip this to keep yours: then Virt Menu leaves "
-            "the hand-over to it.", "Your hook keeps doing the hand-over, and Virt Menu stays out of it.")
+OWN_HOOK = ("Your own hook for this VM. virtual-virtman does this step now, so the file is set aside. Undo brings it back. Skip this to keep yours: then virtual-virtman leaves "
+            "the hand-over to it.", "Your hook keeps doing the hand-over, and virtual-virtman stays out of it.")
 
 
 def about(path):
@@ -129,7 +129,8 @@ class Side:
     def __init__(self, title, editable, css):
         """One half of the comparison. editable: the right half. css: the font."""
         self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        self.box.pack_start(label(title, "section"), False, False, 0)
+        self.title = label(title, "section")
+        self.box.pack_start(self.title, False, False, 0)
         self.buf = GtkSource.Buffer()
         self.view = GtkSource.View(buffer=self.buf, show_line_numbers=True, monospace=True, editable=editable,
                                    cursor_visible=editable, left_margin=6, insert_spaces_instead_of_tabs=True, tab_width=2)
@@ -240,6 +241,7 @@ class Compare(Gtk.Box):
             self.loading = False
             side.buf.place_cursor(side.buf.get_start_iter())
         self.right.view.set_editable(c.after is not None and not c.fixed)
+        self.right.title.set_text("After your approval" if c.fixed else "After your approval, editable")
         self._compare()
         GLib.timeout_add(150, self._first, c)   # once the text has its size
 
@@ -329,7 +331,7 @@ class Steps(Gtk.Box):
     def __init__(self, changes, intro, finish, cancel, font="Monospace 10"):
         """Lead through the changes one at a time. finish: called at the end, when all have an answer. cancel: called to stop, and then nothing
         changes."""
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN)
         self.changes, self.at, self.finish = changes, 0, finish
         self.title = label("", "section")
         self.pack_start(self.title, False, False, 0)

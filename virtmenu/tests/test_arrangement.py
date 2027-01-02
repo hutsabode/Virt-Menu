@@ -63,6 +63,22 @@ HDMI-1 disconnected (normal left inverted right x axis y axis)
 # "main" is renamed while the helper is read in, so the field of that name in struct output is called helper_main here, too.
 PROGRAM = """#define main helper_main
 #include "linux.c"
+/* The line to another computer needs the TLS library, which isn't there for a test. Nothing here uses it. */
+int far_ready(void) { return 0; }
+int far_alone(void) { return 0; }
+int far_secret(void) { return 0; }
+int far_linked(void) { return 0; }
+int far_first(void) { return 0; }
+intptr_t far_dial(void) { return -1; }
+int run_line(int drives) { (void)drives; return 1; }
+int far_command(int argc, const char *const *argv, int (*put_in)(void), int (*take_out)(void)) { (void)argc; (void)argv; (void)put_in; (void)take_out; return 1; }
+const struct far_bar *far_bar(void) { return 0; }
+void far_mark_alone(int on) { (void)on; }
+void far_bar_start(void) {}
+/* Nor the files of this computer for another one */
+void drives_start(void) {}
+int drives_can(void) { return 0; }
+int drives_want(uint32_t level, uint32_t how, const uint8_t *pictures, size_t size) { (void)level; (void)how; (void)pictures; (void)size; return 0; }
 #undef main
 int main(int argc, char **argv)
 {
@@ -92,7 +108,7 @@ def reader(tmp_path_factory):
         pytest.skip("no compiler")
     folder = tmp_path_factory.mktemp("reader")
     (folder / "t.c").write_text(PROGRAM)
-    others = [str(HELPER / f) for f in ("link.c", "split.c", "desk.c", "stills.c", "share.c", "share_linux.c", "show.c", "show_linux.c", "version.c")]
+    others = [str(HELPER / f) for f in ("link.c", "split.c", "desk.c", "stills.c", "share.c", "share_linux.c", "show.c", "jpeg.c", "rfx.c", "show_linux.c", "version.c")]
     done = subprocess.run(["cc", *FLAGS, "-w", "-I", str(HELPER), str(folder / "t.c"), *others, "-o", str(folder / "t"), "-lpthread", "-ldl", "-lm"],
                           capture_output=True, text=True, check=False)
     if done.returncode and "No such file" in done.stderr:

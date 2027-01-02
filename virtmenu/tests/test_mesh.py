@@ -1,6 +1,8 @@
 """MeshCentral: what goes to and comes from an agent, the keys, and the list of computers. The connection itself is tried by hand against a real
 server, see NOTES.md."""
 import struct
+import threading
+import time
 import types
 
 import pytest
@@ -480,3 +482,15 @@ def test_another_program_that_wants_another_monitor_is_not_fought(monkeypatch):
     clock[0] += 6
     a.tell(s)
     assert a.now == 1
+
+
+def test_two_entries_with_one_name_are_told_apart():
+    """A computer that was installed anew has a new entry, and the old one stays on the server."""
+    s = mesh.Server.__new__(mesh.Server)
+    s.nodes, s.groups, s.last, s.problem, s.connected, s.computers = {}, {"g": "Office"}, {}, "", True, []
+    s.changed, s.asked, s.lock, s.listed = lambda: None, {}, threading.Lock(), False
+    s.heard({"action": "nodes", "nodes": {"g": [{"_id": "old", "name": "pc-7"}, {"_id": "new", "name": "PC-7", "conn": 1}, {"_id": "x", "name": "x"}]}})
+    s.heard({"action": "lastconnects", "lastconnects": {"old": 1700000000000, "new": 1800000000000, "x": 1700000000000}})
+    names = {c.id: mesh_list.named(c, s.computers) for c in s.computers}
+    assert names == {"old": "pc-7, last on " + time.strftime("%Y-%m-%d", time.localtime(1700000000)), "new": "PC-7", "x": "x"}
+    assert [r.name for r in mesh_list.look([{"id": "s", "name": "S"}], {"s": s}, ("s", "Office"))[2]][1:] == [names[c.id] for c in s.computers]

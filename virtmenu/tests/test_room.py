@@ -62,5 +62,5 @@ def test_the_saved_definition_is_not_touched():
     h.refuse_shared = lambda *_: None          # tested in test_disk_use.py
     h.xml = lambda _u: ET.fromstring("<domain><name>w</name><memory unit='GiB'>32</memory><currentMemory unit='KiB'>99</currentMemory></domain>")
     h.open = lambda: type("C", (), {"createXML": staticmethod(lambda x, _f: made.append(ET.fromstring(x)))})
-    h.start_smaller("u", 4096)
+    h.start_once("u", 4096)
     assert [(made[0].find(t).text, made[0].find(t).get("unit")) for t in ("memory", "currentMemory")] == [("4096", "MiB")] * 2

@@ -1,7 +1,7 @@
 """The way of the mouse from a VM in full screen onto the monitors that are plugged into the VM's own graphics card, and back.
 
 Full screen shows one screen of the VM on a monitor of this computer. The VM's other screens can be real monitors that stand beside it. For the VM all of
-them are one desktop, only this computer's pointer ends at the edge of its own monitor. So at an edge behind which the VM has another screen, Virt Menu
+them are one desktop, only this computer's pointer ends at the edge of its own monitor. So at an edge behind which the VM has another screen, virtual-virtman
 holds this computer's pointer where nobody sees it, and moves only the VM's pointer: it adds up how far the hand moves, and tells the helper the
 screen and the place on it. The helper can do that for every screen of the VM, so it needs nothing new. When the way leads back onto the screen that is shown
 here, this computer's pointer appears again at that place.

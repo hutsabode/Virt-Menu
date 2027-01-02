@@ -6,7 +6,7 @@ import os
 
 from gi.repository import GLib, GObject, Gtk
 
-from .ui import Scroll, label
+from .ui import EDGE, BETWEEN, Scroll, full_names, label
 
 CANCELS = (Gtk.ResponseType.CANCEL, Gtk.ResponseType.CLOSE)
 
@@ -30,7 +30,7 @@ class Card(Gtk.Box):
     __gsignals__ = {"response": (GObject.SignalFlags.RUN_LAST, None, (int,))}
 
     def __init__(self, title, app):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=28)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN, margin=EDGE)
         self.app, self.loop, self.answer, self.default, self.buttons, self.before = app, None, Gtk.ResponseType.DELETE_EVENT, None, [], None
         self.title = label(title, "page-title")
         self.pack_start(self.title, False, False, 0)
@@ -110,6 +110,8 @@ class Card(Gtk.Box):
         at = Gtk.get_event_widget(ev)
         if at is None or at is self or at.is_ancestor(self):
             return False
+        if self.app.debug_pressed_through(at):  # the question itself can be what the report is about, so it stays open
+            return True
         if any(at is b or at.is_ancestor(b) for b in (self.app.back, self.app.leave)):
             self.leave()
         elif self.loop or not self.can_leave():
@@ -134,7 +136,7 @@ class FileCard(Card):
         self.files = Gtk.FileChooserWidget(action=action, select_multiple=select_multiple, vexpand=True)
         self.content.pack_start(self.files, True, True, 0)
         self.files.connect("file-activated", lambda _w: self.response(Gtk.ResponseType.OK))
-        for name in ("get_filename", "get_filenames", "set_current_folder", "set_current_name", "add_filter"):
+        for name in ("get_filenames", "set_current_folder", "set_current_name", "add_filter"):
             setattr(self, name, getattr(self.files, name))
 
     def response(self, answer):
@@ -143,7 +145,17 @@ class FileCard(Card):
         if answer == Gtk.ResponseType.OK and self.files.get_action() == Gtk.FileChooserAction.OPEN and path and os.path.isdir(path):
             self.files.set_current_folder(path)
             return
+        if answer == Gtk.ResponseType.OK and self.files.get_action() == Gtk.FileChooserAction.SAVE and not (self.files.get_current_name() or "").strip():
+            self.hint.set_text("Type a name for the file first.")          # GTK gives no path then, and the caller would take that for Cancel and say nothing
+            return
         Card.response(self, answer)
+
+    def get_filename(self):
+        """The chosen path. When a file is to be saved and a folder is marked in the list, GTK gives that folder instead of a file: its own dialog handles this, but the
+        list alone does not. The person means a file in that folder, so its name is added. Without this, the work was done and then could not be stored under
+        the name of a folder."""
+        path, name = self.files.get_filename(), self.files.get_current_name() if self.files.get_action() == Gtk.FileChooserAction.SAVE else ""
+        return os.path.join(path, name.strip()) if name and path and os.path.isdir(path) else path
 
 
 def _app_of(widget):
@@ -179,19 +191,75 @@ def yes_or_cancel(dlg, yes, look="suggested-action", enter=Gtk.ResponseType.OK, 
     return b
 
 
-def choose_path(title, parent, yes="Choose", action=Gtk.FileChooserAction.SELECT_FOLDER, folder=None, name="", several=False):
+def _all_in(widget, kind):
+    """Every widget of a kind below another one, also those that GTK keeps for itself."""
+    found = [widget] if isinstance(widget, kind) else []
+    if isinstance(widget, Gtk.Container):
+        widget.forall(lambda w: found.extend(_all_in(w, kind)))
+    return found
+
+
+def _folder_icon(_col, cell, model, it, _data=None):
+    """Give a .zip the icon of a folder, since it opens like one. GTK has set the icon of the file already, and that stays for all others. The name is in GTK's first column."""
+    name = model.get_value(it, 0)
+    if isinstance(name, str) and name.lower().endswith(".zip"):
+        cell.set_property("icon-name", "folder")
+
+
+def equal_sides(files, beside):
+    """Give the list of files and the widget beside it the same width, whatever the window's size and the length of the names. GTK's own list of files keeps the most of the width
+    and has no option for that, so this goes to the box around both. If another GTK is built differently, all stays as GTK does it."""
+    lists = [v for v in _all_in(files, Gtk.TreeView) if not v.is_ancestor(beside)]
+    around = beside.get_parent()                # GTK's own box for a preview
+    both = around and around.get_parent()
+    if not lists or not isinstance(both, Gtk.Box) or not lists[0].is_ancestor(both):
+        return
+    both.set_homogeneous(True)
+    both.set_child_packing(around, True, True, 0, Gtk.PackType.START)
+    for view in lists:
+        view.set_has_tooltip(False)             # GTK has one of its own, which only tells something about files that were searched for. Both work after the next line
+        full_names(view)
+        holder = view.get_ancestor(Gtk.ScrolledWindow)
+        if holder:                              # or the list could not get narrower than all its columns
+            holder.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        for col in view.get_columns()[1:-1]:    # half the width has room for the name and the date
+            col.set_visible(False)
+            # GTK shows them again with each folder that it reads
+            col.connect("notify::visible", lambda c, _p: c.get_visible() and c.set_visible(False))
+        for cell in view.get_columns()[0].get_cells():
+            if isinstance(cell, Gtk.CellRendererPixbuf):        # the only place where GTK lets a program change the icons of its list
+                view.get_columns()[0].set_cell_data_func(cell, _folder_icon)
+    for stack in _all_in(files, Gtk.Stack):     # these also keep the width of what they don't show, such as the field for a search
+        stack.set_hhomogeneous(False)
+
+
+def choose_path(title, parent, yes="Choose", action=Gtk.FileChooserAction.SELECT_FOLDER, folder=None, name="", several=False, beside=None, hidden=False):
     """Let the person choose a file or a folder. Returns None after Cancel, else its path, or "" when nothing was marked. several: a list of paths, which
     is empty in both cases.
 
-    yes: what the button says. folder: where to begin, when that is there. name: the suggested name of a file that is to be saved."""
+    yes: what the button says. folder: where to begin, when that is there. name: the suggested name of a file that is to be saved.
+    beside: a widget for the space beside the files. Its offer(path) says whether it has something to show for the file that has the cursor.
+    hidden: show hidden files as well."""
     dlg = file_card(title, parent, action, **({"select_multiple": True} if several else {}))
     dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, yes, Gtk.ResponseType.OK)
     if folder and os.path.isdir(folder):
         dlg.set_current_folder(folder)
     if name:
         dlg.set_current_name(name)
+    files = getattr(dlg, "files", dlg)          # the card has the list of files inside, and a dialog is that list itself
+    before = files.get_show_hidden()
+    if hidden:
+        files.set_show_hidden(True)
+    if beside:
+        files.set_preview_widget(beside)
+        files.set_use_preview_label(False)
+        files.connect("update-preview", lambda w: w.set_preview_widget_active(bool(beside.offer(w.get_preview_filename()))))
+        files.set_preview_widget_active(bool(beside.offer("")))
+        equal_sides(files, beside)
     ok = dlg.run() == Gtk.ResponseType.OK
     found = (dlg.get_filenames() if ok else []) if several else (dlg.get_filename() or "") if ok else None
+    if hidden:
+        files.set_show_hidden(before)           # GTK remembers it at the end for the windows of all programs, and that is not ours to change
     dlg.destroy()
     return found
 

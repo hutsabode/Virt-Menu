@@ -1,7 +1,7 @@
 """The picture of this computer's own monitors, the way its desktop offers it to programs: the ScreenCast portal.
 
-On Wayland no program can look at the screen by itself, and that is a good thing. So the desktop asks the person once which monitors Virt Menu may show. With its answer comes a word that stands
-for this permission. Virt Menu keeps it in its settings, and shows it the next time, so that nobody is asked again. The desktop's own settings can take the permission back.
+On Wayland no program can look at the screen by itself, and that is a good thing. So the desktop asks the person once which monitors virtual-virtman may show. With its answer comes a word that stands
+for this permission. virtual-virtman keeps it in its settings, and shows it the next time, so that nobody is asked again. The desktop's own settings can take the permission back.
 
 The pictures come through PipeWire, which GStreamer reads. There is no GTK in this file, so that the pictures can be tested without a window."""
 import os
@@ -28,7 +28,7 @@ FASTEST = 30                                    # pictures a second. More would 
 
 
 def missing():
-    """The packages that the pictures need and this computer doesn't have, by their names on Ubuntu. Virt Menu does everything else without them."""
+    """The packages that the pictures need and this computer doesn't have, by their names on Ubuntu. virtual-virtman does everything else without them."""
     if Gst is None:
         return ["gir1.2-gstreamer-1.0", *sorted(set(PARTS.values()))]
     Gst.init(None)

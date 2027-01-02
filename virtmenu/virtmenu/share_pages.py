@@ -16,7 +16,7 @@ HOW = (f"•  Push the pointer against the edge of {HOST}'s screens where the VM
        "•  Scroll Lock keeps the mouse in the VM, for games. Press it again to let go.\n"
        "•  While a VM is in full screen, the edges of all your monitors stay closed, so that F11 and all other keys stay with the VM. Press F11 first to go to another screen of the grid. Only monitors that you put in place under Arrange the screens of all VMs can be reached in full screen, too. The corners of the screens always stay closed, so that you can reach the buttons of a large window.\n"
        f"•  Super+Shift+Escape always brings the mouse back to {HOST}. If a VM hangs, it comes back by itself after about three seconds.\n"
-       f"•  {HOST} asks at every start if Virt Menu may do this. Turn on the switch in that window, then click Share. On the page with the grid, tick Start without {HOST}'s question, and it does not ask.\n"
+       f"•  {HOST} asks at every start if virtual-virtman may do this. Turn on the switch in that window, then click Share. On the page with the grid, turn on Start without {HOST}'s question, and it does not ask.\n"
        "•  Quit Deskflow, Input Leap or Synergy on both sides, so that two programs don't fight over the mouse.")
 
 
@@ -48,7 +48,7 @@ class SharePages:
         """Shows whether the VM has the mouse connection and how it goes at the moment. The places of all screens are on the page Mouse and keyboard for all. Setting up needs
         root, for the VM's extra network card and the helper in its disk, so it asks first."""
         v = self.vm(uri, uuid)
-        p = Page("Mouse and keyboard", f"Use this computer's mouse and keyboard on the VM's own monitor, as if it stood next to {HOST}'s. Virt Menu's own helper does the work of Deskflow.")
+        p = Page("Mouse and keyboard", f"Use this computer's mouse and keyboard on the VM's own monitor, as if it stood next to {HOST}'s. virtual-virtman's own helper does the work of Deskflow.")
         if not v or uri != gpu.URI:
             p.add_row(label("This works only for VMs on this computer."))
             return p
@@ -56,7 +56,9 @@ class SharePages:
         config, xml = share.load(), self.hosts[uri].dom(uuid).XMLDesc(3)
         mine, address = config["vms"].get(uuid), share.address_in(xml)
         done = bool(mine and address == mine["address"])
-        if done:
+        if config["off"]:                       # what the program in the background says about the VM would only confuse then, as it does not run
+            self.off_rows(p)
+        elif done:
             line = p.add_row(label(""))
             again = p.add_row(row(button("Ask again", self.ask_desktop_again, "suggested-action")))
             again.set_no_show_all(True)
@@ -93,13 +95,7 @@ class SharePages:
             if gpu.link_way() != "6d" and gpu.no_link(xml):
                 self.message("This VM cannot share the mouse", gpu.INNER_SHARE)
                 return
-            self.if_installed(uri, uuid, ADD_HELPER, put_in)
-
-        def put_in():
-            # Writing over a helper needs no question. A new network card in the VM does.
-            if address or self.ask_share(name):
-                self.root_steps("Setting up the mouse and keyboard", [(["share", uuid], None), (["helper-put", uuid, "now", "over"], None)],
-                                lambda out: self.finish_share(uri, uuid, save, out.split()), disc=self.by_hand_helper(uri, uuid))
+            self.add_helper(uri, uuid)          # the same as everywhere else
 
         def give_square():
             """The card is there, so only the grid does not know the VM. This needs no password and changes nothing in the VM."""
@@ -122,29 +118,30 @@ class SharePages:
         p.add_row(label(HOW))
         return p
 
-    def ask_share(self, name):
-        """The private network is never made without asking."""
-        text = (f"Virt Menu puts its helper into {name}, or updates it, and starts a small program here that hands over the mouse and keyboard at the edge of the screen. "
-                "If All Shot put the helper there already, it is the same one.")
-        text += (f"\n\n{name} also gets a second network card, on a private network called {gpu.LINK_NET}. It ends inside this computer: it has no internet, your home "
-                 "network cannot see it, and the VMs on it cannot reach each other. The picture of a VM's graphics card and All Shot use the same one.")
-        return self.ask(f"Share the mouse and keyboard with {name}?", text, ADD_HELPER)
+    def connect_vm(self, uri, uuid, then=lambda _connected: None, more=""):
+        """Give a VM only its card on the private network, and leave the helper in it alone. then(whether it is connected now) comes at the end, but not after an error, which
+        root_steps() has shown already. more: what it is needed for, in a sentence of its own.
 
-    def finish_share(self, uri, uuid, save, out):
-        """Everything is in place, or the VM has to be off once for the helper or the card."""
-        save()
-        name, helper_missing = self.vm(uri, uuid)["name"], "LATER" in out
-        if not helper_missing and "RESTART" not in out:
-            if not self.show_in_grid(uuid):
-                self.go(f"share|{uri}|{uuid}")
+        The helper can also come from the Deskflow CD, and nothing made this card then. Move Programs and the mouse need it: both go over this network."""
+        name, xml = self.vm(uri, uuid)["name"], self.hosts[uri].xml(uuid)
+        if gpu.link_way() != "6d" and gpu.no_link(xml):
+            self.message(f"{name} can't be connected", gpu.INNER_SHARE)
+            then(False)
             return
-        self.go(f"share|{uri}|{uuid}")
-        if not self.ask(f"Restart {name} now?", f"{name} has to be off once for this. It is shut down and started again. Save your work in it first.", "Restart it"):
-            self.message("Not finished yet", f"Shut {name} down when it suits you, then open Mouse and keyboard and click {ADD_HELPER}." if helper_missing else
-                         f"It works after {name} was off once.", Gtk.MessageType.INFO)
-            self.show_in_grid(uuid)
+        if not self.ask(f"Connect {name} to this computer?", (more + " " if more else "") + gpu.CARD_WORDS, "Connect"):
+            then(False)
             return
-        self.finish_picture(uri, uuid, helper_missing, f"open Mouse and keyboard and click {ADD_HELPER}")
+
+        def made(out):
+            if hasattr(self, "wall_addresses"):
+                self.wall_addresses.pop(uuid, None)     # the old answer, that it has none, would count for some seconds more
+            if "RESTART" not in out.split():
+                then(True)
+            elif self.ask(f"Restart {name} now?", f"The card couldn't go into {name} while it runs, so it has to be off once. It is shut down and started again. Save your work in it first.", "Restart it"):
+                self.finish_picture(uri, uuid, False, "start it again")
+            else:
+                self.message("Not finished yet", f"It works after {name} was shut down fully and started again.", Gtk.MessageType.INFO)
+        self.root_steps(f"Connecting {name}", [(["share", uuid], None)], made)
 
     def ask_desktop_again(self):
         config = share.load()

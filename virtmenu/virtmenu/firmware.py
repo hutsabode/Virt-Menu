@@ -273,7 +273,7 @@ def notes(root, want, tpm_wanted, disks, windows, plan=None, direct=lambda _root
     if not new and tpm_wanted == had:
         return []
     if new and want == SECURE and "q35" not in root.find("os/type").get("machine", "") and root.find("os/type").get("arch", "x86_64") == "x86_64":
-        return [("bad", "This VM has the i440FX chipset, and Secure Boot works only with Q35. The safe way is a new VM. Virt Menu changes the chipset of this one only together with a virtual IOMMU, on the page Nested Virtualization.")]
+        return [("bad", "This VM has the i440FX chipset, and Secure Boot works only with Q35. The safe way is a new VM. virtual-virtman changes the chipset of this one only together with a virtual IOMMU, on the page Nested Virtualization.")]
     if disks is None:
         return [("note", "Looking at the VM's disks, to see what this change means for them…")]
     if disks["empty"]:
@@ -285,7 +285,7 @@ def notes(root, want, tpm_wanted, disks, windows, plan=None, direct=lambda _root
                 out.append(("bad", f"The system on the VM's disk was installed for {old.upper()} and will not start with {coming.upper()}. "
                             f"Install it again after the change, or leave this as it is. {BACK}"))
             elif coming not in disks["starts"]:     # nothing to start from was found, or a disk could not be read
-                out.append(("bad", f"Virt Menu can't tell how the system on the VM's disks was installed. One that was installed for {old.upper()} does not start with {coming.upper()}. {BACK}"))
+                out.append(("bad", f"virtual-virtman can't tell how the system on the VM's disks was installed. One that was installed for {old.upper()} does not start with {coming.upper()}. {BACK}"))
         elif new and not windows:
             out.append(("caution", "The VM gets new UEFI settings, so it forgets its start entries. Ubuntu and Windows are found all the same. Some other systems are not. " + BACK))
         if new and want == SECURE and not windows:
@@ -301,7 +301,7 @@ def notes(root, want, tpm_wanted, disks, windows, plan=None, direct=lambda _root
             out.append(("caution", "Without the TPM, a Windows PIN stops working. Sign in with the password once, and set a new PIN."))
     if (plan or {}).get("window") and not plan["window"].get("link") and new and want == SECURE and not direct(root):
         out.append(("caution", "Direct Access shows this VM's card through shared memory, and Secure Boot closes that way. After the change, press Add Deskflow on the page "
-                    "Direct Access. Virt Menu then offers the private network instead."))
+                    "Direct Access. virtual-virtman then offers the private network instead."))
     if had == OTHER and tpm_wanted == TPM2:
         out.append(("caution", "The new TPM starts empty. What the system kept in the one that it has now is not in it."))
     return out

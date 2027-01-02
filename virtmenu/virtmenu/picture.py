@@ -12,15 +12,17 @@ import cairo
 from gi.repository import Gdk, GLib, Gtk
 
 from .arrange import MAIN_SCREEN, arrange, desktop, numbered, picked
+from .screen_numbers import AWAY, found, kept, marks_in, read, renumbered, steady
 from .bootlog_pages import F_NAMES
 from .debug import log
 from .displays import FIT, Beside
 from .glass import Glass, Head
 from . import link as links
+from .ui import BETWEEN, tight
 from .link import LinkMemory
 from .miniatures import decoded
 from .names import ADD_HELPER
-from .picture_memory import AS_IT_IS, BOTH, CARD_ONLY, CARD_ONLY_NOW, HEADS, KEY, MAIN, MONITOR, ONLY, SAME, Memory
+from .picture_memory import AS_IT_IS, BOTH, CARD_ONLY, CARD_ONLY_NOW, GONE, HEADS, KEY, MAIN, MONITOR, ONLY, PATIENCE, SAME, Memory, or_stand_in
 from .scancodes import SCANCODES
 from .virtual_screen import VIRTUAL
 
@@ -33,6 +35,8 @@ SCREEN_FAULTS = {1: "Screen {n} ({w} x {h}) does not fit into the shared memory 
                  2: "Screen {n} shows nothing.", 3: "Screen {n} cannot be read. Create a debug report, which says why.",
                  "silent": "Screen {n} has not sent a picture. Create a debug report, which says why.",
                  "away": "Screen {n} does not arrive here. Create a debug report, which says why."}
+# The helper names the driver in its log when it starts to copy a monitor. This is the usual reason on an NVIDIA card, and the person can do something about it
+NOUVEAU = " The NVIDIA card in this VM runs with the driver that Linux brings, nouveau. NVIDIA's own one usually cures this. In an Ubuntu VM, open a terminal and run: sudo ubuntu-drivers install. Then restart the VM."
 F_KEYS = set(F_NAMES)
 CTRL, ALT = {29, 97}, {56, 100}
 
@@ -62,6 +66,12 @@ def fresh_lines(lines, last, most=40):
     return lines[-most:]
 
 
+LONG = 90                                       # seconds without a word from the helper, after which the VM should be up, so something else is wrong
+
+
+SETTLED = 0.5                                   # seconds for which the names of the VM's monitors must stay before they count
+
+
 class PicturePane(Beside):
     """The Direct Access view of one VM: the picture itself, the text that stands there until it comes, and the way for keys and mouse.
 
@@ -70,15 +80,24 @@ class PicturePane(Beside):
     """
     modes = (FIT,)
 
-    def __init__(self, on_end, path, size=0, sound=None, helper=None, link=None, talk=True, boot=None, both=None, repeat=None, at_edge=None):
+    def __init__(self, on_end, path, size=0, sound=None, helper=None, link=None, talk=True, boot=None, both=None, repeat=None, at_edge=None, card="", covered=None, numbers=None):
+        """covered: says of a place() whether that monitor shows something else than the VM now, see LendPages.covers(). card: what to say about the VM's card on the private network when the helper stays silent for long, see silent_card()."""
         super().__init__(on_end)
+        self.card, self.silent_since = card, time.monotonic()
         self.path, self.bytes, self.stats_at = path, size, time.monotonic()
         self.link = links.shared(*link) if link else None      # for a VM that cannot use the shared memory
-        self.main = Head(0, Memory(path, size))
+        self.main = Head(0, or_stand_in(path, size, bool(link)))
+        if self.memory.gone:
+            log.warning("Direct Access: %s is gone. The picture can only come over the private network", path)
         self.heads, self.division = [self.main], None
         self.on_desk = frozenset()              # the ones that stand on the VM's desktop now as their monitors do in the room, see Spread.arrange()
         self.simulated = frozenset()            # the numbers of the monitors, from 0, that are not on a real card
         self.choice = MAIN_SCREEN               # what the person wants to see, see picked(). At first the screen with the task bar or panel
+        # The chosen monitor's mark, () while it isn't known; whether that monitor is not there now; and the monitors that don't show the VM itself
+        self.wanted, self.away, self.lacking, self.covered = (), False, frozenset(), covered or (lambda _place=None, copied=True: False)
+        # What is known of the monitors' numbers, see screen_numbers.renumbered(), and whom to tell: with the marks of now, and {old number: new one}, None the first time
+        self.known, self.met, self.numbers = {}, (None, 0.0), numbers or (lambda _pane, _marks, _moves: None)       # met: the marks at the last look, and since when
+        self.brought, self.brought_at = 0, 0.0  # how often the VM was asked for its virtual screen because its others are lent, see _for_lent()
         log.info("Direct Access: opened %s, %d MiB", path, self.memory.size >> 20)
         self.helper, self.get_sound = helper, sound
         self.lit, self.lit_at, self.dark_since = False, 0.0, None
@@ -96,10 +115,10 @@ class PicturePane(Beside):
         self.area, self.further = Glass(self, [self.main]), []       # further: the areas on other monitors in full screen, see spread.py
         over.add(self.area)
         self.held = set()
-        box = self.waiting = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=24, halign=Gtk.Align.CENTER,
+        box = self.waiting = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=BETWEEN, margin=24, halign=Gtk.Align.CENTER,
                                      valign=Gtk.Align.CENTER, no_show_all=True)
         box.get_style_context().add_class("picture-note")
-        self.text = Gtk.Label(wrap=True, max_width_chars=60, justify=Gtk.Justification.CENTER)
+        self.text = tight(Gtk.Label(wrap=True, max_width_chars=60, justify=Gtk.Justification.CENTER))
         self.how = Gtk.Button(label="Set up the helper", halign=Gtk.Align.CENTER)
         self.how.connect("clicked", lambda *_: helper and helper())
         for w in (self.text, self.how):
@@ -123,7 +142,7 @@ class PicturePane(Beside):
         over.add_overlay(box)
         line = self.missing = Gtk.Box(spacing=12, margin=12, halign=Gtk.Align.CENTER, valign=Gtk.Align.END, no_show_all=True)
         line.get_style_context().add_class("picture-line")
-        self.missing_text = Gtk.Label(wrap=True, max_width_chars=80)
+        self.missing_text = tight(Gtk.Label(wrap=True, max_width_chars=80))
         self.missing_how = Gtk.Button(label="Direct Access", valign=Gtk.Align.CENTER)
         self.missing_how.connect("clicked", lambda *_: helper and helper())
         for w in (self.missing_text, self.missing_how):
@@ -136,22 +155,12 @@ class PicturePane(Beside):
     def alone(self):
         """The number of the one monitor to show, from 0, or None for all of them. Worked out afresh each time, because the VM can
         make another monitor its main one, or lose one, at any moment."""
-        return picked(self.choice, self.monitors[0], self.chief, self.simulated)
+        return picked(MAIN_SCREEN if self.away else self.choice, self.monitors[0], self.chief, self.simulated, self.lacking)
 
     @property
     def memory(self):
         """The first monitor's, which also takes the mouse and the keyboard for all of them."""
         return self.main.memory
-
-    def drawn_at(self):
-        """See Pane.drawn_at(). The glass draws the picture itself, so it knows where each of the VM's screens is. All of them together
-        count as the picture: from the left edge of the first to the right edge of the last."""
-        places = [p for p in self.area.laid if p[3] > 0]
-        if not places or not self.area.get_mapped():
-            return None
-        left, right = min(p[1] for p in places), max(p[1] + p[3] for p in places)
-        at = self.area.translate_coordinates(self, round(left), 0)
-        return (at[0], round(right - left)) if at else None
 
     def shape(self):
         """See Pane.shape(). It covers the screens that are shown now, one or all of them."""
@@ -165,6 +174,8 @@ class PicturePane(Beside):
     def settling(self):
         """Whether the picture is not there yet. The text or the boot messages have its place then."""
         return self.waiting.get_visible()
+
+    free_key = "Scroll Lock"
 
     @property
     def locked(self):
@@ -235,6 +246,8 @@ class PicturePane(Beside):
         m.tick()
         s, alive = self.main.look(now)
         came = alive and self._came()
+        if alive:
+            self.silent_since = now
         if came:
             self._look_for_light(now)
         elif not alive:
@@ -245,7 +258,7 @@ class PicturePane(Beside):
         for h in self.heads:                    # from its last picture on, a screen has some seconds for the next one before a line complains:
             if h.has_picture():                 # the memory is shared out anew when the number of screens changes, and all start afresh then
                 h.arrived = now
-        self._say("" if came and self.lit and not self.console else self._why(s, alive), helper=not s)
+        self._say("" if came and self.lit and not self.console else self._why(s, alive), helper=not s and not (self.link and self.link.taken) and not self.memory.gone)
         if self.console and alive and self.lit and self.newest() != self.console_seq:
             self._console(False)                # the desktop draws again
         if alive:
@@ -255,7 +268,7 @@ class PicturePane(Beside):
         self._say_missing(s, alive, now)
         for a in self.glasses():
             a.look_beyond(alive)
-            if a.news():
+            if a.news():                        # while the window is out of sight, GTK keeps this for later, see unseen_window.py
                 a.queue_render()
             a._show_shape()
         a = self.area
@@ -270,22 +283,32 @@ class PicturePane(Beside):
         if now - self.asked > 1:
             self.ask(now)
         seen, chief = self.memory.monitors(), self.memory.main()
-        before = self.monitors, self.chief, self.simulated, self.same
+        before = self.monitors, self.chief, self.simulated, self.same, self.lacking, self.choice, self.away
         self.monitors, self.chief = seen, chief
         self.simulated = self._find_simulated()
         self.fake_since = (self.fake_since or now) if self.simulated else None
         self.same = self.doubled()
-        if (seen, chief, self.simulated, self.same) != before:
+        self.lacking = self._find_lacking(now)
+        marks = self.marks()
+        if marks != self.met[0]:
+            self.met = marks, now
+        if now - self.met[1] >= SETTLED:        # while the helper shares the memory out anew, a part can still have the name of another monitor in it
+            self._stay()
+            self._renumber()
+        if (seen, chief, self.simulated, self.same, self.lacking, self.choice, self.away) != before:
             log.info("Direct Access: monitor %d of %d, main one %s", seen[1] + 1, seen[0], chief or "not known")
             if self.same:
                 log.info("Direct Access: %s", ", ".join(f"monitor {i + 1} shows {words}" for i, words in self.same.items()))
+            if self.lacking != before[4] or (self.choice, self.away) != before[5:]:
+                log.info("Direct Access: without the VM's own picture: %s. Shown: %s", ", ".join(f"monitor {i + 1}" for i in sorted(self.lacking)) or "none",
+                         "all" if self.alone is None else f"monitor {self.alone + 1}")
             self._choose()                      # the main one may be another one now
             if self.on_monitors:
                 self.on_monitors()
 
     def _keep_record(self):
         """Put into our own log what the helper reports, and where it says that the monitors stand. The mouse depends on both, and a person who
-        sends the log of Virt Menu would otherwise leave out the half that is in the VM."""
+        sends the log of virtual-virtman would otherwise leave out the half that is in the VM."""
         total = self.memory.logged()
         if total != self.heard and self.memory.log_is_whole():
             self.heard = total
@@ -308,6 +331,51 @@ class PicturePane(Beside):
         connected yet counts as simulated, too, for that moment. Otherwise the picture would jump there and back again."""
         names = {h.index: h.memory.adapter() for h in self.heads}
         return frozenset(i for i in range(self.monitors[0]) if VIRTUAL.search(names.get(i, "")) or i and i == self.chief - 1 and not names.get(i))
+
+    def _find_lacking(self, now):
+        """The monitors, from 0, that don't show the VM itself: no picture has come for some seconds, or the picture is what the monitor is lent for. With Move Programs, that
+        is every monitor on a card, and in Linux the helper can't leave it out. The page then showed this computer's desktop in place of the VM."""
+        return frozenset(h.index for h in self.heads if not h.has_picture() and now - h.arrived > 3 or h.has_picture() and self.covered(h.memory.place()))
+
+    def marks(self):
+        """{monitor, from 0: what tells it from the others}, for those that have said it."""
+        return marks_in({h.index: h.memory for h in self.heads})
+
+    def _renumber(self):
+        """Bring the further areas along when the VM numbers its monitors anew, and tell it, for whatever else names them by number."""
+        marks = self.marks()
+        if not steady(marks, self.monitors[0]) or all(self.known.get(n) == mark for n, mark in marks.items()):
+            return
+        first, (moves, self.known) = not self.known, renumbered(self.known, marks)
+        if moves:
+            log.info("Direct Access: the VM's monitors have other numbers now: %s", ", ".join(f"{a + 1} is {'not there' if b >= AWAY else b + 1}" for a, b in moves.items()))
+            for g in self.further:
+                g.only = moves.get(g.only, g.only)
+            self.share_out()
+        self.numbers(self, marks, None if first else moves)
+
+    def _stay(self):
+        """Keep to the monitor that was chosen, also when the VM numbers them anew. While it is away, the main screen stands in for it."""
+        if self.choice in (None, MAIN_SCREEN):
+            self.wanted, self.away = (), False
+            return
+        marks = self.marks()
+        if not self.wanted:
+            self.wanted = marks.get(self.choice, ())
+        elif len(marks) >= self.monitors[0]:    # while some are still connecting, nobody knows which one is missing
+            n = found(self.choice, self.wanted, marks)
+            self.away, self.choice = n is None, self.choice if n is None else n
+
+    def recall(self, said):
+        """Show what the person chose the last time. said: see screen_numbers.kept()."""
+        choice = read(said)
+        if choice:
+            self.choice, self.wanted = choice
+            self._choose()
+
+    def to_keep(self):
+        """The choice for the settings. None: the main screen, which needs no note."""
+        return None if self.choice == MAIN_SCREEN else kept(self.choice, self.wanted or self.marks().get(self.choice))
 
     def main_aside(self):
         """Whether the VM calls the simulated screen its main one, although it has one on a real card. Its task bar is then not on Screen 1."""
@@ -349,7 +417,24 @@ class PicturePane(Beside):
         self.asked = now
         self.memory.send(MONITOR, self.alone or 0, 1)
         if self.memory.can_only():
-            self.memory.send(ONLY, AS_IT_IS if self.both() else SAME if self.repeat() else CARD_ONLY)
+            lent = self.covered(copied=not self.repeat())
+            self.memory.send(ONLY, AS_IT_IS if self.both() else self._for_lent(now) if lent else SAME if self.repeat() else CARD_ONLY)
+            if not lent:
+                self.brought = 0
+
+    def apart(self):
+        """Whether the VM's desktop has a virtual screen that shows a part of its own, and not the same as a monitor on the card."""
+        return any(h.index in self.simulated and h.index not in self.same and h.shape() for h in self.heads)
+
+    def _for_lent(self, now):
+        """What to say with ONLY while a monitor on the card is lent and shows something else. Repeating that one on the virtual screen showed this computer's desktop in place of the VM
+        in QEMU Screen, and without the virtual screen nothing of the VM would be left to see. So that one shall stand beside the others. This is asked for a few times only, because
+        a VM may have none, and the helper tries it anew each time."""
+        if self.brought < 3 and not self.apart() and now - self.brought_at > 5:
+            self.brought, self.brought_at = self.brought + 1, now
+            log.info("Direct Access: a monitor of the VM is lent, so its virtual screen shall show a part of its own")
+            return BOTH
+        return AS_IT_IS
 
     def use_virtual(self, both):
         """A person chose whether the VM's desktop uses the virtual screen as well. The helper does it now, whatever was done before."""
@@ -419,7 +504,7 @@ class PicturePane(Beside):
 
     def show_again(self, choice):
         """Show what was chosen before, or what full screen on several monitors wants here. The buttons that say which one shows follow."""
-        self.choice = choice
+        self.choice, self.wanted, self.away = choice, (), False
         self._choose()
         if self.on_monitors:
             self.on_monitors()
@@ -427,7 +512,8 @@ class PicturePane(Beside):
     def show_only(self, index=None):
         """One monitor, or with None all of them in one picture. Whoever picks the main screen stays with the main screen, so the
         picture follows when the VM makes another one its main screen."""
-        self.choice = MAIN_SCREEN if index is not None and index == self.order()[0] else index
+        self.choice = MAIN_SCREEN if index is not None and index == picked(MAIN_SCREEN, self.monitors[0], self.chief, self.simulated, self.lacking) else index
+        self.wanted, self.away = (), False
         self._choose()
         if self.memory.state():
             self.ask(time.monotonic())
@@ -449,16 +535,23 @@ class PicturePane(Beside):
         frames, uploads = self.area.frames, self.area.uploads
         return (f"{', '.join(f'{s[0]} x {s[1]}' for s in w if s) or 'nothing'}, {frames / took:.0f} new pictures a second, "
                 f"{self.memory.copy_us() / 1000:.1f} ms to copy in the VM, "
-                f"{uploads / max(frames, 1) * 1000:.1f} ms to draw here")
+                f"{uploads / max(frames, 1) * 1000:.1f} ms to draw here" + (f", stopped {stops} times because nobody saw it" if (stops := self.area.keeper.pace.stops if self.area.keeper else 0) else ""))
 
     def _why(self, s, alive):
         """Why there is no picture now, for the person. The order matters: the first thing that is wrong explains the ones after it."""
         if self.area.error:
             return self.area.error
+        if self.link and self.link.taken and not alive:
+            return self.link.taken
+        if self.memory.gone and not alive and time.monotonic() - self.silent_since > PATIENCE:
+            return GONE                         # the helper would have come over the private network by now
+        late = f"\n\n{self.card}" if self.card and not alive and time.monotonic() - self.silent_since > LONG else ""
+        if late:                                # before the usual sentences, which would send the person to set up a helper that is there already
+            return "The helper in the VM is not answering." + late
         if not s and self.boot:
-            return "The card's picture comes as soon as the Virt Menu helper runs in the VM. Until then this is the VM's own console. If the helper is not in the VM yet, set it up once."
+            return "The card's picture comes as soon as the virtual-virtman helper runs in the VM. Until then this is the VM's own console. If the helper is not in the VM yet, set it up once."
         if not s:
-            return "Waiting for the Virt Menu helper inside the VM. If the VM is running and you have not installed it there yet, set it up once."
+            return "Waiting for the virtual-virtman helper inside the VM. If the VM is running and you have not installed it there yet, set it up once."
         if not alive:
             return "The helper in the VM is not answering yet. The VM may be starting, busy or asleep." + (" This is its own console meanwhile." if self.boot else "")
         if self.console and self.boot.speaks:
@@ -466,8 +559,12 @@ class PicturePane(Beside):
         if self.console:
             return "The VM writes this text console to its virtual screen, not to the graphics card. Ctrl+Alt+F1 or F2 usually goes back to the desktop."
         if s[6] in FAULTS:
-            return FAULTS[s[6]].format(w=s[1], h=s[2])
+            return FAULTS[s[6]].format(w=s[1], h=s[2]) + (self._driver_hint() if s[6] == 3 else "")
         return "Waiting for the first picture…"
+
+    def _driver_hint(self):
+        """What to do about a picture that can't be read, if the card's driver is the likely reason."""
+        return NOUVEAU if "from nouveau (" in self.memory.log() else ""
 
     def _say(self, text, helper=False):
         """Show this text in place of the picture, or with an empty one the picture. helper: also offer the button that sets the helper up.
@@ -507,7 +604,7 @@ class PicturePane(Beside):
                     elif now - h.arrived > 3 and state and state[6] in SCREEN_FAULTS:
                         wrong = state[6]
                     if wrong:
-                        text = SCREEN_FAULTS[wrong].format(n=n, w=state and state[1], h=state and state[2])
+                        text = SCREEN_FAULTS[wrong].format(n=n, w=state and state[1], h=state and state[2]) + (self._driver_hint() if wrong == 3 else "")
                         break
         if text != self.missing_text.get_text() or bool(text) != self.missing.get_visible():
             if text:
@@ -620,6 +717,25 @@ class PicturePane(Beside):
                 g.lock(False)
 
     # -- the rest of a pane ------------------------------------------------
+
+    def small(self, number, width):
+        """A small picture of this monitor, from 0, or None for all: a cairo surface so many pixels wide. None when it has no picture."""
+        shown = [(h.memory, s, h.shape()) for h in self.heads if number in (None, h.index) and h.has_picture() and (s := h.memory.state()) and h.shape()]
+        if not shown:
+            return None
+        places, (w, h) = arrange([shape for _m, _s, shape in shown])
+        k = min(width / w, width * 9 / 16 / h)
+        out = cairo.ImageSurface(cairo.FORMAT_RGB24, max(1, round(w * k)), max(1, round(h * k)))
+        ctx = cairo.Context(out)
+        for (m, s, _shape), (x, y, pw, ph) in zip(shown, places):
+            at = m.frame(s[1], s[2], s[5])
+            ctx.save()
+            ctx.translate(x * k, y * k)
+            ctx.scale(pw * k / s[1], ph * k / s[2])
+            ctx.set_source_surface(cairo.ImageSurface.create_for_data(bytearray(m.map[at:at + s[1] * s[2] * 4]), cairo.FORMAT_RGB24, s[1], s[2]))
+            ctx.paint()
+            ctx.restore()
+        return out
 
     def screenshot(self):
         """All monitors that this window shows, each with all of its pixels."""

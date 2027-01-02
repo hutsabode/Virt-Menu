@@ -2,7 +2,7 @@
 
 Protocol 1.6, which every one of them speaks (Deskflow's ProtocolTypes.h describes it). A message is its length, 4 letters and
 numbers, the highest byte first. Off until the person turns it on, because it opens a port on the network. Then:
-- A computer that the person has not allowed gets nothing, not even an answer to its name. It waits on Virt Menu's page.
+- A computer that the person has not allowed gets nothing, not even an answer to its name. It waits on virtual-virtman's page.
 - A computer outside is known again by its certificate, which comes with the encryption.
 - One outside that does not encrypt can wait, too. The page says what that means, and the person allows it by itself. It is known by its
   address and name, so with another address it waits again. It has to be in a home network.
@@ -45,7 +45,7 @@ def certificate():
         if os.path.exists(new):
             os.unlink(new)
         os.close(os.open(new, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-        done = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "36500", "-subj", "/CN=Virt Menu",
+        done = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "36500", "-subj", "/CN=virtual-virtman",
                                "-keyout", new, "-out", new + ".crt"], capture_output=True, text=True, check=False)
         if done.returncode:
             raise OSError(f"no certificate: {done.stderr[-200:]}")
@@ -548,7 +548,7 @@ class Others:
     def close(self):
         """Say goodbye to all and close the port."""
         for guest in list(self.guests):
-            guest.close("Virt Menu stops sharing")
+            guest.close("virtual-virtman stops sharing")
         if self.door:
             GLib.source_remove(self.source)
             self.door.close()

@@ -209,7 +209,7 @@
    "why": "The file in the brackets is open elsewhere. It can be the VM's own hard disk, not only a CD. If two wrote to it at once, that would destroy what is on it, so the second one is never started.",
    "fixes": [
     {
-     "text": "Shut down the other VM with this disk. Virt Menu names it when you start this one."
+     "text": "Shut down the other VM with this disk. virtual-virtman names it when you start this one."
     },
     {
      "text": "To have both on at once, give one of them a copy: open Disks in its hardware and press Give this VM a copy."
@@ -291,6 +291,28 @@
     }
    ],
    "sample": "NVRM: Attempting to remove device 0000:01:00.0 with non-zero usage count!",
+   "sources": []
+  },
+  {
+   "id": "disk-silent",
+   "log": [
+    "kernel"
+   ],
+   "pattern": "Emask 0x[0-9a-f]+ \\(timeout\\)|I/O error, dev (sd|nvme)\\w+|nvme nvme\\d+: I/O .*timeout",
+   "title": "A disk of this computer does not answer properly",
+   "why": "Linux waits up to 30 seconds for each try. Until then everything stands still that needs this disk: programs, the desktop, and VMs with their disks on it. A VM can also break down from it.",
+   "fixes": [
+    {
+     "text": "See which disk it is: sudo dmesg -T | grep -E 'ata[0-9]|nvme|I/O error' shows its name, and lsblk -o NAME,MODEL,SIZE its model."
+    },
+    {
+     "text": "With the computer off, push in both ends of the disk's cables, for data and for power, or take another cable and another socket on the motherboard."
+    },
+    {
+     "text": "See how the disk judges itself: sudo smartctl -x /dev/sdX, with the disk's own name. It comes with the package smartmontools."
+    }
+   ],
+   "sample": "         res 40/00:01:00:00:00/00:00:00:00:00/00 Emask 0x4 (timeout)",
    "sources": []
   },
   {

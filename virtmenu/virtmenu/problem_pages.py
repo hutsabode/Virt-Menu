@@ -50,12 +50,12 @@ class ProblemPages:
 
     def page_problems(self):
         """The known problems with what to do, and below them the lines that nobody recognised, for the assistant."""
-        p = Page("Problems found", "While a VM runs or is built, Virt Menu reads the messages of the kernel and of libvirt and looks for known "
+        p = Page("Problems found", "While a VM runs or is built, virtual-virtman reads the messages of the kernel and of libvirt and looks for known "
                  "problems. Everything stays on this computer.")
         if self.watcher and not self.watcher.can:
             p.add_row(label("The system's messages cannot be read. Your account must be in the group adm. Sign in again after adding it.", "caution"))
         elif not self.problems:
-            p.add_row(label("✓  No known problem since Virt Menu was started.", "good"))
+            p.add_row(label("✓  No known problem since virtual-virtman was started.", "good"))
         for x in self.problems:
             p.heading(x["title"])
             p.add_row(label(x["time"] + (f", {self.device_name(x['addr'])}" if x["addr"] else ""), "dim-label"))
